@@ -180,6 +180,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 async function bootstrap(): Promise<void> {
+  if (location.protocol !== 'https:' || location.hostname !== 'live.douyin.com') {
+    return;
+  }
   const init = await sendRuntimeMessage<{
     state?: AssistantStateBundle;
     recentComments?: CommentItem[];

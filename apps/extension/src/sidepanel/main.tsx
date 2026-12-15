@@ -58,6 +58,16 @@ import './sidepanel.css';
 
 type PageKey = 'workspace' | 'topics' | 'settings';
 
+function isDouyinLiveUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && parsed.hostname === 'live.douyin.com';
+  } catch {
+    return false;
+  }
+}
+
 function sendMessage<T>(type: string, payload?: unknown): Promise<T> {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage({ type, payload }, (response) => {
@@ -152,11 +162,37 @@ function SidePanelApp() {
   const [testResult, setTestResult] = useState<LlmTestResult | null>(null);
   const [testingLlm, setTestingLlm] = useState(false);
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
+  const [tabAccess, setTabAccess] = useState<'checking' | 'allowed' | 'blocked'>('checking');
 
   const notify = (msg: string, err = false) => setToast({ msg, err });
 
   useEffect(() => {
     document.title = APP_FULL_TITLE;
+  }, []);
+
+  useEffect(() => {
+    const checkActiveTab = async () => {
+      try {
+        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        setTabAccess(isDouyinLiveUrl(tab?.url) ? 'allowed' : 'blocked');
+      } catch {
+        setTabAccess('blocked');
+      }
+    };
+    const onActivated = () => void checkActiveTab();
+    const onUpdated = (
+      _tabId: number,
+      changeInfo: chrome.tabs.TabChangeInfo,
+    ) => {
+      if (changeInfo.url || changeInfo.status === 'complete') void checkActiveTab();
+    };
+    void checkActiveTab();
+    chrome.tabs.onActivated.addListener(onActivated);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    return () => {
+      chrome.tabs.onActivated.removeListener(onActivated);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+    };
   }, []);
 
   useEffect(() => {
@@ -519,6 +555,31 @@ function SidePanelApp() {
   const threshold = Math.max(15, state.idleWarmupConfig.idleSeconds || 60);
   const idlePct = Math.min(100, Math.round((idleElapsedSec / threshold) * 100));
   const presetMeta = LLM_PRESETS[state.llmConfig.preset] || LLM_PRESETS['opencode-go'];
+
+  if (tabAccess !== 'allowed') {
+    return (
+      <div className="sp-shell sp-guard-shell">
+        <div className="sp-guard-card">
+          <span className="sp-guard-badge">仅限抖音直播</span>
+          <strong>{tabAccess === 'checking' ? '正在识别当前页面...' : '请在抖音直播间使用插件'}</strong>
+          <span className="sp-muted">
+            {tabAccess === 'checking'
+              ? '确认当前标签页是否为 live.douyin.com 直播间。'
+              : '此插件只会在 https://live.douyin.com 直播间页面显示和启用，其他网页不会展示悬浮工作台或侧边栏功能。'}
+          </span>
+          {tabAccess === 'blocked' && (
+            <button
+              type="button"
+              className="sp-btn primary"
+              onClick={() => void chrome.tabs.create({ url: 'https://live.douyin.com/' })}
+            >
+              打开抖音直播间
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="sp-shell">

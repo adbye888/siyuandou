@@ -63,10 +63,83 @@ const STORAGE_KEYS = {
 
 const DNR_RULE_ID = 9001;
 
+function isAllowedDouyinLiveUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && parsed.hostname === 'live.douyin.com';
+  } catch {
+    return false;
+  }
+}
+
+async function syncTabExtensionAvailability(tabId: number, url?: string): Promise<void> {
+  const allowed = isAllowedDouyinLiveUrl(url);
+  try {
+    if (allowed) {
+      await chrome.action.enable(tabId);
+      await chrome.sidePanel.setOptions({
+        tabId,
+        enabled: true,
+        path: 'sidepanel.html',
+      });
+    } else {
+      await chrome.sidePanel.setOptions({ tabId, enabled: false });
+      await chrome.action.disable(tabId);
+    }
+  } catch {
+    // The tab may have been closed while the async update was running.
+  }
+}
+
+async function syncAllTabsExtensionAvailability(): Promise<void> {
+  try {
+    const tabs = await chrome.tabs.query({});
+    await Promise.all(
+      tabs
+        .filter((tab): tab is chrome.tabs.Tab & { id: number } => typeof tab.id === 'number')
+        .map((tab) => syncTabExtensionAvailability(tab.id, tab.url)),
+    );
+  } catch {
+    // Ignore transient tab query failures during browser startup.
+  }
+}
+
 // Register side panel open behavior on action click (no default_popup in manifest)
 chrome.sidePanel
   .setPanelBehavior({ openPanelOnActionClick: true })
   .catch((err) => console.error('setPanelBehavior error:', err));
+
+void (async () => {
+  try {
+    await chrome.action.disable();
+    await chrome.sidePanel.setOptions({ enabled: false });
+  } catch {
+    // Per-tab overrides below still protect the extension UI.
+  }
+  await syncAllTabsExtensionAvailability();
+})();
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url || changeInfo.status === 'complete') {
+    void syncTabExtensionAvailability(tabId, tab.url || changeInfo.url);
+  }
+});
+
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  void chrome.tabs
+    .get(tabId)
+    .then((tab) => syncTabExtensionAvailability(tabId, tab.url))
+    .catch(() => undefined);
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  void syncAllTabsExtensionAvailability();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void syncAllTabsExtensionAvailability();
+});
 
 let activeLiveTabPort: chrome.runtime.Port | null = null;
 let activeLiveTabId: number | null = null;

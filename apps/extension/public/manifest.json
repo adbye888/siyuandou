@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "敬杰振林抖音直播中控辅助助手 v1.1",
   "version": "1.1.0",
-  "description": "抖音直播间公屏实时监听、FAQ秒级匹配、AI起草（含OpenCode Go协议头）、冷场暖场提醒、人工确认填入编辑框与话题分析导出。",
+  "description": "仅限 live.douyin.com 抖音直播间使用的公屏监听、FAQ秒级匹配、AI起草、冷场暖场提醒、人工确认填入与话题分析插件。",
   "icons": {
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",

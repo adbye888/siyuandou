@@ -1,10 +1,28 @@
 import React, { useState } from 'react';
-import { APP_FULL_TITLE, type CloudUserPublic } from '@douyin-assistant/shared';
+import {
+  APP_FULL_TITLE,
+  type CloudUserPublic,
+} from '@douyin-assistant/shared';
+import {
+  BarChart3,
+  BrainCircuit,
+  LogIn,
+  PackageOpen,
+  Radio,
+  ShieldCheck,
+} from 'lucide-react';
 import { cloudAdminApi, setStoredToken } from '../api';
 
 interface LoginViewProps {
   onSuccess: (user: CloudUserPublic) => void;
 }
+
+const FEATURES = [
+  { icon: BarChart3, label: '实时在线监控与绩效考核' },
+  { icon: PackageOpen, label: '一键生成预登录插件包' },
+  { icon: BrainCircuit, label: 'AI 问题分析与话术优化' },
+  { icon: ShieldCheck, label: '团队配置与操作数据统一管理' },
+];
 
 export function LoginView({ onSuccess }: LoginViewProps) {
   const [username, setUsername] = useState('admin');
@@ -20,12 +38,10 @@ export function LoginView({ onSuccess }: LoginViewProps) {
       const res = await cloudAdminApi.login(username.trim(), password);
       if (!res.ok || !res.token || !res.user) {
         setError(res.error || '登录失败');
-        setLoading(false);
         return;
       }
       if (res.user.role !== 'admin') {
-        setError('当前账号为普通中控员工，仅管理员(老板/运营)账号可登录管理后台');
-        setLoading(false);
+        setError('当前账号为普通中控员工，仅管理员（老板/运营）账号可登录管理后台');
         return;
       }
       setStoredToken(res.token);
@@ -39,63 +55,76 @@ export function LoginView({ onSuccess }: LoginViewProps) {
 
   return (
     <div className="login-shell">
+      <section className="login-hero">
+        <span className="login-kicker">
+          <Radio size={14} />
+          云端直播运营控制台
+        </span>
+        <h1 className="login-title">
+          让直播中控、话术与数据
+          <br />
+          在一个后台里协同运转
+        </h1>
+        <p className="login-copy">
+          {APP_FULL_TITLE} 管理端，用于统一管理在线中控、店铺配置、AI
+          话术、预登录插件和直播运营数据。
+        </p>
+        <div className="login-feature-list">
+          {FEATURES.map(({ icon: Icon, label }) => (
+            <div key={label} className="login-feature">
+              <Icon size={16} />
+              <span>{label}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+
       <form className="login-card" onSubmit={(e) => void handleSubmit(e)}>
-        <div>
-          <strong style={{ fontSize: 16 }}>{APP_FULL_TITLE}</strong>
-          <div className="muted" style={{ marginTop: 4 }}>
-            老板 / 运营云端管理后台（宝塔服务端）
+        <div className="login-card-head">
+          <span className="brand-mark">
+            <Radio size={19} />
+          </span>
+          <div>
+            <strong>管理员登录</strong>
+            <span>老板 / 运营云端管理后台</span>
           </div>
         </div>
 
-        <div className="subbox muted">
-          首次部署默认管理员账号：<code>admin</code>，默认密码：<code>jjzl123456</code>
-          （登录后请立即修改）。
+        <div className="login-hint">
+          首次部署默认账号为 <code>admin</code>，默认密码为 <code>jjzl123456</code>
+          ，登录后系统会要求立即修改。
         </div>
 
-        {error && (
-          <div
-            style={{
-              padding: '8px 10px',
-              borderRadius: 7,
-              background: 'rgba(220,38,38,0.18)',
-              border: '1px solid rgba(239,68,68,0.45)',
-              color: '#fecaca',
-              fontSize: 12,
-            }}
-          >
-            {error}
-          </div>
-        )}
+        {error && <div className="login-error">{error}</div>}
 
-        <div>
-          <div className="muted" style={{ marginBottom: 4 }}>
-            管理员账号
-          </div>
+        <label className="login-field">
+          <span>管理员账号</span>
           <input
             className="input"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
-            placeholder="admin"
+            placeholder="请输入管理员账号"
+            autoComplete="username"
             required
           />
-        </div>
+        </label>
 
-        <div>
-          <div className="muted" style={{ marginBottom: 4 }}>
-            密码
-          </div>
+        <label className="login-field">
+          <span>登录密码</span>
           <input
             className="input"
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="请输入密码"
+            placeholder="请输入登录密码"
+            autoComplete="current-password"
             required
           />
-        </div>
+        </label>
 
-        <button className="btn primary" type="submit" disabled={loading} style={{ padding: '9px 14px' }}>
-          {loading ? '正在登录...' : '登录管理后台'}
+        <button className="btn primary" type="submit" disabled={loading}>
+          <LogIn size={15} />
+          {loading ? '正在验证身份...' : '登录管理后台'}
         </button>
       </form>
     </div>

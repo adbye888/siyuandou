@@ -7,6 +7,21 @@ import {
   type CloudWsServerMessage,
   type StoreProfile,
 } from '@douyin-assistant/shared';
+import {
+  BookOpenText,
+  BrainCircuit,
+  KeyRound,
+  LayoutDashboard,
+  LogOut,
+  PackageOpen,
+  Radio,
+  SlidersHorizontal,
+  UsersRound,
+  Wifi,
+  WifiOff,
+  X,
+  type LucideIcon,
+} from 'lucide-react';
 import { cloudAdminApi, getStoredToken, setStoredToken } from './api';
 import { DashboardView } from './components/DashboardView';
 import { ExtensionCenterView } from './components/ExtensionCenterView';
@@ -17,6 +32,66 @@ import { RemoteControlView } from './components/RemoteControlView';
 import { UsersView } from './components/UsersView';
 
 type TabKey = 'dashboard' | 'users' | 'remote' | 'insights' | 'plugins' | 'help';
+
+interface NavItem {
+  key: TabKey;
+  label: string;
+  shortLabel: string;
+  title: string;
+  description: string;
+  icon: LucideIcon;
+}
+
+const NAV_ITEMS: NavItem[] = [
+  {
+    key: 'dashboard',
+    label: '实时监控与考核',
+    shortLabel: '监控',
+    title: '实时监控与考核',
+    description: '在线中控、操作流水与团队绩效一屏掌握',
+    icon: LayoutDashboard,
+  },
+  {
+    key: 'users',
+    label: '员工账号管理',
+    shortLabel: '员工',
+    title: '员工账号管理',
+    description: '维护中控账号、店铺绑定与登录权限',
+    icon: UsersRound,
+  },
+  {
+    key: 'remote',
+    label: '远程配置与提示词',
+    shortLabel: '配置',
+    title: '远程配置与提示词',
+    description: '统一管理 AI 接口、提示词、话术库与多店配置',
+    icon: SlidersHorizontal,
+  },
+  {
+    key: 'insights',
+    label: '问题分析与 AI 优化',
+    shortLabel: '洞察',
+    title: '问题分析与 AI 优化',
+    description: '聚合真实买家问题，生成并下发话术优化方案',
+    icon: BrainCircuit,
+  },
+  {
+    key: 'plugins',
+    label: '预配置插件包',
+    shortLabel: '插件',
+    title: '预配置插件包',
+    description: '一键打包插件、登录凭证、店铺与团队配置',
+    icon: PackageOpen,
+  },
+  {
+    key: 'help',
+    label: '使用说明与部署',
+    shortLabel: '说明',
+    title: '使用说明与自动部署',
+    description: '团队操作手册、宝塔 Webhook 与部署日志',
+    icon: BookOpenText,
+  },
+];
 
 export function App() {
   const [user, setUser] = useState<CloudUserPublic | null>(null);
@@ -37,14 +112,20 @@ export function App() {
     setToast({ msg, err });
   }, []);
 
+  const selectTab = useCallback((next: TabKey) => {
+    if (next === 'remote') setFocusUserId(undefined);
+    setTab(next);
+    window.requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'smooth' }));
+  }, []);
+
   useEffect(() => {
-    document.title = `${APP_FULL_TITLE} · 老板管理后台`;
+    document.title = `${APP_FULL_TITLE} · 云端运营后台`;
   }, []);
 
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 3800);
-    return () => window.clearTimeout(t);
+    const timer = window.setTimeout(() => setToast(null), 4200);
+    return () => window.clearTimeout(timer);
   }, [toast]);
 
   const loadMetadata = useCallback(async () => {
@@ -97,7 +178,7 @@ export function App() {
             setOnlineOperators(msg.payload);
           }
         } catch {
-          // ignore
+          // ignore malformed socket payloads
         }
       });
       ws.addEventListener('close', () => {
@@ -124,8 +205,12 @@ export function App() {
 
   if (checkingAuth) {
     return (
-      <div className="login-shell muted">
-        <div>正在验证云端登录状态...</div>
+      <div className="loading-shell">
+        <div className="loading-card">
+          <span className="loading-ring" />
+          <strong>正在连接云端控制台</strong>
+          <span className="muted">校验管理员身份与实时监控通道...</span>
+        </div>
       </div>
     );
   }
@@ -133,121 +218,281 @@ export function App() {
   if (!user) {
     return (
       <LoginView
-        onSuccess={(u) => {
-          setUser(u);
-          if (u.mustChangePassword) setPwdModalOpen(true);
+        onSuccess={(nextUser) => {
+          setUser(nextUser);
+          if (nextUser.mustChangePassword) setPwdModalOpen(true);
           void loadMetadata();
         }}
       />
     );
   }
 
+  const currentMeta = NAV_ITEMS.find((item) => item.key === tab) || NAV_ITEMS[0];
+
+  const renderNavItems = (mobile = false) =>
+    NAV_ITEMS.map((item) => {
+      const Icon = item.icon;
+      const badge =
+        item.key === 'users'
+          ? users.length
+          : item.key === 'dashboard' && onlineOperators.length > 0
+            ? onlineOperators.length
+            : undefined;
+      return (
+        <button
+          key={item.key}
+          type="button"
+          className={`${mobile ? 'mobile-nav-btn' : 'nav-btn'} ${tab === item.key ? 'active' : ''}`}
+          onClick={() => selectTab(item.key)}
+          aria-current={tab === item.key ? 'page' : undefined}
+          title={item.title}
+        >
+          <Icon size={mobile ? 18 : 17} strokeWidth={1.8} />
+          <span>{mobile ? item.shortLabel : item.label}</span>
+          {badge !== undefined && <span className="nav-badge">{badge}</span>}
+        </button>
+      );
+    });
+
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <span>{APP_FULL_TITLE} · 老板运营管理后台</span>
-          <span className={`tag ${wsConnected ? 'ok' : 'amber'}`}>
-            {wsConnected ? `● 实时监控已连接 (${onlineOperators.length}人在线)` : '○ 重连中'}
-          </span>
+      <aside className="sidebar">
+        <div className="sidebar-brand">
+          <div className="brand-mark">
+            <Radio size={19} strokeWidth={2} />
+          </div>
+          <div>
+            <strong>直播中控</strong>
+            <span>云端运营后台</span>
+          </div>
         </div>
 
-        <nav className="nav-tabs">
-          <button
-            className={`nav-btn ${tab === 'dashboard' ? 'active' : ''}`}
-            onClick={() => setTab('dashboard')}
-          >
-            实时监控与考核报表
-          </button>
-          <button
-            className={`nav-btn ${tab === 'users' ? 'active' : ''}`}
-            onClick={() => setTab('users')}
-          >
-            员工账号管理 ({users.length})
-          </button>
-          <button
-            className={`nav-btn ${tab === 'remote' ? 'active' : ''}`}
-            onClick={() => setTab('remote')}
-          >
-            远程配置与提示词下发
-          </button>
-          <button
-            className={`nav-btn ${tab === 'insights' ? 'active' : ''}`}
-            onClick={() => setTab('insights')}
-          >
-            问题分析与 AI 话术优化
-          </button>
-          <button
-            className={`nav-btn ${tab === 'plugins' ? 'active' : ''}`}
-            onClick={() => setTab('plugins')}
-          >
-            预配置插件与登录包
-          </button>
-          <button
-            className={`nav-btn ${tab === 'help' ? 'active' : ''}`}
-            onClick={() => setTab('help')}
-          >
-            使用说明与自动部署
-          </button>
+        <div className="sidebar-section">工作台</div>
+        <nav className="nav-tabs" aria-label="后台主导航">
+          {renderNavItems(false)}
         </nav>
 
-        <div className="row">
-          <span className="muted">{user.displayName}</span>
-          <button className="btn" onClick={() => setPwdModalOpen(true)}>
-            改密
-          </button>
-          <button
-            className="btn danger"
-            onClick={() => {
-              setStoredToken('');
-              setUser(null);
-            }}
-          >
-            退出
-          </button>
-        </div>
-      </header>
+        <div className="sidebar-footer">
+          <div className={`sidebar-status ${wsConnected ? 'online' : 'offline'}`}>
+            <span className="status-dot" />
+            <div>
+              <strong>{wsConnected ? '实时通道已连接' : '正在重连实时通道'}</strong>
+              <span>{onlineOperators.length} 位中控在线</span>
+            </div>
+          </div>
 
-      {toast && (
-        <div className={`banner-toast ${toast.err ? 'err' : ''}`}>
-          <span>{toast.msg}</span>
-          <button className="btn" onClick={() => setToast(null)}>
-            关闭
-          </button>
+          <div className="sidebar-user">
+            <div className="avatar">{user.displayName.slice(0, 1)}</div>
+            <div className="sidebar-user-meta">
+              <strong>{user.displayName}</strong>
+              <span>超级管理员</span>
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setPwdModalOpen(true)}
+              title="修改密码"
+              aria-label="修改密码"
+            >
+              <KeyRound size={16} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn danger"
+              onClick={() => {
+                setStoredToken('');
+                setUser(null);
+              }}
+              title="退出登录"
+              aria-label="退出登录"
+            >
+              <LogOut size={16} />
+            </button>
+          </div>
         </div>
-      )}
+      </aside>
 
-      <main className="main-wrap">
-        {pwdModalOpen && (
-          <div className="card" style={{ borderColor: '#f59e0b' }}>
-            <div className="between">
-              <strong>
-                {user.mustChangePassword ? '⚠️ 首次登录安全提示：请修改默认管理员密码' : '修改管理员密码'}
-              </strong>
+      <div className="workspace">
+        <header className="topbar">
+          <div className="topbar-left">
+            <div className="mobile-brand">
+              <div className="brand-mark">
+                <Radio size={18} />
+              </div>
+              <div>
+                <strong>直播中控</strong>
+                <span>云端运营后台</span>
+              </div>
+            </div>
+            <div className="page-heading">
+              <span className="eyebrow">运营控制台 / {currentMeta.shortLabel}</span>
+              <h1>{currentMeta.title}</h1>
+              <p>{currentMeta.description}</p>
+            </div>
+          </div>
+
+          <div className="topbar-actions">
+            <span className={`status-pill ${wsConnected ? 'online' : 'offline'}`}>
+              {wsConnected ? <Wifi size={14} /> : <WifiOff size={14} />}
+              <span>{wsConnected ? `${onlineOperators.length} 人在线` : '连接重试中'}</span>
+            </span>
+            <div className="mobile-account-actions">
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setPwdModalOpen(true)}
+                aria-label="修改密码"
+                title="修改密码"
+              >
+                <KeyRound size={17} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn danger"
+                onClick={() => {
+                  setStoredToken('');
+                  setUser(null);
+                }}
+                aria-label="退出登录"
+                title="退出登录"
+              >
+                <LogOut size={17} />
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {toast && (
+          <div className={`app-toast ${toast.err ? 'err' : ''}`} role="status">
+            <span>{toast.msg}</span>
+            <button type="button" className="toast-close" onClick={() => setToast(null)}>
+              <X size={15} />
+            </button>
+          </div>
+        )}
+
+        <main className="main-wrap">
+          {tab === 'dashboard' && (
+            <DashboardView
+              users={users}
+              onlineOperators={onlineOperators}
+              onOpenUserOverride={(uid) => {
+                setFocusUserId(uid);
+                setTab('remote');
+                window.requestAnimationFrame(() => window.scrollTo({ top: 0 }));
+              }}
+              onNotify={notify}
+            />
+          )}
+
+          {tab === 'users' && (
+            <UsersView
+              users={users}
+              stores={stores}
+              onRefresh={loadMetadata}
+              onOpenUserOverride={(uid) => {
+                setFocusUserId(uid);
+                setTab('remote');
+                window.requestAnimationFrame(() => window.scrollTo({ top: 0 }));
+              }}
+              onNotify={notify}
+            />
+          )}
+
+          {tab === 'remote' && (
+            <RemoteControlView
+              users={users}
+              focusUserId={focusUserId}
+              onClearFocusUser={() => setFocusUserId(undefined)}
+              onNotify={notify}
+            />
+          )}
+
+          {tab === 'insights' && (
+            <InsightsView users={users} stores={stores} onNotify={notify} />
+          )}
+
+          {tab === 'plugins' && (
+            <ExtensionCenterView users={users} stores={stores} onNotify={notify} />
+          )}
+
+          {tab === 'help' && <HelpView />}
+        </main>
+
+        <nav className="mobile-nav" aria-label="移动端主导航">
+          {renderNavItems(true)}
+        </nav>
+      </div>
+
+      {pwdModalOpen && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.currentTarget === e.target && !user.mustChangePassword) {
+              setPwdModalOpen(false);
+            }
+          }}
+        >
+          <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="pwd-title">
+            <div className="modal-head">
+              <div className="modal-title-group">
+                <span className="modal-icon">
+                  <KeyRound size={18} />
+                </span>
+                <div>
+                  <strong id="pwd-title">
+                    {user.mustChangePassword ? '首次登录请修改默认密码' : '修改管理员密码'}
+                  </strong>
+                  <span className="muted">更新后请使用新密码登录云端后台</span>
+                </div>
+              </div>
               {!user.mustChangePassword && (
-                <button className="btn" onClick={() => setPwdModalOpen(false)}>
-                  取消
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setPwdModalOpen(false)}
+                  aria-label="关闭密码弹窗"
+                >
+                  <X size={17} />
                 </button>
               )}
             </div>
-            <div className="row wrap">
-              <input
-                className="input"
-                style={{ width: 200 }}
-                type="password"
-                placeholder="原密码"
-                value={oldPwd}
-                onChange={(e) => setOldPwd(e.target.value)}
-              />
-              <input
-                className="input"
-                style={{ width: 200 }}
-                type="password"
-                placeholder="新密码（至少6位）"
-                value={newPwd}
-                onChange={(e) => setNewPwd(e.target.value)}
-              />
+
+            <div className="modal-form">
+              <label>
+                <span>原密码</span>
+                <input
+                  className="input"
+                  type="password"
+                  placeholder="请输入当前密码"
+                  value={oldPwd}
+                  onChange={(e) => setOldPwd(e.target.value)}
+                />
+              </label>
+              <label>
+                <span>新密码</span>
+                <input
+                  className="input"
+                  type="password"
+                  placeholder="至少 6 位"
+                  value={newPwd}
+                  onChange={(e) => setNewPwd(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="modal-actions">
               <button
+                type="button"
+                className="btn"
+                disabled={user.mustChangePassword}
+                onClick={() => setPwdModalOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
                 className="btn primary"
                 onClick={async () => {
                   const res = await cloudAdminApi.changePassword(oldPwd, newPwd);
@@ -266,52 +511,8 @@ export function App() {
               </button>
             </div>
           </div>
-        )}
-
-        {tab === 'dashboard' && (
-          <DashboardView
-            users={users}
-            onlineOperators={onlineOperators}
-            onOpenUserOverride={(uid) => {
-              setFocusUserId(uid);
-              setTab('remote');
-            }}
-            onNotify={notify}
-          />
-        )}
-
-        {tab === 'users' && (
-          <UsersView
-            users={users}
-            stores={stores}
-            onRefresh={loadMetadata}
-            onOpenUserOverride={(uid) => {
-              setFocusUserId(uid);
-              setTab('remote');
-            }}
-            onNotify={notify}
-          />
-        )}
-
-        {tab === 'remote' && (
-          <RemoteControlView
-            users={users}
-            focusUserId={focusUserId}
-            onClearFocusUser={() => setFocusUserId(undefined)}
-            onNotify={notify}
-          />
-        )}
-
-        {tab === 'insights' && (
-          <InsightsView users={users} stores={stores} onNotify={notify} />
-        )}
-
-        {tab === 'plugins' && (
-          <ExtensionCenterView users={users} stores={stores} onNotify={notify} />
-        )}
-
-        {tab === 'help' && <HelpView />}
-      </main>
+        </div>
+      )}
     </div>
   );
 }
