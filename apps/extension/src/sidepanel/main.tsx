@@ -54,19 +54,10 @@ import {
   type WarmupTopicItem,
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
+import { isDouyinDomainUrl } from '../domain.js';
 import './sidepanel.css';
 
 type PageKey = 'workspace' | 'topics' | 'settings';
-
-function isDouyinLiveUrl(url?: string): boolean {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'https:' && parsed.hostname === 'live.douyin.com';
-  } catch {
-    return false;
-  }
-}
 
 function sendMessage<T>(type: string, payload?: unknown): Promise<T> {
   return new Promise((resolve) => {
@@ -174,7 +165,7 @@ function SidePanelApp() {
     const checkActiveTab = async () => {
       try {
         const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-        setTabAccess(isDouyinLiveUrl(tab?.url) ? 'allowed' : 'blocked');
+        setTabAccess(isDouyinDomainUrl(tab?.url) ? 'allowed' : 'blocked');
       } catch {
         setTabAccess('blocked');
       }
@@ -560,12 +551,12 @@ function SidePanelApp() {
     return (
       <div className="sp-shell sp-guard-shell">
         <div className="sp-guard-card">
-          <span className="sp-guard-badge">仅限抖音直播</span>
-          <strong>{tabAccess === 'checking' ? '正在识别当前页面...' : '请在抖音直播间使用插件'}</strong>
+          <span className="sp-guard-badge">仅限抖音域名</span>
+          <strong>{tabAccess === 'checking' ? '正在识别当前页面...' : '请在 douyin.com 页面使用插件'}</strong>
           <span className="sp-muted">
             {tabAccess === 'checking'
-              ? '确认当前标签页是否为 live.douyin.com 直播间。'
-              : '此插件只会在 https://live.douyin.com 直播间页面显示和启用，其他网页不会展示悬浮工作台或侧边栏功能。'}
+              ? '确认当前标签页是否为 douyin.com 或其子域名。'
+              : '此插件会在 douyin.com 及所有 *.douyin.com 子域名页面自动启用，其他网站不会展示悬浮工作台或侧边栏功能。'}
           </span>
           {tabAccess === 'blocked' && (
             <button

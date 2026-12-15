@@ -49,6 +49,7 @@ import {
   type UserContextTurn,
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
+import { isDouyinDomainUrl } from '../domain.js';
 
 const STORAGE_KEYS = {
   state: 'assistantState',
@@ -63,18 +64,8 @@ const STORAGE_KEYS = {
 
 const DNR_RULE_ID = 9001;
 
-function isAllowedDouyinLiveUrl(url?: string): boolean {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'https:' && parsed.hostname === 'live.douyin.com';
-  } catch {
-    return false;
-  }
-}
-
 async function syncTabExtensionAvailability(tabId: number, url?: string): Promise<void> {
-  const allowed = isAllowedDouyinLiveUrl(url);
+  const allowed = isDouyinDomainUrl(url);
   try {
     if (allowed) {
       await chrome.action.enable(tabId);
@@ -1529,7 +1520,9 @@ async function dispatchFillToLiveTab(
   source?: string,
 ): Promise<FillResult> {
   if (!activeLiveTabPort && activeLiveTabId === null) {
-    const tabs = await chrome.tabs.query({ url: 'https://live.douyin.com/*' });
+    const tabs = await chrome.tabs.query({
+      url: ['https://douyin.com/*', 'https://*.douyin.com/*'],
+    });
     if (tabs[0]?.id) activeLiveTabId = tabs[0].id;
   }
 

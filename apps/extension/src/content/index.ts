@@ -14,6 +14,7 @@ import { AssistantDrawer } from './drawer.js';
 import { DouyinChatObserver } from './douyin-observer.js';
 import { fillDouyinChatInput } from './slate-filler.js';
 import { DouyinStreamKeepalive } from './stream-keepalive.js';
+import { isDouyinDomainUrl } from '../domain.js';
 
 let currentState: AssistantStateBundle = createDefaultStateBundle();
 let port: chrome.runtime.Port | null = null;
@@ -180,7 +181,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 async function bootstrap(): Promise<void> {
-  if (location.protocol !== 'https:' || location.hostname !== 'live.douyin.com') {
+  if (!isDouyinDomainUrl(location.href)) {
     return;
   }
   const init = await sendRuntimeMessage<{

@@ -231,7 +231,7 @@ export function ExtensionCenterView({
           </div>
           <div className="help-step">
             <b>3</b>
-            <span>打开已登录的抖音直播间 <code>https://live.douyin.com/...</code>，插件才会显示悬浮工作台与侧边栏，并自动完成账号激活、店铺绑定和团队配置同步。</span>
+            <span>打开已登录的抖音页面（<code>https://douyin.com</code> 或任意 <code>*.douyin.com</code> 子域名），插件会自动显示悬浮工作台与侧边栏，并完成账号激活、店铺绑定和团队配置同步。</span>
           </div>
           <div className="help-step">
             <b>4</b>

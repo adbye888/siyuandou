@@ -103,7 +103,7 @@ export function HelpView() {
           <strong>二、中控端每日使用说明</strong>
           <div className="help-step">
             <b>1</b>
-            <span>先打开 <code>https://live.douyin.com/...</code> 抖音直播间，插件只会在该直播页面显示侧边栏入口和右侧悬浮工作台。</span>
+            <span>先打开 <code>https://douyin.com</code> 或任意 <code>*.douyin.com</code> 子域名页面，插件会自动显示侧边栏入口和右侧悬浮工作台。</span>
           </div>
           <div className="help-step">
             <b>2</b>
