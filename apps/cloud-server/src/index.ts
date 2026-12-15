@@ -995,8 +995,11 @@ function parseOrExportBundle(
   });
 }
 
+// PM2 / 宝塔 Node 项目管理器通过容器脚本拉起，process.argv[1] 不是本文件，故额外识别这些环境
 const isEntrypoint =
-  Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+  (Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href) ||
+  process.env.pm_id !== undefined ||
+  process.env.CLOUD_FORCE_START === '1';
 
 if (isEntrypoint) {
   const app = createCloudServer();
