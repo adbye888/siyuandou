@@ -1,0 +1,13 @@
+node_modules/
+**/dist/
+*.tsbuildinfo
+*.log
+.DS_Store
+.env
+.env.*
+cloud-data/
+data/config.local.json
+data/*.local.json
+data/logs/
+data/kpi-events/
+tmp/

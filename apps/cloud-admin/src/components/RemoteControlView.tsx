@@ -1,0 +1,842 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ALL_BUNDLE_SECTION_KEYS,
+  APP_SEMVER,
+  applyLlmProfileToConfig,
+  CONFIG_BUNDLE_SECTIONS,
+  DEFAULT_KPI_TARGETS,
+  extractProfileFromConfig,
+  extractProvidersPayload,
+  generateId,
+  LLM_PRESETS,
+  type AssistantStateBundle,
+  type CloudUserPublic,
+  type ConfigBundleImportMode,
+  type ConfigBundleSectionKey,
+  type KpiTargetsConfig,
+  type PromptVariableKey,
+  type WorkspaceRoleMode,
+  PROMPT_VARIABLES,
+} from '@douyin-assistant/shared';
+import { cloudAdminApi } from '../api';
+
+interface RemoteControlViewProps {
+  users: CloudUserPublic[];
+  focusUserId?: string;
+  onClearFocusUser: () => void;
+  onNotify: (msg: string, err?: boolean) => void;
+}
+
+export function RemoteControlView({
+  users,
+  focusUserId,
+  onClearFocusUser,
+  onNotify,
+}: RemoteControlViewProps) {
+  const [subTab, setSubTab] = useState<'global' | 'per_user' | 'bundle'>('global');
+  const [configVersion, setConfigVersion] = useState(1);
+  const [state, setState] = useState<AssistantStateBundle | null>(null);
+  const [kpiTargets, setKpiTargets] = useState<KpiTargetsConfig>(DEFAULT_KPI_TARGETS);
+  const [noticeText, setNoticeText] = useState('');
+  const [pushMode, setPushMode] = useState<ConfigBundleImportMode>('merge');
+  const [pushSections, setPushSections] = useState<ConfigBundleSectionKey[]>(
+    ALL_BUNDLE_SECTION_KEYS,
+  );
+  const [targetUserIds, setTargetUserIds] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+
+  // Quick add knowledge / warmup in global config
+  const [newDocTitle, setNewDocTitle] = useState('');
+  const [newDocContent, setNewDocContent] = useState('');
+  const [newWarmupCat, setNewWarmupCat] = useState('材质实测');
+  const [newWarmupText, setNewWarmupText] = useState('');
+
+  // Per-user remote override state
+  const [selectedUserId, setSelectedUserId] = useState(focusUserId || '');
+  const [overrideRole, setOverrideRole] = useState<WorkspaceRoleMode | ''>('');
+  const [overrideStoreId, setOverrideStoreId] = useState('');
+  const [overrideSysPrompt, setOverrideSysPrompt] = useState('');
+  const [overrideWarmupPrompt, setOverrideWarmupPrompt] = useState('');
+  const [overrideModel, setOverrideModel] = useState('');
+  const [overrideBaseUrl, setOverrideBaseUrl] = useState('');
+  const [overrideApiKey, setOverrideApiKey] = useState('');
+  const [overrideThinking, setOverrideThinking] = useState<boolean | 'inherit'>('inherit');
+
+  // Bundle import/export
+  const [importText, setImportText] = useState('');
+  const [importMode, setImportMode] = useState<ConfigBundleImportMode>('merge');
+  const [importPushNow, setImportPushNow] = useState(true);
+
+  const loadConfig = async () => {
+    const res = await cloudAdminApi.getTeamConfig();
+    if (res.ok && res.state) {
+      setState(res.state);
+      setKpiTargets(res.kpiTargets || DEFAULT_KPI_TARGETS);
+      setConfigVersion(res.configVersion);
+    }
+  };
+
+  useEffect(() => {
+    void loadConfig();
+  }, []);
+
+  useEffect(() => {
+    if (focusUserId) {
+      setSelectedUserId(focusUserId);
+      setSubTab('per_user');
+    }
+  }, [focusUserId]);
+
+  useEffect(() => {
+    if (!selectedUserId) return;
+    void (async () => {
+      const res = await cloudAdminApi.getUserOverride(selectedUserId);
+      if (res.ok) {
+        const ov = res.override;
+        setOverrideRole(ov?.forceRoleMode || '');
+        setOverrideStoreId(ov?.assignedStoreId || '');
+        const p = ov?.bundlePatch?.data?.llmPrompts;
+        const prov = ov?.bundlePatch?.data?.llmProviders?.llmConfig;
+        setOverrideSysPrompt(p?.systemPrompt || '');
+        setOverrideWarmupPrompt(p?.warmupSystemPrompt || '');
+        setOverrideBaseUrl(prov?.baseUrl || '');
+        setOverrideModel(prov?.model || '');
+        setOverrideApiKey(prov?.apiKey || '');
+        setOverrideThinking(
+          typeof prov?.thinkingEnabled === 'boolean' ? prov.thinkingEnabled : 'inherit',
+        );
+      }
+    })();
+  }, [selectedUserId]);
+
+  if (!state) {
+    return <div className="card muted">正在加载云端团队配置...</div>;
+  }
+
+  const llm = state.llmConfig;
+  const presetMeta = LLM_PRESETS[llm.preset] || LLM_PRESETS['opencode-go'];
+
+  const updateLlm = (patch: Partial<typeof llm>) => {
+    const nextLlm = { ...llm, ...patch };
+    const nextProfiles = (state.llmProfiles || []).map((p) =>
+      p.id === state.activeLlmProfileId ? extractProfileFromConfig(nextLlm, p) : p,
+    );
+    setState({ ...state, llmConfig: nextLlm, llmProfiles: nextProfiles });
+  };
+
+  const switchProfile = (targetId: string) => {
+    const synced = (state.llmProfiles || []).map((p) =>
+      p.id === state.activeLlmProfileId ? extractProfileFromConfig(llm, p) : p,
+    );
+    const target = synced.find((p) => p.id === targetId);
+    if (!target) return;
+    setState({
+      ...state,
+      llmProfiles: synced,
+      activeLlmProfileId: target.id,
+      llmConfig: applyLlmProfileToConfig(target, llm),
+    });
+  };
+
+  const handleSaveGlobal = async (pushImmediately: boolean) => {
+    setSaving(true);
+    const res = await cloudAdminApi.saveTeamConfig({
+      state,
+      kpiTargets,
+      notice: noticeText.trim() || undefined,
+      pushImmediately,
+      pushSections: pushSections.length ? pushSections : ALL_BUNDLE_SECTION_KEYS,
+      pushMode,
+      targetUserIds: targetUserIds.length ? targetUserIds : undefined,
+    });
+    setSaving(false);
+    if (res.ok) {
+      setConfigVersion(res.configVersion);
+      setState(res.state);
+      onNotify(
+        pushImmediately
+          ? `已保存团队配置 v${res.configVersion} 并实时推送至 ${res.pushedClients} 个在线客户端`
+          : `已保存团队配置 v${res.configVersion}`,
+      );
+    } else {
+      onNotify(res.error || '保存失败', true);
+    }
+  };
+
+  const handleSaveUserOverride = async () => {
+    if (!selectedUserId) {
+      onNotify('请先选择目标员工', true);
+      return;
+    }
+    const bundleData: Record<string, unknown> = {};
+    const sections: ConfigBundleSectionKey[] = [];
+
+    if (overrideSysPrompt.trim() || overrideWarmupPrompt.trim()) {
+      sections.push('llmPrompts');
+      bundleData.llmPrompts = {
+        ...llm,
+        ...(overrideSysPrompt.trim() ? { systemPrompt: overrideSysPrompt.trim() } : {}),
+        ...(overrideWarmupPrompt.trim()
+          ? { warmupSystemPrompt: overrideWarmupPrompt.trim() }
+          : {}),
+      };
+    }
+
+    if (
+      overrideBaseUrl.trim() ||
+      overrideModel.trim() ||
+      overrideApiKey.trim() ||
+      overrideThinking !== 'inherit'
+    ) {
+      sections.push('llmProviders');
+      const patchedProfiles = state.llmProfiles.map((p) =>
+        p.id === state.activeLlmProfileId
+          ? {
+              ...p,
+              ...(overrideBaseUrl.trim() ? { baseUrl: overrideBaseUrl.trim() } : {}),
+              ...(overrideModel.trim() ? { model: overrideModel.trim() } : {}),
+              ...(overrideApiKey.trim() ? { apiKey: overrideApiKey.trim() } : {}),
+              ...(overrideThinking !== 'inherit' ? { thinkingEnabled: overrideThinking } : {}),
+            }
+          : p,
+      );
+      bundleData.llmProviders = {
+        ...extractProvidersPayload({ ...state, llmProfiles: patchedProfiles }, true),
+        llmConfig: {
+          ...(overrideBaseUrl.trim() ? { baseUrl: overrideBaseUrl.trim() } : {}),
+          ...(overrideModel.trim() ? { model: overrideModel.trim() } : {}),
+          ...(overrideApiKey.trim() ? { apiKey: overrideApiKey.trim() } : {}),
+          ...(overrideThinking !== 'inherit' ? { thinkingEnabled: overrideThinking } : {}),
+        },
+      };
+    }
+
+    const res = await cloudAdminApi.saveUserOverride(selectedUserId, {
+      forceRoleMode: overrideRole || undefined,
+      assignedStoreId: overrideStoreId || undefined,
+      bundlePatch:
+        sections.length > 0
+          ? {
+              bundleFormat: 'jjzl-douyin-assistant-bundle',
+              bundleVersion: 1,
+              appVersion: APP_SEMVER,
+              exportedAt: Date.now(),
+              includeApiKeys: true,
+              sections,
+              data: bundleData,
+            }
+          : null,
+      pushImmediately: true,
+      notice: '管理员为你单独远程调整了提示词或模型配置',
+    });
+
+    if (res.ok) {
+      onNotify(`已保存并实时推送专属远程配置（影响在线客户端：${res.pushedClients}）`);
+    } else {
+      onNotify(res.error || '保存失败', true);
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div className="between" style={{ flexWrap: 'wrap' }}>
+        <div className="row wrap">
+          <button
+            className={`btn ${subTab === 'global' ? 'primary' : ''}`}
+            onClick={() => {
+              onClearFocusUser();
+              setSubTab('global');
+            }}
+          >
+            团队全局配置 & 远程下发 (v{configVersion})
+          </button>
+          <button
+            className={`btn ${subTab === 'per_user' ? 'primary' : ''}`}
+            onClick={() => setSubTab('per_user')}
+          >
+            按员工单独远程控制
+          </button>
+          <button
+            className={`btn ${subTab === 'bundle' ? 'primary' : ''}`}
+            onClick={() => setSubTab('bundle')}
+          >
+            团队配置包导入 / 导出
+          </button>
+        </div>
+
+        {subTab === 'global' && (
+          <div className="row wrap">
+            <button
+              className="btn"
+              disabled={saving}
+              onClick={() => void handleSaveGlobal(false)}
+            >
+              仅保存团队配置
+            </button>
+            <button
+              className="btn success"
+              disabled={saving}
+              onClick={() => void handleSaveGlobal(true)}
+            >
+              {saving ? '处理中...' : '保存并立即远程下发给员工'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {subTab === 'global' && (
+        <>
+          {/* Push Options */}
+          <div className="card">
+            <strong>远程下发选项（仅推送勾选模块给指定或全体在线中控）</strong>
+            <div className="row wrap">
+              <select
+                className="select"
+                style={{ width: 170 }}
+                value={pushMode}
+                onChange={(e) => setPushMode(e.target.value as ConfigBundleImportMode)}
+              >
+                <option value="merge">增量合并 (保留本地自有)</option>
+                <option value="overwrite">全量覆盖所选模块</option>
+              </select>
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 220 }}
+                placeholder="下发通知语（员工端弹窗展示，如：今日新增2号链接顺丰物流口径）"
+                value={noticeText}
+                onChange={(e) => setNoticeText(e.target.value)}
+              />
+            </div>
+
+            <div className="chip-row">
+              {CONFIG_BUNDLE_SECTIONS.map((sec) => {
+                const checked = pushSections.includes(sec.key);
+                return (
+                  <button
+                    key={sec.key}
+                    type="button"
+                    className={`chip ${checked ? 'active' : ''}`}
+                    onClick={() =>
+                      setPushSections(
+                        checked
+                          ? pushSections.filter((x) => x !== sec.key)
+                          : [...pushSections, sec.key],
+                      )
+                    }
+                  >
+                    {checked ? '✓ ' : ''}
+                    {sec.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="row wrap">
+              <span className="muted">推送目标员工（不选则默认发给全部员工）：</span>
+              {users
+                .filter((u) => u.role === 'operator')
+                .map((u) => {
+                  const sel = targetUserIds.includes(u.id);
+                  return (
+                    <label key={u.id} className="chip" style={{ display: 'inline-flex', gap: 5 }}>
+                      <input
+                        type="checkbox"
+                        checked={sel}
+                        onChange={(e) =>
+                          setTargetUserIds(
+                            e.target.checked
+                              ? [...targetUserIds, u.id]
+                              : targetUserIds.filter((id) => id !== u.id),
+                          )
+                        }
+                      />
+                      <span>{u.displayName}</span>
+                    </label>
+                  );
+                })}
+            </div>
+          </div>
+
+          <div className="grid-2">
+            {/* AI Providers & Interface */}
+            <div className="card">
+              <strong>远程 AI 接口与深度思考控制</strong>
+              <div className="chip-row">
+                {(state.llmProfiles || []).map((p) => (
+                  <button
+                    key={p.id}
+                    className={`chip ${state.activeLlmProfileId === p.id ? 'active' : ''}`}
+                    onClick={() => switchProfile(p.id)}
+                  >
+                    {p.label}
+                    {p.apiKey.trim() ? ' ✓' : ''}
+                  </button>
+                ))}
+              </div>
+              <span className="muted">接口 Base URL</span>
+              <input
+                className="input"
+                value={llm.baseUrl}
+                onChange={(e) => updateLlm({ baseUrl: e.target.value })}
+              />
+              <span className="muted">模型名称</span>
+              <input
+                className="input"
+                value={llm.model}
+                onChange={(e) => updateLlm({ model: e.target.value })}
+              />
+              <div className="chip-row">
+                {presetMeta.recommendedModels.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`chip ${llm.model === m ? 'active' : ''}`}
+                    onClick={() => updateLlm({ model: m })}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+              <span className="muted">API Key（下发后员工打开插件即可直接使用）</span>
+              <input
+                className="input"
+                type="password"
+                value={llm.apiKey}
+                onChange={(e) => updateLlm({ apiKey: e.target.value })}
+                placeholder="输入团队统一的平台 API Key"
+              />
+              <div className="row wrap">
+                <label className="row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(llm.thinkingEnabled)}
+                    onChange={(e) => updateLlm({ thinkingEnabled: e.target.checked })}
+                  />
+                  开启深度思考
+                </label>
+                <label className="row">
+                  <input
+                    type="checkbox"
+                    checked={llm.enableStream !== false}
+                    onChange={(e) => updateLlm({ enableStream: e.target.checked })}
+                  />
+                  SSE 流式输出
+                </label>
+              </div>
+            </div>
+
+            {/* Prompts & Variables */}
+            <div className="card">
+              <strong>远程提示词模板与变量管理</strong>
+              <span className="muted">管理员 · 答疑 System Prompt</span>
+              <textarea
+                className="textarea"
+                value={llm.systemPrompt}
+                onChange={(e) => updateLlm({ systemPrompt: e.target.value })}
+              />
+              <span className="muted">暖场 · 防冷场提问 System Prompt</span>
+              <textarea
+                className="textarea"
+                value={llm.warmupSystemPrompt}
+                onChange={(e) => updateLlm({ warmupSystemPrompt: e.target.value })}
+              />
+              <span className="muted">变量开关：</span>
+              <div className="chip-row">
+                {PROMPT_VARIABLES.map((v) => {
+                  const enabled = (llm.promptVariables || []).includes(v.key);
+                  return (
+                    <label
+                      key={v.key}
+                      className={`chip ${enabled ? 'active' : ''}`}
+                      style={{ display: 'inline-flex', gap: 4 }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={enabled}
+                        onChange={(e) => {
+                          const cur = new Set<PromptVariableKey>(llm.promptVariables || []);
+                          if (e.target.checked) cur.add(v.key);
+                          else cur.delete(v.key);
+                          updateLlm({ promptVariables: [...cur] });
+                        }}
+                      />
+                      <span>{v.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Quick Add Knowledge & Warmups + KPI Thresholds */}
+          <div className="grid-2">
+            <div className="card">
+              <strong>远程新增知识库 / 暖场话术 (当前知识 {state.knowledgeDocs.length} 条 · 暖场 {state.warmups.length} 条)</strong>
+              <div className="row wrap">
+                <input
+                  className="input"
+                  style={{ width: 170 }}
+                  placeholder="知识标题"
+                  value={newDocTitle}
+                  onChange={(e) => setNewDocTitle(e.target.value)}
+                />
+                <input
+                  className="input"
+                  style={{ flex: 1 }}
+                  placeholder="知识库详情内容..."
+                  value={newDocContent}
+                  onChange={(e) => setNewDocContent(e.target.value)}
+                />
+                <button
+                  className="btn primary"
+                  onClick={() => {
+                    if (!newDocTitle.trim() || !newDocContent.trim()) return;
+                    setState({
+                      ...state,
+                      knowledgeDocs: [
+                        {
+                          id: generateId('doc'),
+                          category: '远程下发知识',
+                          title: newDocTitle.trim(),
+                          tags: [],
+                          content: newDocContent.trim(),
+                          enabled: true,
+                        },
+                        ...state.knowledgeDocs,
+                      ],
+                    });
+                    setNewDocTitle('');
+                    setNewDocContent('');
+                    onNotify('已添加至团队草稿，点击右上角「保存并立即远程下发」即可生效');
+                  }}
+                >
+                  +知识
+                </button>
+              </div>
+
+              <div className="row wrap">
+                <input
+                  className="input"
+                  style={{ width: 120 }}
+                  placeholder="暖场分组"
+                  value={newWarmupCat}
+                  onChange={(e) => setNewWarmupCat(e.target.value)}
+                />
+                <input
+                  className="input"
+                  style={{ flex: 1 }}
+                  placeholder="新增分组暖场话术..."
+                  value={newWarmupText}
+                  onChange={(e) => setNewWarmupText(e.target.value)}
+                />
+                <button
+                  className="btn amber"
+                  onClick={() => {
+                    if (!newWarmupText.trim()) return;
+                    setState({
+                      ...state,
+                      warmups: [
+                        {
+                          id: generateId('warmup'),
+                          category: newWarmupCat.trim() || '暖场引导',
+                          text: newWarmupText.trim(),
+                          enabled: true,
+                        },
+                        ...state.warmups,
+                      ],
+                    });
+                    setNewWarmupText('');
+                    onNotify('已添加暖场话术至团队草稿');
+                  }}
+                >
+                  +暖场
+                </button>
+              </div>
+            </div>
+
+            <div className="card">
+              <strong>中控绩效考核与偷懒预警门槛设置</strong>
+              <div className="grid-2">
+                <div>
+                  <span className="muted">每小时达标操作次数</span>
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    value={kpiTargets.minOpsPerHour}
+                    onChange={(e) =>
+                      setKpiTargets({
+                        ...kpiTargets,
+                        minOpsPerHour: Math.max(1, Number(e.target.value) || 20),
+                      })
+                    }
+                  />
+                </div>
+                <div>
+                  <span className="muted">连续无操作偷懒预警(分钟)</span>
+                  <input
+                    className="input"
+                    type="number"
+                    min={2}
+                    value={kpiTargets.slackingIdleMinutes}
+                    onChange={(e) =>
+                      setKpiTargets({
+                        ...kpiTargets,
+                        slackingIdleMinutes: Math.max(2, Number(e.target.value) || 10),
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+
+      {subTab === 'per_user' && (
+        <div className="card">
+          <strong>针对单个员工的独立远程控制（修改某员工的提示词、AI 接口、强制工作模式）</strong>
+          <div className="row wrap">
+            <select
+              className="select"
+              style={{ width: 220 }}
+              value={selectedUserId}
+              onChange={(e) => setSelectedUserId(e.target.value)}
+            >
+              <option value="">-- 请选择要远程调整的员工 --</option>
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.displayName} ({u.username})
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="select"
+              style={{ width: 170 }}
+              value={overrideRole}
+              onChange={(e) => setOverrideRole(e.target.value as WorkspaceRoleMode | '')}
+            >
+              <option value="">不限制工作模式</option>
+              <option value="admin">强制为：管理员 · 答疑</option>
+              <option value="warmup">强制为：暖场 · 提问</option>
+            </select>
+
+            <select
+              className="select"
+              style={{ width: 190 }}
+              value={overrideStoreId}
+              onChange={(e) => setOverrideStoreId(e.target.value)}
+            >
+              <option value="">店铺跟随账号/房间</option>
+              {state.stores.map((s) => (
+                <option key={s.id} value={s.id}>
+                  指定店铺：{s.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid-2">
+            <div className="subbox">
+              <strong>该员工专属提示词覆盖（留空则沿用团队全局）</strong>
+              <span className="muted">专属答疑 System Prompt</span>
+              <textarea
+                className="textarea"
+                value={overrideSysPrompt}
+                onChange={(e) => setOverrideSysPrompt(e.target.value)}
+                placeholder="例如：你是夜班售后优先客服，回答简短温和..."
+              />
+              <span className="muted">专属暖场 System Prompt</span>
+              <textarea
+                className="textarea"
+                value={overrideWarmupPrompt}
+                onChange={(e) => setOverrideWarmupPrompt(e.target.value)}
+                placeholder="例如：专注提问材质细节和颜色实拍对比..."
+              />
+            </div>
+
+            <div className="subbox">
+              <strong>该员工专属 AI 接口与模型覆盖（留空则沿用团队全局）</strong>
+              <span className="muted">专属 Base URL</span>
+              <input
+                className="input"
+                value={overrideBaseUrl}
+                onChange={(e) => setOverrideBaseUrl(e.target.value)}
+                placeholder="如 https://api.deepseek.com/v1"
+              />
+              <span className="muted">专属模型名</span>
+              <input
+                className="input"
+                value={overrideModel}
+                onChange={(e) => setOverrideModel(e.target.value)}
+                placeholder="如 deepseek-chat"
+              />
+              <span className="muted">专属 API Key</span>
+              <input
+                className="input"
+                type="password"
+                value={overrideApiKey}
+                onChange={(e) => setOverrideApiKey(e.target.value)}
+                placeholder="留空则使用团队默认 Key"
+              />
+              <span className="muted">深度思考覆盖</span>
+              <select
+                className="select"
+                value={String(overrideThinking)}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setOverrideThinking(v === 'inherit' ? 'inherit' : v === 'true');
+                }}
+              >
+                <option value="inherit">跟随团队设置</option>
+                <option value="false">强制关闭深度思考</option>
+                <option value="true">强制开启深度思考</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="row" style={{ justifyContent: 'flex-end' }}>
+            {selectedUserId && (
+              <button
+                className="btn danger"
+                onClick={async () => {
+                  const res = await cloudAdminApi.saveUserOverride(selectedUserId, {
+                    clear: true,
+                    pushImmediately: true,
+                  });
+                  if (res.ok) {
+                    setOverrideRole('');
+                    setOverrideStoreId('');
+                    setOverrideSysPrompt('');
+                    setOverrideWarmupPrompt('');
+                    setOverrideBaseUrl('');
+                    setOverrideModel('');
+                    setOverrideApiKey('');
+                    setOverrideThinking('inherit');
+                    onNotify('已清除该员工的独立覆盖并恢复团队统一配置');
+                  }
+                }}
+              >
+                恢复团队默认
+              </button>
+            )}
+            <button className="btn primary" onClick={() => void handleSaveUserOverride()}>
+              保存并立即推送给该员工
+            </button>
+          </div>
+        </div>
+      )}
+
+      {subTab === 'bundle' && (
+        <div className="grid-2">
+          <div className="card">
+            <strong>导出团队配置包（可发给本地工作台/插件直接增量导入）</strong>
+            <div className="row wrap">
+              <button
+                className="btn primary"
+                onClick={async () => {
+                  const res = await cloudAdminApi.exportBundle(ALL_BUNDLE_SECTION_KEYS, false);
+                  if (res.ok) {
+                    const blob = new Blob([JSON.stringify(res.bundle, null, 2)], {
+                      type: 'application/json;charset=utf-8',
+                    });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `team-config-v${configVersion}-safe.json`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                    onNotify('已导出脱敏团队全量配置包');
+                  }
+                }}
+              >
+                导出完整配置包（不含 Key）
+              </button>
+              <button
+                className="btn amber"
+                onClick={async () => {
+                  const res = await cloudAdminApi.exportBundle(ALL_BUNDLE_SECTION_KEYS, true);
+                  if (res.ok) {
+                    const blob = new Blob([JSON.stringify(res.bundle, null, 2)], {
+                      type: 'application/json;charset=utf-8',
+                    });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `team-config-v${configVersion}-full.json`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                    onNotify('已导出含 API Key 的团队全量配置包');
+                  }
+                }}
+              >
+                导出完整配置包（含 API Key）
+              </button>
+            </div>
+          </div>
+
+          <div className="card">
+            <strong>导入配置包到团队云端库（支持增量合并 / 全量覆盖并远程推送）</strong>
+            <textarea
+              className="textarea"
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+              placeholder="粘贴配置包 JSON 或下方选择文件..."
+            />
+            <div className="row wrap">
+              <input
+                type="file"
+                accept=".json"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (f) setImportText(await f.text());
+                }}
+              />
+              <select
+                className="select"
+                style={{ width: 155 }}
+                value={importMode}
+                onChange={(e) => setImportMode(e.target.value as ConfigBundleImportMode)}
+              >
+                <option value="merge">增量合并 (推荐)</option>
+                <option value="overwrite">全量覆盖选中模块</option>
+              </select>
+              <label className="row">
+                <input
+                  type="checkbox"
+                  checked={importPushNow}
+                  onChange={(e) => setImportPushNow(e.target.checked)}
+                />
+                导入后立即推给在线员工
+              </label>
+              <button
+                className="btn primary"
+                onClick={async () => {
+                  const res = await cloudAdminApi.importBundle({
+                    rawText: importText,
+                    mode: importMode,
+                    preserveLocalApiKeys: true,
+                    pushImmediately: importPushNow,
+                  });
+                  if (res.ok && res.state && res.summary) {
+                    setState(res.state);
+                    setConfigVersion(res.configVersion || configVersion + 1);
+                    setImportText('');
+                    onNotify(
+                      `导入成功：新增 ${res.summary.totalAdded} 项、更新 ${res.summary.totalUpdated} 项，已推送至 ${res.pushedClients ?? 0} 个在线终端`,
+                    );
+                  } else {
+                    onNotify(res.error || '导入失败', true);
+                  }
+                }}
+              >
+                执行导入
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

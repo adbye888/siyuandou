@@ -1,0 +1,247 @@
+import type {
+  AssistantStateBundle,
+  CloudOnlineOperator,
+  CloudUserOverride,
+  CloudUserPublic,
+  CloudUserRole,
+  ConfigBundleImportMode,
+  ConfigBundleImportSummary,
+  ConfigBundlePackage,
+  ConfigBundleSectionKey,
+  KpiTargetsConfig,
+  OperatorActionEvent,
+  OperatorKpiSummary,
+} from '@douyin-assistant/shared';
+
+const TOKEN_STORAGE_KEY = 'jjzl_cloud_admin_token';
+
+export function getStoredToken(): string {
+  return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+}
+
+export function setStoredToken(token: string): void {
+  if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token);
+  else localStorage.removeItem(TOKEN_STORAGE_KEY);
+}
+
+async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = getStoredToken();
+  const resp = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init?.headers || {}),
+    },
+  });
+  const data = (await resp.json()) as T & { ok?: boolean; error?: string };
+  if (resp.status === 401) {
+    setStoredToken('');
+  }
+  return data;
+}
+
+export const cloudAdminApi = {
+  login: (username: string, password: string) =>
+    apiFetch<{ ok: boolean; token?: string; user?: CloudUserPublic; error?: string }>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      },
+    ),
+
+  me: () =>
+    apiFetch<{ ok: boolean; user?: CloudUserPublic; token?: string; error?: string }>(
+      '/api/auth/me',
+    ),
+
+  changePassword: (oldPassword: string, newPassword: string) =>
+    apiFetch<{ ok: boolean; error?: string }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ oldPassword, newPassword }),
+    }),
+
+  getOverview: (date: string) =>
+    apiFetch<{
+      ok: boolean;
+      date: string;
+      onlineCount: number;
+      online: CloudOnlineOperator[];
+      summary: OperatorKpiSummary;
+      targets: KpiTargetsConfig;
+      configVersion: number;
+      recentEvents: OperatorActionEvent[];
+    }>(`/api/admin/overview?date=${encodeURIComponent(date)}`),
+
+  getKpiReport: (params: {
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+    operatorId?: string;
+  }) => {
+    const q = new URLSearchParams();
+    if (params.date) q.set('date', params.date);
+    if (params.startDate) q.set('startDate', params.startDate);
+    if (params.endDate) q.set('endDate', params.endDate);
+    if (params.operatorId) q.set('operatorId', params.operatorId);
+    return apiFetch<{
+      ok: boolean;
+      dates: string[];
+      summary: OperatorKpiSummary;
+      targets: KpiTargetsConfig;
+    }>(`/api/admin/reports/kpi?${q.toString()}`);
+  },
+
+  getEvents: (params: { date?: string; startDate?: string; endDate?: string; operatorId?: string }) => {
+    const q = new URLSearchParams();
+    if (params.date) q.set('date', params.date);
+    if (params.startDate) q.set('startDate', params.startDate);
+    if (params.endDate) q.set('endDate', params.endDate);
+    if (params.operatorId) q.set('operatorId', params.operatorId);
+    return apiFetch<{ ok: boolean; total: number; events: OperatorActionEvent[] }>(
+      `/api/admin/reports/events?${q.toString()}`,
+    );
+  },
+
+  getUsers: () =>
+    apiFetch<{ ok: boolean; users: CloudUserPublic[]; overrides: CloudUserOverride[] }>(
+      '/api/admin/users',
+    ),
+
+  createUser: (payload: {
+    username: string;
+    password: string;
+    displayName: string;
+    role: CloudUserRole;
+    boundStoreId?: string;
+    notes?: string;
+  }) =>
+    apiFetch<{ ok: boolean; user?: CloudUserPublic; error?: string }>('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateUser: (
+    id: string,
+    payload: {
+      displayName?: string;
+      role?: CloudUserRole;
+      enabled?: boolean;
+      boundStoreId?: string;
+      notes?: string;
+      password?: string;
+    },
+  ) =>
+    apiFetch<{ ok: boolean; user?: CloudUserPublic; error?: string }>(
+      `/api/admin/users/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteUser: (id: string) =>
+    apiFetch<{ ok: boolean; error?: string }>(`/api/admin/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getTeamConfig: () =>
+    apiFetch<{
+      ok: boolean;
+      configVersion: number;
+      updatedAt: number;
+      updatedBy: string;
+      notice?: string;
+      state: AssistantStateBundle;
+      kpiTargets: KpiTargetsConfig;
+    }>('/api/admin/config'),
+
+  saveTeamConfig: (payload: {
+    state?: Partial<AssistantStateBundle>;
+    kpiTargets?: Partial<KpiTargetsConfig>;
+    notice?: string;
+    pushImmediately?: boolean;
+    pushSections?: ConfigBundleSectionKey[];
+    pushMode?: ConfigBundleImportMode;
+    targetUserIds?: string[];
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      configVersion: number;
+      state: AssistantStateBundle;
+      kpiTargets: KpiTargetsConfig;
+      pushedClients: number;
+      error?: string;
+    }>('/api/admin/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  exportBundle: (sections?: ConfigBundleSectionKey[], includeApiKeys = false) =>
+    apiFetch<{ ok: boolean; bundle: ConfigBundlePackage }>('/api/admin/config/export-bundle', {
+      method: 'POST',
+      body: JSON.stringify({ sections, includeApiKeys }),
+    }),
+
+  importBundle: (payload: {
+    rawText: string;
+    mode: ConfigBundleImportMode;
+    selectedSections?: ConfigBundleSectionKey[];
+    preserveLocalApiKeys?: boolean;
+    pushImmediately?: boolean;
+    targetUserIds?: string[];
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      configVersion?: number;
+      summary?: ConfigBundleImportSummary;
+      state?: AssistantStateBundle;
+      pushedClients?: number;
+      error?: string;
+    }>('/api/admin/config/import-bundle', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getUserOverride: (userId: string) =>
+    apiFetch<{ ok: boolean; override: CloudUserOverride | null }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/override`,
+    ),
+
+  saveUserOverride: (
+    userId: string,
+    payload: {
+      forceRoleMode?: CloudUserOverride['forceRoleMode'];
+      assignedStoreId?: string;
+      bundlePatch?: ConfigBundlePackage | null;
+      clear?: boolean;
+      pushImmediately?: boolean;
+      notice?: string;
+    },
+  ) =>
+    apiFetch<{ ok: boolean; override: CloudUserOverride | null; pushedClients: number; error?: string }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/override`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  pushConfig: (payload: {
+    targetUserIds?: string[];
+    sections?: ConfigBundleSectionKey[];
+    mode?: ConfigBundleImportMode;
+    notice?: string;
+  }) =>
+    apiFetch<{ ok: boolean; configVersion: number; pushedClients: number }>('/api/admin/push-config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  sendNotice: (payload: { targetUserIds?: string[]; message: string; level?: 'info' | 'warning' }) =>
+    apiFetch<{ ok: boolean; sentCount: number; error?: string }>('/api/admin/notify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+};

@@ -1,0 +1,1918 @@
+import {
+  APP_FULL_TITLE,
+  APP_VERSION_TAG,
+  applyLlmProfileToConfig,
+  createWarmupFromQuestion,
+  evaluateCommentFilter,
+  exportFaqsToCsv,
+  exportTopicsToCsv,
+  exportTopicsToMarkdown,
+  extractProfileFromConfig,
+  extractUserContext,
+  formatDateKey,
+  generateId,
+  generateSessionId,
+  getWarmupGroups,
+  hasSimilarWarmup,
+  LLM_PRESETS,
+  matchFaqs,
+  parseFaqText,
+  parseWarmupText,
+  pickWarmupSuggestions,
+  PROMPT_STYLE_PRESETS,
+  PROMPT_VARIABLES,
+  summarizePauseSamples,
+  summarizeTopics,
+  type AssistantStateBundle,
+  type AutoDraftMode,
+  type BlockMatchMode,
+  type CloudClientStatus,
+  type CommentItem,
+  type FillResult,
+  type KnowledgeDocItem,
+  type LlmDraftResult,
+  type LlmTestResult,
+  type PromptVariableKey,
+  type StreamKeepaliveStatus,
+  type TopicRecord,
+  type UserContextTurn,
+  type WarmupTopicItem,
+  type WorkspaceRoleMode,
+} from '@douyin-assistant/shared';
+import { DRAWER_CSS } from './drawer-styles.js';
+
+export interface DrawerCallbacks {
+  onSaveState: (next: AssistantStateBundle) => Promise<void>;
+  onFill: (
+    text: string,
+    commentId?: string,
+    source?: string,
+    onlyIfEmpty?: boolean,
+  ) => Promise<FillResult>;
+  onAiDraft: (comment: CommentItem, userContext: UserContextTurn[]) => Promise<LlmDraftResult>;
+  onAiWarmup: (recentWarmups: string[], recentViewerTopics: string[]) => Promise<LlmDraftResult>;
+  onLlmTest: (config: AssistantStateBundle['llmConfig']) => Promise<LlmTestResult>;
+  onSyncPull: () => Promise<{ ok: boolean; state?: AssistantStateBundle; error?: string }>;
+  onSyncPush: () => Promise<{ ok: boolean; error?: string }>;
+  onClearTopics: () => Promise<void>;
+  onOpenSidePanel: () => Promise<void>;
+  onSwitchStore: (storeId: string) => Promise<{ ok: boolean; state?: AssistantStateBundle }>;
+  onBindCurrentRoom: (storeId: string) => Promise<{ ok: boolean; state?: AssistantStateBundle }>;
+  onKeepaliveCmd: (action: 'pulse_now' | 'recover_now') => Promise<void>;
+  onCloudLogin?: (
+    serverUrl: string,
+    username: string,
+    password: string,
+  ) => Promise<{
+    ok: boolean;
+    status?: CloudClientStatus;
+    state?: AssistantStateBundle;
+    error?: string;
+  }>;
+  onCloudLogout?: () => Promise<{ ok: boolean; status?: CloudClientStatus }>;
+  onCloudSyncNow?: () => Promise<{
+    ok: boolean;
+    status?: CloudClientStatus;
+    state?: AssistantStateBundle;
+    error?: string;
+  }>;
+}
+
+type DrawerPage = 'workspace' | 'knowledge' | 'settings';
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function downloadText(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export class AssistantDrawer {
+  private host: HTMLElement;
+  private shadow: ShadowRoot;
+  private callbacks: DrawerCallbacks;
+
+  private state: AssistantStateBundle;
+  private comments: CommentItem[] = [];
+  private topicRecords: TopicRecord[] = [];
+  private bridgeConnected = false;
+  private cloudStatus: CloudClientStatus | null = null;
+  private keepaliveStatus: StreamKeepaliveStatus | null = null;
+
+  private collapsed = false;
+  private page: DrawerPage = 'workspace';
+  private unreadQuestions = 0;
+  private showBlockedInAdmin = false;
+
+  private draftsByComment = new Map<string, string[]>();
+  private filledReplies = new Map<string, string>();
+  private loadingDraftIds = new Set<string>();
+  private autoDraftedIds = new Set<string>();
+  private composerText = '';
+  private activeCommentId: string | undefined;
+
+  private lastInteractionAt = Date.now();
+  private lastWarmupAlertAt = 0;
+  private recentUsedWarmups: string[] = [];
+  private currentWarmupSuggestions: WarmupTopicItem[] = [];
+  private warmupBannerVisible = false;
+  private loadingAiWarmup = false;
+
+  private editingWarmupId: string | null = null;
+  private editingDocId: string | null = null;
+
+  private toastMsg = '';
+  private toastErr = false;
+  private invalidatedNotice = false;
+  private testDiagText = '';
+  private importRawText = '';
+
+  private pillEl!: HTMLButtonElement;
+  private drawerEl!: HTMLDivElement;
+  private roleBarEl!: HTMLDivElement;
+  private storeSelectEl!: HTMLSelectElement;
+  private adminRoleBtn!: HTMLButtonElement;
+  private warmupRoleBtn!: HTMLButtonElement;
+  private subnavBarEl!: HTMLDivElement;
+  private subnavTitleEl!: HTMLSpanElement;
+  private toastSlot!: HTMLDivElement;
+  private bodyEl!: HTMLDivElement;
+  private footerEl!: HTMLDivElement;
+  private bridgeDotEl!: HTMLSpanElement;
+  private modeBtnEl!: HTMLButtonElement;
+
+  private liveCommentsWrap: HTMLDivElement | null = null;
+  private deferredBannerEl: HTMLButtonElement | null = null;
+  private deferredNewCount = 0;
+  private composerTextareaEl: HTMLTextAreaElement | null = null;
+  private composerCounterEl: HTMLSpanElement | null = null;
+  private knowledgeStatsWrap: HTMLDivElement | null = null;
+  private warmupProgressSlot: HTMLDivElement | null = null;
+
+  private commentFlushTimer: number | null = null;
+  private timerHandle: number | null = null;
+  private lastAutoDraftAt = 0;
+
+  constructor(initialState: AssistantStateBundle, callbacks: DrawerCallbacks) {
+    this.state = initialState;
+    this.callbacks = callbacks;
+
+    const existing = document.getElementById('douyin-live-assistant-host');
+    if (existing) existing.remove();
+
+    this.host = document.createElement('div');
+    this.host.id = 'douyin-live-assistant-host';
+    this.shadow = this.host.attachShadow({ mode: 'open' });
+
+    const style = document.createElement('style');
+    style.textContent = DRAWER_CSS;
+    this.shadow.appendChild(style);
+
+    this.buildShell();
+    document.documentElement.appendChild(this.host);
+
+    this.refreshWarmupPool(false);
+    this.renderAll();
+
+    this.timerHandle = window.setInterval(() => this.onTick(), 1000);
+  }
+
+  destroy(): void {
+    if (this.timerHandle !== null) {
+      window.clearInterval(this.timerHandle);
+      this.timerHandle = null;
+    }
+    if (this.commentFlushTimer !== null) {
+      window.clearTimeout(this.commentFlushTimer);
+      this.commentFlushTimer = null;
+    }
+    this.host.remove();
+  }
+
+  private get isBridgeOwned(): boolean {
+    return this.state.mode === 'bridge' && this.bridgeConnected;
+  }
+
+  showInvalidatedNotice(): void {
+    this.invalidatedNotice = true;
+    this.showToast('扩展已更新或重载，请刷新当前直播间页面恢复连接', true);
+  }
+
+  resetInteractionTimer(): void {
+    this.lastInteractionAt = Date.now();
+    this.warmupBannerVisible = false;
+    this.renderPill();
+    this.renderWarmupStatusBar();
+  }
+
+  setKeepaliveStatus(status: StreamKeepaliveStatus): void {
+    this.keepaliveStatus = status;
+    this.renderPill();
+    if (this.page === 'workspace' && this.state.roleMode === 'warmup') {
+      this.renderWarmupStatusBar();
+    }
+  }
+
+  setState(next: AssistantStateBundle, topics?: TopicRecord[]): void {
+    this.state = next;
+    if (topics) this.topicRecords = topics;
+    this.renderHeader();
+    this.renderStoreSelect();
+    this.renderRoleSwitch();
+    this.renderPage();
+  }
+
+  setCloudStatus(status: CloudClientStatus): void {
+    this.cloudStatus = status;
+    if (this.page === 'settings') this.renderPage();
+  }
+
+  showRemoteNotice(message: string, err = false): void {
+    this.showToast(message, err);
+  }
+
+  setInitialData(
+    state: AssistantStateBundle,
+    comments: CommentItem[],
+    topics: TopicRecord[],
+    bridgeConnected: boolean,
+    cloudStatus?: CloudClientStatus,
+  ): void {
+    this.state = state;
+    this.comments = comments;
+    this.topicRecords = topics;
+    for (const r of topics) {
+      if (r.aiDrafts?.length) this.draftsByComment.set(r.id, r.aiDrafts);
+      if (r.filledText) this.filledReplies.set(r.id, r.filledText);
+    }
+    this.bridgeConnected = bridgeConnected;
+    if (cloudStatus) this.cloudStatus = cloudStatus;
+    this.refreshWarmupPool(false);
+    this.renderAll();
+  }
+
+  setBridgeConnected(connected: boolean): void {
+    this.bridgeConnected = connected;
+    this.renderHeader();
+  }
+
+  pushComment(comment: CommentItem, record: TopicRecord): void {
+    this.topicRecords.unshift(record);
+    if (this.topicRecords.length > 3000) this.topicRecords.length = 3000;
+
+    this.comments.unshift(comment);
+    const maxLen = Math.max(30, this.state.filterConfig.maxDisplayComments || 200);
+    if (this.comments.length > maxLen) this.comments.length = maxLen;
+
+    if (!comment.isSystem && !comment.isAnchor) {
+      this.lastInteractionAt = Date.now();
+      this.warmupBannerVisible = false;
+      const verdict = evaluateCommentFilter(comment, this.state.filterConfig);
+      if (this.collapsed && verdict.visibleInAdmin && comment.isQuestion) {
+        this.unreadQuestions += 1;
+      }
+
+      const llm = this.state.llmConfig;
+      const autoMode = llm.autoDraftMode;
+      if (
+        !this.isBridgeOwned &&
+        this.state.roleMode === 'admin' &&
+        autoMode !== 'off' &&
+        verdict.eligibleForAutoAi &&
+        llm.apiKey.trim() &&
+        !this.autoDraftedIds.has(comment.id)
+      ) {
+        const matches = matchFaqs(comment.text, this.state.faqs);
+        const shouldRun =
+          autoMode === 'all_questions' || (autoMode === 'unmatched' && matches.length === 0);
+        const now = Date.now();
+        const cooldown = Math.max(800, llm.autoDraftCooldownMs || 2500);
+        if (shouldRun && now - this.lastAutoDraftAt >= cooldown) {
+          this.lastAutoDraftAt = now;
+          this.autoDraftedIds.add(comment.id);
+          void this.triggerAiDraft(comment, true);
+        }
+      }
+    }
+
+    this.renderPill();
+    this.renderWarmupStatusBar();
+    this.scheduleIncrementalRefresh();
+  }
+
+  private scheduleIncrementalRefresh(): void {
+    if (this.commentFlushTimer !== null) return;
+    this.commentFlushTimer = window.setTimeout(() => {
+      this.commentFlushTimer = null;
+      if (this.page === 'workspace' && this.state.roleMode === 'admin') {
+        if (this.bodyEl.scrollTop > 40) {
+          this.deferredNewCount += 1;
+          this.renderDeferredBanner();
+        } else {
+          this.deferredNewCount = 0;
+          this.renderLiveCommentsOnly();
+        }
+      } else if (this.page === 'knowledge') {
+        this.renderKnowledgeStatsOnly();
+      }
+    }, 350);
+  }
+
+  private renderDeferredBanner(): void {
+    if (!this.deferredBannerEl) return;
+    if (this.deferredNewCount > 0) {
+      this.deferredBannerEl.classList.remove('hidden');
+      this.deferredBannerEl.textContent = `↑ 有 ${this.deferredNewCount} 条新消息，点击回顶部查看`;
+    } else {
+      this.deferredBannerEl.classList.add('hidden');
+    }
+  }
+
+  private showToast(msg: string, err = false): void {
+    this.toastMsg = msg;
+    this.toastErr = err;
+    this.renderToast();
+    if (!this.invalidatedNotice) {
+      window.setTimeout(() => {
+        if (this.toastMsg === msg) {
+          this.toastMsg = '';
+          this.renderToast();
+        }
+      }, 3200);
+    }
+  }
+
+  private buildShell(): void {
+    this.pillEl = el('button', 'pill-toggle hidden') as HTMLButtonElement;
+    this.pillEl.addEventListener('click', () => {
+      this.collapsed = false;
+      this.unreadQuestions = 0;
+      this.renderAll();
+    });
+    this.shadow.appendChild(this.pillEl);
+
+    this.drawerEl = el('div', 'drawer');
+
+    const header = el('div', 'header');
+    const titleWrap = el('div', 'header-title');
+    this.bridgeDotEl = el('span', 'dot');
+    const titleText = el('span', '', `敬杰振林助手 ${APP_VERSION_TAG}`);
+    titleText.title = APP_FULL_TITLE;
+    titleWrap.append(this.bridgeDotEl, titleText);
+
+    const actions = el('div', 'header-actions');
+    this.modeBtnEl = el('button', 'btn') as HTMLButtonElement;
+    this.modeBtnEl.addEventListener('click', async () => {
+      const nextMode = this.state.mode === 'standalone' ? 'bridge' : 'standalone';
+      const next: AssistantStateBundle = { ...this.state, mode: nextMode };
+      this.state = next;
+      await this.callbacks.onSaveState(next);
+      this.showToast(nextMode === 'bridge' ? '已切到联动工作台' : '已切到纯插件模式');
+      this.renderHeader();
+    });
+
+    const kbBtn = el('button', 'btn', '话术/知识');
+    kbBtn.addEventListener('click', () => {
+      this.page = this.page === 'knowledge' ? 'workspace' : 'knowledge';
+      this.renderPage();
+    });
+
+    const cfgBtn = el('button', 'btn', '设置');
+    cfgBtn.addEventListener('click', () => {
+      this.page = this.page === 'settings' ? 'workspace' : 'settings';
+      this.renderPage();
+    });
+
+    const spBtn = el('button', 'btn', '侧栏');
+    spBtn.addEventListener('click', () => void this.callbacks.onOpenSidePanel());
+
+    const collapseBtn = el('button', 'btn', '—');
+    collapseBtn.title = '收起悬浮窗';
+    collapseBtn.addEventListener('click', () => {
+      this.collapsed = true;
+      this.renderAll();
+    });
+
+    actions.append(this.modeBtnEl, kbBtn, cfgBtn, spBtn, collapseBtn);
+    header.append(titleWrap, actions);
+
+    // Role + Multi-Store Switch Bar
+    this.roleBarEl = el('div', 'role-bar');
+    const storeRow = el('div', 'row');
+    storeRow.style.marginBottom = '5px';
+    this.storeSelectEl = document.createElement('select');
+    this.storeSelectEl.style.flex = '1';
+    this.storeSelectEl.style.padding = '3px 6px';
+    this.storeSelectEl.style.fontSize = '11px';
+    this.storeSelectEl.addEventListener('change', async () => {
+      const res = await this.callbacks.onSwitchStore(this.storeSelectEl.value);
+      if (res?.state) {
+        this.state = res.state;
+        const active = this.state.stores.find((s) => s.id === this.state.activeStoreId);
+        this.showToast(`已切到店铺「${active?.name || ''}」`);
+        this.refreshWarmupPool(false);
+        this.renderPage();
+      }
+    });
+    const bindBtn = el('button', 'btn', '绑当前房');
+    bindBtn.style.flexShrink = '0';
+    bindBtn.addEventListener('click', async () => {
+      const res = await this.callbacks.onBindCurrentRoom(this.state.activeStoreId);
+      if (res?.state) this.state = res.state;
+      this.showToast('已将当前直播间绑定到当前店铺');
+    });
+    storeRow.append(this.storeSelectEl, bindBtn);
+
+    const roleSwitch = el('div', 'role-switch');
+    this.adminRoleBtn = el('button', 'role-btn', '管理员 · 答疑') as HTMLButtonElement;
+    this.adminRoleBtn.addEventListener('click', () => void this.switchRoleMode('admin'));
+    this.warmupRoleBtn = el('button', 'role-btn', '暖场 · 提问') as HTMLButtonElement;
+    this.warmupRoleBtn.addEventListener('click', () => void this.switchRoleMode('warmup'));
+    roleSwitch.append(this.adminRoleBtn, this.warmupRoleBtn);
+    this.roleBarEl.append(storeRow, roleSwitch);
+
+    this.subnavBarEl = el('div', 'subnav-bar hidden');
+    this.subnavTitleEl = el('span', 'section-title');
+    const backBtn = el('button', 'btn', '← 返回工作区');
+    backBtn.addEventListener('click', () => {
+      this.page = 'workspace';
+      this.renderPage();
+    });
+    this.subnavBarEl.append(this.subnavTitleEl, backBtn);
+
+    this.toastSlot = el('div');
+    this.bodyEl = el('div', 'body');
+    this.footerEl = el('div', 'dock-footer hidden');
+
+    this.drawerEl.append(
+      header,
+      this.roleBarEl,
+      this.subnavBarEl,
+      this.toastSlot,
+      this.bodyEl,
+      this.footerEl,
+    );
+    this.shadow.appendChild(this.drawerEl);
+  }
+
+  private renderStoreSelect(): void {
+    if (!this.storeSelectEl) return;
+    this.storeSelectEl.replaceChildren();
+    for (const s of this.state.stores || []) {
+      const opt = document.createElement('option');
+      opt.value = s.id;
+      opt.textContent = `🏪 ${s.name}`;
+      if (s.id === this.state.activeStoreId) opt.selected = true;
+      this.storeSelectEl.appendChild(opt);
+    }
+  }
+
+  private async switchRoleMode(roleMode: WorkspaceRoleMode): Promise<void> {
+    this.page = 'workspace';
+    if (this.state.roleMode !== roleMode) {
+      this.state = { ...this.state, roleMode };
+      await this.callbacks.onSaveState(this.state);
+      this.showToast(
+        roleMode === 'admin' ? '已切到【管理员 · 答疑】' : '已切到【暖场 · 提问】',
+      );
+    }
+    this.renderAll();
+  }
+
+  private renderAll(): void {
+    this.renderPill();
+    this.renderHeader();
+    this.renderStoreSelect();
+    this.renderRoleSwitch();
+    this.renderToast();
+    this.renderPage();
+  }
+
+  private renderPill(): void {
+    this.pillEl.classList.toggle('hidden', !this.collapsed);
+    this.drawerEl.classList.toggle('hidden', this.collapsed);
+    this.pillEl.replaceChildren();
+
+    const idleSec = Math.floor((Date.now() - this.lastInteractionAt) / 1000);
+    this.pillEl.append(
+      el(
+        'span',
+        '',
+        `敬杰振林 ${APP_VERSION_TAG} · ${this.state.roleMode === 'admin' ? '答疑中' : '暖场中'}`,
+      ),
+    );
+    if (this.unreadQuestions > 0) {
+      this.pillEl.append(el('span', 'pill-badge', `${this.unreadQuestions}问`));
+    }
+    if (this.keepaliveStatus && this.keepaliveStatus.pausedDurationSec > 0) {
+      this.pillEl.append(el('span', 'pill-idle', `停${this.keepaliveStatus.pausedDurationSec}s`));
+    } else if (this.state.idleWarmupConfig.enabled && idleSec >= this.state.idleWarmupConfig.idleSeconds) {
+      this.pillEl.append(el('span', 'pill-idle', `静默${idleSec}s`));
+    }
+  }
+
+  private renderHeader(): void {
+    const isBridge = this.state.mode === 'bridge';
+    this.bridgeDotEl.className = `dot ${isBridge ? (this.bridgeConnected ? 'ok' : '') : 'ok'}`;
+    this.modeBtnEl.textContent = isBridge
+      ? this.bridgeConnected
+        ? '联动在线'
+        : '联动离线'
+      : '纯插件';
+  }
+
+  private renderRoleSwitch(): void {
+    const isAdmin = this.state.roleMode === 'admin';
+    this.adminRoleBtn.className = `role-btn ${isAdmin ? 'admin-active' : ''}`;
+    this.warmupRoleBtn.className = `role-btn ${!isAdmin ? 'warmup-active' : ''}`;
+  }
+
+  private renderToast(): void {
+    this.toastSlot.replaceChildren();
+    if (!this.toastMsg) return;
+    this.toastSlot.appendChild(
+      el('div', `toast ${this.toastErr ? 'err' : ''}`, this.toastMsg),
+    );
+  }
+
+  private onTick(): void {
+    const now = Date.now();
+    const cfg = this.state.idleWarmupConfig;
+    if (cfg.enabled) {
+      const elapsedSec = (now - this.lastInteractionAt) / 1000;
+      const sinceAlert = (now - this.lastWarmupAlertAt) / 1000;
+      if (elapsedSec >= cfg.idleSeconds && sinceAlert >= cfg.cooldownSeconds) {
+        this.lastWarmupAlertAt = now;
+        this.refreshWarmupPool(true);
+        this.warmupBannerVisible = true;
+
+        if (!this.isBridgeOwned && this.state.roleMode === 'warmup') {
+          if (cfg.useAiWhenIdle && this.state.llmConfig.apiKey.trim()) {
+            void this.triggerAiWarmup();
+          } else if (cfg.autoPrefillWhenEmpty && this.currentWarmupSuggestions[0]) {
+            void this.handleFillAction(
+              this.currentWarmupSuggestions[0].text,
+              undefined,
+              'warmup',
+              true,
+            );
+          }
+        }
+      }
+    }
+
+    if (this.collapsed) {
+      this.renderPill();
+    } else if (this.page === 'workspace' && this.state.roleMode === 'warmup') {
+      this.renderWarmupStatusBar();
+    }
+  }
+
+  private refreshWarmupPool(markOldUsed: boolean): void {
+    if (markOldUsed && this.currentWarmupSuggestions.length > 0) {
+      const used = this.currentWarmupSuggestions.map((w) => w.text);
+      this.recentUsedWarmups = [...used, ...this.recentUsedWarmups].slice(0, 12);
+    }
+    this.currentWarmupSuggestions = pickWarmupSuggestions(
+      this.state.warmups,
+      this.state.faqs,
+      this.recentUsedWarmups,
+      3,
+      this.state.idleWarmupConfig.activeWarmupGroup,
+    );
+  }
+
+  private async addQuestionToWarmup(text: string, topics: string[] = []): Promise<void> {
+    if (hasSimilarWarmup(this.state.warmups, text)) {
+      this.showToast('暖场库已存在相同或相近问题');
+      return;
+    }
+    const item = createWarmupFromQuestion(text, topics);
+    this.state = { ...this.state, warmups: [item, ...this.state.warmups] };
+    await this.callbacks.onSaveState(this.state);
+    this.refreshWarmupPool(false);
+    this.showToast('已添加到暖场话术库');
+  }
+
+  private async handleFillAction(
+    text: string,
+    commentId?: string,
+    source?: string,
+    onlyIfEmpty = false,
+  ): Promise<void> {
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    const res = await this.callbacks.onFill(cleaned, commentId, source, onlyIfEmpty);
+    if (res.ok) {
+      this.resetInteractionTimer();
+      if (commentId) this.filledReplies.set(commentId, cleaned);
+      if (!onlyIfEmpty) this.showToast(res.message);
+      if (this.page === 'workspace' && this.state.roleMode === 'admin') {
+        this.renderLiveCommentsOnly();
+      }
+    } else if (res.method !== 'skipped-not-empty') {
+      this.showToast(res.message, true);
+    }
+  }
+
+  private setComposerValue(text: string, commentId?: string): void {
+    this.composerText = text;
+    this.activeCommentId = commentId;
+    if (this.composerTextareaEl) this.composerTextareaEl.value = text;
+    if (this.composerCounterEl) {
+      const maxChars = this.state.llmConfig.maxReplyChars || 45;
+      this.composerCounterEl.textContent = `${text.length}/${maxChars}字`;
+    }
+  }
+
+  private async triggerAiDraft(comment: CommentItem, isAuto = false): Promise<void> {
+    if (this.loadingDraftIds.has(comment.id)) return;
+    this.loadingDraftIds.add(comment.id);
+    if (this.page === 'workspace' && this.state.roleMode === 'admin') {
+      this.renderLiveCommentsOnly();
+    }
+
+    const historyWithReplies = this.comments.map((c) => ({
+      ...c,
+      filledText: this.filledReplies.get(c.id),
+    }));
+    const ctx = extractUserContext(
+      comment,
+      historyWithReplies,
+      this.state.llmConfig.contextWindowSize || 5,
+    );
+
+    const res = await this.callbacks.onAiDraft(comment, ctx);
+    this.loadingDraftIds.delete(comment.id);
+
+    if (res.ok && res.replies.length > 0) {
+      this.draftsByComment.set(comment.id, res.replies);
+      if (!isAuto) {
+        this.setComposerValue(res.replies[0], comment.id);
+        this.showToast(
+          `AI 生成 ${res.replies.length} 条（首字 ${res.ttftMs ?? res.latencyMs}ms · ${res.tokensPerSec ?? 0} tok/s）`,
+        );
+      }
+      if (
+        isAuto &&
+        !this.isBridgeOwned &&
+        this.state.roleMode === 'admin' &&
+        this.state.llmConfig.autoPrefillAiReply
+      ) {
+        await this.handleFillAction(res.replies[0], comment.id, 'ai-auto', true);
+      }
+    } else if (!isAuto) {
+      this.showToast(res.error || 'AI 起草失败，请检查配置与协议头', true);
+    }
+
+    if (this.page === 'workspace' && this.state.roleMode === 'admin') {
+      this.renderLiveCommentsOnly();
+    }
+  }
+
+  private async triggerAiWarmup(): Promise<void> {
+    if (this.loadingAiWarmup) return;
+    this.loadingAiWarmup = true;
+    this.renderPage();
+    const recentTopics = [...new Set(this.comments.slice(0, 20).flatMap((c) => c.topics))].slice(0, 6);
+    const res = await this.callbacks.onAiWarmup(this.recentUsedWarmups, recentTopics);
+    this.loadingAiWarmup = false;
+    if (res.ok && res.replies.length > 0) {
+      this.currentWarmupSuggestions = res.replies.map((text, idx) => ({
+        id: `ai_w_${Date.now()}_${idx}`,
+        category: 'AI暖场',
+        text,
+        enabled: true,
+      }));
+      this.warmupBannerVisible = true;
+      this.showToast(`AI 生成 ${res.replies.length} 条暖场话题 (${res.ttftMs ?? res.latencyMs}ms)`);
+      if (
+        this.state.idleWarmupConfig.autoPrefillWhenEmpty &&
+        !this.isBridgeOwned &&
+        this.state.roleMode === 'warmup'
+      ) {
+        await this.handleFillAction(res.replies[0], undefined, 'warmup', true);
+      }
+    } else {
+      this.showToast(res.error || 'AI 暖场生成失败', true);
+    }
+    this.renderPage();
+  }
+
+  private renderPage(): void {
+    this.bodyEl.replaceChildren();
+    this.footerEl.replaceChildren();
+    this.footerEl.classList.add('hidden');
+    this.liveCommentsWrap = null;
+    this.deferredBannerEl = null;
+    this.composerTextareaEl = null;
+    this.composerCounterEl = null;
+    this.knowledgeStatsWrap = null;
+    this.warmupProgressSlot = null;
+
+    if (this.page === 'workspace') {
+      this.roleBarEl.classList.remove('hidden');
+      this.subnavBarEl.classList.add('hidden');
+      if (this.state.roleMode === 'admin') {
+        this.renderAdminWorkspace();
+      } else {
+        this.renderWarmupWorkspace();
+      }
+      return;
+    }
+
+    this.roleBarEl.classList.add('hidden');
+    this.subnavBarEl.classList.remove('hidden');
+    if (this.page === 'knowledge') {
+      this.subnavTitleEl.textContent = '话术、知识库与话题导出';
+      this.renderKnowledgePage();
+    } else {
+      this.subnavTitleEl.textContent = '多平台 AI、保活与屏蔽设置';
+      this.renderSettingsPage();
+    }
+  }
+
+  private renderAdminWorkspace(): void {
+    const f = this.state.filterConfig;
+    const llm = this.state.llmConfig;
+
+    const ctrlRow = el('div', 'filter-row');
+    ctrlRow.style.flexWrap = 'wrap';
+    const autoSel = document.createElement('select');
+    autoSel.style.width = '135px';
+    autoSel.style.padding = '3px 6px';
+    autoSel.style.fontSize = '11px';
+    for (const [val, lbl] of [
+      ['all_questions', '自动AI: 全部提问'],
+      ['unmatched', '自动AI: 仅未命中'],
+      ['off', '自动AI: 关闭'],
+    ] as Array<[AutoDraftMode, string]>) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = lbl;
+      if (llm.autoDraftMode === val) opt.selected = true;
+      autoSel.appendChild(opt);
+    }
+    autoSel.addEventListener('change', async () => {
+      const mode = autoSel.value as AutoDraftMode;
+      this.state = {
+        ...this.state,
+        llmConfig: { ...llm, autoDraftMode: mode, autoDraftUnmatched: mode !== 'off' },
+      };
+      await this.callbacks.onSaveState(this.state);
+    });
+
+    const qOnlyWrap = el('label', 'check-label');
+    const qCb = document.createElement('input');
+    qCb.type = 'checkbox';
+    qCb.checked = f.questionOnly;
+    qCb.addEventListener('change', async () => {
+      this.state = { ...this.state, filterConfig: { ...f, questionOnly: qCb.checked } };
+      await this.callbacks.onSaveState(this.state);
+      this.renderLiveCommentsOnly();
+    });
+    qOnlyWrap.append(qCb, document.createTextNode('只看提问'));
+
+    const blkWrap = el('label', 'check-label');
+    const blkCb = document.createElement('input');
+    blkCb.type = 'checkbox';
+    blkCb.checked = this.showBlockedInAdmin;
+    blkCb.addEventListener('change', () => {
+      this.showBlockedInAdmin = blkCb.checked;
+      this.renderLiveCommentsOnly();
+    });
+    blkWrap.append(blkCb, document.createTextNode('显屏蔽'));
+
+    ctrlRow.append(autoSel, qOnlyWrap, blkWrap);
+    this.bodyEl.appendChild(ctrlRow);
+
+    this.deferredBannerEl = el('button', 'btn btn-primary hidden') as HTMLButtonElement;
+    this.deferredBannerEl.addEventListener('click', () => {
+      this.deferredNewCount = 0;
+      this.renderDeferredBanner();
+      this.bodyEl.scrollTop = 0;
+      this.renderLiveCommentsOnly();
+    });
+    this.bodyEl.appendChild(this.deferredBannerEl);
+
+    this.liveCommentsWrap = el('div', 'col');
+    this.liveCommentsWrap.style.gap = '8px';
+    this.bodyEl.appendChild(this.liveCommentsWrap);
+    this.renderLiveCommentsOnly();
+
+    this.footerEl.classList.remove('hidden');
+    const footHead = el('div', 'row');
+    footHead.style.justifyContent = 'space-between';
+    const maxChars = llm.maxReplyChars || 45;
+    this.composerCounterEl = el(
+      'span',
+      'muted',
+      `${this.composerText.length}/${maxChars}字`,
+    ) as HTMLSpanElement;
+    footHead.append(el('span', 'muted', '待确认编辑框（只填不发）'), this.composerCounterEl);
+
+    const ta = el('textarea') as HTMLTextAreaElement;
+    ta.placeholder = '点选 AI / FAQ 建议微调，或直接输入填入...';
+    ta.value = this.composerText;
+    ta.addEventListener('input', () => {
+      this.composerText = ta.value;
+      if (this.composerCounterEl) {
+        this.composerCounterEl.textContent = `${this.composerText.length}/${maxChars}字`;
+      }
+    });
+    this.composerTextareaEl = ta;
+
+    const btnRow = el('div', 'row');
+    const fillBtn = el('button', 'btn btn-success', '填入直播间输入框');
+    fillBtn.style.flex = '1';
+    fillBtn.style.padding = '6px 10px';
+    fillBtn.addEventListener('click', () =>
+      void this.handleFillAction(this.composerText, this.activeCommentId, 'composer'),
+    );
+    const clrBtn = el('button', 'btn', '清空');
+    clrBtn.addEventListener('click', () => this.setComposerValue('', undefined));
+    btnRow.append(fillBtn, clrBtn);
+
+    this.footerEl.append(footHead, ta, btnRow);
+  }
+
+  private renderLiveCommentsOnly(): void {
+    if (!this.liveCommentsWrap) return;
+    this.liveCommentsWrap.replaceChildren();
+
+    const f = this.state.filterConfig;
+    let hiddenNoise = 0;
+    const visible: Array<{ comment: CommentItem; hiddenReason?: string }> = [];
+
+    for (const c of this.comments) {
+      if (f.hideSystem && c.isSystem) continue;
+      if (f.hideAnchor && c.isAnchor) continue;
+      const verdict = evaluateCommentFilter(c, f);
+      if (!verdict.visibleInAdmin) {
+        if (verdict.hiddenReason !== '非提问消息') hiddenNoise += 1;
+        if (!this.showBlockedInAdmin) continue;
+      }
+      visible.push({
+        comment: c,
+        hiddenReason: verdict.visibleInAdmin ? undefined : verdict.hiddenReason,
+      });
+    }
+
+    if (hiddenNoise > 0) {
+      this.liveCommentsWrap.appendChild(
+        el('div', 'muted', `已自动屏蔽 ${hiddenNoise} 条扣1/已拍/短弹幕（仍会采集保存）`),
+      );
+    }
+
+    if (visible.length === 0) {
+      this.liveCommentsWrap.appendChild(
+        el('div', 'card muted', '等待符合过滤规则的观众提问...'),
+      );
+      return;
+    }
+
+    const historyWithReplies = this.comments.map((item) => ({
+      ...item,
+      filledText: this.filledReplies.get(item.id),
+    }));
+
+    for (const { comment: c, hiddenReason } of visible.slice(0, 50)) {
+      const card = el('div', `card ${c.isQuestion ? 'question' : ''}`);
+      const head = el('div', 'card-head');
+      const leftHead = el('div', 'row');
+      leftHead.append(el('span', 'author', c.author));
+      if (c.isQuestion) leftHead.append(el('span', 'tag q', '问'));
+      if (hiddenReason) leftHead.append(el('span', 'tag amber', hiddenReason));
+
+      const ctx = extractUserContext(
+        c,
+        historyWithReplies,
+        this.state.llmConfig.contextWindowSize || 5,
+      );
+      if (ctx.length > 0) {
+        leftHead.append(el('span', 'tag', `上下文×${ctx.length}`));
+      }
+      if (this.filledReplies.has(c.id)) {
+        leftHead.append(el('span', 'tag ok', '已填入'));
+      }
+
+      const d = new Date(c.timestamp);
+      const timeStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+      head.append(leftHead, el('span', '', timeStr));
+
+      card.append(head, el('div', 'comment-text', c.text));
+
+      if (ctx.length > 0) {
+        const lastTurn = ctx[ctx.length - 1];
+        const ctxNote = lastTurn.reply
+          ? `前文：${lastTurn.text} → ${lastTurn.reply}`
+          : `前文：${lastTurn.text}`;
+        card.appendChild(el('div', 'ctx-mini', ctxNote));
+      }
+
+      const aiDrafts = this.draftsByComment.get(c.id) || [];
+      if (aiDrafts.length > 0) {
+        const reply = aiDrafts[0];
+        const box = el('div', 'reply-pill');
+        const rHead = el('div', 'row');
+        rHead.style.justifyContent = 'space-between';
+        rHead.append(el('span', 'tag q', ctx.length > 0 ? 'AI · 上下文' : 'AI 建议'));
+        const btns = el('div', 'row');
+        const editBtn = el('button', 'btn', '微调');
+        editBtn.addEventListener('click', () => this.setComposerValue(reply, c.id));
+        const fillBtn = el('button', 'btn btn-success', '填入');
+        fillBtn.addEventListener('click', () => void this.handleFillAction(reply, c.id, 'ai'));
+        btns.append(editBtn, fillBtn);
+        rHead.appendChild(btns);
+        box.append(rHead, el('div', '', reply));
+        card.appendChild(box);
+      }
+
+      const matches = matchFaqs(c.text, this.state.faqs, 1);
+      if (matches.length > 0) {
+        const m = matches[0];
+        const box = el('div', 'reply-pill');
+        const rHead = el('div', 'row');
+        rHead.style.justifyContent = 'space-between';
+        rHead.append(el('span', 'tag ok', `FAQ · ${Math.round(m.score * 100)}%`));
+        const btns = el('div', 'row');
+        const editBtn = el('button', 'btn', '微调');
+        editBtn.addEventListener('click', () => this.setComposerValue(m.faq.answer, c.id));
+        const fillBtn = el('button', 'btn btn-success', '填入');
+        fillBtn.addEventListener('click', () =>
+          void this.handleFillAction(m.faq.answer, c.id, 'faq'),
+        );
+        btns.append(editBtn, fillBtn);
+        rHead.appendChild(btns);
+        box.append(rHead, el('div', '', m.faq.answer));
+        card.appendChild(box);
+      }
+
+      const actRow = el('div', 'row');
+      const isLoading = this.loadingDraftIds.has(c.id);
+      const aiBtn = el('button', 'btn btn-primary', isLoading ? 'AI 分析中...' : '✨ AI 起草');
+      aiBtn.disabled = isLoading;
+      aiBtn.addEventListener('click', () => void this.triggerAiDraft(c, false));
+      const addWBtn = el('button', 'btn btn-amber', '+加暖场');
+      addWBtn.addEventListener('click', () => void this.addQuestionToWarmup(c.text, c.topics));
+      actRow.append(aiBtn, addWBtn);
+      card.appendChild(actRow);
+
+      this.liveCommentsWrap.appendChild(card);
+    }
+  }
+
+  private renderWarmupStatusBar(): void {
+    if (!this.warmupProgressSlot) return;
+    this.warmupProgressSlot.replaceChildren();
+    const cfg = this.state.idleWarmupConfig;
+    const elapsed = Math.floor((Date.now() - this.lastInteractionAt) / 1000);
+    const threshold = Math.max(15, cfg.idleSeconds || 60);
+    const pct = Math.min(100, Math.round((elapsed / threshold) * 100));
+
+    const head = el('div', 'row');
+    head.style.justifyContent = 'space-between';
+    const pauseNote =
+      this.keepaliveStatus && this.keepaliveStatus.pausedDurationSec > 0
+        ? ` · 画面停${this.keepaliveStatus.pausedDurationSec}s`
+        : '';
+    head.append(
+      el(
+        'span',
+        'muted',
+        (cfg.enabled ? `静默 ${elapsed}s / ${threshold}s` : '冷场计时暂停') + pauseNote,
+      ),
+      (() => {
+        const b = el('button', 'btn', '重置计时');
+        b.addEventListener('click', () => this.resetInteractionTimer());
+        return b;
+      })(),
+    );
+    const track = el('div', 'progress-track');
+    const fill = el('div', 'progress-fill');
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+    this.warmupProgressSlot.append(head, track);
+  }
+
+  private renderWarmupWorkspace(): void {
+    const cfg = this.state.idleWarmupConfig;
+
+    const statusCard = el('div', `card ${this.warmupBannerVisible ? 'amber' : ''}`);
+    this.warmupProgressSlot = el('div', 'col');
+    statusCard.appendChild(this.warmupProgressSlot);
+
+    const chipRow = el('div', 'chip-row');
+    for (const sec of [30, 45, 60, 90, 120]) {
+      const chip = el('button', `chip amber ${cfg.idleSeconds === sec ? 'active' : ''}`, `${sec}s`);
+      chip.addEventListener('click', async () => {
+        this.state = {
+          ...this.state,
+          idleWarmupConfig: { ...cfg, idleSeconds: sec },
+        };
+        await this.callbacks.onSaveState(this.state);
+        this.renderWarmupWorkspace();
+        this.renderPage();
+      });
+      chipRow.appendChild(chip);
+    }
+    statusCard.appendChild(chipRow);
+
+    const optRow = el('div', 'row');
+    optRow.style.flexWrap = 'wrap';
+    const makeCb = (label: string, checked: boolean, onChange: (v: boolean) => void) => {
+      const lbl = el('label', 'check-label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = checked;
+      cb.addEventListener('change', () => onChange(cb.checked));
+      lbl.append(cb, document.createTextNode(label));
+      return lbl;
+    };
+    optRow.append(
+      makeCb('冷场监测', cfg.enabled, async (v) => {
+        this.state = { ...this.state, idleWarmupConfig: { ...cfg, enabled: v } };
+        await this.callbacks.onSaveState(this.state);
+        this.renderWarmupStatusBar();
+      }),
+      makeCb('空框自动预填(不发)', cfg.autoPrefillWhenEmpty, async (v) => {
+        this.state = { ...this.state, idleWarmupConfig: { ...cfg, autoPrefillWhenEmpty: v } };
+        await this.callbacks.onSaveState(this.state);
+      }),
+    );
+    statusCard.appendChild(optRow);
+    this.bodyEl.appendChild(statusCard);
+    this.renderWarmupStatusBar();
+
+    const activeGroup = cfg.activeWarmupGroup || '';
+    const warmupGroups = getWarmupGroups(this.state.warmups);
+    const filteredWarmups = this.state.warmups.filter(
+      (w) =>
+        w.enabled &&
+        (!activeGroup || (w.category || '默认分组').trim() === activeGroup),
+    );
+
+    const groupRow = el('div', 'chip-row');
+    const allChip = el(
+      'button',
+      `chip amber ${!activeGroup ? 'active' : ''}`,
+      `全部(${this.state.warmups.filter((w) => w.enabled).length})`,
+    );
+    allChip.addEventListener('click', async () => {
+      this.state = { ...this.state, idleWarmupConfig: { ...cfg, activeWarmupGroup: '' } };
+      this.refreshWarmupPool(false);
+      await this.callbacks.onSaveState(this.state);
+      this.renderPage();
+    });
+    groupRow.appendChild(allChip);
+    for (const g of warmupGroups) {
+      const gb = el(
+        'button',
+        `chip amber ${activeGroup === g.name ? 'active' : ''}`,
+        `${g.name}(${g.enabled})`,
+      );
+      gb.addEventListener('click', async () => {
+        this.state = {
+          ...this.state,
+          idleWarmupConfig: { ...cfg, activeWarmupGroup: g.name },
+        };
+        this.refreshWarmupPool(false);
+        await this.callbacks.onSaveState(this.state);
+        this.renderPage();
+      });
+      groupRow.appendChild(gb);
+    }
+    this.bodyEl.appendChild(groupRow);
+
+    const actionRow = el('div', 'row');
+    actionRow.style.justifyContent = 'space-between';
+    actionRow.append(el('span', 'section-title', `暖场话题 (${activeGroup || '全部分组'})`));
+    const actBtns = el('div', 'row');
+    const randBtn = el('button', 'btn', '🎲随机填');
+    randBtn.addEventListener('click', () => {
+      if (filteredWarmups.length === 0) {
+        this.showToast('该分组暂无可用暖场话术', true);
+        return;
+      }
+      const pick = filteredWarmups[Math.floor(Math.random() * filteredWarmups.length)];
+      this.recentUsedWarmups = [pick.text, ...this.recentUsedWarmups].slice(0, 12);
+      void this.handleFillAction(pick.text, undefined, 'warmup');
+    });
+    const swapBtn = el('button', 'btn', '换一批');
+    swapBtn.addEventListener('click', () => {
+      this.refreshWarmupPool(true);
+      this.renderPage();
+    });
+    const aiBtn = el('button', 'btn btn-amber', this.loadingAiWarmup ? '生成中...' : 'AI 出题');
+    aiBtn.disabled = this.loadingAiWarmup;
+    aiBtn.addEventListener('click', () => void this.triggerAiWarmup());
+    actBtns.append(randBtn, swapBtn, aiBtn);
+    actionRow.appendChild(actBtns);
+    this.bodyEl.appendChild(actionRow);
+
+    for (const w of this.currentWarmupSuggestions) {
+      const card = el('div', 'card');
+      const head = el('div', 'card-head');
+      head.append(el('span', 'tag amber', w.category));
+      const fillBtn = el('button', 'btn btn-primary', '填入输入框');
+      fillBtn.addEventListener('click', () => {
+        this.recentUsedWarmups = [w.text, ...this.recentUsedWarmups].slice(0, 12);
+        void this.handleFillAction(w.text, undefined, 'warmup');
+      });
+      head.appendChild(fillBtn);
+      card.append(head, el('div', 'comment-text', w.text));
+      this.bodyEl.appendChild(card);
+    }
+
+    if (filteredWarmups.length > 0) {
+      const listCard = el('div', 'card');
+      listCard.appendChild(
+        el('div', 'section-title', `${activeGroup || '全部'}暖场直选 (${filteredWarmups.length}条)`),
+      );
+      for (const w of filteredWarmups.slice(0, 10)) {
+        const box = el('div', 'reply-pill');
+        const h = el('div', 'row');
+        h.style.justifyContent = 'space-between';
+        h.append(el('span', 'tag', w.category));
+        const fb = el('button', 'btn btn-success', '填入');
+        fb.addEventListener('click', () => void this.handleFillAction(w.text, undefined, 'warmup'));
+        h.appendChild(fb);
+        box.append(h, el('div', '', w.text));
+        listCard.appendChild(box);
+      }
+      this.bodyEl.appendChild(listCard);
+    }
+
+    const scCard = el('div', 'card');
+    scCard.appendChild(el('div', 'section-title', `快捷常用话术 (${this.state.scripts.length})`));
+    for (const sc of this.state.scripts) {
+      const box = el('div', 'reply-pill');
+      const head = el('div', 'row');
+      head.style.justifyContent = 'space-between';
+      head.append(el('span', 'muted', `[${sc.category}] ${sc.title}`));
+      const fillBtn = el('button', 'btn btn-success', '填入');
+      fillBtn.addEventListener('click', () =>
+        void this.handleFillAction(sc.content, undefined, 'script'),
+      );
+      head.appendChild(fillBtn);
+      box.append(head, el('div', '', sc.content));
+      scCard.appendChild(box);
+    }
+    this.bodyEl.appendChild(scCard);
+  }
+
+  private renderKnowledgePage(): void {
+    this.knowledgeStatsWrap = el('div');
+    this.bodyEl.appendChild(this.knowledgeStatsWrap);
+    this.renderKnowledgeStatsOnly();
+
+    // Warmup library full add/edit/delete
+    const wCard = el('div', 'card');
+    wCard.appendChild(el('div', 'section-title', `暖场话术库增删改 (${this.state.warmups.length}条)`));
+    const wRow = el('div', 'row');
+    const wCatIn = el('input') as HTMLInputElement;
+    wCatIn.type = 'text';
+    wCatIn.value = '暖场引导';
+    wCatIn.style.width = '86px';
+    const wIn = el('input') as HTMLInputElement;
+    wIn.type = 'text';
+    wIn.placeholder = '新增暖场问题...';
+    const wBtn = el('button', 'btn btn-primary', '添加');
+    wBtn.style.flexShrink = '0';
+    wBtn.addEventListener('click', async () => {
+      if (!wIn.value.trim()) return;
+      const item: WarmupTopicItem = {
+        id: generateId('warmup'),
+        category: wCatIn.value.trim() || '暖场引导',
+        text: wIn.value.trim(),
+        enabled: true,
+      };
+      this.state = { ...this.state, warmups: [item, ...this.state.warmups] };
+      await this.callbacks.onSaveState(this.state);
+      this.refreshWarmupPool(false);
+      this.renderPage();
+    });
+    wRow.append(wCatIn, wIn, wBtn);
+    wCard.appendChild(wRow);
+
+    for (const w of this.state.warmups.slice(0, 15)) {
+      const box = el('div', 'reply-pill');
+      if (this.editingWarmupId === w.id) {
+        const editCat = el('input') as HTMLInputElement;
+        editCat.type = 'text';
+        editCat.value = w.category;
+        const editTxt = el('input') as HTMLInputElement;
+        editTxt.type = 'text';
+        editTxt.value = w.text;
+        const bRow = el('div', 'row');
+        const saveB = el('button', 'btn btn-primary', '保存');
+        saveB.addEventListener('click', async () => {
+          this.state = {
+            ...this.state,
+            warmups: this.state.warmups.map((x) =>
+              x.id === w.id
+                ? { ...x, category: editCat.value.trim() || '暖场引导', text: editTxt.value.trim() }
+                : x,
+            ),
+          };
+          this.editingWarmupId = null;
+          await this.callbacks.onSaveState(this.state);
+          this.refreshWarmupPool(false);
+          this.renderPage();
+        });
+        const cancelB = el('button', 'btn', '取消');
+        cancelB.addEventListener('click', () => {
+          this.editingWarmupId = null;
+          this.renderPage();
+        });
+        bRow.append(saveB, cancelB);
+        box.append(editCat, editTxt, bRow);
+      } else {
+        const h = el('div', 'row');
+        h.style.justifyContent = 'space-between';
+        h.append(el('span', 'tag', w.category));
+        const btns = el('div', 'row');
+        const eBtn = el('button', 'btn', '编');
+        eBtn.addEventListener('click', () => {
+          this.editingWarmupId = w.id;
+          this.renderPage();
+        });
+        const dBtn = el('button', 'btn btn-danger', '删');
+        dBtn.addEventListener('click', async () => {
+          this.state = { ...this.state, warmups: this.state.warmups.filter((x) => x.id !== w.id) };
+          await this.callbacks.onSaveState(this.state);
+          this.refreshWarmupPool(false);
+          this.renderPage();
+        });
+        btns.append(eBtn, dBtn);
+        h.appendChild(btns);
+        box.append(h, el('div', '', w.text));
+      }
+      wCard.appendChild(box);
+    }
+    this.bodyEl.appendChild(wCard);
+
+    // Knowledge Docs management
+    const kCard = el('div', 'card');
+    kCard.appendChild(
+      el('div', 'section-title', `资料库 / 知识库 (${(this.state.knowledgeDocs || []).length}条)`),
+    );
+    const kTitleIn = el('input') as HTMLInputElement;
+    kTitleIn.type = 'text';
+    kTitleIn.placeholder = '知识标题（如：发货地与顺丰/德邦快递说明）';
+    const kContentIn = el('textarea') as HTMLTextAreaElement;
+    kContentIn.placeholder = '输入知识内容，AI 将直接引用...';
+    const kAddBtn = el('button', 'btn btn-primary', '+ 添加知识条目');
+    kAddBtn.addEventListener('click', async () => {
+      if (!kTitleIn.value.trim() || !kContentIn.value.trim()) return;
+      const doc: KnowledgeDocItem = {
+        id: generateId('doc'),
+        category: '店铺知识',
+        title: kTitleIn.value.trim(),
+        tags: [],
+        content: kContentIn.value.trim(),
+        enabled: true,
+      };
+      this.state = { ...this.state, knowledgeDocs: [doc, ...(this.state.knowledgeDocs || [])] };
+      await this.callbacks.onSaveState(this.state);
+      this.showToast('已添加知识条目');
+      this.renderPage();
+    });
+    kCard.append(kTitleIn, kContentIn, kAddBtn);
+
+    for (const d of this.state.knowledgeDocs || []) {
+      const box = el('div', 'reply-pill');
+      if (this.editingDocId === d.id) {
+        const dtIn = el('input') as HTMLInputElement;
+        dtIn.type = 'text';
+        dtIn.value = d.title;
+        const dcIn = el('textarea') as HTMLTextAreaElement;
+        dcIn.value = d.content;
+        const bRow = el('div', 'row');
+        const sv = el('button', 'btn btn-primary', '保存');
+        sv.addEventListener('click', async () => {
+          this.state = {
+            ...this.state,
+            knowledgeDocs: (this.state.knowledgeDocs || []).map((x) =>
+              x.id === d.id ? { ...x, title: dtIn.value.trim(), content: dcIn.value.trim() } : x,
+            ),
+          };
+          this.editingDocId = null;
+          await this.callbacks.onSaveState(this.state);
+          this.renderPage();
+        });
+        const cn = el('button', 'btn', '取消');
+        cn.addEventListener('click', () => {
+          this.editingDocId = null;
+          this.renderPage();
+        });
+        bRow.append(sv, cn);
+        box.append(dtIn, dcIn, bRow);
+      } else {
+        const h = el('div', 'row');
+        h.style.justifyContent = 'space-between';
+        h.append(el('span', 'muted', `[${d.category}] ${d.title}`));
+        const btns = el('div', 'row');
+        const eb = el('button', 'btn', '编');
+        eb.addEventListener('click', () => {
+          this.editingDocId = d.id;
+          this.renderPage();
+        });
+        const db = el('button', 'btn btn-danger', '删');
+        db.addEventListener('click', async () => {
+          this.state = {
+            ...this.state,
+            knowledgeDocs: (this.state.knowledgeDocs || []).filter((x) => x.id !== d.id),
+          };
+          await this.callbacks.onSaveState(this.state);
+          this.renderPage();
+        });
+        btns.append(eb, db);
+        h.appendChild(btns);
+        box.append(h, el('div', '', d.content));
+      }
+      kCard.appendChild(box);
+    }
+    this.bodyEl.appendChild(kCard);
+
+    // Product quick reference
+    const pCard = el('div', 'card');
+    pCard.appendChild(el('div', 'section-title', `商品参数速查 (${this.state.products.length})`));
+    for (const p of this.state.products) {
+      const box = el('div', 'reply-pill');
+      box.append(
+        el('div', '', `[${p.linkNo}] ${p.name}`),
+        el('div', 'muted', `${p.material || p.specs} | 快递:${p.courier || '-'} | 发货:${p.shipFrom || '-'}`),
+      );
+      pCard.appendChild(box);
+    }
+    this.bodyEl.appendChild(pCard);
+
+    // FAQ import/export
+    const faqCard = el('div', 'card');
+    faqCard.appendChild(el('div', 'section-title', `FAQ 导入/导出 (${this.state.faqs.length}条)`));
+    const importTa = el('textarea') as HTMLTextAreaElement;
+    importTa.placeholder = '粘贴 CSV / 管道符 / Q:A 文本，或选择文件导入...';
+    importTa.value = this.importRawText;
+    importTa.addEventListener('input', () => {
+      this.importRawText = importTa.value;
+    });
+
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = '.csv,.txt,.json';
+    fileInput.style.fontSize = '11px';
+    fileInput.addEventListener('change', async () => {
+      const f = fileInput.files?.[0];
+      if (!f) return;
+      importTa.value = await f.text();
+      this.importRawText = importTa.value;
+    });
+
+    const faqBtns = el('div', 'row');
+    const appendBtn = el('button', 'btn btn-primary', '追加导入 FAQ');
+    appendBtn.addEventListener('click', async () => {
+      const parsed = parseFaqText(importTa.value);
+      if (parsed.length === 0) {
+        this.showToast('未能识别有效 FAQ 条目', true);
+        return;
+      }
+      this.state = { ...this.state, faqs: [...parsed, ...this.state.faqs] };
+      await this.callbacks.onSaveState(this.state);
+      this.importRawText = '';
+      this.showToast(`已导入 ${parsed.length} 条 FAQ`);
+      this.renderPage();
+    });
+    const exportFaqBtn = el('button', 'btn', '导出 FAQ CSV');
+    exportFaqBtn.addEventListener('click', () => {
+      downloadText('douyin-faqs.csv', exportFaqsToCsv(this.state.faqs), 'text/csv;charset=utf-8');
+    });
+    faqBtns.append(appendBtn, exportFaqBtn);
+    faqCard.append(importTa, fileInput, faqBtns);
+    this.bodyEl.appendChild(faqCard);
+  }
+
+  private renderKnowledgeStatsOnly(): void {
+    if (!this.knowledgeStatsWrap) return;
+    this.knowledgeStatsWrap.replaceChildren();
+
+    const today = formatDateKey();
+    const todayRecords = this.topicRecords.filter((r) => r.date === today);
+    const summary = summarizeTopics(todayRecords, today);
+
+    const expCard = el('div', 'card');
+    expCard.appendChild(el('div', 'section-title', `今日话题导出与高频转暖场 (${today})`));
+    const grid = el('div', 'stats-grid');
+    for (const [lbl, num] of [
+      ['总弹幕', summary.totalMessages],
+      ['提问数', summary.questionCount],
+      ['未命中', summary.unmatchedQuestionCount],
+    ] as Array<[string, number]>) {
+      const cell = el('div', 'stat-cell');
+      cell.append(el('div', 'stat-num', String(num)), el('div', 'muted', lbl));
+      grid.appendChild(cell);
+    }
+    expCard.appendChild(grid);
+
+    const expBtns = el('div', 'row');
+    expBtns.style.flexWrap = 'wrap';
+    const csvBtn = el('button', 'btn btn-primary', '导出 CSV');
+    csvBtn.addEventListener('click', () => {
+      downloadText(`topics-${today}.csv`, exportTopicsToCsv(todayRecords), 'text/csv;charset=utf-8');
+      this.showToast(`已导出 ${todayRecords.length} 条记录`);
+    });
+    const jsonBtn = el('button', 'btn btn-primary', '导出 JSON');
+    jsonBtn.addEventListener('click', () => {
+      downloadText(
+        `topics-${today}.json`,
+        JSON.stringify({ summary, records: todayRecords }, null, 2),
+        'application/json;charset=utf-8',
+      );
+    });
+    const mdBtn = el('button', 'btn btn-success', '导出 MD 复盘');
+    mdBtn.addEventListener('click', () => {
+      downloadText(
+        `topics-report-${today}.md`,
+        exportTopicsToMarkdown(todayRecords, summary),
+        'text/markdown;charset=utf-8',
+      );
+    });
+    const clrBtn = el('button', 'btn btn-danger', '清空');
+    clrBtn.addEventListener('click', async () => {
+      await this.callbacks.onClearTopics();
+      this.topicRecords = [];
+      this.renderKnowledgeStatsOnly();
+    });
+    expBtns.append(csvBtn, jsonBtn, mdBtn, clrBtn);
+    expCard.appendChild(expBtns);
+
+    if (summary.topQuestions?.length > 0) {
+      for (const q of summary.topQuestions.slice(0, 6)) {
+        const r = el('div', 'reply-pill');
+        const h = el('div', 'row');
+        h.style.justifyContent = 'space-between';
+        h.append(el('span', '', `${q.text} (${q.count}次)`));
+        const btns = el('div', 'row');
+        const wBtn = el('button', 'btn btn-amber', hasSimilarWarmup(this.state.warmups, q.text) ? '已有' : '+暖场');
+        wBtn.disabled = hasSimilarWarmup(this.state.warmups, q.text);
+        wBtn.addEventListener('click', async () => {
+          await this.addQuestionToWarmup(q.text, q.topics);
+          this.renderKnowledgeStatsOnly();
+        });
+        const fBtn = el('button', 'btn', '+FAQ');
+        fBtn.addEventListener('click', () => {
+          this.importRawText = `${q.topics[0] || '高频问题'} | ${q.text} | ${q.text} | 亲，`;
+          this.renderPage();
+        });
+        btns.append(wBtn, fBtn);
+        h.appendChild(btns);
+        r.appendChild(h);
+        expCard.appendChild(r);
+      }
+    }
+    this.knowledgeStatsWrap.appendChild(expCard);
+  }
+
+  private renderSettingsPage(): void {
+    const llm = { ...this.state.llmConfig };
+
+    const syncCard = el('div', 'card');
+    syncCard.appendChild(el('div', 'section-title', '本地双屏工作台地址'));
+    const srvIn = el('input') as HTMLInputElement;
+    srvIn.type = 'text';
+    srvIn.value = this.state.serverUrl;
+    const syncRow = el('div', 'row');
+    const pullBtn = el('button', 'btn btn-primary', '从工作台拉取');
+    pullBtn.addEventListener('click', async () => {
+      this.state = { ...this.state, serverUrl: srvIn.value.trim() || 'http://127.0.0.1:3880' };
+      await this.callbacks.onSaveState(this.state);
+      const res = await this.callbacks.onSyncPull();
+      if (res.ok && res.state) {
+        this.state = res.state;
+        this.showToast('已同步本地工作台');
+        this.renderPage();
+      } else {
+        this.showToast(res.error || '拉取失败', true);
+      }
+    });
+    const pushBtn = el('button', 'btn', '推送到工作台');
+    pushBtn.addEventListener('click', async () => {
+      this.state = { ...this.state, serverUrl: srvIn.value.trim() || 'http://127.0.0.1:3880' };
+      await this.callbacks.onSaveState(this.state);
+      const res = await this.callbacks.onSyncPush();
+      this.showToast(res.ok ? '已推送到工作台' : res.error || '推送失败', !res.ok);
+    });
+    syncRow.append(pullBtn, pushBtn);
+    syncCard.append(srvIn, syncRow);
+    this.bodyEl.appendChild(syncCard);
+
+    if (this.callbacks.onCloudLogin) {
+      const cloudCard = el('div', 'card');
+      const cHead = el('div', 'row');
+      cHead.style.justifyContent = 'space-between';
+      cHead.append(
+        el('div', 'section-title', '团队云端自动登录（宝塔后端）'),
+        el(
+          'span',
+          `tag ${this.cloudStatus?.connected ? 'ok' : ''}`,
+          this.cloudStatus?.loggedIn
+            ? `${this.cloudStatus.user?.displayName || ''}·${this.cloudStatus.connected ? '在线' : '离线'}`
+            : '未登录',
+        ),
+      );
+      const cUrl = el('input') as HTMLInputElement;
+      cUrl.type = 'text';
+      cUrl.value = this.state.cloudConfig?.serverUrl || 'http://127.0.0.1:3900';
+      cUrl.placeholder = '云端地址 http://IP:3900';
+      const cRow = el('div', 'row');
+      const cUser = el('input') as HTMLInputElement;
+      cUser.type = 'text';
+      cUser.value = this.state.cloudConfig?.username || '';
+      cUser.placeholder = '员工账号';
+      const cPwd = el('input') as HTMLInputElement;
+      cPwd.type = 'password';
+      cPwd.placeholder = '密码';
+      cRow.append(cUser, cPwd);
+      const cBtns = el('div', 'row');
+      const cLoginBtn = el('button', 'btn btn-primary', '登录并同步');
+      cLoginBtn.addEventListener('click', async () => {
+        const res = await this.callbacks.onCloudLogin!(
+          cUrl.value.trim(),
+          cUser.value.trim(),
+          cPwd.value,
+        );
+        if (res?.ok) {
+          if (res.status) this.cloudStatus = res.status;
+          if (res.state) this.state = res.state;
+          this.showToast(`云端登录成功 (${res.status?.user?.displayName || ''})`);
+          this.renderPage();
+        } else {
+          this.showToast(res?.error || '登录失败', true);
+        }
+      });
+      cBtns.appendChild(cLoginBtn);
+      if (this.cloudStatus?.loggedIn && this.callbacks.onCloudSyncNow && this.callbacks.onCloudLogout) {
+        const cSyncBtn = el('button', 'btn btn-success', '拉取');
+        cSyncBtn.addEventListener('click', async () => {
+          const res = await this.callbacks.onCloudSyncNow!();
+          if (res?.ok && res.state) {
+            this.state = res.state;
+            this.showToast('已同步最新云端配置');
+            this.renderPage();
+          } else {
+            this.showToast(res?.error || '同步失败', true);
+          }
+        });
+        const cOutBtn = el('button', 'btn btn-danger', '退出');
+        cOutBtn.addEventListener('click', async () => {
+          const res = await this.callbacks.onCloudLogout!();
+          if (res?.status) this.cloudStatus = res.status;
+          this.renderPage();
+        });
+        cBtns.append(cSyncBtn, cOutBtn);
+      }
+      cloudCard.append(cHead, cUrl, cRow, cBtns);
+      this.bodyEl.appendChild(cloudCard);
+    }
+
+    const aiCard = el('div', 'card');
+    aiCard.appendChild(el('div', 'section-title', '多平台 AI 独立配置（OpenCode Go / DeepSeek / 硅基流动）'));
+
+    const profChips = el('div', 'chip-row');
+    for (const p of this.state.llmProfiles || []) {
+      const b = el(
+        'button',
+        `chip ${this.state.activeLlmProfileId === p.id ? 'active' : ''}`,
+        `${p.label}${p.apiKey.trim() ? '✓' : ''}`,
+      );
+      b.addEventListener('click', () => {
+        const synced = (this.state.llmProfiles || []).map((item) =>
+          item.id === this.state.activeLlmProfileId
+            ? extractProfileFromConfig(this.state.llmConfig, item)
+            : item,
+        );
+        const target = synced.find((item) => item.id === p.id);
+        if (!target) return;
+        this.state = {
+          ...this.state,
+          llmProfiles: synced,
+          activeLlmProfileId: target.id,
+          llmConfig: applyLlmProfileToConfig(target, this.state.llmConfig),
+        };
+        this.renderPage();
+      });
+      profChips.appendChild(b);
+    }
+
+    const baseUrlIn = el('input') as HTMLInputElement;
+    baseUrlIn.type = 'text';
+    baseUrlIn.value = llm.baseUrl;
+    const modelIn = el('input') as HTMLInputElement;
+    modelIn.type = 'text';
+    modelIn.value = llm.model;
+
+    const modelChips = el('div', 'chip-row');
+    const presetMeta = LLM_PRESETS[llm.preset] || LLM_PRESETS['opencode-go'];
+    for (const m of presetMeta.recommendedModels) {
+      const b = el('button', `chip ${llm.model === m ? 'active' : ''}`, m);
+      b.addEventListener('click', () => {
+        modelIn.value = m;
+      });
+      modelChips.appendChild(b);
+    }
+
+    const keyIn = el('input') as HTMLInputElement;
+    keyIn.type = 'password';
+    keyIn.value = llm.apiKey;
+    keyIn.placeholder = 'API Key';
+    const uaIn = el('input') as HTMLInputElement;
+    uaIn.type = 'text';
+    uaIn.value = llm.userAgent;
+
+    const sessRow = el('div', 'row');
+    const sessIn = el('input') as HTMLInputElement;
+    sessIn.type = 'text';
+    sessIn.value = llm.sessionId;
+    const regenBtn = el('button', 'btn', '换UUID');
+    regenBtn.style.flexShrink = '0';
+    regenBtn.addEventListener('click', () => {
+      sessIn.value = generateSessionId();
+    });
+    sessRow.append(sessIn, regenBtn);
+
+    const flagsRow = el('div', 'row');
+    flagsRow.style.flexWrap = 'wrap';
+    const thinkCb = document.createElement('input');
+    thinkCb.type = 'checkbox';
+    thinkCb.checked = Boolean(llm.thinkingEnabled);
+    const thinkLbl = el('label', 'check-label');
+    thinkLbl.append(thinkCb, document.createTextNode('开启深度思考'));
+
+    const streamCb = document.createElement('input');
+    streamCb.type = 'checkbox';
+    streamCb.checked = llm.enableStream !== false;
+    const streamLbl = el('label', 'check-label');
+    streamLbl.append(streamCb, document.createTextNode('SSE流式测速'));
+
+    const prefillCb = document.createElement('input');
+    prefillCb.type = 'checkbox';
+    prefillCb.checked = Boolean(llm.autoPrefillAiReply);
+    const prefillLbl = el('label', 'check-label');
+    prefillLbl.append(prefillCb, document.createTextNode('自动预填'));
+    flagsRow.append(thinkLbl, streamLbl, prefillLbl);
+
+    const tokRow = el('div', 'row');
+    const maxTokIn = el('input') as HTMLInputElement;
+    maxTokIn.type = 'number';
+    maxTokIn.min = '128';
+    maxTokIn.max = '8192';
+    maxTokIn.value = String(llm.maxTokens ?? 512);
+    maxTokIn.style.width = '72px';
+    const ctxIn = el('input') as HTMLInputElement;
+    ctxIn.type = 'number';
+    ctxIn.min = '0';
+    ctxIn.max = '12';
+    ctxIn.value = String(llm.contextWindowSize ?? 5);
+    ctxIn.style.width = '56px';
+    tokRow.append(el('span', 'muted', 'MaxTok'), maxTokIn, el('span', 'muted', '上下文'), ctxIn);
+
+    // Style presets & variable toggles
+    const styleRow = el('div', 'chip-row');
+    for (const sp of PROMPT_STYLE_PRESETS) {
+      const sb = el('button', 'chip', sp.label);
+      sb.addEventListener('click', async () => {
+        this.state = {
+          ...this.state,
+          llmConfig: {
+            ...this.state.llmConfig,
+            systemPrompt: sp.systemPrompt,
+            warmupSystemPrompt: sp.warmupSystemPrompt,
+            maxReplyChars: sp.maxReplyChars,
+            temperature: sp.temperature,
+          },
+        };
+        await this.callbacks.onSaveState(this.state);
+        this.showToast(`已套用「${sp.label}」提示词预设`);
+      });
+      styleRow.appendChild(sb);
+    }
+
+    const varRow = el('div', 'chip-row');
+    for (const v of PROMPT_VARIABLES) {
+      const vl = el('label', 'chip');
+      const vcb = document.createElement('input');
+      vcb.type = 'checkbox';
+      vcb.checked = (llm.promptVariables || []).includes(v.key);
+      vcb.addEventListener('change', () => {
+        const set = new Set<PromptVariableKey>(this.state.llmConfig.promptVariables || []);
+        if (vcb.checked) set.add(v.key);
+        else set.delete(v.key);
+        this.state = {
+          ...this.state,
+          llmConfig: { ...this.state.llmConfig, promptVariables: [...set] },
+        };
+      });
+      vl.append(vcb, document.createTextNode(` ${v.label}`));
+      varRow.appendChild(vl);
+    }
+
+    const buildNextLlm = () => ({
+      ...this.state.llmConfig,
+      baseUrl: baseUrlIn.value.trim(),
+      model: modelIn.value.trim(),
+      apiKey: keyIn.value.trim(),
+      userAgent: uaIn.value.trim(),
+      sessionId: sessIn.value.trim(),
+      thinkingEnabled: thinkCb.checked,
+      enableStream: streamCb.checked,
+      autoPrefillAiReply: prefillCb.checked,
+      maxTokens: Math.max(128, Number(maxTokIn.value) || 512),
+      contextWindowSize: Math.max(0, Math.min(12, Number(ctxIn.value) || 0)),
+    });
+
+    const btnRow = el('div', 'row');
+    const saveBtn = el('button', 'btn btn-primary', '保存配置');
+    saveBtn.addEventListener('click', async () => {
+      const nextLlm = buildNextLlm();
+      const nextProfiles = (this.state.llmProfiles || []).map((p) =>
+        p.id === this.state.activeLlmProfileId ? extractProfileFromConfig(nextLlm, p) : p,
+      );
+      this.state = {
+        ...this.state,
+        serverUrl: srvIn.value.trim() || 'http://127.0.0.1:3880',
+        llmProfiles: nextProfiles,
+        llmConfig: nextLlm,
+      };
+      await this.callbacks.onSaveState(this.state);
+      this.showToast('配置已保存并更新 DNR 规则');
+    });
+    const testBtn = el('button', 'btn btn-success', '测试连接');
+    testBtn.addEventListener('click', async () => {
+      this.testDiagText = '测试连接并测速中...';
+      this.renderPage();
+      const res = await this.callbacks.onLlmTest(buildNextLlm());
+      this.testDiagText = JSON.stringify(
+        {
+          ok: res.ok,
+          status: res.status,
+          ttftMs: res.ttftMs,
+          tokensPerSec: res.tokensPerSec,
+          completionTokens: res.completionTokens,
+          rawReply: res.rawReply,
+          error: res.error,
+          reasoningPreview: res.reasoningPreview,
+        },
+        null,
+        2,
+      );
+      this.renderPage();
+    });
+    const authBtn = el('button', 'btn', '侧栏授权域名');
+    authBtn.addEventListener('click', () => void this.callbacks.onOpenSidePanel());
+    btnRow.append(saveBtn, testBtn, authBtn);
+
+    aiCard.append(
+      profChips,
+      el('div', 'muted', 'Base URL'),
+      baseUrlIn,
+      el('div', 'muted', '模型'),
+      modelIn,
+      modelChips,
+      el('div', 'muted', 'API Key'),
+      keyIn,
+      el('div', 'muted', 'User-Agent'),
+      uaIn,
+      el('div', 'muted', 'x-opencode-session'),
+      sessRow,
+      flagsRow,
+      tokRow,
+      el('div', 'muted', '快捷风格与变量'),
+      styleRow,
+      varRow,
+      btnRow,
+    );
+    if (this.testDiagText) aiCard.appendChild(el('pre', 'diag', this.testDiagText));
+    this.bodyEl.appendChild(aiCard);
+
+    // Compact Block Rules Card
+    const fc = this.state.filterConfig;
+    const blkCard = el('div', 'card');
+    blkCard.appendChild(el('div', 'section-title', '管理员屏蔽词与字词门限'));
+    const blkInputRow = el('div', 'row');
+    const blkIn = el('input') as HTMLInputElement;
+    blkIn.type = 'text';
+    blkIn.placeholder = '输入屏蔽词(如 扣1)';
+    const blkMode = document.createElement('select');
+    blkMode.style.width = '88px';
+    for (const [m, l] of [
+      ['core', '中心词'],
+      ['exact', '精准'],
+      ['broad', '广泛'],
+    ] as Array<[BlockMatchMode, string]>) {
+      const opt = document.createElement('option');
+      opt.value = m;
+      opt.textContent = l;
+      blkMode.appendChild(opt);
+    }
+    const blkAddBtn = el('button', 'btn btn-primary', '+');
+    blkAddBtn.addEventListener('click', async () => {
+      if (!blkIn.value.trim()) return;
+      this.state = {
+        ...this.state,
+        filterConfig: {
+          ...fc,
+          blockRules: [
+            {
+              id: generateId('blk'),
+              pattern: blkIn.value.trim(),
+              mode: blkMode.value as BlockMatchMode,
+              enabled: true,
+            },
+            ...(fc.blockRules || []),
+          ],
+        },
+      };
+      await this.callbacks.onSaveState(this.state);
+      this.renderPage();
+    });
+    blkInputRow.append(blkIn, blkMode, blkAddBtn);
+    const blkChips = el('div', 'chip-row');
+    for (const r of fc.blockRules || []) {
+      const rb = el('button', 'chip', `${r.pattern}(${r.mode}) ×`);
+      rb.addEventListener('click', async () => {
+        this.state = {
+          ...this.state,
+          filterConfig: {
+            ...fc,
+            blockRules: (fc.blockRules || []).filter((x) => x.id !== r.id),
+          },
+        };
+        await this.callbacks.onSaveState(this.state);
+        this.renderPage();
+      });
+      blkChips.appendChild(rb);
+    }
+    blkCard.append(blkInputRow, blkChips);
+    this.bodyEl.appendChild(blkCard);
+
+    // Compact Stream Keepalive Card
+    const ka = this.state.streamKeepaliveConfig;
+    const kaSummary = summarizePauseSamples(this.state.streamPauseSamples || []);
+    const kaCard = el('div', 'card');
+    kaCard.appendChild(el('div', 'section-title', '直播防断流保活与暂停断流测算'));
+    const kaInfo = el(
+      'div',
+      'muted',
+      `测算样本 ${kaSummary.sampleCount} · 最短 ${kaSummary.minTimeoutSec ? `${kaSummary.minTimeoutSec}s` : '-'} · 建议每 ${kaSummary.recommendedPulseMinutes} 分保活`,
+    );
+    const kaIntervals = el('div', 'chip-row');
+    for (const min of [2, 3, 4, 5, 8]) {
+      const mb = el('button', `chip ${ka.pulseIntervalMinutes === min ? 'active' : ''}`, `每${min}分`);
+      mb.addEventListener('click', async () => {
+        this.state = {
+          ...this.state,
+          streamKeepaliveConfig: { ...ka, pulseIntervalMinutes: min },
+        };
+        await this.callbacks.onSaveState(this.state);
+        this.renderPage();
+      });
+      kaIntervals.appendChild(mb);
+    }
+    const kaActRow = el('div', 'row');
+    const measureCb = document.createElement('input');
+    measureCb.type = 'checkbox';
+    measureCb.checked = ka.measureOnlyMode;
+    measureCb.addEventListener('change', async () => {
+      this.state = {
+        ...this.state,
+        streamKeepaliveConfig: { ...ka, measureOnlyMode: measureCb.checked },
+      };
+      await this.callbacks.onSaveState(this.state);
+    });
+    const measureLbl = el('label', 'check-label');
+    measureLbl.append(measureCb, document.createTextNode('仅测算时长'));
+    const pulseNowBtn = el('button', 'btn', '立即保活');
+    pulseNowBtn.addEventListener('click', () => void this.callbacks.onKeepaliveCmd('pulse_now'));
+    const recNowBtn = el('button', 'btn', '点恢复');
+    recNowBtn.addEventListener('click', () => void this.callbacks.onKeepaliveCmd('recover_now'));
+    kaActRow.append(measureLbl, pulseNowBtn, recNowBtn);
+    kaCard.append(kaInfo, kaIntervals, kaActRow);
+    this.bodyEl.appendChild(kaCard);
+  }
+}

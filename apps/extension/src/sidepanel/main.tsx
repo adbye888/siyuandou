@@ -1,0 +1,2296 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import {
+  ALL_BUNDLE_SECTION_KEYS,
+  APP_FULL_TITLE,
+  applyLlmProfileToConfig,
+  computeOperatorKpi,
+  createDefaultStateBundle,
+  createWarmupFromQuestion,
+  evaluateCommentFilter,
+  exportFaqsToCsv,
+  exportTopicsToCsv,
+  exportTopicsToMarkdown,
+  extractProfileFromConfig,
+  extractUserContext,
+  formatDateKey,
+  generateId,
+  generateSessionId,
+  getWarmupGroups,
+  hasSimilarWarmup,
+  LLM_PRESETS,
+  matchFaqs,
+  parseFaqText,
+  parseWarmupText,
+  pickWarmupSuggestions,
+  PROMPT_STYLE_PRESETS,
+  PROMPT_VARIABLES,
+  summarizeLlmMetrics,
+  summarizePauseSamples,
+  summarizeTopics,
+  type AssistantStateBundle,
+  type AutoDraftMode,
+  type BlockMatchMode,
+  type BlockRule,
+  type CloudClientStatus,
+  type CommentFilterVerdict,
+  type CommentItem,
+  type ConfigBundleImportMode,
+  type ConfigBundleSectionKey,
+  type FillResult,
+  type KnowledgeDocItem,
+  type LlmDraftResult,
+  type LlmLogEntry,
+  type LlmTestResult,
+  type OperatorActionEvent,
+  type ProductItem,
+  type PromptVariableKey,
+  type ReasoningEffort,
+  type RoomStatus,
+  type StreamKeepaliveStatus,
+  type ThinkingParamStyle,
+  type TopicRecord,
+  type WarmupTopicItem,
+  type WorkspaceRoleMode,
+} from '@douyin-assistant/shared';
+import './sidepanel.css';
+
+type PageKey = 'workspace' | 'topics' | 'settings';
+
+function sendMessage<T>(type: string, payload?: unknown): Promise<T> {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ type, payload }, (response) => {
+      resolve(response as T);
+    });
+  });
+}
+
+function downloadBlob(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function formatClock(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+}
+
+function SidePanelApp() {
+  const [page, setPage] = useState<PageKey>('workspace');
+  const [state, setState] = useState<AssistantStateBundle>(createDefaultStateBundle);
+  const [roomStatus, setRoomStatus] = useState<RoomStatus>({
+    connected: false,
+    roomId: '',
+    roomTitle: '等待连接抖音直播间',
+    url: '',
+    lastUpdated: 0,
+  });
+  const [keepaliveStatus, setKeepaliveStatus] = useState<StreamKeepaliveStatus | null>(null);
+  const [bridgeConnected, setBridgeConnected] = useState(false);
+  const [comments, setComments] = useState<CommentItem[]>([]);
+  const [topicRecords, setTopicRecords] = useState<TopicRecord[]>([]);
+  const [llmLogs, setLlmLogs] = useState<LlmLogEntry[]>([]);
+
+  const [composerText, setComposerText] = useState('');
+  const [activeCommentId, setActiveCommentId] = useState<string | undefined>(undefined);
+  const [draftsByComment, setDraftsByComment] = useState<Record<string, string[]>>({});
+  const [filledReplies, setFilledReplies] = useState<Record<string, string>>({});
+  const [loadingCommentId, setLoadingCommentId] = useState<string | null>(null);
+  const [showBlocked, setShowBlocked] = useState(false);
+
+  const [lastInteractionAt, setLastInteractionAt] = useState(() => Date.now());
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [recentWarmups, setRecentWarmups] = useState<string[]>([]);
+  const [warmupList, setWarmupList] = useState<WarmupTopicItem[]>([]);
+  const [loadingWarmup, setLoadingWarmup] = useState(false);
+  const lastAlertAtRef = useRef(0);
+
+  // Warmup add & edit
+  const [newWarmupCat, setNewWarmupCat] = useState('暖场引导');
+  const [newWarmupText, setNewWarmupText] = useState('');
+  const [editingWarmup, setEditingWarmup] = useState<WarmupTopicItem | null>(null);
+
+  // Knowledge Docs & Products quick editor
+  const [docCat, setDocCat] = useState('品牌工艺');
+  const [docTitle, setDocTitle] = useState('');
+  const [docTags, setDocTags] = useState('');
+  const [docContent, setDocContent] = useState('');
+  const [editingDoc, setEditingDoc] = useState<{
+    id: string;
+    category: string;
+    title: string;
+    tagsStr: string;
+    content: string;
+  } | null>(null);
+  const [editingProd, setEditingProd] = useState<ProductItem | null>(null);
+
+  // Block rules
+  const [newBlockPat, setNewBlockPat] = useState('');
+  const [newBlockMode, setNewBlockMode] = useState<BlockMatchMode>('core');
+
+  // Cloud login & KPI & bundle transfer
+  const [cloudStatus, setCloudStatus] = useState<CloudClientStatus | null>(null);
+  const [cloudUrlIn, setCloudUrlIn] = useState('http://127.0.0.1:3900');
+  const [cloudUserIn, setCloudUserIn] = useState('');
+  const [cloudPwdIn, setCloudPwdIn] = useState('');
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [kpiEvents, setKpiEvents] = useState<OperatorActionEvent[]>([]);
+  const [bundleRawIn, setBundleRawIn] = useState('');
+  const [bundleModeIn, setBundleModeIn] = useState<ConfigBundleImportMode>('merge');
+  const [bundleIncludeKeys, setBundleIncludeKeys] = useState(false);
+
+  const [importText, setImportText] = useState('');
+  const [testResult, setTestResult] = useState<LlmTestResult | null>(null);
+  const [testingLlm, setTestingLlm] = useState(false);
+  const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
+
+  const notify = (msg: string, err = false) => setToast({ msg, err });
+
+  useEffect(() => {
+    document.title = APP_FULL_TITLE;
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 3200);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  useEffect(() => {
+    let port: chrome.runtime.Port | null = null;
+
+    const loadInit = async () => {
+      const init = await sendMessage<{
+        state: AssistantStateBundle;
+        roomStatus: RoomStatus;
+        recentComments: CommentItem[];
+        topicRecords: TopicRecord[];
+        llmLogs: LlmLogEntry[];
+        kpiEvents?: OperatorActionEvent[];
+        cloudStatus?: CloudClientStatus;
+        keepaliveStatus: StreamKeepaliveStatus | null;
+        bridgeConnected: boolean;
+      }>('GET_INIT_DATA');
+      if (init?.state) {
+        setState(init.state);
+        setWarmupList(
+          pickWarmupSuggestions(
+            init.state.warmups,
+            init.state.faqs,
+            [],
+            3,
+            init.state.idleWarmupConfig.activeWarmupGroup,
+          ),
+        );
+        if (init.state.cloudConfig?.serverUrl) setCloudUrlIn(init.state.cloudConfig.serverUrl);
+        if (init.state.cloudConfig?.username) setCloudUserIn(init.state.cloudConfig.username);
+      }
+      if (init?.cloudStatus) setCloudStatus(init.cloudStatus);
+      if (init?.kpiEvents) setKpiEvents(init.kpiEvents);
+      if (init?.roomStatus) setRoomStatus(init.roomStatus);
+      if (init?.keepaliveStatus) setKeepaliveStatus(init.keepaliveStatus);
+      if (init?.recentComments) setComments(init.recentComments);
+      if (init?.topicRecords) {
+        setTopicRecords(init.topicRecords);
+        const restoredDrafts: Record<string, string[]> = {};
+        const restoredFilled: Record<string, string> = {};
+        for (const r of init.topicRecords) {
+          if (r.aiDrafts?.length) restoredDrafts[r.id] = r.aiDrafts;
+          if (r.filledText) restoredFilled[r.id] = r.filledText;
+        }
+        setDraftsByComment(restoredDrafts);
+        setFilledReplies(restoredFilled);
+      }
+      if (init?.llmLogs) setLlmLogs(init.llmLogs);
+      setBridgeConnected(Boolean(init?.bridgeConnected));
+    };
+
+    void loadInit();
+
+    const connect = () => {
+      port = chrome.runtime.connect({ name: 'sidepanel' });
+      port.onMessage.addListener((msg: { type: string; payload?: unknown }) => {
+        if (msg.type === 'STATE_CHANGED') {
+          setState(msg.payload as AssistantStateBundle);
+        } else if (msg.type === 'ROOM_STATUS') {
+          setRoomStatus(msg.payload as RoomStatus);
+        } else if (msg.type === 'STREAM_KEEPALIVE_STATUS') {
+          setKeepaliveStatus(msg.payload as StreamKeepaliveStatus);
+        } else if (msg.type === 'BRIDGE_STATUS') {
+          setBridgeConnected(Boolean((msg.payload as { connected: boolean }).connected));
+        } else if (msg.type === 'CLOUD_STATUS') {
+          setCloudStatus(msg.payload as CloudClientStatus);
+        } else if (msg.type === 'CLOUD_NOTICE') {
+          const n = msg.payload as { message: string; level?: 'info' | 'warning'; from: string };
+          notify(`【云端 · ${n.from}】${n.message}`, n.level === 'warning');
+        } else if (msg.type === 'KPI_UPDATED') {
+          const ev = msg.payload as OperatorActionEvent;
+          setKpiEvents((prev) => [ev, ...prev.filter((x) => x.id !== ev.id)].slice(0, 150));
+        } else if (msg.type === 'LLM_LOG_ADDED') {
+          setLlmLogs((prev) => [msg.payload as LlmLogEntry, ...prev].slice(0, 50));
+        } else if (msg.type === 'TOPIC_UPDATED') {
+          const updated = msg.payload as TopicRecord;
+          setTopicRecords((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+          if (updated.aiDrafts?.length) {
+            setDraftsByComment((prev) => ({ ...prev, [updated.id]: updated.aiDrafts! }));
+          }
+          if (updated.filledText) {
+            setFilledReplies((prev) => ({ ...prev, [updated.id]: updated.filledText! }));
+          }
+        } else if (msg.type === 'INTERACTION_RESET') {
+          setLastInteractionAt(Date.now());
+        } else if (msg.type === 'COMMENT_NEW') {
+          const { comment, record } = msg.payload as { comment: CommentItem; record: TopicRecord };
+          setComments((prev) => [comment, ...prev].slice(0, 200));
+          setTopicRecords((prev) => [record, ...prev].slice(0, 3000));
+          if (!comment.isSystem && !comment.isAnchor) {
+            setLastInteractionAt(Date.now());
+          }
+        }
+      });
+      port.onDisconnect.addListener(() => {
+        port = null;
+      });
+    };
+
+    connect();
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => {
+      window.clearInterval(timer);
+      port?.disconnect();
+    };
+  }, []);
+
+  const idleElapsedSec = Math.floor((nowTick - lastInteractionAt) / 1000);
+  useEffect(() => {
+    const cfg = state.idleWarmupConfig;
+    if (!cfg.enabled) return;
+    if (idleElapsedSec < cfg.idleSeconds) return;
+    if ((nowTick - lastAlertAtRef.current) / 1000 < cfg.cooldownSeconds) return;
+
+    lastAlertAtRef.current = nowTick;
+    setWarmupList(
+      pickWarmupSuggestions(
+        state.warmups,
+        state.faqs,
+        recentWarmups,
+        3,
+        state.idleWarmupConfig.activeWarmupGroup,
+      ),
+    );
+  }, [
+    idleElapsedSec,
+    nowTick,
+    state.idleWarmupConfig,
+    state.warmups,
+    state.faqs,
+    recentWarmups,
+  ]);
+
+  const persistState = async (next: AssistantStateBundle, showMsg?: string) => {
+    setState(next);
+    const resp = await sendMessage<{ ok?: boolean; state?: AssistantStateBundle }>('SAVE_STATE', next);
+    if (resp?.state) setState(resp.state);
+    if (showMsg) notify(showMsg);
+  };
+
+  const updateLlmDraft = (patch: Partial<AssistantStateBundle['llmConfig']>) => {
+    setState((prev) => {
+      const nextLlm = { ...prev.llmConfig, ...patch };
+      const syncedProfiles = (prev.llmProfiles || []).map((p) =>
+        p.id === prev.activeLlmProfileId ? extractProfileFromConfig(nextLlm, p) : p,
+      );
+      return { ...prev, llmConfig: nextLlm, llmProfiles: syncedProfiles };
+    });
+  };
+
+  const switchProfileDraft = (targetId: string) => {
+    setState((prev) => {
+      const synced = (prev.llmProfiles || []).map((p) =>
+        p.id === prev.activeLlmProfileId ? extractProfileFromConfig(prev.llmConfig, p) : p,
+      );
+      const target = synced.find((p) => p.id === targetId);
+      if (!target) return prev;
+      return {
+        ...prev,
+        llmProfiles: synced,
+        activeLlmProfileId: target.id,
+        llmConfig: applyLlmProfileToConfig(target, prev.llmConfig),
+      };
+    });
+  };
+
+  const handleSwitchStore = async (storeId: string) => {
+    const res = await sendMessage<{ ok: boolean; state?: AssistantStateBundle }>('SWITCH_STORE', {
+      storeId,
+    });
+    if (res?.ok && res.state) {
+      setState(res.state);
+      const active = res.state.stores.find((s) => s.id === res.state!.activeStoreId);
+      notify(`已切换到店铺「${active?.name || storeId}」`);
+    }
+  };
+
+  const handleBindRoom = async () => {
+    const res = await sendMessage<{ ok: boolean; state?: AssistantStateBundle }>(
+      'BIND_CURRENT_ROOM_TO_STORE',
+      { storeId: state.activeStoreId, bindBy: 'both' },
+    );
+    if (res?.ok && res.state) {
+      setState(res.state);
+      notify('已将当前直播间绑定到当前店铺');
+    }
+  };
+
+  const handleAddQuestionToWarmup = async (
+    text: string,
+    topics: string[] = [],
+    category?: string,
+  ) => {
+    if (hasSimilarWarmup(state.warmups, text)) {
+      notify('暖场库已存在相似问题');
+      return;
+    }
+    const item = createWarmupFromQuestion(text, topics, category);
+    await persistState({ ...state, warmups: [item, ...state.warmups] }, '已加入暖场话术库');
+  };
+
+  const handleSwitchRole = (roleMode: WorkspaceRoleMode) => {
+    setPage('workspace');
+    if (state.roleMode !== roleMode) {
+      void persistState(
+        { ...state, roleMode },
+        roleMode === 'admin' ? '已切到【管理员 · 答疑】' : '已切到【暖场 · 提问】',
+      );
+    }
+  };
+
+  const handleFill = async (text: string, commentId?: string, source?: string) => {
+    const res = await sendMessage<FillResult>('FILL_LIVE_TAB', {
+      text,
+      commentId,
+      source,
+    });
+    if (res?.ok) {
+      setLastInteractionAt(Date.now());
+      if (commentId) setFilledReplies((prev) => ({ ...prev, [commentId]: text }));
+      notify(res.message);
+    } else {
+      notify(res?.message || '填入失败，请先打开抖音直播间标签页', true);
+    }
+  };
+
+  const historyWithReplies = useMemo(
+    () =>
+      comments.map((c) => ({
+        ...c,
+        filledText: filledReplies[c.id],
+      })),
+    [comments, filledReplies],
+  );
+
+  const handleAiDraft = async (comment: CommentItem) => {
+    setLoadingCommentId(comment.id);
+    const ctx = extractUserContext(
+      comment,
+      historyWithReplies,
+      state.llmConfig.contextWindowSize || 5,
+    );
+    const res = await sendMessage<LlmDraftResult>('LLM_DRAFT', { comment, userContext: ctx });
+    setLoadingCommentId(null);
+    if (res?.ok && res.replies.length > 0) {
+      setDraftsByComment((prev) => ({ ...prev, [comment.id]: res.replies }));
+      setComposerText(res.replies[0]);
+      setActiveCommentId(comment.id);
+      notify(
+        `AI 生成 ${res.replies.length} 条建议（首字 ${res.ttftMs ?? res.latencyMs}ms · ${res.tokensPerSec ?? 0} tok/s）`,
+      );
+    } else {
+      notify(res?.error || 'AI 起草失败', true);
+    }
+  };
+
+  const handleAiWarmup = async () => {
+    setLoadingWarmup(true);
+    const recentTopics = [...new Set(comments.slice(0, 20).flatMap((c) => c.topics))].slice(0, 6);
+    const res = await sendMessage<LlmDraftResult>('LLM_WARMUP', {
+      recentWarmups,
+      recentViewerTopics: recentTopics,
+    });
+    setLoadingWarmup(false);
+    if (res?.ok && res.replies.length > 0) {
+      setWarmupList(
+        res.replies.map((text, idx) => ({
+          id: `sp_ai_${Date.now()}_${idx}`,
+          category: 'AI暖场',
+          text,
+          enabled: true,
+        })),
+      );
+      notify(`AI 生成 ${res.replies.length} 条暖场话题 (${res.ttftMs ?? res.latencyMs}ms)`);
+    } else {
+      notify(res?.error || 'AI 暖场生成失败', true);
+    }
+  };
+
+  // Synchronous permission request BEFORE any await (MV3 user gesture requirement)
+  const handleAuthorizeOrigin = (baseUrl: string) => {
+    let originPattern = '';
+    try {
+      const u = new URL(baseUrl.trim());
+      originPattern = `${u.origin}/*`;
+    } catch {
+      notify('Base URL 格式不正确', true);
+      return;
+    }
+    chrome.permissions.request({ origins: [originPattern] }, (granted) => {
+      if (chrome.runtime.lastError) {
+        notify(`授权失败：${chrome.runtime.lastError.message}`, true);
+        return;
+      }
+      notify(granted ? `已授权域名：${originPattern}` : `已取消授权：${originPattern}`, !granted);
+    });
+  };
+
+  const today = formatDateKey();
+  const todayTopics = useMemo(
+    () => topicRecords.filter((r) => r.date === today),
+    [topicRecords, today],
+  );
+  const topicSummary = useMemo(() => summarizeTopics(todayTopics, today), [todayTopics, today]);
+  const llmMetrics = useMemo(() => summarizeLlmMetrics(llmLogs), [llmLogs]);
+  const pauseSummary = useMemo(
+    () => summarizePauseSamples(state.streamPauseSamples || []),
+    [state.streamPauseSamples],
+  );
+  const warmupGroups = useMemo(() => getWarmupGroups(state.warmups), [state.warmups]);
+  const activeWarmupGroup = state.idleWarmupConfig.activeWarmupGroup || '';
+  const filteredWarmups = useMemo(
+    () =>
+      state.warmups.filter(
+        (w) =>
+          !activeWarmupGroup || (w.category || '默认分组').trim() === activeWarmupGroup,
+      ),
+    [state.warmups, activeWarmupGroup],
+  );
+  const myTodayKpi = useMemo(
+    () => computeOperatorKpi(kpiEvents.filter((e) => e.date === today), state.kpiTargets),
+    [kpiEvents, today, state.kpiTargets],
+  );
+
+  const { filteredComments, noiseFilteredCount, verdictsById } = useMemo(() => {
+    const f = state.filterConfig;
+    const map: Record<string, CommentFilterVerdict> = {};
+    let noiseCount = 0;
+    const list: CommentItem[] = [];
+    for (const c of comments) {
+      if (f.hideSystem && c.isSystem) continue;
+      if (f.hideAnchor && c.isAnchor) continue;
+      const verdict = evaluateCommentFilter(c, f);
+      map[c.id] = verdict;
+      if (!verdict.visibleInAdmin) {
+        if (verdict.hiddenReason !== '非提问消息') noiseCount += 1;
+        if (!showBlocked) continue;
+      }
+      list.push(c);
+    }
+    return { filteredComments: list, noiseFilteredCount: noiseCount, verdictsById: map };
+  }, [comments, state.filterConfig, showBlocked]);
+
+  const threshold = Math.max(15, state.idleWarmupConfig.idleSeconds || 60);
+  const idlePct = Math.min(100, Math.round((idleElapsedSec / threshold) * 100));
+  const presetMeta = LLM_PRESETS[state.llmConfig.preset] || LLM_PRESETS['opencode-go'];
+
+  return (
+    <div className="sp-shell">
+      <div className="sp-header">
+        <span
+          className="sp-title"
+          style={{
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            maxWidth: 210,
+          }}
+          title={APP_FULL_TITLE}
+        >
+          {APP_FULL_TITLE}
+        </span>
+        <div className="sp-row">
+          <button
+            className="sp-btn"
+            onClick={() => setPage(page === 'topics' ? 'workspace' : 'topics')}
+          >
+            话术/知识
+          </button>
+          <button
+            className="sp-btn"
+            onClick={() => setPage(page === 'settings' ? 'workspace' : 'settings')}
+          >
+            设置
+          </button>
+          <button
+            className="sp-btn"
+            onClick={() => {
+              const nextMode = state.mode === 'standalone' ? 'bridge' : 'standalone';
+              void persistState(
+                { ...state, mode: nextMode },
+                nextMode === 'bridge' ? '已切到联动工作台' : '已切到纯插件',
+              );
+            }}
+          >
+            {state.mode === 'bridge' ? (bridgeConnected ? '联动在线' : '联动离线') : '纯插件'}
+          </button>
+        </div>
+      </div>
+
+      <div className="sp-role-wrap">
+        <div className="sp-row">
+          <select
+            className="sp-select"
+            style={{ flex: 1, padding: '4px 6px', fontSize: 11.5 }}
+            value={state.activeStoreId}
+            onChange={(e) => void handleSwitchStore(e.target.value)}
+          >
+            {(state.stores || []).map((s) => (
+              <option key={s.id} value={s.id}>
+                🏪 {s.name}
+              </option>
+            ))}
+          </select>
+          <label className="sp-row sp-muted" style={{ whiteSpace: 'nowrap' }}>
+            <input
+              type="checkbox"
+              checked={state.autoSwitchStoreByRoom !== false}
+              onChange={(e) =>
+                void persistState({ ...state, autoSwitchStoreByRoom: e.target.checked })
+              }
+            />
+            自动切店
+          </label>
+          {roomStatus.connected && (
+            <button
+              className="sp-btn"
+              style={{ whiteSpace: 'nowrap' }}
+              onClick={() => void handleBindRoom()}
+            >
+              绑当前房
+            </button>
+          )}
+          <span
+            className={`sp-tag ${cloudStatus?.loggedIn && cloudStatus.connected ? 'ok' : ''}`}
+            style={{ cursor: 'pointer', whiteSpace: 'nowrap' }}
+            title="点击配置员工云端自动登录"
+            onClick={() => setPage('settings')}
+          >
+            👤 {cloudStatus?.user?.displayName || state.cloudConfig?.displayName || '未登云端'}
+          </span>
+        </div>
+
+        {page === 'workspace' ? (
+          <>
+            <div className="sp-role-switch">
+              <button
+                className={`sp-role-btn ${state.roleMode === 'admin' ? 'admin' : ''}`}
+                onClick={() => handleSwitchRole('admin')}
+              >
+                管理员 · 答疑
+              </button>
+              <button
+                className={`sp-role-btn ${state.roleMode === 'warmup' ? 'warmup' : ''}`}
+                onClick={() => handleSwitchRole('warmup')}
+              >
+                暖场 · 提问
+              </button>
+            </div>
+            <div className="sp-room">
+              <span>{roomStatus.connected ? `🟢 ${roomStatus.roomTitle}` : `⚪ ${roomStatus.roomTitle}`}</span>
+              <span>
+                {keepaliveStatus && keepaliveStatus.pausedDurationSec > 0
+                  ? `暂停 ${keepaliveStatus.pausedDurationSec}s · `
+                  : ''}
+                静默 {idleElapsedSec}s / {threshold}s
+              </span>
+            </div>
+          </>
+        ) : (
+          <div className="sp-between">
+            <strong>{page === 'topics' ? '话题导出、知识库与高频转暖场' : '多平台 AI、防断流与屏蔽设置'}</strong>
+            <button className="sp-btn" onClick={() => setPage('workspace')}>
+              ← 返回工作区
+            </button>
+          </div>
+        )}
+      </div>
+
+      {toast && <div className={`sp-toast ${toast.err ? 'err' : ''}`}>{toast.msg}</div>}
+
+      <div className="sp-body">
+        {page === 'workspace' && state.roleMode === 'admin' && (
+          <>
+            <div className="sp-between">
+              <select
+                className="sp-select"
+                style={{ width: 145, padding: '4px 6px', fontSize: 11.5 }}
+                value={state.llmConfig.autoDraftMode}
+                onChange={(e) => {
+                  const val = e.target.value as AutoDraftMode;
+                  void persistState({
+                    ...state,
+                    llmConfig: {
+                      ...state.llmConfig,
+                      autoDraftMode: val,
+                      autoDraftUnmatched: val !== 'off',
+                    },
+                  });
+                }}
+              >
+                <option value="all_questions">自动AI: 全部提问</option>
+                <option value="unmatched">自动AI: 仅未命中</option>
+                <option value="off">自动AI: 关闭</option>
+              </select>
+              <div className="sp-row">
+                {noiseFilteredCount > 0 && (
+                  <label className="sp-row sp-muted">
+                    <input
+                      type="checkbox"
+                      checked={showBlocked}
+                      onChange={(e) => setShowBlocked(e.target.checked)}
+                    />
+                    显屏蔽({noiseFilteredCount})
+                  </label>
+                )}
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={state.filterConfig.questionOnly}
+                    onChange={(e) =>
+                      void persistState({
+                        ...state,
+                        filterConfig: { ...state.filterConfig, questionOnly: e.target.checked },
+                      })
+                    }
+                  />
+                  只看提问
+                </label>
+              </div>
+            </div>
+
+            {llmMetrics.lastTtftMs && (
+              <div className="sp-muted">
+                最近AI：首字 {llmMetrics.lastTtftMs}ms · {llmMetrics.lastTokensPerSec ?? 0} tok/s
+              </div>
+            )}
+
+            {filteredComments.length === 0 && (
+              <div className="sp-card sp-muted">
+                等待符合过滤规则的观众提问...（已屏蔽的扣1/已拍等仍会采集保存）
+              </div>
+            )}
+
+            {filteredComments.slice(0, 50).map((c) => {
+              const verdict = verdictsById[c.id];
+              const ctx = extractUserContext(
+                c,
+                historyWithReplies,
+                state.llmConfig.contextWindowSize || 5,
+              );
+              const matches = matchFaqs(c.text, state.faqs, 1);
+              const aiDrafts = draftsByComment[c.id] || [];
+              return (
+                <div key={c.id} className={`sp-card ${c.isQuestion ? 'question' : ''}`}>
+                  <div className="sp-between">
+                    <div className="sp-row wrap">
+                      <strong>{c.author}</strong>
+                      {c.isQuestion && <span className="sp-tag q">问</span>}
+                      {ctx.length > 0 && <span className="sp-tag">上下文×{ctx.length}</span>}
+                      {filledReplies[c.id] && <span className="sp-tag ok">已填入</span>}
+                      {verdict && !verdict.visibleInAdmin && (
+                        <span className="sp-tag amber">{verdict.hiddenReason}</span>
+                      )}
+                    </div>
+                    <span className="sp-muted">{formatClock(c.timestamp)}</span>
+                  </div>
+                  <div>{c.text}</div>
+
+                  {ctx.length > 0 && (
+                    <div className="sp-ctx">
+                      前文：{ctx[ctx.length - 1].text}
+                      {ctx[ctx.length - 1].reply ? ` → ${ctx[ctx.length - 1].reply}` : ''}
+                    </div>
+                  )}
+
+                  {aiDrafts[0] && (
+                    <div className="sp-subbox">
+                      <div className="sp-between">
+                        <span className="sp-tag q">{ctx.length > 0 ? 'AI · 上下文' : 'AI 建议'}</span>
+                        <div className="sp-row">
+                          <button
+                            className="sp-btn"
+                            onClick={() => {
+                              setComposerText(aiDrafts[0]);
+                              setActiveCommentId(c.id);
+                            }}
+                          >
+                            微调
+                          </button>
+                          <button
+                            className="sp-btn success"
+                            onClick={() => void handleFill(aiDrafts[0], c.id, 'ai')}
+                          >
+                            填入
+                          </button>
+                        </div>
+                      </div>
+                      <div>{aiDrafts[0]}</div>
+                    </div>
+                  )}
+
+                  {matches[0] && (
+                    <div className="sp-subbox">
+                      <div className="sp-between">
+                        <span className="sp-tag ok">
+                          FAQ · {Math.round(matches[0].score * 100)}%
+                        </span>
+                        <div className="sp-row">
+                          <button
+                            className="sp-btn"
+                            onClick={() => {
+                              setComposerText(matches[0].faq.answer);
+                              setActiveCommentId(c.id);
+                            }}
+                          >
+                            微调
+                          </button>
+                          <button
+                            className="sp-btn success"
+                            onClick={() => void handleFill(matches[0].faq.answer, c.id, 'faq')}
+                          >
+                            填入
+                          </button>
+                        </div>
+                      </div>
+                      <div>{matches[0].faq.answer}</div>
+                    </div>
+                  )}
+
+                  <div className="sp-row">
+                    <button
+                      className="sp-btn primary"
+                      disabled={loadingCommentId === c.id}
+                      onClick={() => void handleAiDraft(c)}
+                    >
+                      {loadingCommentId === c.id ? 'AI分析中...' : '✨ AI 起草'}
+                    </button>
+                    <button
+                      className="sp-btn amber"
+                      onClick={() => void handleAddQuestionToWarmup(c.text, c.topics)}
+                    >
+                      +加暖场
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </>
+        )}
+
+        {page === 'workspace' && state.roleMode === 'warmup' && (
+          <>
+            <div className={`sp-card ${idleElapsedSec >= threshold ? 'amber' : ''}`}>
+              <div className="sp-between">
+                <span className="sp-muted">
+                  静默 {idleElapsedSec}s / 阈值 {threshold}s
+                </span>
+                <button className="sp-btn" onClick={() => setLastInteractionAt(Date.now())}>
+                  重置计时
+                </button>
+              </div>
+              <div className="sp-progress">
+                <div className="sp-progress-fill" style={{ width: `${idlePct}%` }} />
+              </div>
+
+              <div className="sp-chips">
+                {[30, 45, 60, 90, 120].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    className={`sp-chip amber ${state.idleWarmupConfig.idleSeconds === sec ? 'active' : ''}`}
+                    onClick={() =>
+                      void persistState({
+                        ...state,
+                        idleWarmupConfig: { ...state.idleWarmupConfig, idleSeconds: sec },
+                      })
+                    }
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+
+              <div className="sp-row wrap">
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={state.idleWarmupConfig.enabled}
+                    onChange={(e) =>
+                      void persistState({
+                        ...state,
+                        idleWarmupConfig: { ...state.idleWarmupConfig, enabled: e.target.checked },
+                      })
+                    }
+                  />
+                  冷场监测
+                </label>
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={state.idleWarmupConfig.autoPrefillWhenEmpty}
+                    onChange={(e) =>
+                      void persistState({
+                        ...state,
+                        idleWarmupConfig: {
+                          ...state.idleWarmupConfig,
+                          autoPrefillWhenEmpty: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  空框自动预填(不发)
+                </label>
+              </div>
+            </div>
+
+            {keepaliveStatus && (
+              <div className="sp-card">
+                <div className="sp-between">
+                  <span className="sp-muted">
+                    画面：
+                    {keepaliveStatus.videoState === 'paused'
+                      ? `已暂停 ${keepaliveStatus.pausedDurationSec}s`
+                      : keepaliveStatus.videoState}
+                    {keepaliveStatus.nextPulseInSec !== null &&
+                      ` · ${keepaliveStatus.nextPulseInSec}s后保活`}
+                  </span>
+                  <div className="sp-row">
+                    <button
+                      className="sp-btn"
+                      onClick={() => void sendMessage('STREAM_KEEPALIVE_CMD', { action: 'recover_now' })}
+                    >
+                      点恢复
+                    </button>
+                    <button
+                      className="sp-btn primary"
+                      onClick={() => void sendMessage('STREAM_KEEPALIVE_CMD', { action: 'pulse_now' })}
+                    >
+                      播几秒
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="sp-between">
+              <strong>
+                推荐暖场 ({activeWarmupGroup || '全部'})
+              </strong>
+              <div className="sp-row">
+                <button
+                  className="sp-btn"
+                  onClick={() => {
+                    const pool = filteredWarmups.filter((w) => w.enabled && w.text.trim());
+                    if (pool.length === 0) return notify('当前分组暂无可用话术', true);
+                    const pick = pool[Math.floor(Math.random() * pool.length)];
+                    setRecentWarmups((prev) => [pick.text, ...prev].slice(0, 12));
+                    void handleFill(pick.text, undefined, 'warmup');
+                  }}
+                >
+                  🎲 随机填
+                </button>
+                <button
+                  className="sp-btn"
+                  onClick={() => {
+                    const used = [...warmupList.map((w) => w.text), ...recentWarmups].slice(0, 12);
+                    setRecentWarmups(used);
+                    setWarmupList(
+                      pickWarmupSuggestions(state.warmups, state.faqs, used, 3, activeWarmupGroup),
+                    );
+                  }}
+                >
+                  换一批
+                </button>
+                <button
+                  className="sp-btn amber"
+                  disabled={loadingWarmup}
+                  onClick={() => void handleAiWarmup()}
+                >
+                  {loadingWarmup ? '生成中...' : 'AI 出题'}
+                </button>
+              </div>
+            </div>
+
+            <div className="sp-chips">
+              <button
+                type="button"
+                className={`sp-chip amber ${!activeWarmupGroup ? 'active' : ''}`}
+                onClick={() => {
+                  const next = {
+                    ...state,
+                    idleWarmupConfig: { ...state.idleWarmupConfig, activeWarmupGroup: '' },
+                  };
+                  setWarmupList(pickWarmupSuggestions(state.warmups, state.faqs, [], 3, ''));
+                  void persistState(next);
+                }}
+              >
+                全部({state.warmups.filter((w) => w.enabled).length})
+              </button>
+              {warmupGroups.map((g) => (
+                <button
+                  key={g.name}
+                  type="button"
+                  className={`sp-chip amber ${activeWarmupGroup === g.name ? 'active' : ''}`}
+                  onClick={() => {
+                    const next = {
+                      ...state,
+                      idleWarmupConfig: { ...state.idleWarmupConfig, activeWarmupGroup: g.name },
+                    };
+                    setWarmupList(pickWarmupSuggestions(state.warmups, state.faqs, [], 3, g.name));
+                    void persistState(next);
+                  }}
+                >
+                  {g.name}({g.enabled})
+                </button>
+              ))}
+            </div>
+
+            {warmupList.map((w) => (
+              <div key={w.id} className="sp-card">
+                <div className="sp-between">
+                  <span className="sp-tag amber">{w.category}</span>
+                  <button
+                    className="sp-btn primary"
+                    onClick={() => {
+                      setRecentWarmups((prev) => [w.text, ...prev].slice(0, 12));
+                      void handleFill(w.text, undefined, 'warmup');
+                    }}
+                  >
+                    填入输入框
+                  </button>
+                </div>
+                <div>{w.text}</div>
+              </div>
+            ))}
+
+            <div className="sp-card">
+              <strong>暖场问题库管理 ({state.warmups.length})</strong>
+              <div className="sp-row">
+                <input
+                  className="sp-input"
+                  style={{ width: 90 }}
+                  value={newWarmupCat}
+                  onChange={(e) => setNewWarmupCat(e.target.value)}
+                  placeholder="分类"
+                />
+                <input
+                  className="sp-input"
+                  value={newWarmupText}
+                  onChange={(e) => setNewWarmupText(e.target.value)}
+                  placeholder="新增暖场问题..."
+                />
+                <button
+                  className="sp-btn primary"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => {
+                    if (!newWarmupText.trim()) return;
+                    const item: WarmupTopicItem = {
+                      id: generateId('warmup'),
+                      category: newWarmupCat.trim() || '暖场引导',
+                      text: newWarmupText.trim(),
+                      enabled: true,
+                    };
+                    setNewWarmupText('');
+                    void persistState({ ...state, warmups: [item, ...state.warmups] }, '已添加暖场话术');
+                  }}
+                >
+                  添加
+                </button>
+              </div>
+
+              {filteredWarmups.slice(0, 20).map((w) =>
+                editingWarmup?.id === w.id ? (
+                  <div key={w.id} className="sp-subbox">
+                    <div className="sp-row">
+                      <input
+                        className="sp-input"
+                        style={{ width: 85 }}
+                        value={editingWarmup.category}
+                        onChange={(e) =>
+                          setEditingWarmup({ ...editingWarmup, category: e.target.value })
+                        }
+                      />
+                      <input
+                        className="sp-input"
+                        value={editingWarmup.text}
+                        onChange={(e) =>
+                          setEditingWarmup({ ...editingWarmup, text: e.target.value })
+                        }
+                      />
+                    </div>
+                    <div className="sp-row">
+                      <button
+                        className="sp-btn primary"
+                        onClick={() => {
+                          void persistState({
+                            ...state,
+                            warmups: state.warmups.map((x) =>
+                              x.id === w.id ? editingWarmup : x,
+                            ),
+                          });
+                          setEditingWarmup(null);
+                        }}
+                      >
+                        保存
+                      </button>
+                      <button className="sp-btn" onClick={() => setEditingWarmup(null)}>
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div key={w.id} className="sp-subbox">
+                    <div className="sp-between">
+                      <span className="sp-tag">{w.category}</span>
+                      <div className="sp-row">
+                        <button className="sp-btn" onClick={() => setEditingWarmup({ ...w })}>
+                          编
+                        </button>
+                        <button
+                          className="sp-btn danger"
+                          onClick={() =>
+                            void persistState({
+                              ...state,
+                              warmups: state.warmups.filter((x) => x.id !== w.id),
+                            })
+                          }
+                        >
+                          删
+                        </button>
+                        <button
+                          className="sp-btn success"
+                          onClick={() => void handleFill(w.text, undefined, 'warmup')}
+                        >
+                          填
+                        </button>
+                      </div>
+                    </div>
+                    <div>{w.text}</div>
+                  </div>
+                ),
+              )}
+            </div>
+          </>
+        )}
+
+        {page === 'topics' && (
+          <>
+            <div className="sp-card">
+              <strong>今日观众话题统计 ({today})</strong>
+              <div className="sp-stats">
+                <div className="sp-stat">
+                  <strong>{topicSummary.totalMessages}</strong>
+                  <span className="sp-muted">总弹幕</span>
+                </div>
+                <div className="sp-stat">
+                  <strong>{topicSummary.questionCount}</strong>
+                  <span className="sp-muted">提问数</span>
+                </div>
+                <div className="sp-stat">
+                  <strong>{topicSummary.unmatchedQuestionCount}</strong>
+                  <span className="sp-muted">未命中</span>
+                </div>
+              </div>
+              <div className="sp-row wrap">
+                <button
+                  className="sp-btn primary"
+                  onClick={() => {
+                    downloadBlob(
+                      `topics-${today}.csv`,
+                      exportTopicsToCsv(todayTopics),
+                      'text/csv;charset=utf-8',
+                    );
+                    notify(`已导出 ${todayTopics.length} 条 CSV`);
+                  }}
+                >
+                  导出 CSV
+                </button>
+                <button
+                  className="sp-btn primary"
+                  onClick={() => {
+                    downloadBlob(
+                      `topics-${today}.json`,
+                      JSON.stringify({ summary: topicSummary, records: todayTopics }, null, 2),
+                      'application/json;charset=utf-8',
+                    );
+                  }}
+                >
+                  导出 JSON
+                </button>
+                <button
+                  className="sp-btn success"
+                  onClick={() => {
+                    downloadBlob(
+                      `topics-report-${today}.md`,
+                      exportTopicsToMarkdown(todayTopics, topicSummary),
+                      'text/markdown;charset=utf-8',
+                    );
+                  }}
+                >
+                  导出 MD 复盘
+                </button>
+                <button
+                  className="sp-btn danger"
+                  onClick={async () => {
+                    await sendMessage('CLEAR_TOPICS');
+                    setTopicRecords([]);
+                  }}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+
+            {topicSummary.topQuestions?.length > 0 && (
+              <div className="sp-card">
+                <strong>今日高频观众问题榜 (一键加暖场 / 转 FAQ)</strong>
+                {topicSummary.topQuestions.slice(0, 8).map((q, idx) => {
+                  const exists = hasSimilarWarmup(state.warmups, q.text);
+                  return (
+                    <div key={idx} className="sp-subbox">
+                      <div className="sp-between">
+                        <span>
+                          {q.text} <span className="sp-muted">({q.count}次)</span>
+                        </span>
+                        <button
+                          className={`sp-btn ${exists ? '' : 'amber'}`}
+                          disabled={exists}
+                          onClick={() => void handleAddQuestionToWarmup(q.text, q.topics)}
+                        >
+                          {exists ? '已加' : '+加暖场'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <details className="sp-card">
+              <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                知识库 / 资料库配置 ({(state.knowledgeDocs || []).length}条)
+              </summary>
+              <div className="sp-row" style={{ marginTop: 6 }}>
+                <input
+                  className="sp-input"
+                  style={{ width: 90 }}
+                  value={docCat}
+                  onChange={(e) => setDocCat(e.target.value)}
+                  placeholder="分类"
+                />
+                <input
+                  className="sp-input"
+                  value={docTitle}
+                  onChange={(e) => setDocTitle(e.target.value)}
+                  placeholder="知识标题"
+                />
+              </div>
+              <input
+                className="sp-input"
+                value={docTags}
+                onChange={(e) => setDocTags(e.target.value)}
+                placeholder="标签（空格或|分隔）"
+              />
+              <textarea
+                className="sp-textarea"
+                value={docContent}
+                onChange={(e) => setDocContent(e.target.value)}
+                placeholder="详细内容（发货地、快递、工艺细节、售后规则等）..."
+              />
+              <button
+                className="sp-btn primary"
+                onClick={() => {
+                  if (!docTitle.trim() || !docContent.trim()) return;
+                  const item: KnowledgeDocItem = {
+                    id: generateId('doc'),
+                    category: docCat.trim() || '通用知识',
+                    title: docTitle.trim(),
+                    tags: docTags
+                      .split(/[|,\s，]+/)
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                    content: docContent.trim(),
+                    enabled: true,
+                  };
+                  setDocTitle('');
+                  setDocTags('');
+                  setDocContent('');
+                  void persistState(
+                    { ...state, knowledgeDocs: [item, ...(state.knowledgeDocs || [])] },
+                    '已添加知识条目',
+                  );
+                }}
+              >
+                + 添加知识库条目
+              </button>
+
+              {(state.knowledgeDocs || []).map((d) =>
+                editingDoc?.id === d.id ? (
+                  <div key={d.id} className="sp-subbox">
+                    <input
+                      className="sp-input"
+                      value={editingDoc.title}
+                      onChange={(e) => setEditingDoc({ ...editingDoc, title: e.target.value })}
+                    />
+                    <textarea
+                      className="sp-textarea"
+                      value={editingDoc.content}
+                      onChange={(e) => setEditingDoc({ ...editingDoc, content: e.target.value })}
+                    />
+                    <div className="sp-row">
+                      <button
+                        className="sp-btn primary"
+                        onClick={() => {
+                          void persistState({
+                            ...state,
+                            knowledgeDocs: (state.knowledgeDocs || []).map((x) =>
+                              x.id === d.id
+                                ? {
+                                    ...x,
+                                    category: editingDoc.category,
+                                    title: editingDoc.title,
+                                    tags: editingDoc.tagsStr
+                                      .split(/[|,\s，]+/)
+                                      .map((s) => s.trim())
+                                      .filter(Boolean),
+                                    content: editingDoc.content,
+                                  }
+                                : x,
+                            ),
+                          });
+                          setEditingDoc(null);
+                        }}
+                      >
+                        保存
+                      </button>
+                      <button className="sp-btn" onClick={() => setEditingDoc(null)}>
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div key={d.id} className="sp-subbox">
+                    <div className="sp-between">
+                      <strong>
+                        [{d.category}] {d.title}
+                      </strong>
+                      <div className="sp-row">
+                        <button
+                          className="sp-btn"
+                          onClick={() =>
+                            setEditingDoc({
+                              id: d.id,
+                              category: d.category,
+                              title: d.title,
+                              tagsStr: d.tags.join('|'),
+                              content: d.content,
+                            })
+                          }
+                        >
+                          编辑
+                        </button>
+                        <button
+                          className="sp-btn danger"
+                          onClick={() =>
+                            void persistState({
+                              ...state,
+                              knowledgeDocs: (state.knowledgeDocs || []).filter((x) => x.id !== d.id),
+                            })
+                          }
+                        >
+                          删
+                        </button>
+                      </div>
+                    </div>
+                    <div className="sp-muted">{d.content}</div>
+                  </div>
+                ),
+              )}
+            </details>
+
+            <details className="sp-card">
+              <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                商品参数快捷配置 ({state.products.length})
+              </summary>
+              {state.products.map((p) =>
+                editingProd?.id === p.id ? (
+                  <div key={p.id} className="sp-subbox">
+                    <input
+                      className="sp-input"
+                      value={editingProd.linkNo}
+                      onChange={(e) => setEditingProd({ ...editingProd, linkNo: e.target.value })}
+                      placeholder="链接号"
+                    />
+                    <input
+                      className="sp-input"
+                      value={editingProd.name}
+                      onChange={(e) => setEditingProd({ ...editingProd, name: e.target.value })}
+                      placeholder="商品名称"
+                    />
+                    <input
+                      className="sp-input"
+                      value={editingProd.material || ''}
+                      onChange={(e) => setEditingProd({ ...editingProd, material: e.target.value })}
+                      placeholder="材质"
+                    />
+                    <input
+                      className="sp-input"
+                      value={editingProd.dimensions || ''}
+                      onChange={(e) =>
+                        setEditingProd({ ...editingProd, dimensions: e.target.value })
+                      }
+                      placeholder="尺寸"
+                    />
+                    <input
+                      className="sp-input"
+                      value={editingProd.courier || ''}
+                      onChange={(e) => setEditingProd({ ...editingProd, courier: e.target.value })}
+                      placeholder="快递"
+                    />
+                    <input
+                      className="sp-input"
+                      value={editingProd.shipFrom || ''}
+                      onChange={(e) => setEditingProd({ ...editingProd, shipFrom: e.target.value })}
+                      placeholder="发货地"
+                    />
+                    <div className="sp-row">
+                      <button
+                        className="sp-btn primary"
+                        onClick={() => {
+                          void persistState({
+                            ...state,
+                            products: state.products.map((x) => (x.id === p.id ? editingProd : x)),
+                          });
+                          setEditingProd(null);
+                        }}
+                      >
+                        保存参数
+                      </button>
+                      <button className="sp-btn" onClick={() => setEditingProd(null)}>
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div key={p.id} className="sp-subbox">
+                    <div className="sp-between">
+                      <strong>
+                        [{p.linkNo}] {p.name}
+                      </strong>
+                      <button className="sp-btn" onClick={() => setEditingProd({ ...p })}>
+                        编辑
+                      </button>
+                    </div>
+                    <div className="sp-muted">
+                      {p.material || p.specs} | 快递：{p.courier || '-'} | 发货：{p.shipFrom || '-'}
+                    </div>
+                  </div>
+                ),
+              )}
+            </details>
+
+            <div className="sp-card">
+              <strong>FAQ 导入/导出 ({state.faqs.length})</strong>
+              <textarea
+                className="sp-textarea"
+                value={importText}
+                onChange={(e) => setImportText(e.target.value)}
+                placeholder="粘贴 CSV / 管道符 / Q:A 文本..."
+              />
+              <input
+                type="file"
+                accept=".csv,.txt,.json"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (file) setImportText(await file.text());
+                }}
+              />
+              <div className="sp-row">
+                <button
+                  className="sp-btn primary"
+                  onClick={() => {
+                    const parsed = parseFaqText(importText);
+                    if (parsed.length === 0) return notify('未识别到有效 FAQ', true);
+                    setImportText('');
+                    void persistState(
+                      { ...state, faqs: [...parsed, ...state.faqs] },
+                      `导入 ${parsed.length} 条 FAQ`,
+                    );
+                  }}
+                >
+                  追加导入 FAQ
+                </button>
+                <button
+                  className="sp-btn"
+                  onClick={() =>
+                    downloadBlob(
+                      'douyin-faqs.csv',
+                      exportFaqsToCsv(state.faqs),
+                      'text/csv;charset=utf-8',
+                    )
+                  }
+                >
+                  导出 FAQ CSV
+                </button>
+              </div>
+            </div>
+
+            <div className="sp-card">
+              <strong>配置包导出 / 增量导入（含知识库、暖场、AI提示词）</strong>
+              <div className="sp-row wrap">
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={bundleIncludeKeys}
+                    onChange={(e) => setBundleIncludeKeys(e.target.checked)}
+                  />
+                  包含 API Key
+                </label>
+                <button
+                  className="sp-btn primary"
+                  onClick={async () => {
+                    const res = await sendMessage<{ ok: boolean; bundle?: unknown }>('EXPORT_BUNDLE', {
+                      sections: ['faqs', 'products', 'knowledgeDocs', 'warmups', 'scripts'],
+                      includeApiKeys: false,
+                    });
+                    if (res?.ok && res.bundle) {
+                      downloadBlob(
+                        `jjzl-kb-${today}.json`,
+                        JSON.stringify(res.bundle, null, 2),
+                        'application/json;charset=utf-8',
+                      );
+                      notify('已导出话术与知识库配置包');
+                    }
+                  }}
+                >
+                  导出话术/知识包
+                </button>
+                <button
+                  className="sp-btn success"
+                  onClick={async () => {
+                    const res = await sendMessage<{ ok: boolean; bundle?: unknown }>('EXPORT_BUNDLE', {
+                      sections: ALL_BUNDLE_SECTION_KEYS,
+                      includeApiKeys: bundleIncludeKeys,
+                    });
+                    if (res?.ok && res.bundle) {
+                      downloadBlob(
+                        `jjzl-full-${today}.json`,
+                        JSON.stringify(res.bundle, null, 2),
+                        'application/json;charset=utf-8',
+                      );
+                      notify('已导出全量配置包');
+                    }
+                  }}
+                >
+                  导出全量整包
+                </button>
+              </div>
+              <textarea
+                className="sp-textarea"
+                value={bundleRawIn}
+                onChange={(e) => setBundleRawIn(e.target.value)}
+                placeholder="粘贴或上传配置包 .json 内容..."
+              />
+              <div className="sp-row wrap">
+                <input
+                  type="file"
+                  accept=".json"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    if (f) setBundleRawIn(await f.text());
+                  }}
+                />
+                <select
+                  className="sp-select"
+                  style={{ width: 110 }}
+                  value={bundleModeIn}
+                  onChange={(e) => setBundleModeIn(e.target.value as ConfigBundleImportMode)}
+                >
+                  <option value="merge">增量合并</option>
+                  <option value="overwrite">全量覆盖</option>
+                </select>
+                <button
+                  className="sp-btn primary"
+                  onClick={async () => {
+                    const res = await sendMessage<{
+                      ok: boolean;
+                      summary?: { totalAdded: number; totalUpdated: number };
+                      state?: AssistantStateBundle;
+                      error?: string;
+                    }>('IMPORT_BUNDLE', {
+                      rawText: bundleRawIn,
+                      mode: bundleModeIn,
+                      preserveLocalApiKeys: true,
+                    });
+                    if (res?.ok && res.state && res.summary) {
+                      setState(res.state);
+                      setBundleRawIn('');
+                      notify(
+                        `导入成功：新增 ${res.summary.totalAdded} 条，更新 ${res.summary.totalUpdated} 项`,
+                      );
+                    } else {
+                      notify(res?.error || '配置包导入失败', true);
+                    }
+                  }}
+                >
+                  执行导入
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+
+        {page === 'settings' && (
+          <>
+            <div className="sp-card">
+              <div className="sp-between">
+                <strong>员工云端自动登录与本场考核</strong>
+                <span className={`sp-tag ${cloudStatus?.connected ? 'ok' : ''}`}>
+                  {cloudStatus?.loggedIn
+                    ? `${cloudStatus.user?.displayName || ''} · ${cloudStatus.connected ? '在线' : '离线'}`
+                    : '未登录'}
+                </span>
+              </div>
+              <div className="sp-stats">
+                <div className="sp-stat">
+                  <strong>{myTodayKpi.totalOps}</strong>
+                  <span className="sp-muted">今日总操作</span>
+                </div>
+                <div className="sp-stat">
+                  <strong>{myTodayKpi.totalWarmups}</strong>
+                  <span className="sp-muted">暖场发言</span>
+                </div>
+                <div className="sp-stat">
+                  <strong>{myTodayKpi.totalReplies}</strong>
+                  <span className="sp-muted">观众答疑</span>
+                </div>
+              </div>
+              <input
+                className="sp-input"
+                value={cloudUrlIn}
+                onChange={(e) => setCloudUrlIn(e.target.value)}
+                placeholder="云端服务器地址 (如 http://IP:3900)"
+              />
+              <div className="sp-row">
+                <input
+                  className="sp-input"
+                  value={cloudUserIn}
+                  onChange={(e) => setCloudUserIn(e.target.value)}
+                  placeholder="员工账号"
+                />
+                <input
+                  className="sp-input"
+                  type="password"
+                  value={cloudPwdIn}
+                  onChange={(e) => setCloudPwdIn(e.target.value)}
+                  placeholder="登录密码"
+                />
+              </div>
+              <div className="sp-row wrap">
+                <button
+                  className="sp-btn"
+                  onClick={() => handleAuthorizeOrigin(cloudUrlIn)}
+                >
+                  授权云端域名
+                </button>
+                <button
+                  className="sp-btn primary"
+                  disabled={cloudBusy}
+                  onClick={async () => {
+                    setCloudBusy(true);
+                    const res = await sendMessage<{
+                      ok: boolean;
+                      status?: CloudClientStatus;
+                      state?: AssistantStateBundle;
+                      error?: string;
+                    }>('CLOUD_LOGIN', {
+                      serverUrl: cloudUrlIn,
+                      username: cloudUserIn,
+                      password: cloudPwdIn,
+                    });
+                    setCloudBusy(false);
+                    if (res?.ok) {
+                      if (res.status) setCloudStatus(res.status);
+                      if (res.state) setState(res.state);
+                      setCloudPwdIn('');
+                      notify(`已登录并开启自动同步 (${res.status?.user?.displayName || ''})`);
+                    } else {
+                      notify(res?.error || '登录失败', true);
+                    }
+                  }}
+                >
+                  {cloudBusy ? '登录中...' : '登录并自动同步'}
+                </button>
+                {cloudStatus?.loggedIn && (
+                  <>
+                    <button
+                      className="sp-btn success"
+                      onClick={async () => {
+                        const res = await sendMessage<{
+                          ok: boolean;
+                          status?: CloudClientStatus;
+                          state?: AssistantStateBundle;
+                          error?: string;
+                        }>('CLOUD_SYNC_NOW');
+                        if (res?.ok) {
+                          if (res.status) setCloudStatus(res.status);
+                          if (res.state) setState(res.state);
+                          notify('已同步云端最新提示词与配置');
+                        } else {
+                          notify(res?.error || '同步失败', true);
+                        }
+                      }}
+                    >
+                      立即拉取
+                    </button>
+                    <button
+                      className="sp-btn danger"
+                      onClick={async () => {
+                        const res = await sendMessage<{ ok: boolean; status?: CloudClientStatus }>(
+                          'CLOUD_LOGOUT',
+                        );
+                        if (res?.status) setCloudStatus(res.status);
+                        notify('已退出云端');
+                      }}
+                    >
+                      退出
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="sp-card">
+              <strong>多目标 AI 平台配置（各自独立保存 Key 与模型）</strong>
+              <div className="sp-chips">
+                {(state.llmProfiles || []).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`sp-chip ${state.activeLlmProfileId === p.id ? 'active' : ''}`}
+                    onClick={() => switchProfileDraft(p.id)}
+                  >
+                    {p.label}
+                    {p.apiKey.trim() ? ' ✓' : ''}
+                  </button>
+                ))}
+              </div>
+
+              <input
+                className="sp-input"
+                value={state.llmConfig.baseUrl}
+                onChange={(e) => updateLlmDraft({ baseUrl: e.target.value })}
+                placeholder="Base URL"
+              />
+              <input
+                className="sp-input"
+                value={state.llmConfig.model}
+                onChange={(e) => updateLlmDraft({ model: e.target.value })}
+                placeholder="Model"
+              />
+              <div className="sp-chips">
+                {presetMeta.recommendedModels.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`sp-chip ${state.llmConfig.model === m ? 'active' : ''}`}
+                    onClick={() => updateLlmDraft({ model: m })}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+
+              <input
+                className="sp-input"
+                type="password"
+                value={state.llmConfig.apiKey}
+                onChange={(e) => updateLlmDraft({ apiKey: e.target.value })}
+                placeholder="API Key"
+              />
+              <input
+                className="sp-input"
+                value={state.llmConfig.userAgent}
+                onChange={(e) => updateLlmDraft({ userAgent: e.target.value })}
+                placeholder="User-Agent"
+              />
+              <div className="sp-row">
+                <input
+                  className="sp-input"
+                  value={state.llmConfig.sessionId}
+                  onChange={(e) => updateLlmDraft({ sessionId: e.target.value })}
+                />
+                <button
+                  className="sp-btn"
+                  onClick={() => updateLlmDraft({ sessionId: generateSessionId() })}
+                >
+                  换UUID
+                </button>
+              </div>
+
+              <div className="sp-row wrap">
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(state.llmConfig.thinkingEnabled)}
+                    onChange={(e) => updateLlmDraft({ thinkingEnabled: e.target.checked })}
+                  />
+                  开启深度思考
+                </label>
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={state.llmConfig.enableStream !== false}
+                    onChange={(e) => updateLlmDraft({ enableStream: e.target.checked })}
+                  />
+                  SSE流式测速
+                </label>
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={state.llmConfig.autoPrefillAiReply}
+                    onChange={(e) => updateLlmDraft({ autoPrefillAiReply: e.target.checked })}
+                  />
+                  自动预填(不发)
+                </label>
+              </div>
+
+              <div className="sp-row">
+                <select
+                  className="sp-select"
+                  value={state.llmConfig.thinkingParamStyle || 'auto'}
+                  onChange={(e) =>
+                    updateLlmDraft({ thinkingParamStyle: e.target.value as ThinkingParamStyle })
+                  }
+                >
+                  <option value="auto">自动适配思考参数</option>
+                  <option value="thinking_object">thinking: &#123;type&#125;</option>
+                  <option value="enable_thinking">enable_thinking</option>
+                  <option value="reasoning_effort">reasoning_effort</option>
+                  <option value="none">不发思考参数</option>
+                </select>
+                <input
+                  className="sp-input"
+                  style={{ width: 85 }}
+                  type="number"
+                  min={128}
+                  max={8192}
+                  value={state.llmConfig.maxTokens ?? 512}
+                  onChange={(e) =>
+                    updateLlmDraft({ maxTokens: Math.max(128, Number(e.target.value) || 512) })
+                  }
+                  title="最大输出 Token"
+                />
+              </div>
+
+              {state.llmConfig.thinkingEnabled && (
+                <div className="sp-row">
+                  <input
+                    className="sp-input"
+                    type="number"
+                    min={256}
+                    max={8192}
+                    value={state.llmConfig.thinkingBudget ?? 1024}
+                    onChange={(e) =>
+                      updateLlmDraft({
+                        thinkingBudget: Math.max(256, Number(e.target.value) || 1024),
+                      })
+                    }
+                    placeholder="思考预算"
+                  />
+                  <select
+                    className="sp-select"
+                    value={
+                      state.llmConfig.reasoningEffort === 'none'
+                        ? 'medium'
+                        : state.llmConfig.reasoningEffort
+                    }
+                    onChange={(e) =>
+                      updateLlmDraft({ reasoningEffort: e.target.value as ReasoningEffort })
+                    }
+                  >
+                    <option value="low">effort: low</option>
+                    <option value="medium">effort: medium</option>
+                    <option value="high">effort: high</option>
+                  </select>
+                </div>
+              )}
+
+              <details>
+                <summary className="sp-muted" style={{ cursor: 'pointer' }}>
+                  提示词模板、风格与变量开关
+                </summary>
+                <div className="sp-chips" style={{ marginTop: 6 }}>
+                  {PROMPT_STYLE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className="sp-chip"
+                      onClick={() =>
+                        updateLlmDraft({
+                          systemPrompt: preset.systemPrompt,
+                          warmupSystemPrompt: preset.warmupSystemPrompt,
+                          maxReplyChars: preset.maxReplyChars,
+                          temperature: preset.temperature,
+                        })
+                      }
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="sp-chips" style={{ marginTop: 6 }}>
+                  {PROMPT_VARIABLES.map((v) => {
+                    const checked = (state.llmConfig.promptVariables || []).includes(v.key);
+                    return (
+                      <label key={v.key} className="sp-chip">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const next = new Set<PromptVariableKey>(
+                              state.llmConfig.promptVariables || [],
+                            );
+                            if (e.target.checked) next.add(v.key);
+                            else next.delete(v.key);
+                            updateLlmDraft({ promptVariables: [...next] });
+                          }}
+                        />{' '}
+                        {v.label}
+                      </label>
+                    );
+                  })}
+                </div>
+                <textarea
+                  className="sp-textarea"
+                  style={{ marginTop: 6 }}
+                  value={state.llmConfig.systemPrompt}
+                  onChange={(e) => updateLlmDraft({ systemPrompt: e.target.value })}
+                  placeholder="管理员 System Prompt"
+                />
+                <textarea
+                  className="sp-textarea"
+                  style={{ marginTop: 6 }}
+                  value={state.llmConfig.userPromptTemplate}
+                  onChange={(e) => updateLlmDraft({ userPromptTemplate: e.target.value })}
+                  placeholder="User Prompt 模板"
+                />
+              </details>
+
+              {state.llmConfig.customHeaders.map((h, idx) => (
+                <div key={h.id} className="sp-row">
+                  <input
+                    className="sp-input"
+                    placeholder="Header 名"
+                    value={h.name}
+                    onChange={(e) => {
+                      const next = [...state.llmConfig.customHeaders];
+                      next[idx] = { ...h, name: e.target.value };
+                      updateLlmDraft({ customHeaders: next });
+                    }}
+                  />
+                  <input
+                    className="sp-input"
+                    placeholder="值"
+                    value={h.value}
+                    onChange={(e) => {
+                      const next = [...state.llmConfig.customHeaders];
+                      next[idx] = { ...h, value: e.target.value };
+                      updateLlmDraft({ customHeaders: next });
+                    }}
+                  />
+                  <button
+                    className="sp-btn danger"
+                    onClick={() =>
+                      updateLlmDraft({
+                        customHeaders: state.llmConfig.customHeaders.filter((x) => x.id !== h.id),
+                      })
+                    }
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+              <button
+                className="sp-btn"
+                onClick={() =>
+                  updateLlmDraft({
+                    customHeaders: [
+                      ...state.llmConfig.customHeaders,
+                      { id: generateId('hdr'), name: '', value: '', enabled: true },
+                    ],
+                  })
+                }
+              >
+                + 添加请求头
+              </button>
+
+              <div className="sp-row wrap">
+                <button
+                  className="sp-btn primary"
+                  onClick={() => void persistState(state, 'AI 配置已保存并同步 DNR 规则')}
+                >
+                  保存
+                </button>
+                <button
+                  className="sp-btn"
+                  onClick={() => handleAuthorizeOrigin(state.llmConfig.baseUrl)}
+                >
+                  授权该接口域名
+                </button>
+                <button
+                  className="sp-btn success"
+                  disabled={testingLlm}
+                  onClick={async () => {
+                    setTestingLlm(true);
+                    setTestResult(null);
+                    const res = await sendMessage<LlmTestResult>('LLM_TEST', state.llmConfig);
+                    setTestResult(res);
+                    setTestingLlm(false);
+                  }}
+                >
+                  {testingLlm ? '测试中...' : '测试连接'}
+                </button>
+              </div>
+              {testResult && (
+                <div className="sp-subbox">
+                  <div className="sp-row wrap">
+                    <span className={`sp-tag ${testResult.ok ? 'ok' : ''}`}>
+                      {testResult.ok ? '成功' : '失败'} · {testResult.status || 'ERR'}
+                    </span>
+                    <span className="sp-tag q">
+                      首字 {testResult.ttftMs ?? testResult.latencyMs}ms
+                    </span>
+                    <span className="sp-tag ok">{testResult.tokensPerSec ?? 0} tok/s</span>
+                  </div>
+                  {testResult.rawReply && <div>回复：{testResult.rawReply}</div>}
+                  {testResult.error && <div style={{ color: '#fca5a5' }}>{testResult.error}</div>}
+                  {testResult.reasoningPreview && (
+                    <div className="sp-muted">思考：{testResult.reasoningPreview}</div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="sp-card">
+              <strong>管理员屏蔽词与字词门限</strong>
+              <div className="sp-row wrap">
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={state.filterConfig.enableBlockRules !== false}
+                    onChange={(e) =>
+                      void persistState({
+                        ...state,
+                        filterConfig: { ...state.filterConfig, enableBlockRules: e.target.checked },
+                      })
+                    }
+                  />
+                  启用屏蔽词
+                </label>
+                <span className="sp-muted">展示≥</span>
+                <input
+                  className="sp-input"
+                  style={{ width: 52 }}
+                  type="number"
+                  min={0}
+                  value={state.filterConfig.minDisplayChars ?? 2}
+                  onChange={(e) =>
+                    setState({
+                      ...state,
+                      filterConfig: {
+                        ...state.filterConfig,
+                        minDisplayChars: Math.max(0, Number(e.target.value) || 0),
+                      },
+                    })
+                  }
+                />
+                <span className="sp-muted">字 · AI≥</span>
+                <input
+                  className="sp-input"
+                  style={{ width: 52 }}
+                  type="number"
+                  min={0}
+                  value={state.filterConfig.minAiDraftChars ?? 3}
+                  onChange={(e) =>
+                    setState({
+                      ...state,
+                      filterConfig: {
+                        ...state.filterConfig,
+                        minAiDraftChars: Math.max(0, Number(e.target.value) || 0),
+                      },
+                    })
+                  }
+                />
+                <span className="sp-muted">字</span>
+              </div>
+              <div className="sp-row">
+                <input
+                  className="sp-input"
+                  value={newBlockPat}
+                  onChange={(e) => setNewBlockPat(e.target.value)}
+                  placeholder="新增屏蔽词(如 扣1)"
+                />
+                <select
+                  className="sp-select"
+                  style={{ width: 90 }}
+                  value={newBlockMode}
+                  onChange={(e) => setNewBlockMode(e.target.value as BlockMatchMode)}
+                >
+                  <option value="core">中心词</option>
+                  <option value="exact">精准</option>
+                  <option value="broad">广泛</option>
+                </select>
+                <button
+                  className="sp-btn primary"
+                  onClick={() => {
+                    if (!newBlockPat.trim()) return;
+                    const rule: BlockRule = {
+                      id: generateId('blk'),
+                      pattern: newBlockPat.trim(),
+                      mode: newBlockMode,
+                      enabled: true,
+                    };
+                    setNewBlockPat('');
+                    void persistState({
+                      ...state,
+                      filterConfig: {
+                        ...state.filterConfig,
+                        blockRules: [rule, ...(state.filterConfig.blockRules || [])],
+                      },
+                    });
+                  }}
+                >
+                  +
+                </button>
+              </div>
+              <div className="sp-chips">
+                {(state.filterConfig.blockRules || []).map((r) => (
+                  <span key={r.id} className="sp-tag">
+                    {r.pattern}({r.mode === 'core' ? '中心' : r.mode === 'exact' ? '精准' : '广泛'}){' '}
+                    <button
+                      type="button"
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        color: '#fca5a5',
+                        cursor: 'pointer',
+                        padding: 0,
+                      }}
+                      onClick={() =>
+                        void persistState({
+                          ...state,
+                          filterConfig: {
+                            ...state.filterConfig,
+                            blockRules: (state.filterConfig.blockRules || []).filter(
+                              (x) => x.id !== r.id,
+                            ),
+                          },
+                        })
+                      }
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="sp-card">
+              <strong>直播画面防断流保活与暂停断流测算</strong>
+              <div className="sp-row wrap">
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={state.streamKeepaliveConfig.autoClickBottomLeftPrompt}
+                    onChange={(e) =>
+                      void persistState({
+                        ...state,
+                        streamKeepaliveConfig: {
+                          ...state.streamKeepaliveConfig,
+                          autoClickBottomLeftPrompt: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  点左下角恢复
+                </label>
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={state.streamKeepaliveConfig.periodicPulseEnabled}
+                    onChange={(e) =>
+                      void persistState({
+                        ...state,
+                        streamKeepaliveConfig: {
+                          ...state.streamKeepaliveConfig,
+                          periodicPulseEnabled: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  定时播几秒保活
+                </label>
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={state.streamKeepaliveConfig.measureOnlyMode}
+                    onChange={(e) =>
+                      void persistState({
+                        ...state,
+                        streamKeepaliveConfig: {
+                          ...state.streamKeepaliveConfig,
+                          measureOnlyMode: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  仅测算断流时长
+                </label>
+              </div>
+              <div className="sp-chips">
+                {[2, 3, 4, 5, 8].map((min) => (
+                  <button
+                    key={min}
+                    type="button"
+                    className={`sp-chip ${state.streamKeepaliveConfig.pulseIntervalMinutes === min ? 'active' : ''}`}
+                    onClick={() =>
+                      void persistState({
+                        ...state,
+                        streamKeepaliveConfig: {
+                          ...state.streamKeepaliveConfig,
+                          pulseIntervalMinutes: min,
+                        },
+                      })
+                    }
+                  >
+                    每{min}分保活
+                  </button>
+                ))}
+              </div>
+              <div className="sp-between">
+                <span className="sp-muted">
+                  实测样本 {pauseSummary.sampleCount} · 最短{' '}
+                  {pauseSummary.minTimeoutSec ? `${pauseSummary.minTimeoutSec}s` : '-'} · 建议每{' '}
+                  {pauseSummary.recommendedPulseMinutes}分
+                </span>
+                <div className="sp-row">
+                  <button
+                    className="sp-btn"
+                    onClick={() =>
+                      void sendMessage('STREAM_KEEPALIVE_CMD', { action: 'pulse_now' })
+                    }
+                  >
+                    立即测试
+                  </button>
+                  <button
+                    className="sp-btn danger"
+                    onClick={() => void persistState({ ...state, streamPauseSamples: [] })}
+                  >
+                    清空样本
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {llmLogs.length > 0 && (
+              <div className="sp-card">
+                <div className="sp-between">
+                  <strong>
+                    请求日志 ({llmLogs.length}) · 均首字 {llmMetrics.avgTtftMs || '-'}ms ·{' '}
+                    {llmMetrics.avgTokensPerSec || '-'} tok/s
+                  </strong>
+                  <button
+                    className="sp-btn"
+                    onClick={async () => {
+                      await sendMessage('CLEAR_LOGS');
+                      setLlmLogs([]);
+                    }}
+                  >
+                    清空
+                  </button>
+                </div>
+                {llmLogs.slice(0, 6).map((l) => (
+                  <div key={l.id} className="sp-subbox">
+                    <span className={`sp-tag ${l.ok ? 'ok' : ''}`}>
+                      {l.kind} · {l.status || 'ERR'} · 首字 {l.ttftMs ?? l.latencyMs}ms ·{' '}
+                      {l.tokensPerSec ?? 0} tok/s
+                    </span>
+                    {l.error && <span style={{ color: '#fca5a5' }}>{l.error}</span>}
+                    {l.reasoningPreview && (
+                      <span className="sp-muted">思考：{l.reasoningPreview}</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {page === 'workspace' && state.roleMode === 'admin' && (
+        <div className="sp-footer">
+          <div className="sp-between">
+            <span className="sp-muted">待确认编辑框（只填不发）</span>
+            <span className="sp-muted">
+              {composerText.length}/{state.llmConfig.maxReplyChars}字
+            </span>
+          </div>
+          <textarea
+            className="sp-textarea"
+            value={composerText}
+            onChange={(e) => setComposerText(e.target.value)}
+            placeholder="微调 AI / FAQ 建议后填入直播间..."
+          />
+          <div className="sp-row">
+            <button
+              className="sp-btn success"
+              style={{ flex: 1 }}
+              onClick={() => void handleFill(composerText, activeCommentId, 'composer')}
+            >
+              填入直播间输入框
+            </button>
+            <button
+              className="sp-btn"
+              onClick={() => {
+                setComposerText('');
+                setActiveCommentId(undefined);
+              }}
+            >
+              清空
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  createRoot(rootEl).render(<SidePanelApp />);
+}

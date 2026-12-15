@@ -1,0 +1,57 @@
+{
+  "manifest_version": 3,
+  "name": "敬杰振林抖音直播中控辅助助手 v1.1",
+  "version": "1.1.0",
+  "description": "抖音直播间公屏实时监听、FAQ秒级匹配、AI起草（含OpenCode Go协议头）、冷场暖场提醒、人工确认填入编辑框与话题分析导出。",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "打开 敬杰振林抖音直播中控辅助助手 v1.1",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "storage",
+    "sidePanel",
+    "tabs",
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "https://live.douyin.com/*",
+    "https://opencode.ai/*",
+    "https://api.deepseek.com/*",
+    "https://api.siliconflow.cn/*",
+    "http://127.0.0.1:3880/*",
+    "http://localhost:3880/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://live.douyin.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

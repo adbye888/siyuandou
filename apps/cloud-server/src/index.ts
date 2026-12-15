@@ -1,0 +1,1013 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { dirname, extname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  ALL_BUNDLE_SECTION_KEYS,
+  APP_FULL_TITLE,
+  APP_SEMVER,
+  computeOperatorKpi,
+  exportConfigBundle,
+  exportOperatorEventsToCsv,
+  exportOperatorKpiToCsv,
+  formatDateKey,
+  generateId,
+  isActiveOperatorAction,
+  parseConfigBundle,
+  type AssistantStateBundle,
+  type CloudOnlineOperator,
+  type CloudUserOverride,
+  type CloudUserRole,
+  type CloudWsClientMessage,
+  type CloudWsServerMessage,
+  type ConfigBundleImportMode,
+  type ConfigBundlePackage,
+  type ConfigBundleSectionKey,
+  type KpiTargetsConfig,
+  type OperatorActionEvent,
+} from '@douyin-assistant/shared';
+import { signToken, verifyPassword, verifyToken, type CloudTokenClaims } from './auth.js';
+import { CloudDataStore, toPublicUser } from './store.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(__dirname, '../../..');
+
+const MIME_MAP: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+function setCors(req: IncomingMessage, res: ServerResponse): void {
+  const origin = req.headers.origin;
+  res.setHeader('Access-Control-Allow-Origin', origin || '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(body));
+}
+
+async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > 10 * 1024 * 1024) {
+      throw new Error('请求体过大（限制 10MB）');
+    }
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return {} as T;
+  return JSON.parse(text) as T;
+}
+
+function extractBearerToken(req: IncomingMessage, urlToken?: string | null): string {
+  const auth = req.headers.authorization || '';
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return (urlToken || '').trim();
+}
+
+export interface CloudServerOptions {
+  host?: string;
+  port?: number;
+  dataDir?: string;
+  adminDistDir?: string;
+  jwtSecret?: string;
+  adminPassword?: string;
+}
+
+interface ConnectedOperatorClient {
+  socket: WebSocket;
+  userId: string;
+  username: string;
+  displayName: string;
+  online: CloudOnlineOperator;
+}
+
+export function createCloudServer(options: CloudServerOptions = {}) {
+  const host = options.host || process.env.HOST || '0.0.0.0';
+  const port = options.port ?? Number(process.env.PORT || 3900);
+  const dataDir = options.dataDir || process.env.CLOUD_DATA_DIR || resolve(REPO_ROOT, 'cloud-data');
+  const adminDistDir =
+    options.adminDistDir ||
+    process.env.CLOUD_ADMIN_DIST_DIR ||
+    resolve(REPO_ROOT, 'apps/cloud-admin/dist');
+
+  const store = new CloudDataStore(dataDir, {
+    jwtSecret: options.jwtSecret,
+    adminPassword: options.adminPassword,
+  });
+  const startedAt = Date.now();
+
+  const operatorClients = new Map<WebSocket, ConnectedOperatorClient>();
+  const adminSockets = new Set<WebSocket>();
+
+  const getOnlineOperators = (): CloudOnlineOperator[] => {
+    const now = Date.now();
+    // Deduplicate by userId if same user opened multiple tabs (keep freshest heartbeat)
+    const byUser = new Map<string, CloudOnlineOperator>();
+    for (const c of operatorClients.values()) {
+      const idleSeconds = Math.max(
+        c.online.idleSeconds,
+        Math.round((now - (c.online.lastActionAt || c.online.connectedAt)) / 1000),
+      );
+      const snapshot: CloudOnlineOperator = { ...c.online, idleSeconds };
+      const existing = byUser.get(c.userId);
+      if (!existing || snapshot.lastHeartbeatAt > existing.lastHeartbeatAt) {
+        byUser.set(c.userId, snapshot);
+      }
+    }
+    return [...byUser.values()].sort((a, b) => b.lastHeartbeatAt - a.lastHeartbeatAt);
+  };
+
+  const broadcastToAdmins = (msg: CloudWsServerMessage) => {
+    const raw = JSON.stringify(msg);
+    for (const sock of adminSockets) {
+      if (sock.readyState === sock.OPEN) {
+        sock.send(raw);
+      }
+    }
+  };
+
+  const broadcastOnlineSnapshot = () => {
+    broadcastToAdmins({
+      type: 'ONLINE_SNAPSHOT',
+      payload: getOnlineOperators(),
+    });
+  };
+
+  const pushConfigToConnectedUsers = (options: {
+    targetUserIds?: string[];
+    sections?: ConfigBundleSectionKey[];
+    mode: ConfigBundleImportMode;
+    pushedBy: string;
+    notice?: string;
+  }): number => {
+    const targetSet =
+      options.targetUserIds && options.targetUserIds.length > 0
+        ? new Set(options.targetUserIds)
+        : null;
+    let pushedSockets = 0;
+
+    for (const client of operatorClients.values()) {
+      if (targetSet && !targetSet.has(client.userId)) continue;
+      if (client.socket.readyState !== client.socket.OPEN) continue;
+
+      const effective = store.buildEffectiveBundleForUser(client.userId, {
+        sections: options.sections,
+        includeApiKeys: true,
+      });
+
+      const msg: CloudWsServerMessage = {
+        type: 'REMOTE_CONFIG_PUSH',
+        payload: {
+          configVersion: effective.configVersion,
+          mode: options.mode,
+          bundle: effective.bundle,
+          forceRoleMode: effective.forceRoleMode,
+          assignedStoreId: effective.assignedStoreId,
+          kpiTargets: effective.kpiTargets,
+          pushedBy: options.pushedBy,
+          notice: options.notice,
+        },
+      };
+      client.socket.send(JSON.stringify(msg));
+      pushedSockets += 1;
+    }
+    return pushedSockets;
+  };
+
+  const authenticateRequest = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    requireAdmin = false,
+    urlToken?: string | null,
+  ): { claims: CloudTokenClaims; freshToken?: string } | null => {
+    const token = extractBearerToken(req, urlToken);
+    if (!token) {
+      sendJson(res, 401, { ok: false, error: '未登录或缺少授权令牌' });
+      return null;
+    }
+    const verified = verifyToken(token, store.jwtSecret);
+    if (!verified.valid) {
+      sendJson(res, 401, { ok: false, error: verified.error });
+      return null;
+    }
+    const user = store.findUserById(verified.claims.sub);
+    if (!user || !user.enabled) {
+      sendJson(res, 403, { ok: false, error: '账号已被停用或不存在' });
+      return null;
+    }
+    if (requireAdmin && user.role !== 'admin') {
+      sendJson(res, 403, { ok: false, error: '需要管理员权限才能操作' });
+      return null;
+    }
+    const freshToken = verified.shouldRefresh
+      ? signToken(
+          {
+            sub: user.id,
+            username: user.username,
+            displayName: user.displayName,
+            role: user.role,
+          },
+          store.jwtSecret,
+        )
+      : undefined;
+
+    return {
+      claims: {
+        ...verified.claims,
+        displayName: user.displayName,
+        role: user.role,
+      },
+      freshToken,
+    };
+  };
+
+  const server = createServer(async (req, res) => {
+    setCors(req, res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+    const pathname = reqUrl.pathname;
+
+    try {
+      // --- Health ---
+      if (pathname === '/api/health' && req.method === 'GET') {
+        sendJson(res, 200, {
+          ok: true,
+          service: 'cloud-server',
+          appName: `${APP_FULL_TITLE} · 团队云端`,
+          version: APP_SEMVER,
+          uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+          onlineCount: getOnlineOperators().length,
+          userCount: store.listUsers().length,
+        });
+        return;
+      }
+
+      // --- Auth ---
+      if (pathname === '/api/auth/login' && req.method === 'POST') {
+        const body = await readJsonBody<{ username?: string; password?: string }>(req);
+        const username = (body.username || '').trim();
+        const password = body.password || '';
+        const user = store.findUserByUsername(username);
+        if (!user || !verifyPassword(password, user.passwordHash)) {
+          sendJson(res, 401, { ok: false, error: '账号或密码错误' });
+          return;
+        }
+        if (!user.enabled) {
+          sendJson(res, 403, { ok: false, error: '该员工账号已停用，请联系管理员启用' });
+          return;
+        }
+        const pub = store.touchLogin(user.id) || toPublicUser(user);
+        const token = signToken(
+          {
+            sub: pub.id,
+            username: pub.username,
+            displayName: pub.displayName,
+            role: pub.role,
+          },
+          store.jwtSecret,
+        );
+        sendJson(res, 200, { ok: true, token, user: pub });
+        return;
+      }
+
+      if (pathname === '/api/auth/me' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const user = store.findUserById(auth.claims.sub);
+        if (!user) {
+          sendJson(res, 401, { ok: false, error: '用户不存在' });
+          return;
+        }
+        const pub = store.touchLogin(user.id) || toPublicUser(user);
+        sendJson(res, 200, {
+          ok: true,
+          user: pub,
+          ...(auth.freshToken ? { token: auth.freshToken } : {}),
+        });
+        return;
+      }
+
+      if (pathname === '/api/auth/change-password' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const body = await readJsonBody<{ oldPassword?: string; newPassword?: string }>(req);
+        const user = store.findUserById(auth.claims.sub);
+        if (!user || !verifyPassword(body.oldPassword || '', user.passwordHash)) {
+          sendJson(res, 400, { ok: false, error: '原密码不正确' });
+          return;
+        }
+        if (!body.newPassword || body.newPassword.trim().length < 6) {
+          sendJson(res, 400, { ok: false, error: '新密码长度至少 6 位' });
+          return;
+        }
+        const updated = store.updateUser(user.id, {
+          password: body.newPassword.trim(),
+          mustChangePassword: false,
+        });
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      // --- Client Endpoints (for Employee Workbench / Extension) ---
+      if (pathname === '/api/client/bootstrap' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const user = store.findUserById(auth.claims.sub);
+        if (!user) {
+          sendJson(res, 401, { ok: false, error: '用户不存在' });
+          return;
+        }
+        const effective = store.buildEffectiveBundleForUser(user.id, {
+          sections: ALL_BUNDLE_SECTION_KEYS,
+          includeApiKeys: true,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          user: toPublicUser(user),
+          ...(auth.freshToken ? { token: auth.freshToken } : {}),
+          configVersion: effective.configVersion,
+          bundle: effective.bundle,
+          forceRoleMode: effective.forceRoleMode,
+          assignedStoreId: effective.assignedStoreId,
+          kpiTargets: effective.kpiTargets,
+        });
+        return;
+      }
+
+      if (pathname === '/api/client/events' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const user = store.findUserById(auth.claims.sub);
+        if (!user) {
+          sendJson(res, 401, { ok: false, error: '用户不存在' });
+          return;
+        }
+        const body = await readJsonBody<{ events?: OperatorActionEvent[] }>(req);
+        const rawList = Array.isArray(body.events) ? body.events : [];
+        // Bind server-authenticated operator identity cleanly
+        const normalizedEvents: OperatorActionEvent[] = rawList.map((ev) => ({
+          ...ev,
+          id: ev.id || generateId('kpi'),
+          date: ev.date || formatDateKey(ev.timestamp || Date.now()),
+          operatorId: user.id,
+          operatorName: user.displayName,
+        }));
+        const result = store.appendEvents(normalizedEvents);
+        for (const ev of result.accepted) {
+          broadcastToAdmins({ type: 'EVENT_LIVE', payload: ev });
+        }
+        sendJson(res, 200, { ok: true, acceptedCount: result.acceptedCount });
+        return;
+      }
+
+      if (pathname === '/api/client/kpi/me' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const date = reqUrl.searchParams.get('date') || formatDateKey();
+        const events = store.queryEvents({ date, operatorId: auth.claims.sub });
+        const summary = computeOperatorKpi(events, store.getTeamRawState().kpiTargets);
+        sendJson(res, 200, {
+          ok: true,
+          date,
+          summary,
+          events: events.slice(0, 120),
+        });
+        return;
+      }
+
+      // --- Admin Endpoints (Boss / Operations Manager) ---
+      if (pathname === '/api/admin/overview' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const date = reqUrl.searchParams.get('date') || formatDateKey();
+        const events = store.queryEvents({ date });
+        const targets = store.getTeamRawState().kpiTargets;
+        const summary = computeOperatorKpi(events, targets);
+        const online = getOnlineOperators();
+        sendJson(res, 200, {
+          ok: true,
+          date,
+          onlineCount: online.length,
+          online,
+          summary,
+          targets,
+          configVersion: store.getTeamRawState().configVersion,
+          recentEvents: events.slice(0, 50),
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/online' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        sendJson(res, 200, { ok: true, online: getOnlineOperators() });
+        return;
+      }
+
+      if (pathname === '/api/admin/users' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        sendJson(res, 200, {
+          ok: true,
+          users: store.listUsers(),
+          overrides: store.listUserOverrides(),
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/users' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          username: string;
+          password: string;
+          displayName: string;
+          role?: CloudUserRole;
+          boundStoreId?: string;
+          notes?: string;
+        }>(req);
+        const created = store.createUser(body);
+        sendJson(res, created.ok ? 200 : 400, created);
+        return;
+      }
+
+      const userMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)$/);
+      if (userMatch && req.method === 'PUT') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const userId = decodeURIComponent(userMatch[1]);
+        const body = await readJsonBody<{
+          displayName?: string;
+          role?: CloudUserRole;
+          enabled?: boolean;
+          boundStoreId?: string;
+          notes?: string;
+          password?: string;
+        }>(req);
+        const updated = store.updateUser(userId, body);
+        sendJson(res, updated.ok ? 200 : 400, updated);
+        return;
+      }
+
+      if (userMatch && req.method === 'DELETE') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const userId = decodeURIComponent(userMatch[1]);
+        if (userId === auth.claims.sub) {
+          sendJson(res, 400, { ok: false, error: '不能删除当前正在登录的管理员账号' });
+          return;
+        }
+        const deleted = store.deleteUser(userId);
+        sendJson(res, deleted.ok ? 200 : 400, deleted);
+        return;
+      }
+
+      const overrideMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)\/override$/);
+      if (overrideMatch && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const userId = decodeURIComponent(overrideMatch[1]);
+        const override = store.getUserOverride(userId);
+        const effective = store.buildEffectiveBundleForUser(userId, { includeApiKeys: true });
+        sendJson(res, 200, { ok: true, override, effective });
+        return;
+      }
+
+      if (overrideMatch && req.method === 'PUT') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const userId = decodeURIComponent(overrideMatch[1]);
+        if (!store.findUserById(userId)) {
+          sendJson(res, 404, { ok: false, error: '员工不存在' });
+          return;
+        }
+        const body = await readJsonBody<{
+          forceRoleMode?: CloudUserOverride['forceRoleMode'];
+          assignedStoreId?: string;
+          bundlePatch?: ConfigBundlePackage | null;
+          clear?: boolean;
+          pushImmediately?: boolean;
+          notice?: string;
+        }>(req);
+        const saved = store.saveUserOverride(userId, body, auth.claims.displayName);
+        let pushedClients = 0;
+        if (body.pushImmediately !== false) {
+          pushedClients = pushConfigToConnectedUsers({
+            targetUserIds: [userId],
+            mode: 'merge',
+            pushedBy: auth.claims.displayName,
+            notice: body.notice || '管理员更新了你的专属配置并远程下发',
+          });
+        }
+        sendJson(res, 200, { ok: true, override: saved, pushedClients });
+        return;
+      }
+
+      // --- KPI Reports & Exports ---
+      if (pathname === '/api/admin/reports/kpi' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const date = reqUrl.searchParams.get('date') || undefined;
+        const startDate = reqUrl.searchParams.get('startDate') || undefined;
+        const endDate = reqUrl.searchParams.get('endDate') || undefined;
+        const operatorId = reqUrl.searchParams.get('operatorId') || undefined;
+        const events = store.queryEvents({ date, startDate, endDate, operatorId });
+        const summary = computeOperatorKpi(events, store.getTeamRawState().kpiTargets);
+        sendJson(res, 200, {
+          ok: true,
+          dates: store.listEventDates(),
+          summary,
+          targets: store.getTeamRawState().kpiTargets,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/reports/events' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const date = reqUrl.searchParams.get('date') || undefined;
+        const startDate = reqUrl.searchParams.get('startDate') || undefined;
+        const endDate = reqUrl.searchParams.get('endDate') || undefined;
+        const operatorId = reqUrl.searchParams.get('operatorId') || undefined;
+        const limit = Math.min(1000, Math.max(1, Number(reqUrl.searchParams.get('limit') || 300)));
+        const events = store.queryEvents({ date, startDate, endDate, operatorId });
+        sendJson(res, 200, {
+          ok: true,
+          total: events.length,
+          events: events.slice(0, limit),
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/reports/export' && req.method === 'GET') {
+        const urlToken = reqUrl.searchParams.get('token');
+        const auth = authenticateRequest(req, res, true, urlToken);
+        if (!auth) return;
+        const date = reqUrl.searchParams.get('date') || formatDateKey();
+        const startDate = reqUrl.searchParams.get('startDate') || undefined;
+        const endDate = reqUrl.searchParams.get('endDate') || undefined;
+        const operatorId = reqUrl.searchParams.get('operatorId') || undefined;
+        const kind = reqUrl.searchParams.get('kind') || 'kpi';
+        const format = reqUrl.searchParams.get('format') || 'csv';
+
+        const events = store.queryEvents({
+          date: startDate || endDate ? undefined : date,
+          startDate,
+          endDate,
+          operatorId,
+        });
+        const summary = computeOperatorKpi(events, store.getTeamRawState().kpiTargets);
+
+        if (format === 'json') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Disposition': `attachment; filename="operator-${kind}-${date}.json"`,
+          });
+          res.end(JSON.stringify({ summary, events }, null, 2));
+        } else if (kind === 'events') {
+          res.writeHead(200, {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="operator-events-${date}.csv"`,
+          });
+          res.end(exportOperatorEventsToCsv(events));
+        } else {
+          res.writeHead(200, {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="operator-kpi-${date}.csv"`,
+          });
+          res.end(exportOperatorKpiToCsv(summary));
+        }
+        return;
+      }
+
+      // --- Remote Team Config & Push ---
+      if (pathname === '/api/admin/config' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        sendJson(res, 200, { ok: true, ...store.getTeamRawState() });
+        return;
+      }
+
+      if (pathname === '/api/admin/config' && req.method === 'PUT') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          state?: Partial<AssistantStateBundle>;
+          kpiTargets?: Partial<KpiTargetsConfig>;
+          notice?: string;
+          pushImmediately?: boolean;
+          pushSections?: ConfigBundleSectionKey[];
+          pushMode?: ConfigBundleImportMode;
+          targetUserIds?: string[];
+        }>(req);
+        const saved = store.updateTeamRawState(body, auth.claims.displayName);
+        let pushedClients = 0;
+        if (body.pushImmediately) {
+          pushedClients = pushConfigToConnectedUsers({
+            targetUserIds: body.targetUserIds,
+            sections: body.pushSections,
+            mode: body.pushMode || 'merge',
+            pushedBy: auth.claims.displayName,
+            notice: body.notice || '管理员远程更新了团队配置并已下发',
+          });
+        }
+        sendJson(res, 200, { ok: true, ...saved, pushedClients });
+        return;
+      }
+
+      if (pathname === '/api/admin/config/export-bundle' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          sections?: ConfigBundleSectionKey[];
+          includeApiKeys?: boolean;
+        }>(req);
+        const team = store.getTeamRawState();
+        const bundle = parseOrExportBundle(team.state, body, auth.claims.displayName);
+        sendJson(res, 200, { ok: true, bundle });
+        return;
+      }
+
+      if (pathname === '/api/admin/config/import-bundle' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          rawText?: string;
+          bundle?: ConfigBundlePackage;
+          mode?: ConfigBundleImportMode;
+          selectedSections?: ConfigBundleSectionKey[];
+          preserveLocalApiKeys?: boolean;
+          pushImmediately?: boolean;
+          targetUserIds?: string[];
+        }>(req);
+
+        let bundle = body.bundle;
+        if (!bundle && body.rawText) {
+          const parsed = parseConfigBundle(body.rawText);
+          if (!parsed.ok) {
+            sendJson(res, 400, { ok: false, error: parsed.error });
+            return;
+          }
+          bundle = parsed.bundle;
+        }
+        if (!bundle) {
+          sendJson(res, 400, { ok: false, error: '缺少有效配置包' });
+          return;
+        }
+
+        const { teamConfig, summary } = store.importBundleToTeam(bundle, {
+          mode: body.mode || 'merge',
+          selectedSections: body.selectedSections,
+          preserveLocalApiKeys: body.preserveLocalApiKeys,
+          updatedBy: auth.claims.displayName,
+        });
+
+        let pushedClients = 0;
+        if (body.pushImmediately) {
+          pushedClients = pushConfigToConnectedUsers({
+            targetUserIds: body.targetUserIds,
+            sections: summary.appliedSections,
+            mode: body.mode || 'merge',
+            pushedBy: auth.claims.displayName,
+            notice: '管理员导入配置包并同步推送',
+          });
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          configVersion: teamConfig.configVersion,
+          summary,
+          state: teamConfig.state,
+          pushedClients,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/push-config' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          targetUserIds?: string[];
+          sections?: ConfigBundleSectionKey[];
+          mode?: ConfigBundleImportMode;
+          notice?: string;
+        }>(req);
+        const pushedClients = pushConfigToConnectedUsers({
+          targetUserIds: body.targetUserIds,
+          sections: body.sections,
+          mode: body.mode || 'overwrite',
+          pushedBy: auth.claims.displayName,
+          notice: body.notice || '管理员远程同步了最新团队配置',
+        });
+        sendJson(res, 200, {
+          ok: true,
+          configVersion: store.getTeamRawState().configVersion,
+          pushedClients,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/notify' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          targetUserIds?: string[];
+          message?: string;
+          level?: 'info' | 'warning';
+        }>(req);
+        const message = (body.message || '').trim();
+        if (!message) {
+          sendJson(res, 400, { ok: false, error: '提醒内容不能为空' });
+          return;
+        }
+        const targetSet =
+          body.targetUserIds && body.targetUserIds.length > 0 ? new Set(body.targetUserIds) : null;
+        let sentCount = 0;
+        const frame = JSON.stringify({
+          type: 'REMOTE_NOTICE',
+          payload: {
+            id: generateId('notice'),
+            message,
+            level: body.level || 'info',
+            from: auth.claims.displayName,
+            timestamp: Date.now(),
+          },
+        } satisfies CloudWsServerMessage);
+        for (const c of operatorClients.values()) {
+          if (targetSet && !targetSet.has(c.userId)) continue;
+          if (c.socket.readyState === c.socket.OPEN) {
+            c.socket.send(frame);
+            sentCount += 1;
+          }
+        }
+        sendJson(res, 200, { ok: true, sentCount });
+        return;
+      }
+
+      // --- Static Cloud Admin Web UI ---
+      if (req.method === 'GET' && !pathname.startsWith('/api/') && !pathname.startsWith('/ws/')) {
+        const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+        const resolved = resolve(adminDistDir, relPath);
+        if (!resolved.startsWith(resolve(adminDistDir))) {
+          res.writeHead(403);
+          res.end('Forbidden');
+          return;
+        }
+        const fileToServe = existsSync(resolved) ? resolved : resolve(adminDistDir, 'index.html');
+        if (!existsSync(fileToServe)) {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(
+            '<html><body><h3>老板运营管理后台尚未构建</h3><p>请运行 <code>pnpm build:cloud-admin</code> 后刷新页面。</p></body></html>',
+          );
+          return;
+        }
+        const ext = extname(fileToServe);
+        res.writeHead(200, { 'Content-Type': MIME_MAP[ext] || 'application/octet-stream' });
+        res.end(readFileSync(fileToServe));
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: 'Not Found' });
+    } catch (err) {
+      sendJson(res, 500, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Internal Server Error',
+      });
+    }
+  });
+
+  // --- WebSocket Channels (/ws/cloud & /ws/admin) ---
+  const wss = new WebSocketServer({ server });
+  const aliveMap = new WeakMap<WebSocket, boolean>();
+
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const sock of wss.clients) {
+      if (aliveMap.get(sock) === false) {
+        sock.terminate();
+        continue;
+      }
+      aliveMap.set(sock, false);
+      try {
+        sock.ping();
+      } catch {
+        sock.terminate();
+      }
+    }
+  }, 25_000);
+
+  wss.on('connection', (socket, req) => {
+    aliveMap.set(socket, true);
+    socket.on('pong', () => {
+      aliveMap.set(socket, true);
+    });
+
+    const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+    const pathname = reqUrl.pathname;
+    const token = reqUrl.searchParams.get('token') || extractBearerToken(req);
+    const verified = verifyToken(token, store.jwtSecret);
+    if (!verified.valid) {
+      socket.close(4001, 'Unauthorized');
+      return;
+    }
+    const user = store.findUserById(verified.claims.sub);
+    if (!user || !user.enabled) {
+      socket.close(4003, 'Forbidden');
+      return;
+    }
+
+    if (pathname === '/ws/admin') {
+      if (user.role !== 'admin') {
+        socket.close(4003, 'Admin required');
+        return;
+      }
+      adminSockets.add(socket);
+      socket.send(
+        JSON.stringify({
+          type: 'ONLINE_SNAPSHOT',
+          payload: getOnlineOperators(),
+        } satisfies CloudWsServerMessage),
+      );
+      socket.on('close', () => {
+        adminSockets.delete(socket);
+      });
+      return;
+    }
+
+    if (pathname !== '/ws/cloud') {
+      socket.close(4004, 'Unknown WS path');
+      return;
+    }
+
+    const clientType =
+      reqUrl.searchParams.get('clientType') === 'extension' ? 'extension' : 'workbench';
+    const now = Date.now();
+    const clientInfo: ConnectedOperatorClient = {
+      socket,
+      userId: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      online: {
+        userId: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        clientType,
+        roomId: '',
+        roomTitle: '等待打开直播间',
+        storeName: '默认店铺',
+        roleMode: 'admin',
+        connectedAt: now,
+        lastHeartbeatAt: now,
+        idleSeconds: 0,
+        sessionOps: 0,
+        sessionWarmups: 0,
+        sessionReplies: 0,
+        configVersion: 0,
+      },
+    };
+
+    operatorClients.set(socket, clientInfo);
+    broadcastOnlineSnapshot();
+
+    socket.on('message', (raw) => {
+      aliveMap.set(socket, true);
+      try {
+        const msg = JSON.parse(String(raw)) as CloudWsClientMessage;
+        if (msg.type === 'PING') {
+          socket.send(JSON.stringify({ type: 'PONG', payload: Date.now() }));
+          return;
+        }
+        if (msg.type === 'CLIENT_HEARTBEAT') {
+          const p = msg.payload;
+          clientInfo.online = {
+            ...clientInfo.online,
+            clientType: p.clientType || clientInfo.online.clientType,
+            roomId: p.roomId,
+            roomTitle: p.roomTitle,
+            storeName: p.storeName,
+            roleMode: p.roleMode,
+            lastHeartbeatAt: Date.now(),
+            idleSeconds: p.idleSeconds,
+            configVersion: p.configVersion,
+            sessionOps: p.sessionOps,
+            sessionWarmups: p.sessionWarmups,
+            sessionReplies: p.sessionReplies,
+            ...(p.lastActionAt ? { lastActionAt: p.lastActionAt } : {}),
+            ...(p.lastActionText ? { lastActionText: p.lastActionText } : {}),
+          };
+          broadcastOnlineSnapshot();
+        } else if (msg.type === 'CLIENT_EVENT') {
+          const ev: OperatorActionEvent = {
+            ...msg.payload,
+            id: msg.payload.id || generateId('kpi'),
+            date: msg.payload.date || formatDateKey(msg.payload.timestamp || Date.now()),
+            operatorId: user.id,
+            operatorName: user.displayName,
+          };
+          const { accepted } = store.appendEvents([ev]);
+          if (accepted.length > 0) {
+            const cEv = accepted[0];
+            clientInfo.online.lastHeartbeatAt = Date.now();
+            clientInfo.online.roomId = cEv.roomId || clientInfo.online.roomId;
+            clientInfo.online.roomTitle = cEv.roomTitle || clientInfo.online.roomTitle;
+            clientInfo.online.storeName = cEv.storeName || clientInfo.online.storeName;
+            clientInfo.online.roleMode = cEv.roleMode || clientInfo.online.roleMode;
+            if (isActiveOperatorAction(cEv.actionType)) {
+              clientInfo.online.lastActionAt = cEv.timestamp;
+              clientInfo.online.lastActionText = cEv.textPreview || cEv.actionType;
+              clientInfo.online.idleSeconds = 0;
+              clientInfo.online.sessionOps += 1;
+              if (cEv.actionType === 'warmup_fill') clientInfo.online.sessionWarmups += 1;
+              if (cEv.actionType === 'reply_fill') clientInfo.online.sessionReplies += 1;
+            }
+            broadcastToAdmins({ type: 'EVENT_LIVE', payload: cEv });
+            broadcastOnlineSnapshot();
+          }
+        } else if (msg.type === 'CONFIG_ACK') {
+          clientInfo.online.configVersion = msg.payload.configVersion;
+          broadcastOnlineSnapshot();
+        }
+      } catch {
+        // ignore invalid WS payload
+      }
+    });
+
+    socket.on('close', () => {
+      operatorClients.delete(socket);
+      broadcastOnlineSnapshot();
+    });
+  });
+
+  return {
+    server,
+    wss,
+    store,
+    start: () =>
+      new Promise<{ host: string; port: number }>((resolveStart) => {
+        server.listen(port, host, () => {
+          const addr = server.address();
+          const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+          resolveStart({ host, port: actualPort });
+        });
+      }),
+    close: () =>
+      new Promise<void>((resolveClose) => {
+        clearInterval(wsHeartbeatTimer);
+        for (const client of wss.clients) {
+          client.terminate();
+        }
+        server.closeAllConnections?.();
+        wss.close(() => {
+          server.close(() => resolveClose());
+        });
+      }),
+  };
+}
+
+function parseOrExportBundle(
+  state: AssistantStateBundle,
+  body: { sections?: ConfigBundleSectionKey[]; includeApiKeys?: boolean },
+  exportedBy: string,
+): ConfigBundlePackage {
+  return exportConfigBundle(state, {
+    sections: body.sections,
+    includeApiKeys: body.includeApiKeys,
+    exportedBy,
+  });
+}
+
+const isEntrypoint =
+  Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isEntrypoint) {
+  const app = createCloudServer();
+  const shutdown = async () => {
+    await app.close();
+    process.exit(0);
+  };
+  process.once('SIGINT', () => void shutdown());
+  process.once('SIGTERM', () => void shutdown());
+  app.start().then(({ host, port }) => {
+    console.log(`${APP_FULL_TITLE} 云端团队后端已启动: http://${host}:${port}`);
+    console.log(`云端数据目录: ${app.store.dataDir}`);
+  });
+}

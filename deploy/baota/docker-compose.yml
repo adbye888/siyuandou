@@ -1,0 +1,17 @@
+services:
+  jjzl-cloud:
+    build:
+      context: ../..
+      dockerfile: deploy/baota/Dockerfile
+    container_name: jjzl-douyin-cloud
+    restart: unless-stopped
+    ports:
+      - "3900:3900"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3900"
+      CLOUD_DATA_DIR: "/app/cloud-data"
+      ADMIN_USERNAME: "admin"
+      ADMIN_PASSWORD: "jjzl123456"
+    volumes:
+      - ../../cloud-data:/app/cloud-data

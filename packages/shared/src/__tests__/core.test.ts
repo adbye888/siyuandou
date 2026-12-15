@@ -1,0 +1,953 @@
+import { describe, expect, it } from 'vitest';
+import {
+  APP_FULL_TITLE,
+  applyConfigBundleImport,
+  applyStoreToState,
+  buildChatCompletionBody,
+  buildChatCompletionUrl,
+  buildLlmHeaders,
+  buildModeratorMessages,
+  buildTopicRecordFromComment,
+  buildWarmupMessages,
+  classifyFillActionType,
+  classifyTopics,
+  computeOperatorKpi,
+  createDefaultLlmConfig,
+  createDefaultStateBundle,
+  createStoreProfile,
+  createWarmupFromQuestion,
+  detectQuestion,
+  evaluateCommentFilter,
+  exportConfigBundle,
+  exportFaqsToCsv,
+  exportOperatorEventsToCsv,
+  exportOperatorKpiToCsv,
+  exportTopicsToCsv,
+  exportTopicsToMarkdown,
+  extractCompletionResponse,
+  extractUserContext,
+  formatEmptyCompletionDiagnostic,
+  getWarmupGroups,
+  hasSimilarWarmup,
+  matchFaqs,
+  matchStoreForRoom,
+  normalizeStateBundle,
+  parseConfigBundle,
+  parseDraftReplies,
+  parseFaqCsv,
+  parseFaqText,
+  parseOpenAiCompletionContent,
+  parseWarmupText,
+  pickWarmupSuggestions,
+  previewConfigBundleImport,
+  renderPromptTemplate,
+  stripThinkTags,
+  summarizeLlmMetrics,
+  summarizePauseSamples,
+  summarizeTopics,
+} from '../index.js';
+
+describe('matcher & question detection', () => {
+  it('detects real Douyin livestream questions and ignores non-questions', () => {
+    expect(detectQuestion('有金色的杆吗')).toBe(true);
+    expect(detectQuestion('灰色看看')).toBe(true);
+    expect(detectQuestion('是橡胶吗')).toBe(true);
+    expect(detectQuestion('承重多少斤？')).toBe(true);
+    expect(detectQuestion('666')).toBe(false);
+    expect(detectQuestion('路过支持一下')).toBe(false);
+  });
+
+  it('classifies topics and matches default luxury FAQs accurately', () => {
+    const state = createDefaultStateBundle();
+    const goldMatches = matchFaqs('有金色的杆吗', state.faqs);
+    expect(goldMatches.length).toBeGreaterThan(0);
+    expect(goldMatches[0].faq.id).toBe('faq_color');
+    expect(classifyTopics('有金色的杆吗', goldMatches[0].faq.category)).toContain('风格搭配');
+
+    const rubberMatches = matchFaqs('是橡胶吗', state.faqs);
+    expect(rubberMatches.length).toBeGreaterThan(0);
+    expect(rubberMatches[0].faq.id).toBe('faq_leather');
+    expect(classifyTopics('是橡胶吗')).toContain('材质工艺');
+
+    const valueMatches = matchFaqs('为什么卖一千多跟一百多的区别', state.faqs);
+    expect(valueMatches[0].faq.id).toBe('faq_value');
+
+    const plateMatches = matchFaqs('电镀的会掉色氧化吗', state.faqs);
+    expect(plateMatches[0].faq.id).toBe('faq_electroplate');
+
+    const floorMatches = matchFaqs('岩板底座会刮花木地板吗', state.faqs);
+    expect(floorMatches[0].faq.id).toBe('faq_floor');
+
+    const coatMatches = matchFaqs('挂长款大衣拖地吗', state.faqs);
+    expect(coatMatches[0].faq.id).toBe('faq_long_coat');
+  });
+
+  it('rotates warmup suggestions without repeating recently used items', () => {
+    const state = createDefaultStateBundle();
+    const first = pickWarmupSuggestions(state.warmups, state.faqs, [], 2);
+    expect(first).toHaveLength(2);
+
+    const second = pickWarmupSuggestions(
+      state.warmups,
+      state.faqs,
+      first.map((x) => x.text),
+      2,
+    );
+    expect(second).toHaveLength(2);
+    expect(second[0].text).not.toBe(first[0].text);
+    expect(second[1].text).not.toBe(first[1].text);
+  });
+});
+
+describe('import/export & topic summary', () => {
+  it('parses CSV with quotes/BOM and round-trips with UTF-8 BOM', () => {
+    const state = createDefaultStateBundle();
+    const csv = exportFaqsToCsv(state.faqs.slice(0, 2));
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+
+    const imported = parseFaqCsv(csv);
+    expect(imported).toHaveLength(2);
+    expect(imported[0].category).toBe(state.faqs[0].category);
+    expect(imported[0].keywords).toEqual(state.faqs[0].keywords);
+    expect(imported[0].answer).toBe(state.faqs[0].answer);
+  });
+
+  it('parses pipe, tab, and Q/A formatted FAQ text and warmup lines', () => {
+    const pipeFaqs = parseFaqText('材质 | 是什么材质 | 材质,合金 | 电镀合金不生锈');
+    expect(pipeFaqs).toHaveLength(1);
+    expect(pipeFaqs[0].category).toBe('材质');
+    expect(pipeFaqs[0].keywords).toEqual(['材质', '合金']);
+
+    const tabFaqs = parseFaqText('颜色\t有金色吗\t金色|香槟\t有香槟金色可选');
+    expect(tabFaqs).toHaveLength(1);
+    expect(tabFaqs[0].keywords).toEqual(['金色', '香槟']);
+
+    const qaFaqs = parseFaqText('Q: 包邮吗？\nA: 全国大部分地区包邮\n\nQ: 怎么安装？\nA: 配说明书');
+    expect(qaFaqs).toHaveLength(2);
+    expect(qaFaqs[1].answer).toBe('配说明书');
+
+    const warmups = parseWarmupText('尺寸 | 60cm和80cm怎么选？\n能展示一下底盘吗？');
+    expect(warmups).toHaveLength(2);
+    expect(warmups[0].category).toBe('尺寸');
+    expect(warmups[1].category).toBe('暖场引导');
+  });
+
+  it('summarizes topics and exports CSV (with BOM) and Markdown reports', () => {
+    const state = createDefaultStateBundle();
+    const now = new Date('2026-12-15T21:15:00+08:00').getTime();
+
+    const r1 = buildTopicRecordFromComment(
+      {
+        id: 'c1',
+        roomId: '527623221862',
+        roomTitle: '测试直播间',
+        author: '晗*****',
+        text: '有金色的杆吗',
+        isAnchor: false,
+        isSystem: false,
+        isQuestion: true,
+        topics: ['颜色外观'],
+        timestamp: now,
+      },
+      matchFaqs('有金色的杆吗', state.faqs),
+    );
+    r1.filledText = state.faqs[0].answer;
+    r1.filledAt = now + 2000;
+
+    const r2 = buildTopicRecordFromComment(
+      {
+        id: 'c2',
+        roomId: '527623221862',
+        roomTitle: '测试直播间',
+        author: '李*****',
+        text: '底盘轮子可以拆吗？',
+        isAnchor: false,
+        isSystem: false,
+        isQuestion: true,
+        topics: ['安装使用'],
+        timestamp: now + 5000,
+      },
+      [],
+    );
+
+    const r3 = buildTopicRecordFromComment(
+      {
+        id: 'c3',
+        roomId: '527623221862',
+        roomTitle: '测试直播间',
+        author: '王*****',
+        text: '底盘轮子可以拆吗？',
+        isAnchor: false,
+        isSystem: false,
+        isQuestion: true,
+        topics: ['安装使用'],
+        timestamp: now + 9000,
+      },
+      [],
+    );
+
+    const summary = summarizeTopics([r1, r2, r3], '2026-12-15');
+    expect(summary.totalMessages).toBe(3);
+    expect(summary.questionCount).toBe(3);
+    expect(summary.faqHitCount).toBe(1);
+    expect(summary.unmatchedQuestionCount).toBe(2);
+    expect(summary.filledCount).toBe(1);
+    expect(summary.topUnmatchedQuestions[0].text).toBe('底盘轮子可以拆吗？');
+    expect(summary.topUnmatchedQuestions[0].count).toBe(2);
+
+    const csv = exportTopicsToCsv([r1, r2, r3]);
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    expect(csv).toContain('时间,直播间,昵称,弹幕内容,是否提问,识别话题,命中FAQ,AI起草,已填入回复');
+    expect(csv).toContain('有金色的杆吗');
+
+    const md = exportTopicsToMarkdown([r1, r2, r3], summary);
+    expect(md).toContain('# 直播间观众话题分析报告（2026-12-15）');
+    expect(md).toContain('底盘轮子可以拆吗？');
+    expect(md).toContain('33%');
+  });
+});
+
+describe('LLM headers, presets, and prompt builders', () => {
+  it('builds OpenCode Go headers, separates forbidden headers for MV3 DNR, and redacts API key', () => {
+    const cfg = createDefaultLlmConfig('opencode-go');
+    cfg.apiKey = 'opencode_live_1234567890abcd';
+    cfg.customHeaders = [
+      { id: 'h1', name: 'X-Custom-Client', value: 'studio-v1', enabled: true },
+      { id: 'h2', name: 'X-Disabled', value: 'ignored', enabled: false },
+      { id: 'h3', name: 'Referer', value: 'https://opencode.ai', enabled: true },
+    ];
+
+    expect(buildChatCompletionUrl(cfg)).toBe('https://opencode.ai/zen/go/v1/chat/completions');
+
+    const built = buildLlmHeaders(cfg);
+    expect(built.allHeaders['Authorization']).toBe('Bearer opencode_live_1234567890abcd');
+    expect(built.allHeaders['x-opencode-session']).toBe(cfg.sessionId);
+    expect(built.allHeaders['User-Agent']).toBe('douyin-live-assistant/1.0.0');
+    expect(built.allHeaders['X-Custom-Client']).toBe('studio-v1');
+    expect(built.allHeaders['X-Disabled']).toBeUndefined();
+
+    // Forbidden browser headers moved out of fetchHeaders
+    expect(built.fetchHeaders['User-Agent']).toBeUndefined();
+    expect(built.fetchHeaders['Referer']).toBeUndefined();
+    expect(built.forbiddenHeaders['User-Agent']).toBe('douyin-live-assistant/1.0.0');
+    expect(built.forbiddenHeaders['Referer']).toBe('https://opencode.ai');
+
+    // Redaction masks token tail
+    expect(built.redactedHeaders['Authorization']).toBe('Bearer ****abcd');
+  });
+
+  it('constructs moderator & warmup prompts and parses JSON/text replies cleanly', () => {
+    const state = createDefaultStateBundle();
+    const msg = buildModeratorMessages(
+      { author: 'k*****', text: '有金色的杆吗', topics: ['颜色外观'] },
+      state.faqs,
+      state.products,
+      state.llmConfig,
+    );
+    expect(msg).toHaveLength(2);
+    expect(msg[1].content).toContain('2号链接');
+    expect(msg[1].content).toContain('有金色的杆吗');
+
+    const warmupMsg = buildWarmupMessages(
+      state.products,
+      state.faqs,
+      ['已用暖场1'],
+      ['颜色外观', '承重耐用'],
+      state.llmConfig,
+    );
+    expect(warmupMsg[1].content).toContain('已用暖场1');
+    expect(warmupMsg[1].content).toContain('颜色外观、承重耐用');
+
+    const jsonReplies = parseDraftReplies('```json\n{"replies": ["亲，这款有香槟金哦~", "2号链接可选颜色"]}\n```', 45);
+    expect(jsonReplies).toEqual(['亲，这款有香槟金哦~', '2号链接可选颜色']);
+
+    const openAiText = parseOpenAiCompletionContent({
+      choices: [{ message: { content: '1. 请看2号链接\n2. 金色现货可拍' } }],
+    });
+    expect(parseDraftReplies(openAiText, 45)).toEqual(['请看2号链接', '金色现货可拍']);
+  });
+
+  it('extracts chronological same-user context and injects it into moderator prompts', () => {
+    const state = createDefaultStateBundle();
+    const baseTs = 1_700_000_000_000;
+    const history = [
+      { id: 'c0', author: '林*****', text: '半小时前的问题', timestamp: baseTs - 30 * 60_000 },
+      { id: 'c1', author: '林*****', text: '2号链接有香槟金吗？', timestamp: baseTs - 40_000, filledText: '亲，有拉丝香槟金哦~' },
+      { id: 'c2', author: '其他***', text: '多少钱', timestamp: baseTs - 20_000 },
+      { id: 'c3', author: '林*****', text: '能挂冬天长款大衣吗？', timestamp: baseTs - 10_000 },
+      { id: 'c4', author: '林*****', text: '会刮花实木地板吗', timestamp: baseTs },
+      { id: 'c5', author: '观众', text: '匿名发言', timestamp: baseTs - 5_000 },
+    ];
+
+    const ctx = extractUserContext(history[4], history, 5, 15 * 60_000);
+    expect(ctx).toHaveLength(2);
+    expect(ctx[0].text).toBe('2号链接有香槟金吗？');
+    expect(ctx[0].reply).toBe('亲，有拉丝香槟金哦~');
+    expect(ctx[1].text).toBe('能挂冬天长款大衣吗？');
+
+    expect(extractUserContext(history[5], history)).toEqual([]);
+
+    const promptMsgs = buildModeratorMessages(
+      { author: '林*****', text: '会刮花实木地板吗', topics: ['环保细节'] },
+      state.faqs,
+      state.products,
+      state.llmConfig,
+      ctx,
+    );
+    expect(promptMsgs[1].content).toContain('【该观众近期上下文对话】');
+    expect(promptMsgs[1].content).toContain('2号链接有香槟金吗？');
+    expect(promptMsgs[1].content).toContain('场控已答：亲，有拉丝香槟金哦~');
+    expect(promptMsgs[1].content).toContain('【优先参考FAQ话术】');
+  });
+
+  it('builds provider-specific thinking bodies and enlarged max_tokens safely', () => {
+    const msgs = [{ role: 'user' as const, content: '请回复OK' }];
+
+    // OpenCode Go with thinking disabled
+    const ocOff = buildChatCompletionBody('test', createDefaultLlmConfig('opencode-go'), msgs, { stream: false });
+    expect(ocOff.reasoning_effort).toBe('none');
+    expect(ocOff.thinking).toEqual({ type: 'disabled' });
+    expect(ocOff.max_tokens).toBeGreaterThanOrEqual(128);
+    expect(ocOff.stream).toBe(false);
+
+    // OpenCode Go with thinking enabled
+    const ocOn = buildChatCompletionBody(
+      'draft',
+      { ...createDefaultLlmConfig('opencode-go'), thinkingEnabled: true, thinkingBudget: 1500, reasoningEffort: 'high' },
+      msgs,
+      { stream: true },
+    );
+    expect(ocOn.reasoning_effort).toBe('high');
+    expect(ocOn.thinking).toEqual({ type: 'enabled' });
+    expect(ocOn.max_tokens).toBeGreaterThanOrEqual(2048);
+    expect(ocOn.stream).toBe(true);
+    expect(ocOn.stream_options).toEqual({ include_usage: true });
+
+    // DeepSeek official
+    const dsOff = buildChatCompletionBody('draft', createDefaultLlmConfig('deepseek'), msgs, { stream: false });
+    expect(dsOff.thinking).toEqual({ type: 'disabled' });
+    expect(dsOff.enable_thinking).toBeUndefined();
+
+    // SiliconFlow
+    const sfOn = buildChatCompletionBody(
+      'draft',
+      { ...createDefaultLlmConfig('siliconflow'), thinkingEnabled: true, thinkingBudget: 2048 },
+      msgs,
+      { stream: true },
+    );
+    expect(sfOn.enable_thinking).toBe(true);
+    expect(sfOn.thinking_budget).toBe(2048);
+  });
+
+  it('strips leaked think tags and diagnoses reasoning exhaustion cleanly', () => {
+    const stripped = stripThinkTags('<think>内部推理过程</think>\n{"replies":["亲，2号链接有现货"]}');
+    expect(stripped.extractedThinking).toBe('内部推理过程');
+    expect(stripped.content).toBe('{"replies":["亲，2号链接有现货"]}');
+
+    const unclosed = stripThinkTags('<think>被max_tokens截断了');
+    expect(unclosed.content).toBe('');
+    expect(unclosed.extractedThinking).toBe('被max_tokens截断了');
+
+    const extracted = extractCompletionResponse({
+      choices: [
+        {
+          finish_reason: 'length',
+          message: { content: '', reasoning_content: '一直在分析岩板材质和快递细节...' },
+        },
+      ],
+    });
+    expect(extracted.content).toBe('');
+    expect(extracted.reasoning).toContain('岩板材质');
+    const err = formatEmptyCompletionDiagnostic(extracted, true);
+    expect(err).toContain('深度思考');
+    expect(err).toContain('finish_reason=length');
+  });
+
+  it('renders customizable prompt templates with variable toggles and structured product/docs', () => {
+    const state = createDefaultStateBundle();
+    const disabledDocsCfg = {
+      ...state.llmConfig,
+      promptVariables: ['audience_name', 'audience_message', 'product_catalog'] as typeof state.llmConfig.promptVariables,
+    };
+    const rendered = renderPromptTemplate(
+      '观众={{audience_name}}; 问={{audience_message}}; 参数={{product_catalog}}; 资料={{knowledge_docs}}',
+      {
+        audience_name: '阿杰',
+        audience_message: '哪里发货',
+        product_catalog: '2号链接-顺丰',
+        knowledge_docs: '应被过滤',
+      },
+      disabledDocsCfg.promptVariables,
+    );
+    expect(rendered).toContain('阿杰');
+    expect(rendered).toContain('2号链接-顺丰');
+    expect(rendered).not.toContain('应被过滤');
+
+    const fullMsgs = buildModeratorMessages(
+      { author: '阿杰', text: '发什么快递，从哪里发货？', topics: ['物流发货'] },
+      state.faqs,
+      state.products,
+      state.llmConfig,
+      [],
+      state.knowledgeDocs,
+    );
+    expect(fullMsgs[1].content).toContain('大件家具专运物流');
+    expect(fullMsgs[1].content).toContain('发货时效、快递承运与破损保障');
+  });
+
+  it('summarizes LLM performance telemetry and migrates v1 state losslessly', () => {
+    const metrics = summarizeLlmMetrics([
+      {
+        id: '1',
+        timestamp: 1000,
+        kind: 'draft',
+        model: 'deepseek-v4.1-flash',
+        url: 'https://opencode.ai/zen/go/v1/chat/completions',
+        status: 200,
+        ok: true,
+        latencyMs: 1200,
+        ttftMs: 320,
+        completionTokens: 60,
+        tokensPerSec: 50,
+        headerKeys: [],
+        redactedHeaders: {},
+      },
+      {
+        id: '2',
+        timestamp: 2000,
+        kind: 'test',
+        model: 'deepseek-chat',
+        url: 'https://api.deepseek.com/v1/chat/completions',
+        status: 200,
+        ok: true,
+        latencyMs: 800,
+        ttftMs: 280,
+        completionTokens: 20,
+        tokensPerSec: 25,
+        headerKeys: [],
+        redactedHeaders: {},
+      },
+      {
+        id: '3',
+        timestamp: 3000,
+        kind: 'warmup',
+        model: 'deepseek-v4.1-flash',
+        url: 'https://opencode.ai/zen/go/v1/chat/completions',
+        status: 500,
+        ok: false,
+        latencyMs: 500,
+        headerKeys: [],
+        redactedHeaders: {},
+        error: 'upstream fail',
+      },
+    ]);
+    expect(metrics.totalRequests).toBe(3);
+    expect(metrics.successCount).toBe(2);
+    expect(metrics.successRate).toBe(67);
+    expect(metrics.avgTtftMs).toBe(300);
+    expect(metrics.avgTokensPerSec).toBe(37.5);
+    expect(metrics.totalCompletionTokens).toBe(80);
+    expect(metrics.lastTtftMs).toBe(280);
+
+    // v1 migration preserves existing API key and adds siliconflow + knowledgeDocs
+    const migrated = normalizeStateBundle({
+      schemaVersion: 1,
+      llmConfig: {
+        ...createDefaultLlmConfig('opencode-go'),
+        apiKey: 'sk-existing-secret',
+      },
+    });
+    expect(migrated.schemaVersion).toBe(4);
+    expect(migrated.stores).toHaveLength(1);
+    expect(migrated.activeStoreId).toBe('store_default');
+    expect(migrated.filterConfig.blockRules.length).toBeGreaterThanOrEqual(8);
+    expect(migrated.llmProfiles).toHaveLength(4);
+    expect(migrated.llmProfiles.some((p) => p.preset === 'siliconflow')).toBe(true);
+    expect(migrated.llmProfiles.find((p) => p.id === migrated.activeLlmProfileId)?.apiKey).toBe('sk-existing-secret');
+    expect(migrated.knowledgeDocs.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('aggregates all topQuestions and converts high-frequency questions to deduplicated warmups', () => {
+    const state = createDefaultStateBundle();
+    const summary = summarizeTopics([
+      {
+        id: 't1',
+        date: '2026-12-15',
+        timestamp: 1000,
+        roomId: 'r1',
+        roomTitle: '直播间',
+        author: 'A',
+        text: '有香槟金色吗？',
+        isQuestion: true,
+        topics: ['风格搭配'],
+        matchedFaqId: 'faq_color',
+      },
+      {
+        id: 't2',
+        date: '2026-12-15',
+        timestamp: 2000,
+        roomId: 'r1',
+        roomTitle: '直播间',
+        author: 'B',
+        text: '有香槟金色吗',
+        isQuestion: true,
+        topics: ['风格搭配'],
+        matchedFaqId: 'faq_color',
+      },
+      {
+        id: 't3',
+        date: '2026-12-15',
+        timestamp: 3000,
+        roomId: 'r1',
+        roomTitle: '直播间',
+        author: 'C',
+        text: '轮子能拆下来吗？',
+        isQuestion: true,
+        topics: ['功能收纳'],
+      },
+    ]);
+
+    expect(summary.topQuestions).toHaveLength(2);
+    expect(summary.topQuestions[0].count).toBe(2);
+    expect(summary.topQuestions[0].matchedFaqId).toBe('faq_color');
+    expect(summary.topUnmatchedQuestions).toHaveLength(1);
+
+    const warmupItem = createWarmupFromQuestion('有香槟金色吗？', ['风格搭配']);
+    expect(warmupItem.category).toBe('风格搭配');
+    expect(hasSimilarWarmup(state.warmups, warmupItem.text)).toBe(false);
+    expect(hasSimilarWarmup([warmupItem, ...state.warmups], '有香槟金色吗')).toBe(true);
+  });
+
+  it('summarizes stream pause disconnect samples and computes safe keepalive interval', () => {
+    const empty = summarizePauseSamples([]);
+    expect(empty.sampleCount).toBe(0);
+    expect(empty.recommendedPulseMinutes).toBe(4);
+
+    const summary = summarizePauseSamples([
+      {
+        id: 'p3',
+        timestamp: 3000,
+        roomId: 'r1',
+        roomTitle: '直播间',
+        pausedDurationSec: 360,
+        trigger: 'bottom-left-prompt',
+        promptText: '继续播放',
+        actionTaken: 'clicked',
+      },
+      {
+        id: 'p2',
+        timestamp: 2000,
+        roomId: 'r1',
+        roomTitle: '直播间',
+        pausedDurationSec: 300,
+        trigger: 'comment-stall',
+        actionTaken: 'pulse',
+      },
+      {
+        id: 'p_manual',
+        timestamp: 1000,
+        roomId: 'r1',
+        roomTitle: '直播间',
+        pausedDurationSec: 120,
+        trigger: 'manual-pulse',
+        actionTaken: 'pulse',
+      },
+    ]);
+    expect(summary.sampleCount).toBe(2);
+    expect(summary.minTimeoutSec).toBe(300);
+    expect(summary.avgTimeoutSec).toBe(330);
+    expect(summary.latestTimeoutSec).toBe(360);
+    // Math.floor((300 * 0.75) / 60) = Math.floor(3.75) = 3 minutes
+    expect(summary.recommendedPulseMinutes).toBe(3);
+
+    const migrated = normalizeStateBundle({
+      schemaVersion: 1,
+      streamKeepaliveConfig: {
+        ...createDefaultStateBundle().streamKeepaliveConfig,
+        pulseIntervalMinutes: 3,
+      },
+    });
+    expect(migrated.streamKeepaliveConfig.pulseIntervalMinutes).toBe(3);
+    expect(migrated.streamKeepaliveConfig.promptKeywords).toContain('继续播放');
+  });
+
+  it('evaluates admin block rules (exact/broad/core) and length/word thresholds accurately', () => {
+    expect(APP_FULL_TITLE).toBe('敬杰振林抖音直播中控辅助助手 v1.1');
+    const state = createDefaultStateBundle();
+    const fc = state.filterConfig;
+
+    // Default noise messages hidden in admin console and skipped by auto AI
+    expect(
+      evaluateCommentFilter(
+        { author: 'A', text: '扣 1', isAnchor: false, isSystem: false, isQuestion: true },
+        fc,
+      ).visibleInAdmin,
+    ).toBe(false);
+    expect(
+      evaluateCommentFilter(
+        { author: 'B', text: '我刚已拍啦', isAnchor: false, isSystem: false, isQuestion: false },
+        fc,
+      ).visibleInAdmin,
+    ).toBe(false);
+    expect(
+      evaluateCommentFilter(
+        { author: 'C', text: '1', isAnchor: false, isSystem: false, isQuestion: false },
+        fc,
+      ).visibleInAdmin,
+    ).toBe(false);
+
+    // Substantive question containing core term must remain visible & auto-AI eligible
+    const substantive = evaluateCommentFilter(
+      { author: 'D', text: '已拍，请问发什么快递从哪里发货？', isAnchor: false, isSystem: false, isQuestion: true },
+      fc,
+    );
+    expect(substantive.visibleInAdmin).toBe(true);
+    expect(substantive.eligibleForAutoAi).toBe(true);
+
+    // Broad & multi-core rules + minDisplayWords / minAiDraftChars gating
+    const customFc = {
+      ...fc,
+      minDisplayChars: 4,
+      minAiDraftChars: 8,
+      minAiDraftWords: 3,
+      blockRules: [
+        { id: 'r1', pattern: '加群', mode: 'broad' as const, enabled: true },
+        { id: 'r2', pattern: '已拍+催单', mode: 'core' as const, enabled: true },
+        { id: 'r3', pattern: '在吗', mode: 'exact' as const, enabled: true },
+      ],
+    };
+    expect(
+      evaluateCommentFilter(
+        { author: 'E', text: '主播怎么加群啊', isAnchor: false, isSystem: false, isQuestion: true },
+        customFc,
+      ).visibleInAdmin,
+    ).toBe(false);
+    expect(
+      evaluateCommentFilter(
+        { author: 'F', text: '催单，我已拍好几天', isAnchor: false, isSystem: false, isQuestion: true },
+        customFc,
+      ).visibleInAdmin,
+    ).toBe(false);
+    const shortQ = evaluateCommentFilter(
+      { author: 'G', text: '有金色吗', isAnchor: false, isSystem: false, isQuestion: true },
+      customFc,
+    );
+    expect(shortQ.visibleInAdmin).toBe(true);
+    expect(shortQ.charCount).toBe(4);
+    expect(shortQ.eligibleForAutoAi).toBe(false);
+  });
+
+  it('matches Douyin live rooms to stores by priority and isolates store data while sharing API keys', () => {
+    const base = createDefaultStateBundle();
+    base.llmProfiles[0].apiKey = 'sk-shared-key';
+    base.llmConfig.apiKey = 'sk-shared-key';
+
+    const storeA = createStoreProfile({
+      id: 'store_a',
+      name: '轻奢家居旗舰店',
+      matchRules: { roomIds: ['10001'], titleKeywords: ['蕉舍', '衣帽架'], urlPatterns: [] },
+      cloneFrom: base,
+    });
+    const storeB = createStoreProfile({
+      id: 'store_b',
+      name: '实木客厅专营店',
+      matchRules: { roomIds: ['20002'], titleKeywords: ['客厅家具'], urlPatterns: ['living-room'] },
+      cloneFrom: base,
+    });
+    storeB.faqs = [
+      {
+        id: 'faq_b1',
+        category: '茶几',
+        question: '大理石茶几承重多少？',
+        keywords: ['茶几'],
+        answer: '亲，客厅茶几承重 120kg 以上~',
+        enabled: true,
+      },
+    ];
+    storeB.llmOverride.systemPrompt = '你是客厅实木家具店场控助手';
+
+    const multiState = {
+      ...base,
+      stores: [storeA, storeB],
+      activeStoreId: 'store_a',
+    };
+
+    // Room ID beats title keyword
+    const byId = matchStoreForRoom(multiState.stores, {
+      roomId: '20002',
+      roomTitle: '蕉舍轻奢衣帽架',
+      url: 'https://live.douyin.com/20002',
+    });
+    expect(byId?.store.id).toBe('store_b');
+    expect(byId?.matchedBy).toBe('roomId');
+
+    const byTitle = matchStoreForRoom(multiState.stores, {
+      roomId: '99999',
+      roomTitle: '蕉舍严选家居店的抖音直播间',
+      url: 'https://live.douyin.com/99999',
+    });
+    expect(byTitle?.store.id).toBe('store_a');
+    expect(byTitle?.matchedBy).toBe('titleKeyword');
+
+    // Switching store isolates FAQs/prompt while retaining shared API Key
+    const switchedToB = applyStoreToState(multiState, 'store_b');
+    expect(switchedToB.activeStoreId).toBe('store_b');
+    expect(switchedToB.faqs).toHaveLength(1);
+    expect(switchedToB.faqs[0].id).toBe('faq_b1');
+    expect(switchedToB.llmConfig.systemPrompt).toBe('你是客厅实木家具店场控助手');
+    expect(switchedToB.llmProfiles[0].apiKey).toBe('sk-shared-key');
+
+    // Modify store B and switch back to A -> A retains original FAQs & B keeps modification
+    switchedToB.warmups = [];
+    const backToA = applyStoreToState(switchedToB, 'store_a');
+    expect(backToA.activeStoreId).toBe('store_a');
+    expect(backToA.faqs.length).toBeGreaterThan(5);
+    expect(backToA.stores.find((s) => s.id === 'store_b')?.warmups).toEqual([]);
+  });
+
+  it('exports partial/full bundles safely and supports incremental merge and selective overwrite', () => {
+    const source = createDefaultStateBundle();
+    source.llmProfiles[0].apiKey = 'sk-source-secret';
+    source.llmConfig.apiKey = 'sk-source-secret';
+    source.knowledgeDocs = [
+      {
+        id: 'doc_new',
+        category: '物流',
+        title: '新疆西藏发货规则',
+        tags: ['偏远', '快递'],
+        content: '偏远地区发顺丰航空专线，时效 4-5 天。',
+        enabled: true,
+      },
+      ...source.knowledgeDocs,
+    ];
+    source.llmConfig.systemPrompt = '远程共享统一提示词模板';
+
+    // Redacted partial export (knowledgeDocs + llmPrompts + llmProviders)
+    const redactedBundle = exportConfigBundle(source, {
+      sections: ['knowledgeDocs', 'llmPrompts', 'llmProviders'],
+      includeApiKeys: false,
+      exportedBy: '老板',
+    });
+    expect(redactedBundle.includeApiKeys).toBe(false);
+    expect(redactedBundle.data.llmProviders?.llmProfiles[0].apiKey).toBe('');
+    expect(redactedBundle.data.faqs).toBeUndefined();
+
+    const parsed = parseConfigBundle(JSON.stringify(redactedBundle));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const target = createDefaultStateBundle();
+    target.llmProfiles[0].apiKey = 'sk-local-keep';
+    target.llmConfig.apiKey = 'sk-local-keep';
+    const origFaqCount = target.faqs.length;
+    target.knowledgeDocs = [
+      {
+        id: 'doc_local_only',
+        category: '本地笔记',
+        title: '主播口播注意事项',
+        tags: [],
+        content: '不要念错颜色名字',
+        enabled: true,
+      },
+    ];
+
+    const preview = previewConfigBundleImport(target, parsed.bundle, { mode: 'merge' });
+    expect(preview.previews.find((p) => p.section === 'knowledgeDocs')?.addedCount).toBeGreaterThanOrEqual(4);
+
+    // Merge preserves existing local-only docs, preserves local API key, and updates prompts
+    const merged = applyConfigBundleImport(target, parsed.bundle, {
+      mode: 'merge',
+      preserveLocalApiKeys: true,
+    });
+    expect(merged.nextState.knowledgeDocs.some((d) => d.id === 'doc_local_only')).toBe(true);
+    expect(merged.nextState.knowledgeDocs.some((d) => d.title === '新疆西藏发货规则')).toBe(true);
+    expect(merged.nextState.llmProfiles[0].apiKey).toBe('sk-local-keep');
+    expect(merged.nextState.llmConfig.apiKey).toBe('sk-local-keep');
+    expect(merged.nextState.llmConfig.systemPrompt).toBe('远程共享统一提示词模板');
+
+    // Overwrite on knowledgeDocs only replaces knowledgeDocs without touching FAQs
+    const overwritten = applyConfigBundleImport(target, parsed.bundle, {
+      mode: 'overwrite',
+      selectedSections: ['knowledgeDocs'],
+    });
+    expect(overwritten.nextState.knowledgeDocs.some((d) => d.id === 'doc_local_only')).toBe(false);
+    expect(overwritten.nextState.faqs).toHaveLength(origFaqCount);
+  });
+
+  it('groups warmups cleanly and filters pickWarmupSuggestions by group', () => {
+    const state = createDefaultStateBundle();
+    const groups = getWarmupGroups(state.warmups);
+    expect(groups.length).toBeGreaterThanOrEqual(5);
+    const chosenGroup = groups[0].name;
+
+    const picked = pickWarmupSuggestions(state.warmups, state.faqs, [], 5, chosenGroup);
+    expect(picked.length).toBeGreaterThan(0);
+    expect(picked.every((w) => w.category === chosenGroup)).toBe(true);
+  });
+
+  it('computes operator KPI metrics, detects slacking idle gaps, and exports BOM CSV', () => {
+    expect(classifyFillActionType('warmup', undefined, 'warmup')).toBe('warmup_fill');
+    expect(classifyFillActionType('ai', 'c1', 'admin')).toBe('reply_fill');
+
+    const baseTs = new Date('2026-12-15T20:00:00+08:00').getTime();
+    const events = [
+      // Operator 1: active small Li (5 warmup, 6 replies in ~12 min)
+      {
+        id: 'e1',
+        timestamp: baseTs,
+        date: '2026-12-15',
+        sessionId: 's_li',
+        operatorId: 'emp_li',
+        operatorName: '小李',
+        roomId: '1001',
+        roomTitle: '衣帽间专场',
+        roleMode: 'warmup' as const,
+        actionType: 'warmup_fill' as const,
+        textPreview: '主播能展示一下岩板吗',
+      },
+      {
+        id: 'e2',
+        timestamp: baseTs + 2 * 60_000,
+        date: '2026-12-15',
+        sessionId: 's_li',
+        operatorId: 'emp_li',
+        operatorName: '小李',
+        roomId: '1001',
+        roomTitle: '衣帽间专场',
+        roleMode: 'admin' as const,
+        actionType: 'reply_fill' as const,
+        responseLatencyMs: 6000,
+        textPreview: '亲，发大件专运',
+      },
+      {
+        id: 'e3',
+        timestamp: baseTs + 4 * 60_000,
+        date: '2026-12-15',
+        sessionId: 's_li',
+        operatorId: 'emp_li',
+        operatorName: '小李',
+        roomId: '1001',
+        roomTitle: '衣帽间专场',
+        roleMode: 'admin' as const,
+        actionType: 'ai_draft' as const,
+        textPreview: 'AI起草',
+      },
+      {
+        id: 'e4',
+        timestamp: baseTs + 6 * 60_000,
+        date: '2026-12-15',
+        sessionId: 's_li',
+        operatorId: 'emp_li',
+        operatorName: '小李',
+        roomId: '1001',
+        roomTitle: '衣帽间专场',
+        roleMode: 'admin' as const,
+        actionType: 'reply_fill' as const,
+        responseLatencyMs: 4000,
+        textPreview: '亲，总高178cm',
+      },
+      {
+        id: 'e5',
+        timestamp: baseTs + 8 * 60_000,
+        date: '2026-12-15',
+        sessionId: 's_li',
+        operatorId: 'emp_li',
+        operatorName: '小李',
+        roomId: '1001',
+        roomTitle: '衣帽间专场',
+        roleMode: 'warmup' as const,
+        actionType: 'warmup_fill' as const,
+        textPreview: '看看香槟金色',
+      },
+      // Operator 2: slacking small Wang (online 18 minutes via heartbeats with 0 active ops)
+      {
+        id: 'w1',
+        timestamp: baseTs,
+        date: '2026-12-15',
+        sessionId: 's_wang',
+        operatorId: 'emp_wang',
+        operatorName: '小王',
+        roomId: '1002',
+        roomTitle: '客厅家具',
+        roleMode: 'admin' as const,
+        actionType: 'heartbeat' as const,
+      },
+      {
+        id: 'w2',
+        timestamp: baseTs + 4 * 60_000,
+        date: '2026-12-15',
+        sessionId: 's_wang',
+        operatorId: 'emp_wang',
+        operatorName: '小王',
+        roomId: '1002',
+        roomTitle: '客厅家具',
+        roleMode: 'admin' as const,
+        actionType: 'heartbeat' as const,
+      },
+      {
+        id: 'w3',
+        timestamp: baseTs + 8 * 60_000,
+        date: '2026-12-15',
+        sessionId: 's_wang',
+        operatorId: 'emp_wang',
+        operatorName: '小王',
+        roomId: '1002',
+        roomTitle: '客厅家具',
+        roleMode: 'admin' as const,
+        actionType: 'heartbeat' as const,
+      },
+      {
+        id: 'w4',
+        timestamp: baseTs + 12 * 60_000,
+        date: '2026-12-15',
+        sessionId: 's_wang',
+        operatorId: 'emp_wang',
+        operatorName: '小王',
+        roomId: '1002',
+        roomTitle: '客厅家具',
+        roleMode: 'admin' as const,
+        actionType: 'heartbeat' as const,
+      },
+      {
+        id: 'w5',
+        timestamp: baseTs + 16 * 60_000,
+        date: '2026-12-15',
+        sessionId: 's_wang',
+        operatorId: 'emp_wang',
+        operatorName: '小王',
+        roomId: '1002',
+        roomTitle: '客厅家具',
+        roleMode: 'admin' as const,
+        actionType: 'heartbeat' as const,
+      },
+    ];
+
+    const summary = computeOperatorKpi(events, { slackingIdleMinutes: 10, minOpsPerHour: 20 });
+    expect(summary.totalOperators).toBe(2);
+    expect(summary.totalOps).toBe(5);
+    expect(summary.totalWarmups).toBe(2);
+    expect(summary.totalReplies).toBe(2);
+    expect(summary.totalAiAssists).toBe(1);
+    expect(summary.avgResponseSec).toBe(5);
+    expect(summary.slackingOperators).toBe(1);
+
+    const liRow = summary.rows.find((r) => r.operatorId === 'emp_li')!;
+    expect(liRow.status).toBe('excellent');
+    expect(liRow.onlineMinutes).toBe(8);
+
+    const wangRow = summary.rows.find((r) => r.operatorId === 'emp_wang')!;
+    expect(wangRow.status).toBe('slacking');
+    expect(wangRow.totalOps).toBe(0);
+    expect(wangRow.onlineMinutes).toBe(16);
+    expect(wangRow.maxIdleGapMinutes).toBe(16);
+
+    const kpiCsv = exportOperatorKpiToCsv(summary);
+    expect(kpiCsv.startsWith('\uFEFF')).toBe(true);
+    expect(kpiCsv).toContain('小李');
+    expect(kpiCsv).toContain('疑似偷懒');
+
+    const evCsv = exportOperatorEventsToCsv(events);
+    expect(evCsv.startsWith('\uFEFF')).toBe(true);
+    expect(evCsv).toContain('亲，发大件专运');
+  });
+});

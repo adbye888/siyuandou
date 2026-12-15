@@ -1,0 +1,787 @@
+import { matchFaqs } from './matcher.js';
+import {
+  DEFAULT_PROMPT_VARIABLES,
+  DEFAULT_SYSTEM_PROMPT,
+  DEFAULT_USER_PROMPT_TEMPLATE,
+  DEFAULT_WARMUP_SYSTEM_PROMPT,
+  DEFAULT_WARMUP_USER_PROMPT_TEMPLATE,
+} from './presets.js';
+import type {
+  CommentItem,
+  FaqItem,
+  KnowledgeDocItem,
+  LlmConfig,
+  LlmLogEntry,
+  LlmMetricsSummary,
+  ProductItem,
+  PromptVariableKey,
+  UserContextTurn,
+} from './types.js';
+
+export const FORBIDDEN_BROWSER_HEADERS = new Set([
+  'user-agent',
+  'referer',
+  'origin',
+  'host',
+  'cookie',
+  'content-length',
+  'connection',
+  'accept-encoding',
+  'accept-charset',
+  'date',
+  'dnt',
+  'expect',
+  'keep-alive',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'via',
+]);
+
+export function isForbiddenBrowserHeader(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return (
+    FORBIDDEN_BROWSER_HEADERS.has(lower) ||
+    lower.startsWith('sec-') ||
+    lower.startsWith('proxy-')
+  );
+}
+
+export function buildChatCompletionUrl(config: Pick<LlmConfig, 'baseUrl' | 'chatPath'>): string {
+  const base = (config.baseUrl || '').trim().replace(/\/+$/, '');
+  const path = (config.chatPath || '/chat/completions').trim();
+  if (!base) return '';
+  if (/^https?:\/\//i.test(path)) return path;
+  return `${base}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+export function redactHeaderValue(name: string, value: string): string {
+  const lower = name.toLowerCase();
+  if (lower === 'authorization' || lower.includes('api-key') || lower.includes('token')) {
+    const trimmed = value.trim();
+    if (!trimmed) return '';
+    if (trimmed.toLowerCase().startsWith('bearer ')) {
+      const secret = trimmed.slice(7).trim();
+      if (secret.length <= 6) return 'Bearer ****';
+      return `Bearer ****${secret.slice(-4)}`;
+    }
+    if (trimmed.length <= 6) return '****';
+    return `****${trimmed.slice(-4)}`;
+  }
+  return value;
+}
+
+export interface BuiltLlmHeaders {
+  allHeaders: Record<string, string>;
+  fetchHeaders: Record<string, string>;
+  forbiddenHeaders: Record<string, string>;
+  redactedHeaders: Record<string, string>;
+}
+
+export function buildLlmHeaders(config: LlmConfig): BuiltLlmHeaders {
+  const headerEntries = new Map<string, { name: string; value: string }>();
+
+  const upsert = (rawName: string, rawValue: string) => {
+    const name = rawName.trim();
+    const value = rawValue.trim();
+    if (!name || !value) return;
+    headerEntries.set(name.toLowerCase(), { name, value });
+  };
+
+  upsert('Content-Type', 'application/json');
+
+  if (config.apiKey.trim()) {
+    const rawKey = config.apiKey.trim();
+    upsert('Authorization', /^bearer\s+/i.test(rawKey) ? rawKey : `Bearer ${rawKey}`);
+  }
+
+  if (config.sessionId.trim()) {
+    upsert('x-opencode-session', config.sessionId.trim());
+  }
+
+  if (config.userAgent.trim()) {
+    upsert('User-Agent', config.userAgent.trim());
+  }
+
+  for (const h of config.customHeaders || []) {
+    if (!h.enabled) continue;
+    upsert(h.name, h.value);
+  }
+
+  const allHeaders: Record<string, string> = {};
+  const fetchHeaders: Record<string, string> = {};
+  const forbiddenHeaders: Record<string, string> = {};
+  const redactedHeaders: Record<string, string> = {};
+
+  for (const { name, value } of headerEntries.values()) {
+    allHeaders[name] = value;
+    redactedHeaders[name] = redactHeaderValue(name, value);
+    if (isForbiddenBrowserHeader(name)) {
+      forbiddenHeaders[name] = value;
+    } else {
+      fetchHeaders[name] = value;
+    }
+  }
+
+  return { allHeaders, fetchHeaders, forbiddenHeaders, redactedHeaders };
+}
+
+export interface ChatMessagePayload {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export function estimateTokenCount(text: string): number {
+  const cleaned = (text || '').trim();
+  if (!cleaned) return 0;
+  const cjkMatches = cleaned.match(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/g);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const otherCount = Math.max(0, cleaned.length - cjkCount);
+  return Math.max(1, Math.ceil(cjkCount * 1.15 + otherCount / 3.5));
+}
+
+export function stripThinkTags(text: string): { content: string; extractedThinking: string } {
+  const raw = (text || '').trim();
+  if (!raw) return { content: '', extractedThinking: '' };
+
+  const thinkingParts: string[] = [];
+  let stripped = raw.replace(/<(think|thought)>([\s\S]*?)<\/\1>/gi, (_m, _tag, inner) => {
+    const t = String(inner || '').trim();
+    if (t) thinkingParts.push(t);
+    return '';
+  });
+
+  // Handle unclosed <think> or <thought> when max_tokens truncated mid-reasoning
+  stripped = stripped.replace(/<(think|thought)>([\s\S]*)$/gi, (_m, _tag, inner) => {
+    const t = String(inner || '').trim();
+    if (t) thinkingParts.push(t);
+    return '';
+  });
+
+  return {
+    content: stripped.trim(),
+    extractedThinking: thinkingParts.join('\n').trim(),
+  };
+}
+
+export function buildChatCompletionBody(
+  kind: 'test' | 'draft' | 'warmup',
+  config: LlmConfig,
+  messages: ChatMessagePayload[],
+  options?: { stream?: boolean },
+): Record<string, unknown> {
+  const thinkingEnabled = Boolean(config.thinkingEnabled);
+  const configuredMax = Math.max(128, Math.min(8192, Number(config.maxTokens) || 512));
+  const thinkingBudget = Math.max(256, Math.min(8192, Number(config.thinkingBudget) || 1024));
+
+  const maxTokens = thinkingEnabled
+    ? kind === 'test'
+      ? Math.max(1024, thinkingBudget + 256)
+      : Math.max(2048, configuredMax + thinkingBudget)
+    : kind === 'test'
+      ? Math.max(128, Math.min(256, configuredMax))
+      : Math.max(300, configuredMax);
+
+  const stream = options?.stream ?? Boolean(config.enableStream);
+  const body: Record<string, unknown> = {
+    model: config.model,
+    messages,
+    temperature: kind === 'test' ? 0.1 : config.temperature,
+    max_tokens: maxTokens,
+    stream,
+  };
+
+  if (stream) {
+    body.stream_options = { include_usage: true };
+  }
+
+  const style = config.thinkingParamStyle || 'auto';
+  const effort = config.reasoningEffort && config.reasoningEffort !== 'none' ? config.reasoningEffort : 'medium';
+
+  if (style === 'thinking_object') {
+    body.thinking = { type: thinkingEnabled ? 'enabled' : 'disabled' };
+  } else if (style === 'enable_thinking') {
+    body.enable_thinking = thinkingEnabled;
+    if (thinkingEnabled) {
+      body.thinking_budget = thinkingBudget;
+    }
+  } else if (style === 'reasoning_effort') {
+    body.reasoning_effort = thinkingEnabled ? effort : 'none';
+  } else if (style === 'auto') {
+    if (config.preset === 'opencode-go') {
+      body.reasoning_effort = thinkingEnabled ? effort : 'none';
+      body.thinking = { type: thinkingEnabled ? 'enabled' : 'disabled' };
+    } else if (config.preset === 'deepseek') {
+      body.thinking = { type: thinkingEnabled ? 'enabled' : 'disabled' };
+    } else if (config.preset === 'siliconflow') {
+      body.enable_thinking = thinkingEnabled;
+      if (thinkingEnabled) {
+        body.thinking_budget = thinkingBudget;
+      }
+    } else {
+      body.reasoning_effort = thinkingEnabled ? effort : 'none';
+    }
+  }
+
+  return body;
+}
+
+export function formatProductCatalog(products: ProductItem[]): string {
+  const enabledProducts = products.filter((p) => p.enabled);
+  if (enabledProducts.length === 0) return '（暂未录入商品资料）';
+
+  return enabledProducts
+    .map((p) => {
+      const lines = [`- [${p.linkNo || '未设链接'}] ${p.name}`];
+      if (p.material) lines.push(`  材质工艺：${p.material}`);
+      if (p.dimensions) lines.push(`  尺寸规格：${p.dimensions}`);
+      if (p.colors) lines.push(`  可选配色：${p.colors}`);
+      if (p.weightCapacity) lines.push(`  承重稳固：${p.weightCapacity}`);
+      if (p.specs && p.specs !== p.dimensions) lines.push(`  综合规格：${p.specs}`);
+      if (p.sellingPoints) lines.push(`  核心卖点：${p.sellingPoints}`);
+      if (p.priceInfo) lines.push(`  价格参考：${p.priceInfo}`);
+      const logistics = [
+        p.courier ? `快递：${p.courier}` : '',
+        p.shipFrom ? `发货地：${p.shipFrom}` : '',
+        p.shipTime ? `时效：${p.shipTime}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      if (logistics) lines.push(`  物流发货：${logistics}`);
+      if (p.shippingInfo) lines.push(`  发货说明：${p.shippingInfo}`);
+      if (p.afterSales) lines.push(`  售后质保：${p.afterSales}`);
+      return lines.join('\n');
+    })
+    .join('\n');
+}
+
+export function formatKnowledgeDocs(
+  docs: KnowledgeDocItem[],
+  prioritizedQuery = '',
+): string {
+  const enabledDocs = docs.filter((d) => d.enabled);
+  if (enabledDocs.length === 0) return '（暂未录入资料库）';
+
+  const q = prioritizedQuery.trim().toLowerCase();
+  const scored = enabledDocs.map((doc) => {
+    let score = 0;
+    if (q) {
+      for (const tag of doc.tags || []) {
+        const t = tag.trim().toLowerCase();
+        if (t && q.includes(t)) score += 3;
+      }
+      if (doc.title && q.includes(doc.title.toLowerCase())) score += 2;
+      if (doc.category && q.includes(doc.category.toLowerCase())) score += 2;
+    }
+    return { doc, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored
+    .slice(0, 8)
+    .map(({ doc }) => {
+      const tagStr = doc.tags?.length ? `（标签：${doc.tags.join('/')}）` : '';
+      return `- [${doc.category}] ${doc.title}${tagStr}：${doc.content}`;
+    })
+    .join('\n');
+}
+
+function formatFaqSection(faqs: FaqItem[], prioritizedQuery = ''): string {
+  const enabledFaqs = faqs.filter((f) => f.enabled);
+  if (enabledFaqs.length === 0) return '（暂未录入FAQ话术）';
+
+  const matched = prioritizedQuery.trim() ? matchFaqs(prioritizedQuery, enabledFaqs, 6) : [];
+  const matchedIds = new Set(matched.map((m) => m.faq.id));
+  const orderedFaqs = [
+    ...matched.map((m) => m.faq),
+    ...enabledFaqs.filter((f) => !matchedIds.has(f.id)),
+  ].slice(0, 14);
+
+  return orderedFaqs.map((f) => `- [${f.category}] Q: ${f.question} -> A: ${f.answer}`).join('\n');
+}
+
+export function renderPromptTemplate(
+  template: string,
+  values: Partial<Record<PromptVariableKey, string>>,
+  enabledVariables?: PromptVariableKey[],
+): string {
+  const enabledSet = new Set<PromptVariableKey>(
+    enabledVariables && enabledVariables.length > 0 ? enabledVariables : DEFAULT_PROMPT_VARIABLES,
+  );
+  const rendered = template.replace(/\{\{\s*([a-z0-9_]+)\s*\}\}/gi, (_match, rawKey) => {
+    const key = String(rawKey) as PromptVariableKey;
+    if (!enabledSet.has(key)) return '';
+    return values[key] ?? '';
+  });
+  return rendered.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+export function buildModeratorMessages(
+  comment: Pick<CommentItem, 'author' | 'text' | 'topics'>,
+  faqs: FaqItem[],
+  products: ProductItem[],
+  config: LlmConfig,
+  userContext: UserContextTurn[] = [],
+  knowledgeDocs: KnowledgeDocItem[] = [],
+): ChatMessagePayload[] {
+  const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
+  const system = `${config.systemPrompt || DEFAULT_SYSTEM_PROMPT}\n每条回复严格控制在 ${maxChars} 个汉字以内。`;
+
+  const combinedQuery = [...userContext.map((u) => u.text), comment.text].join(' ');
+  const contextText =
+    userContext.length > 0
+      ? userContext
+          .map((turn, idx) =>
+            turn.reply
+              ? `${idx + 1}. 观众曾问：${turn.text} | 场控已答：${turn.reply}`
+              : `${idx + 1}. 观众曾问：${turn.text}`,
+          )
+          .join('\n')
+      : '暂无历史追问';
+
+  const template = (config.userPromptTemplate || '').trim() || DEFAULT_USER_PROMPT_TEMPLATE;
+  const user = renderPromptTemplate(
+    template,
+    {
+      audience_name: comment.author || '匿名观众',
+      audience_message: comment.text,
+      detected_topics: comment.topics.join('、') || '常规咨询',
+      user_context: contextText,
+      product_catalog: formatProductCatalog(products),
+      matched_faqs: formatFaqSection(faqs, combinedQuery),
+      knowledge_docs: formatKnowledgeDocs(knowledgeDocs, combinedQuery),
+      recent_warmups: '',
+      recent_viewer_topics: '',
+      max_chars: String(maxChars),
+    },
+    config.promptVariables,
+  );
+
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+}
+
+export function buildWarmupMessages(
+  products: ProductItem[],
+  faqs: FaqItem[],
+  recentWarmups: string[],
+  recentViewerTopics: string[],
+  config: LlmConfig,
+  knowledgeDocs: KnowledgeDocItem[] = [],
+): ChatMessagePayload[] {
+  const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
+  const system = `${config.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT}\n每条暖场消息严格控制在 ${maxChars} 个汉字以内。`;
+
+  const query = recentViewerTopics.join(' ');
+  const template =
+    (config.warmupUserPromptTemplate || '').trim() || DEFAULT_WARMUP_USER_PROMPT_TEMPLATE;
+  const user = renderPromptTemplate(
+    template,
+    {
+      audience_name: '',
+      audience_message: '',
+      detected_topics: recentViewerTopics.join('、') || '直播间常规',
+      user_context: '',
+      product_catalog: formatProductCatalog(products),
+      matched_faqs: formatFaqSection(faqs, query),
+      knowledge_docs: formatKnowledgeDocs(knowledgeDocs, query),
+      recent_warmups:
+        recentWarmups.length > 0 ? recentWarmups.map((w) => `- ${w}`).join('\n') : '暂无',
+      recent_viewer_topics: recentViewerTopics.length > 0 ? recentViewerTopics.join('、') : '暂无',
+      max_chars: String(maxChars),
+    },
+    config.promptVariables,
+  );
+
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+}
+
+export function previewModeratorPrompt(
+  config: LlmConfig,
+  products: ProductItem[],
+  faqs: FaqItem[],
+  knowledgeDocs: KnowledgeDocItem[] = [],
+  sampleComment: Pick<CommentItem, 'author' | 'text' | 'topics'> = {
+    author: '轻奢家居粉',
+    text: '2号链接香槟金80cm的材质是电镀吗？发什么快递从哪里发货？',
+    topics: ['材质', '尺寸', '快递发货'],
+  },
+  sampleContext: UserContextTurn[] = [
+    { text: '刚看到2号链接衣帽架，奶油白和香槟金哪个更耐脏？', timestamp: Date.now() - 30_000 },
+  ],
+): { system: string; user: string } {
+  const [sysMsg, userMsg] = buildModeratorMessages(
+    sampleComment,
+    faqs,
+    products,
+    config,
+    sampleContext,
+    knowledgeDocs,
+  );
+  return { system: sysMsg.content, user: userMsg.content };
+}
+
+export function parseDraftReplies(rawText: string, maxChars = 60): string[] {
+  const cleaned = (rawText || '').trim();
+  if (!cleaned) return [];
+
+  const withoutFence = cleaned
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+
+  // Attempt JSON extraction
+  const jsonStart = withoutFence.indexOf('{');
+  const jsonEnd = withoutFence.lastIndexOf('}');
+  if (jsonStart !== -1 && jsonEnd > jsonStart) {
+    try {
+      const parsed = JSON.parse(withoutFence.slice(jsonStart, jsonEnd + 1));
+      if (Array.isArray(parsed?.replies)) {
+        const list = parsed.replies
+          .map((item: unknown) => String(item ?? '').trim())
+          .filter(Boolean)
+          .map((s: string) => (s.length > maxChars ? s.slice(0, maxChars) : s));
+        if (list.length > 0) return list.slice(0, 3);
+      }
+    } catch {
+      // fallback to line splitting
+    }
+  }
+
+  const lines = withoutFence
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*(?:\d+[.)、]|[-*•])\s*/, '').trim())
+    .filter((line) => line.length >= 2 && !line.startsWith('{') && !line.startsWith('}'))
+    .map((s) => (s.length > maxChars ? s.slice(0, maxChars) : s));
+
+  return lines.slice(0, 3);
+}
+
+export interface ExtractedCompletionResponse {
+  content: string;
+  reasoning: string;
+  finishReason?: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  reasoningTokens?: number;
+  tokensEstimated: boolean;
+}
+
+export function extractCompletionResponse(payload: unknown): ExtractedCompletionResponse {
+  const p = payload as {
+    choices?: Array<{
+      finish_reason?: string;
+      message?: {
+        content?: string | Array<{ type?: string; text?: string; thinking?: string }>;
+        reasoning_content?: string;
+        reasoning?: string;
+      };
+      text?: string;
+      reasoning_content?: string;
+    }>;
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      completion_tokens_details?: { reasoning_tokens?: number };
+    };
+  };
+
+  const first = p?.choices?.[0];
+  let rawContent = '';
+  const reasoningParts: string[] = [];
+
+  if (first) {
+    if (typeof first.message?.reasoning_content === 'string' && first.message.reasoning_content.trim()) {
+      reasoningParts.push(first.message.reasoning_content.trim());
+    }
+    if (typeof first.message?.reasoning === 'string' && first.message.reasoning.trim()) {
+      reasoningParts.push(first.message.reasoning.trim());
+    }
+    if (typeof first.reasoning_content === 'string' && first.reasoning_content.trim()) {
+      reasoningParts.push(first.reasoning_content.trim());
+    }
+
+    if (typeof first.message?.content === 'string') {
+      rawContent = first.message.content;
+    } else if (Array.isArray(first.message?.content)) {
+      const textParts: string[] = [];
+      for (const part of first.message.content) {
+        if (part?.type === 'thinking' || typeof part?.thinking === 'string') {
+          const thinkText = String(part.thinking || part.text || '').trim();
+          if (thinkText) reasoningParts.push(thinkText);
+        } else if (typeof part?.text === 'string') {
+          textParts.push(part.text);
+        }
+      }
+      rawContent = textParts.join('');
+    } else if (typeof first.text === 'string') {
+      rawContent = first.text;
+    }
+  }
+
+  const { content, extractedThinking } = stripThinkTags(rawContent);
+  if (extractedThinking) reasoningParts.push(extractedThinking);
+  const reasoning = reasoningParts.join('\n').trim();
+
+  const promptTokens = typeof p?.usage?.prompt_tokens === 'number' ? p.usage.prompt_tokens : undefined;
+  const rawCompletionTokens =
+    typeof p?.usage?.completion_tokens === 'number' ? p.usage.completion_tokens : undefined;
+  const reasoningTokens =
+    typeof p?.usage?.completion_tokens_details?.reasoning_tokens === 'number'
+      ? p.usage.completion_tokens_details.reasoning_tokens
+      : reasoning
+        ? estimateTokenCount(reasoning)
+        : undefined;
+
+  const estimatedCompletion =
+    rawCompletionTokens !== undefined
+      ? rawCompletionTokens
+      : estimateTokenCount([content, reasoning].filter(Boolean).join('\n'));
+
+  return {
+    content,
+    reasoning,
+    finishReason: first?.finish_reason,
+    promptTokens,
+    completionTokens: estimatedCompletion > 0 ? estimatedCompletion : 0,
+    reasoningTokens,
+    tokensEstimated: rawCompletionTokens === undefined,
+  };
+}
+
+export function parseOpenAiCompletionContent(payload: unknown): string {
+  return extractCompletionResponse(payload).content;
+}
+
+export interface ParsedSseResult extends ExtractedCompletionResponse {
+  streamed: boolean;
+  ttftMs?: number;
+  latencyMs: number;
+  tokensPerSec: number;
+  rawError?: string;
+}
+
+export async function parseSseStream(response: Response, startedAt: number): Promise<ParsedSseResult> {
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('text/event-stream') || !response.body) {
+    const rawText = await response.text();
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    let parsedJson: unknown = {};
+    try {
+      parsedJson = JSON.parse(rawText);
+    } catch {
+      const stripped = stripThinkTags(rawText);
+      const completionTokens = estimateTokenCount(rawText);
+      return {
+        content: stripped.content,
+        reasoning: stripped.extractedThinking,
+        completionTokens,
+        tokensEstimated: true,
+        streamed: false,
+        ttftMs: stripped.content ? latencyMs : undefined,
+        latencyMs,
+        tokensPerSec: completionTokens > 0 ? Number((completionTokens / Math.max(0.05, latencyMs / 1000)).toFixed(1)) : 0,
+      };
+    }
+
+    const extracted = extractCompletionResponse(parsedJson);
+    const completionTokens = extracted.completionTokens ?? 0;
+    return {
+      ...extracted,
+      streamed: false,
+      ttftMs: extracted.content ? latencyMs : undefined,
+      latencyMs,
+      tokensPerSec: completionTokens > 0 ? Number((completionTokens / Math.max(0.05, latencyMs / 1000)).toFixed(1)) : 0,
+    };
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let rawContent = '';
+  let rawReasoning = '';
+  let ttftMs: number | undefined;
+  let finishReason: string | undefined;
+  let promptTokens: number | undefined;
+  let usageCompletionTokens: number | undefined;
+  let usageReasoningTokens: number | undefined;
+  let streamError: string | undefined;
+
+  const consumeLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.startsWith('data:')) return;
+    const dataStr = trimmed.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+
+    let chunk: {
+      error?: { message?: string };
+      choices?: Array<{
+        finish_reason?: string;
+        delta?: {
+          content?: string;
+          text?: string;
+          reasoning_content?: string;
+          reasoning?: string;
+        };
+        message?: {
+          content?: string;
+          reasoning_content?: string;
+        };
+      }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        completion_tokens_details?: { reasoning_tokens?: number };
+      };
+    };
+    try {
+      chunk = JSON.parse(dataStr);
+    } catch {
+      return;
+    }
+
+    if (chunk.error?.message) {
+      streamError = chunk.error.message;
+    }
+
+    if (chunk.usage) {
+      if (typeof chunk.usage.prompt_tokens === 'number') promptTokens = chunk.usage.prompt_tokens;
+      if (typeof chunk.usage.completion_tokens === 'number') {
+        usageCompletionTokens = chunk.usage.completion_tokens;
+      }
+      if (typeof chunk.usage.completion_tokens_details?.reasoning_tokens === 'number') {
+        usageReasoningTokens = chunk.usage.completion_tokens_details.reasoning_tokens;
+      }
+    }
+
+    const first = chunk.choices?.[0];
+    if (!first) return;
+    if (first.finish_reason) finishReason = first.finish_reason;
+
+    const deltaContent =
+      first.delta?.content ?? first.delta?.text ?? first.message?.content ?? '';
+    const deltaReasoning =
+      first.delta?.reasoning_content ?? first.delta?.reasoning ?? first.message?.reasoning_content ?? '';
+
+    if (deltaReasoning) {
+      rawReasoning += deltaReasoning;
+    }
+    if (deltaContent) {
+      if (ttftMs === undefined) {
+        ttftMs = Math.max(1, Date.now() - startedAt);
+      }
+      rawContent += deltaContent;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      consumeLine(line);
+    }
+  }
+  if (buffer.trim()) {
+    consumeLine(buffer);
+  }
+
+  const latencyMs = Math.max(1, Date.now() - startedAt);
+  const { content, extractedThinking } = stripThinkTags(rawContent);
+  const reasoning = [rawReasoning.trim(), extractedThinking].filter(Boolean).join('\n').trim();
+  const completionTokens =
+    usageCompletionTokens !== undefined
+      ? usageCompletionTokens
+      : estimateTokenCount([content, reasoning].filter(Boolean).join('\n'));
+  const reasoningTokens =
+    usageReasoningTokens !== undefined
+      ? usageReasoningTokens
+      : reasoning
+        ? estimateTokenCount(reasoning)
+        : undefined;
+
+  return {
+    content,
+    reasoning,
+    finishReason,
+    promptTokens,
+    completionTokens,
+    reasoningTokens,
+    tokensEstimated: usageCompletionTokens === undefined,
+    streamed: true,
+    ttftMs,
+    latencyMs,
+    tokensPerSec:
+      completionTokens > 0
+        ? Number((completionTokens / Math.max(0.05, latencyMs / 1000)).toFixed(1))
+        : 0,
+    rawError: streamError,
+  };
+}
+
+export function formatEmptyCompletionDiagnostic(
+  extracted: Pick<ExtractedCompletionResponse, 'reasoning' | 'finishReason'>,
+  thinkingEnabled: boolean,
+): string {
+  if (extracted.reasoning) {
+    return `模型开启了深度思考并将输出预算耗尽在思考过程（finish_reason=${extracted.finishReason || 'length'}），导致正式回复为空；建议关闭「深度思考」或调大最大输出 Token。`;
+  }
+  if (thinkingEnabled) {
+    return '接口返回 HTTP 200 但正文为空，可能是模型仍在深度思考或网关拦截，建议关闭「深度思考」或增大 max_tokens 重试。';
+  }
+  return '接口返回 HTTP 200 但正文为空，建议检查模型名称是否与目标平台匹配，或调大 max_tokens 后重试。';
+}
+
+export function summarizeLlmMetrics(logs: LlmLogEntry[]): LlmMetricsSummary {
+  const totalRequests = logs.length;
+  const successes = logs.filter((l) => l.ok);
+  const successCount = successes.length;
+  const errorCount = totalRequests - successCount;
+  const successRate = totalRequests > 0 ? Math.round((successCount / totalRequests) * 100) : 0;
+
+  const avgLatencyMs =
+    successCount > 0
+      ? Math.round(successes.reduce((sum, l) => sum + (l.latencyMs || 0), 0) / successCount)
+      : 0;
+
+  const withTtft = successes.filter((l) => typeof l.ttftMs === 'number' && l.ttftMs > 0);
+  const avgTtftMs =
+    withTtft.length > 0
+      ? Math.round(withTtft.reduce((sum, l) => sum + (l.ttftMs || 0), 0) / withTtft.length)
+      : 0;
+
+  const withSpeed = successes.filter((l) => typeof l.tokensPerSec === 'number' && l.tokensPerSec > 0);
+  const avgTokensPerSec =
+    withSpeed.length > 0
+      ? Number(
+          (
+            withSpeed.reduce((sum, l) => sum + (l.tokensPerSec || 0), 0) / withSpeed.length
+          ).toFixed(1),
+        )
+      : 0;
+
+  const totalCompletionTokens = logs.reduce((sum, l) => sum + (l.completionTokens || 0), 0);
+  const latestSuccess = [...logs].reverse().find((l) => l.ok);
+
+  return {
+    totalRequests,
+    successCount,
+    errorCount,
+    successRate,
+    avgLatencyMs,
+    avgTtftMs,
+    avgTokensPerSec,
+    totalCompletionTokens,
+    lastTtftMs: latestSuccess?.ttftMs,
+    lastTokensPerSec: latestSuccess?.tokensPerSec,
+    lastLatencyMs: latestSuccess?.latencyMs,
+  };
+}

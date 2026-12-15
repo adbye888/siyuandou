@@ -1,0 +1,837 @@
+export interface CommentItem {
+  id: string;
+  roomId: string;
+  roomTitle: string;
+  author: string;
+  text: string;
+  isAnchor: boolean;
+  isSystem: boolean;
+  isQuestion: boolean;
+  topics: string[];
+  timestamp: number;
+}
+
+export interface FaqItem {
+  id: string;
+  category: string;
+  question: string;
+  keywords: string[];
+  answer: string;
+  enabled: boolean;
+}
+
+export interface FaqMatchResult {
+  faq: FaqItem;
+  score: number;
+  matchedKeywords: string[];
+}
+
+export interface ProductItem {
+  id: string;
+  linkNo: string;
+  name: string;
+  material?: string;
+  dimensions?: string;
+  colors?: string;
+  weightCapacity?: string;
+  courier?: string;
+  shipFrom?: string;
+  shipTime?: string;
+  afterSales?: string;
+  specs: string;
+  priceInfo: string;
+  shippingInfo: string;
+  sellingPoints: string;
+  enabled: boolean;
+}
+
+export interface KnowledgeDocItem {
+  id: string;
+  category: string;
+  title: string;
+  tags: string[];
+  content: string;
+  enabled: boolean;
+}
+
+export interface QuickScriptItem {
+  id: string;
+  category: string;
+  title: string;
+  content: string;
+  enabled: boolean;
+}
+
+export interface WarmupTopicItem {
+  id: string;
+  category: string;
+  text: string;
+  enabled: boolean;
+}
+
+export interface IdleWarmupConfig {
+  enabled: boolean;
+  idleSeconds: number;
+  cooldownSeconds: number;
+  useAiWhenIdle: boolean;
+  autoPrefillWhenEmpty: boolean;
+  soundAlert: boolean;
+  activeWarmupGroup?: string;
+}
+
+export interface WarmupGroupStat {
+  name: string;
+  total: number;
+  enabled: number;
+}
+
+export interface ReminderRule {
+  id: string;
+  title: string;
+  content: string;
+  intervalMinutes: number;
+  enabled: boolean;
+  lastRemindedAt?: number;
+}
+
+export interface CustomHeader {
+  id: string;
+  name: string;
+  value: string;
+  enabled: boolean;
+}
+
+export type LlmPresetId = 'opencode-go' | 'deepseek' | 'siliconflow' | 'openai-compatible';
+
+export type ThinkingParamStyle =
+  | 'auto'
+  | 'thinking_object'
+  | 'enable_thinking'
+  | 'reasoning_effort'
+  | 'none';
+
+export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high';
+
+export type PromptVariableKey =
+  | 'audience_name'
+  | 'audience_message'
+  | 'detected_topics'
+  | 'user_context'
+  | 'product_catalog'
+  | 'matched_faqs'
+  | 'knowledge_docs'
+  | 'recent_warmups'
+  | 'recent_viewer_topics'
+  | 'max_chars';
+
+export type WorkspaceRoleMode = 'admin' | 'warmup';
+
+export type AutoDraftMode = 'off' | 'unmatched' | 'all_questions';
+
+export interface UserContextTurn {
+  text: string;
+  timestamp: number;
+  reply?: string;
+}
+
+export interface LlmProfile {
+  id: string;
+  label: string;
+  preset: LlmPresetId;
+  baseUrl: string;
+  chatPath: string;
+  model: string;
+  apiKey: string;
+  userAgent: string;
+  sessionId: string;
+  customHeaders: CustomHeader[];
+  thinkingEnabled: boolean;
+  thinkingBudget: number;
+  reasoningEffort: ReasoningEffort;
+  thinkingParamStyle: ThinkingParamStyle;
+  maxTokens: number;
+  enableStream: boolean;
+  temperature: number;
+}
+
+export interface LlmConfig {
+  preset: LlmPresetId;
+  baseUrl: string;
+  chatPath: string;
+  model: string;
+  apiKey: string;
+  userAgent: string;
+  sessionId: string;
+  customHeaders: CustomHeader[];
+  systemPrompt: string;
+  warmupSystemPrompt: string;
+  userPromptTemplate: string;
+  warmupUserPromptTemplate: string;
+  promptVariables: PromptVariableKey[];
+  maxReplyChars: number;
+  temperature: number;
+  thinkingEnabled: boolean;
+  thinkingBudget: number;
+  reasoningEffort: ReasoningEffort;
+  thinkingParamStyle: ThinkingParamStyle;
+  maxTokens: number;
+  enableStream: boolean;
+  autoDraftMode: AutoDraftMode;
+  autoDraftUnmatched: boolean;
+  autoPrefillAiReply: boolean;
+  contextWindowSize: number;
+  autoDraftCooldownMs: number;
+}
+
+export type BlockMatchMode = 'exact' | 'broad' | 'core';
+
+export interface BlockRule {
+  id: string;
+  pattern: string;
+  mode: BlockMatchMode;
+  enabled: boolean;
+  note?: string;
+}
+
+export interface CommentFilterVerdict {
+  visibleInAdmin: boolean;
+  eligibleForAutoAi: boolean;
+  hiddenReason?: string;
+  charCount: number;
+  wordCount: number;
+}
+
+export interface FilterConfig {
+  hideAnchor: boolean;
+  hideSystem: boolean;
+  questionOnly: boolean;
+  ignoredNicknames: string[];
+  maxDisplayComments: number;
+  enableBlockRules: boolean;
+  blockRules: BlockRule[];
+  minDisplayChars: number;
+  minDisplayWords: number;
+  minAiDraftChars: number;
+  minAiDraftWords: number;
+  hideNumericOnly: boolean;
+}
+
+export interface StoreMatchRules {
+  roomIds: string[];
+  titleKeywords: string[];
+  urlPatterns: string[];
+}
+
+export interface StoreLlmOverride {
+  activeLlmProfileId?: string;
+  systemPrompt: string;
+  warmupSystemPrompt: string;
+  userPromptTemplate: string;
+  warmupUserPromptTemplate: string;
+  promptVariables: PromptVariableKey[];
+  maxReplyChars: number;
+  temperature: number;
+  autoDraftMode: AutoDraftMode;
+  autoDraftUnmatched: boolean;
+  autoPrefillAiReply: boolean;
+  contextWindowSize: number;
+  autoDraftCooldownMs: number;
+}
+
+export interface StoreProfile {
+  id: string;
+  name: string;
+  notes?: string;
+  isDefault?: boolean;
+  matchRules: StoreMatchRules;
+  faqs: FaqItem[];
+  products: ProductItem[];
+  knowledgeDocs: KnowledgeDocItem[];
+  scripts: QuickScriptItem[];
+  warmups: WarmupTopicItem[];
+  reminders: ReminderRule[];
+  idleWarmupConfig: IdleWarmupConfig;
+  filterConfig: FilterConfig;
+  streamKeepaliveConfig: StreamKeepaliveConfig;
+  llmOverride: StoreLlmOverride;
+}
+
+export interface SelectorConfig {
+  chatListSelector: string;
+  chatItemSelector: string;
+  bottomMessageClass: string;
+  anchorBadgeSelector: string;
+  contentTextSelector: string;
+  editorSelector: string;
+  chatInputContainerSelector: string;
+}
+
+export interface StreamKeepaliveConfig {
+  enabled: boolean;
+  autoClickBottomLeftPrompt: boolean;
+  autoClickPlayerReload: boolean;
+  allowPageReloadFallback: boolean;
+  periodicPulseEnabled: boolean;
+  pulseIntervalMinutes: number;
+  pulsePlaySeconds: number;
+  muteDuringPulse: boolean;
+  measureOnlyMode: boolean;
+  commentStallSeconds: number;
+  promptKeywords: string[];
+  customPromptSelector: string;
+}
+
+export interface StreamPauseSample {
+  id: string;
+  timestamp: number;
+  roomId: string;
+  roomTitle: string;
+  pausedDurationSec: number;
+  trigger: 'bottom-left-prompt' | 'video-error' | 'comment-stall' | 'manual-pulse';
+  promptText?: string;
+  promptSelector?: string;
+  actionTaken: string;
+  recovered?: boolean;
+}
+
+export interface StreamKeepaliveStatus {
+  videoState: 'playing' | 'paused' | 'stalled' | 'unknown';
+  pausedSince: number | null;
+  pausedDurationSec: number;
+  lastCommentAt: number;
+  nextPulseInSec: number | null;
+  measureOnlyMode: boolean;
+  lastPromptText?: string;
+  lastAction?: string;
+  lastActionAt?: number;
+  updatedAt: number;
+}
+
+export interface StreamPauseSummary {
+  sampleCount: number;
+  minTimeoutSec: number;
+  avgTimeoutSec: number;
+  latestTimeoutSec?: number;
+  recommendedPulseMinutes: number;
+}
+
+export interface PlatformAdapter {
+  readonly id: string;
+  readonly name: string;
+  readonly matchHost: (url: string) => boolean;
+}
+
+export type AssistantMode = 'standalone' | 'bridge';
+
+export type ConfigBundleSectionKey =
+  | 'faqs'
+  | 'products'
+  | 'knowledgeDocs'
+  | 'warmups'
+  | 'scripts'
+  | 'reminders'
+  | 'filterConfig'
+  | 'llmPrompts'
+  | 'llmProviders'
+  | 'idleWarmupConfig'
+  | 'streamKeepaliveConfig'
+  | 'stores';
+
+export type ConfigBundleImportMode = 'merge' | 'overwrite';
+
+export interface ConfigBundleLlmPromptsPayload {
+  systemPrompt: string;
+  warmupSystemPrompt: string;
+  userPromptTemplate: string;
+  warmupUserPromptTemplate: string;
+  promptVariables: PromptVariableKey[];
+  maxReplyChars: number;
+  temperature: number;
+  autoDraftMode: AutoDraftMode;
+  autoDraftUnmatched: boolean;
+  autoPrefillAiReply: boolean;
+  contextWindowSize: number;
+  autoDraftCooldownMs: number;
+}
+
+export interface ConfigBundleLlmProvidersPayload {
+  activeLlmProfileId: string;
+  llmProfiles: LlmProfile[];
+  llmConfig?: Partial<LlmConfig>;
+}
+
+export interface ConfigBundleData {
+  faqs?: FaqItem[];
+  products?: ProductItem[];
+  knowledgeDocs?: KnowledgeDocItem[];
+  warmups?: WarmupTopicItem[];
+  scripts?: QuickScriptItem[];
+  reminders?: ReminderRule[];
+  filterConfig?: FilterConfig;
+  llmPrompts?: ConfigBundleLlmPromptsPayload;
+  llmProviders?: ConfigBundleLlmProvidersPayload;
+  idleWarmupConfig?: IdleWarmupConfig;
+  streamKeepaliveConfig?: StreamKeepaliveConfig;
+  stores?: StoreProfile[];
+  activeStoreId?: string;
+  autoSwitchStoreByRoom?: boolean;
+  kpiTargets?: KpiTargetsConfig;
+}
+
+export interface ConfigBundlePackage {
+  bundleFormat: 'jjzl-douyin-assistant-bundle';
+  bundleVersion: 1;
+  appVersion: string;
+  exportedAt: number;
+  exportedBy?: string;
+  sourceStoreName?: string;
+  includeApiKeys: boolean;
+  sections: ConfigBundleSectionKey[];
+  data: ConfigBundleData;
+}
+
+export interface ConfigBundleSectionPreview {
+  section: ConfigBundleSectionKey;
+  label: string;
+  existingCount: number;
+  incomingCount: number;
+  addedCount: number;
+  updatedCount: number;
+  mode: ConfigBundleImportMode;
+}
+
+export interface ConfigBundleImportSummary {
+  mode: ConfigBundleImportMode;
+  appliedSections: ConfigBundleSectionKey[];
+  totalAdded: number;
+  totalUpdated: number;
+  previews: ConfigBundleSectionPreview[];
+}
+
+export type CloudUserRole = 'admin' | 'operator';
+
+export interface CloudSyncConfig {
+  enabled: boolean;
+  serverUrl: string;
+  username: string;
+  displayName: string;
+  role: CloudUserRole;
+  autoLogin: boolean;
+  autoSyncConfig: boolean;
+  autoReportKpi: boolean;
+  appliedConfigVersion: number;
+  lastSyncAt?: number;
+}
+
+export interface KpiTargetsConfig {
+  minOpsPerHour: number;
+  minWarmupsPerHour: number;
+  minRepliesPerHour: number;
+  slackingIdleMinutes: number;
+}
+
+export type OperatorActionType =
+  | 'session_start'
+  | 'session_end'
+  | 'heartbeat'
+  | 'warmup_fill'
+  | 'reply_fill'
+  | 'script_fill'
+  | 'reminder_fill'
+  | 'ai_draft'
+  | 'ai_warmup'
+  | 'manual_copy'
+  | 'keepalive_recover';
+
+export interface OperatorActionEvent {
+  id: string;
+  timestamp: number;
+  date: string;
+  sessionId: string;
+  operatorId: string;
+  operatorName: string;
+  storeId?: string;
+  storeName?: string;
+  roomId: string;
+  roomTitle: string;
+  roleMode: WorkspaceRoleMode;
+  actionType: OperatorActionType;
+  source?: string;
+  textPreview?: string;
+  commentId?: string;
+  commentAuthor?: string;
+  commentText?: string;
+  responseLatencyMs?: number;
+  audienceQuestionsSinceLastOp?: number;
+  idleSeconds?: number;
+}
+
+export type KpiStatusLevel = 'excellent' | 'normal' | 'warning' | 'slacking';
+
+export interface OperatorSessionKpi {
+  sessionId: string;
+  operatorId: string;
+  operatorName: string;
+  roomId: string;
+  roomTitle: string;
+  storeName: string;
+  startedAt: number;
+  endedAt: number;
+  onlineMinutes: number;
+  totalOps: number;
+  warmupCount: number;
+  replyCount: number;
+  scriptCount: number;
+  reminderCount: number;
+  aiAssistCount: number;
+  copyCount: number;
+  keepaliveCount: number;
+  opsPerHour: number;
+  avgResponseSec: number;
+  maxIdleGapMinutes: number;
+  slackingAlertCount: number;
+  status: KpiStatusLevel;
+}
+
+export interface OperatorKpiReportRow {
+  operatorId: string;
+  operatorName: string;
+  sessionCount: number;
+  onlineMinutes: number;
+  totalOps: number;
+  warmupCount: number;
+  replyCount: number;
+  scriptCount: number;
+  reminderCount: number;
+  aiAssistCount: number;
+  copyCount: number;
+  keepaliveCount: number;
+  opsPerHour: number;
+  warmupsPerHour: number;
+  repliesPerHour: number;
+  avgResponseSec: number;
+  maxIdleGapMinutes: number;
+  slackingAlertCount: number;
+  status: KpiStatusLevel;
+  lastActiveAt: number;
+  sessions: OperatorSessionKpi[];
+}
+
+export interface OperatorKpiSummary {
+  totalOperators: number;
+  totalSessions: number;
+  totalOps: number;
+  totalWarmups: number;
+  totalReplies: number;
+  totalAiAssists: number;
+  avgOpsPerHour: number;
+  avgResponseSec: number;
+  slackingOperators: number;
+  rows: OperatorKpiReportRow[];
+  hourlyBreakdown: Array<{
+    hour: string;
+    warmups: number;
+    replies: number;
+    total: number;
+  }>;
+}
+
+export interface CloudUserPublic {
+  id: string;
+  username: string;
+  displayName: string;
+  role: CloudUserRole;
+  enabled: boolean;
+  boundStoreId?: string;
+  notes?: string;
+  mustChangePassword?: boolean;
+  createdAt: number;
+  lastLoginAt?: number;
+}
+
+export interface CloudOnlineOperator {
+  userId: string;
+  username: string;
+  displayName: string;
+  clientType: 'extension' | 'workbench';
+  roomId: string;
+  roomTitle: string;
+  storeName: string;
+  roleMode: WorkspaceRoleMode;
+  connectedAt: number;
+  lastHeartbeatAt: number;
+  lastActionAt?: number;
+  lastActionText?: string;
+  idleSeconds: number;
+  sessionOps: number;
+  sessionWarmups: number;
+  sessionReplies: number;
+  configVersion: number;
+}
+
+export interface CloudUserOverride {
+  userId: string;
+  updatedAt: number;
+  updatedBy: string;
+  overrideVersion: number;
+  forceRoleMode?: WorkspaceRoleMode;
+  assignedStoreId?: string;
+  bundlePatch?: ConfigBundlePackage;
+}
+
+export interface CloudTeamConfig {
+  configVersion: number;
+  updatedAt: number;
+  updatedBy: string;
+  notice?: string;
+  bundle: ConfigBundlePackage;
+  kpiTargets: KpiTargetsConfig;
+}
+
+export interface CloudClientStatus {
+  enabled: boolean;
+  connected: boolean;
+  loggedIn: boolean;
+  serverUrl: string;
+  user?: CloudUserPublic;
+  appliedConfigVersion: number;
+  pendingEventsCount: number;
+  lastSyncAt?: number;
+  lastError?: string;
+}
+
+export type CloudWsServerMessage =
+  | {
+      type: 'REMOTE_CONFIG_PUSH';
+      payload: {
+        configVersion: number;
+        mode: ConfigBundleImportMode;
+        bundle: ConfigBundlePackage;
+        forceRoleMode?: WorkspaceRoleMode;
+        assignedStoreId?: string;
+        kpiTargets?: KpiTargetsConfig;
+        pushedBy: string;
+        notice?: string;
+      };
+    }
+  | {
+      type: 'REMOTE_NOTICE';
+      payload: {
+        id: string;
+        message: string;
+        level?: 'info' | 'warning';
+        from: string;
+        timestamp: number;
+      };
+    }
+  | { type: 'ONLINE_SNAPSHOT'; payload: CloudOnlineOperator[] }
+  | { type: 'EVENT_LIVE'; payload: OperatorActionEvent }
+  | { type: 'PONG'; payload?: number };
+
+export type CloudWsClientMessage =
+  | {
+      type: 'CLIENT_HEARTBEAT';
+      payload: {
+        clientType: 'extension' | 'workbench';
+        roomId: string;
+        roomTitle: string;
+        storeName: string;
+        roleMode: WorkspaceRoleMode;
+        idleSeconds: number;
+        configVersion: number;
+        sessionOps: number;
+        sessionWarmups: number;
+        sessionReplies: number;
+        lastActionAt?: number;
+        lastActionText?: string;
+      };
+    }
+  | { type: 'CLIENT_EVENT'; payload: OperatorActionEvent }
+  | { type: 'CONFIG_ACK'; payload: { configVersion: number; appliedAt: number } }
+  | { type: 'PING'; payload?: number };
+
+export interface AssistantStateBundle {
+  schemaVersion: number;
+  mode: AssistantMode;
+  roleMode: WorkspaceRoleMode;
+  serverUrl: string;
+  faqs: FaqItem[];
+  products: ProductItem[];
+  knowledgeDocs: KnowledgeDocItem[];
+  scripts: QuickScriptItem[];
+  warmups: WarmupTopicItem[];
+  idleWarmupConfig: IdleWarmupConfig;
+  reminders: ReminderRule[];
+  llmProfiles: LlmProfile[];
+  activeLlmProfileId: string;
+  llmConfig: LlmConfig;
+  filterConfig: FilterConfig;
+  selectors: SelectorConfig;
+  streamKeepaliveConfig: StreamKeepaliveConfig;
+  streamPauseSamples: StreamPauseSample[];
+  stores: StoreProfile[];
+  activeStoreId: string;
+  autoSwitchStoreByRoom: boolean;
+  cloudConfig?: CloudSyncConfig;
+  kpiTargets?: KpiTargetsConfig;
+}
+
+export interface TopicRecord {
+  id: string;
+  date: string;
+  timestamp: number;
+  roomId: string;
+  roomTitle: string;
+  author: string;
+  text: string;
+  isQuestion: boolean;
+  topics: string[];
+  matchedFaqId?: string;
+  matchedFaqQuestion?: string;
+  aiDrafts?: string[];
+  filledText?: string;
+  filledAt?: number;
+}
+
+export interface TopicSummary {
+  date: string;
+  totalMessages: number;
+  questionCount: number;
+  faqHitCount: number;
+  unmatchedQuestionCount: number;
+  filledCount: number;
+  topicCounts: Array<{ topic: string; count: number }>;
+  topQuestions: Array<{
+    text: string;
+    count: number;
+    latestTimestamp: number;
+    topics: string[];
+    matchedFaqId?: string;
+  }>;
+  topUnmatchedQuestions: Array<{
+    text: string;
+    count: number;
+    latestTimestamp: number;
+    topics: string[];
+  }>;
+  faqHitCounts: Array<{ faqId: string; question: string; count: number }>;
+}
+
+export interface LlmLogEntry {
+  id: string;
+  timestamp: number;
+  kind: 'test' | 'draft' | 'warmup';
+  model: string;
+  url: string;
+  status: number;
+  ok: boolean;
+  latencyMs: number;
+  ttftMs?: number;
+  completionTokens?: number;
+  promptTokens?: number;
+  reasoningTokens?: number;
+  tokensPerSec?: number;
+  tokensEstimated?: boolean;
+  thinkingEnabled?: boolean;
+  finishReason?: string;
+  reasoningPreview?: string;
+  streamed?: boolean;
+  headerKeys: string[];
+  redactedHeaders: Record<string, string>;
+  error?: string;
+  preview?: string;
+}
+
+export interface LlmMetricsSummary {
+  totalRequests: number;
+  successCount: number;
+  errorCount: number;
+  successRate: number;
+  avgLatencyMs: number;
+  avgTtftMs: number;
+  avgTokensPerSec: number;
+  totalCompletionTokens: number;
+  lastTtftMs?: number;
+  lastTokensPerSec?: number;
+  lastLatencyMs?: number;
+}
+
+export interface LlmTestResult {
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  ttftMs?: number;
+  completionTokens?: number;
+  promptTokens?: number;
+  reasoningTokens?: number;
+  tokensPerSec?: number;
+  tokensEstimated?: boolean;
+  thinkingEnabled?: boolean;
+  finishReason?: string;
+  reasoningPreview?: string;
+  streamed?: boolean;
+  url: string;
+  model: string;
+  appliedHeaders: Record<string, string>;
+  forbiddenHeadersMovedToDnr?: string[];
+  rawReply?: string;
+  error?: string;
+  logEntry?: LlmLogEntry;
+}
+
+export interface LlmDraftResult {
+  ok: boolean;
+  replies: string[];
+  rawText?: string;
+  latencyMs: number;
+  ttftMs?: number;
+  completionTokens?: number;
+  promptTokens?: number;
+  reasoningTokens?: number;
+  tokensPerSec?: number;
+  tokensEstimated?: boolean;
+  thinkingEnabled?: boolean;
+  finishReason?: string;
+  reasoningPreview?: string;
+  streamed?: boolean;
+  error?: string;
+  logEntry?: LlmLogEntry;
+}
+
+export interface FillResult {
+  ok: boolean;
+  method:
+    | 'paste'
+    | 'execCommand'
+    | 'beforeinput'
+    | 'clipboard-fallback'
+    | 'skipped-not-empty'
+    | 'failed';
+  message: string;
+  textLength: number;
+}
+
+export interface RoomStatus {
+  connected: boolean;
+  roomId: string;
+  roomTitle: string;
+  url: string;
+  lastUpdated: number;
+}
+
+export type BridgeWsMessage =
+  | { type: 'ROOM_STATUS'; payload: RoomStatus }
+  | { type: 'COMMENT_NEW'; payload: { comment: CommentItem; record: TopicRecord; matches: FaqMatchResult[] } }
+  | { type: 'FILL_INPUT'; payload: { requestId: string; text: string; onlyIfEmpty?: boolean; commentId?: string; source?: string } }
+  | { type: 'FILL_RESULT'; payload: { requestId: string; result: FillResult; text: string; commentId?: string; source?: string } }
+  | { type: 'STATE_UPDATED'; payload: AssistantStateBundle }
+  | { type: 'TOPIC_RECORD_UPDATED'; payload: TopicRecord }
+  | { type: 'LLM_LOG_NEW'; payload: LlmLogEntry }
+  | { type: 'INTERACTION_RESET'; payload: { timestamp: number; source?: string } }
+  | { type: 'STREAM_KEEPALIVE_STATUS'; payload: StreamKeepaliveStatus }
+  | { type: 'STREAM_KEEPALIVE_CMD'; payload: { action: 'pulse_now' | 'recover_now' } }
+  | { type: 'CLOUD_STATUS'; payload: CloudClientStatus }
+  | { type: 'CLOUD_NOTICE'; payload: { id: string; message: string; level?: 'info' | 'warning'; from: string; timestamp: number } }
+  | { type: 'OPERATOR_KPI_EVENT'; payload: OperatorActionEvent }
+  | { type: 'PING'; payload?: number }
+  | { type: 'PONG'; payload?: number };

@@ -1,0 +1,1183 @@
+import { normalizeText } from './matcher.js';
+import {
+  DEFAULT_PROMPT_VARIABLES,
+  generateId,
+  normalizeStateBundle,
+} from './presets.js';
+import type {
+  AssistantStateBundle,
+  BlockRule,
+  ConfigBundleData,
+  ConfigBundleImportMode,
+  ConfigBundleImportSummary,
+  ConfigBundleLlmPromptsPayload,
+  ConfigBundleLlmProvidersPayload,
+  ConfigBundlePackage,
+  ConfigBundleSectionKey,
+  ConfigBundleSectionPreview,
+  CustomHeader,
+  FaqItem,
+  FilterConfig,
+  KnowledgeDocItem,
+  LlmConfig,
+  LlmProfile,
+  ProductItem,
+  QuickScriptItem,
+  ReminderRule,
+  StoreProfile,
+  WarmupTopicItem,
+} from './types.js';
+import { APP_SEMVER } from './version.js';
+
+export interface BundleSectionMeta {
+  key: ConfigBundleSectionKey;
+  label: string;
+  description: string;
+  group: '内容库' | 'AI 与提示词' | '运营配置' | '多店架构';
+}
+
+export const CONFIG_BUNDLE_SECTIONS: BundleSectionMeta[] = [
+  {
+    key: 'faqs',
+    label: 'FAQ 问答库',
+    description: '常见问题、关键词与标准答复话术',
+    group: '内容库',
+  },
+  {
+    key: 'products',
+    label: '商品参数库',
+    description: '链接号、材质、尺寸、快递、发货地与售后',
+    group: '内容库',
+  },
+  {
+    key: 'knowledgeDocs',
+    label: '资料库 / 知识库',
+    description: '品牌工艺、物流发货、选型搭配补充知识',
+    group: '内容库',
+  },
+  {
+    key: 'warmups',
+    label: '暖场话术库',
+    description: '分组暖场问题与防冷场互动话术',
+    group: '内容库',
+  },
+  {
+    key: 'scripts',
+    label: '快捷常用话术',
+    description: '欢迎语、卖点卡与留资互动短句',
+    group: '内容库',
+  },
+  {
+    key: 'reminders',
+    label: '定时人工提醒',
+    description: '定时弹出的人工口播/发话提醒规则',
+    group: '运营配置',
+  },
+  {
+    key: 'filterConfig',
+    label: '答疑屏蔽规则与阈值',
+    description: '扣1/已拍等精准/广泛/中心词屏蔽与字词门槛',
+    group: '运营配置',
+  },
+  {
+    key: 'llmPrompts',
+    label: 'AI 提示词与起草策略',
+    description: 'System/User 模板、勾选变量、字数与自动起草模式',
+    group: 'AI 与提示词',
+  },
+  {
+    key: 'llmProviders',
+    label: 'AI 平台接口与模型',
+    description: 'OpenCode Go/DeepSeek/硅基流动等接口、模型与深度思考设置',
+    group: 'AI 与提示词',
+  },
+  {
+    key: 'idleWarmupConfig',
+    label: '冷场监测与分组策略',
+    description: '冷场秒数、冷却间隔、当前锁定暖场分组等',
+    group: '运营配置',
+  },
+  {
+    key: 'streamKeepaliveConfig',
+    label: '直播防断流保活配置',
+    description: '左下角恢复检测、静音保活脉冲与测算参数',
+    group: '运营配置',
+  },
+  {
+    key: 'stores',
+    label: '多店管理完整档案',
+    description: '所有店铺配置（含各店专属话术、规则及直播间识别词）',
+    group: '多店架构',
+  },
+];
+
+export const ALL_BUNDLE_SECTION_KEYS: ConfigBundleSectionKey[] = CONFIG_BUNDLE_SECTIONS.map(
+  (s) => s.key,
+);
+
+function cloneJson<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val)) as T;
+}
+
+function redactHeaderValue(h: CustomHeader): CustomHeader {
+  const lower = (h.name || '').trim().toLowerCase();
+  if (
+    lower === 'authorization' ||
+    lower === 'x-api-key' ||
+    lower === 'api-key' ||
+    lower.includes('token') ||
+    lower.includes('secret')
+  ) {
+    return { ...h, value: '' };
+  }
+  return { ...h };
+}
+
+function redactProfile(profile: LlmProfile): LlmProfile {
+  return {
+    ...profile,
+    apiKey: '',
+    customHeaders: (profile.customHeaders || []).map(redactHeaderValue),
+  };
+}
+
+export function extractPromptsPayload(llmConfig: LlmConfig): ConfigBundleLlmPromptsPayload {
+  return {
+    systemPrompt: llmConfig.systemPrompt,
+    warmupSystemPrompt: llmConfig.warmupSystemPrompt,
+    userPromptTemplate: llmConfig.userPromptTemplate,
+    warmupUserPromptTemplate: llmConfig.warmupUserPromptTemplate,
+    promptVariables: [...(llmConfig.promptVariables || DEFAULT_PROMPT_VARIABLES)],
+    maxReplyChars: llmConfig.maxReplyChars,
+    temperature: llmConfig.temperature,
+    autoDraftMode: llmConfig.autoDraftMode,
+    autoDraftUnmatched: llmConfig.autoDraftUnmatched,
+    autoPrefillAiReply: llmConfig.autoPrefillAiReply,
+    contextWindowSize: llmConfig.contextWindowSize,
+    autoDraftCooldownMs: llmConfig.autoDraftCooldownMs,
+  };
+}
+
+export function extractProvidersPayload(
+  state: Pick<AssistantStateBundle, 'activeLlmProfileId' | 'llmProfiles' | 'llmConfig'>,
+  includeApiKeys: boolean,
+): ConfigBundleLlmProvidersPayload {
+  const profiles = (state.llmProfiles || []).map((p) =>
+    includeApiKeys ? cloneJson(p) : redactProfile(p),
+  );
+  const partialCfg: Partial<LlmConfig> = {
+    preset: state.llmConfig.preset,
+    baseUrl: state.llmConfig.baseUrl,
+    chatPath: state.llmConfig.chatPath,
+    model: state.llmConfig.model,
+    apiKey: includeApiKeys ? state.llmConfig.apiKey : '',
+    userAgent: state.llmConfig.userAgent,
+    sessionId: state.llmConfig.sessionId,
+    customHeaders: (state.llmConfig.customHeaders || []).map((h) =>
+      includeApiKeys ? { ...h } : redactHeaderValue(h),
+    ),
+    thinkingEnabled: state.llmConfig.thinkingEnabled,
+    thinkingBudget: state.llmConfig.thinkingBudget,
+    reasoningEffort: state.llmConfig.reasoningEffort,
+    thinkingParamStyle: state.llmConfig.thinkingParamStyle,
+    maxTokens: state.llmConfig.maxTokens,
+    enableStream: state.llmConfig.enableStream,
+  };
+  return {
+    activeLlmProfileId: state.activeLlmProfileId,
+    llmProfiles: profiles,
+    llmConfig: partialCfg,
+  };
+}
+
+export function exportConfigBundle(
+  state: AssistantStateBundle,
+  options: {
+    sections?: ConfigBundleSectionKey[];
+    includeApiKeys?: boolean;
+    exportedBy?: string;
+  } = {},
+): ConfigBundlePackage {
+  const normalized = normalizeStateBundle(state);
+  const includeApiKeys = Boolean(options.includeApiKeys);
+  const selected =
+    options.sections && options.sections.length > 0
+      ? [...new Set(options.sections)]
+      : [...ALL_BUNDLE_SECTION_KEYS];
+
+  const data: ConfigBundleData = {};
+
+  for (const sec of selected) {
+    switch (sec) {
+      case 'faqs':
+        data.faqs = cloneJson(normalized.faqs);
+        break;
+      case 'products':
+        data.products = cloneJson(normalized.products);
+        break;
+      case 'knowledgeDocs':
+        data.knowledgeDocs = cloneJson(normalized.knowledgeDocs);
+        break;
+      case 'warmups':
+        data.warmups = cloneJson(normalized.warmups);
+        break;
+      case 'scripts':
+        data.scripts = cloneJson(normalized.scripts);
+        break;
+      case 'reminders':
+        data.reminders = cloneJson(normalized.reminders);
+        break;
+      case 'filterConfig':
+        data.filterConfig = cloneJson(normalized.filterConfig);
+        break;
+      case 'llmPrompts':
+        data.llmPrompts = extractPromptsPayload(normalized.llmConfig);
+        break;
+      case 'llmProviders':
+        data.llmProviders = extractProvidersPayload(normalized, includeApiKeys);
+        break;
+      case 'idleWarmupConfig':
+        data.idleWarmupConfig = cloneJson(normalized.idleWarmupConfig);
+        break;
+      case 'streamKeepaliveConfig':
+        data.streamKeepaliveConfig = cloneJson(normalized.streamKeepaliveConfig);
+        break;
+      case 'stores':
+        data.stores = cloneJson(normalized.stores);
+        data.activeStoreId = normalized.activeStoreId;
+        data.autoSwitchStoreByRoom = normalized.autoSwitchStoreByRoom;
+        break;
+    }
+  }
+
+  const activeStore = normalized.stores.find((s) => s.id === normalized.activeStoreId);
+
+  return {
+    bundleFormat: 'jjzl-douyin-assistant-bundle',
+    bundleVersion: 1,
+    appVersion: APP_SEMVER,
+    exportedAt: Date.now(),
+    exportedBy: options.exportedBy,
+    sourceStoreName: activeStore?.name,
+    includeApiKeys,
+    sections: selected,
+    data,
+  };
+}
+
+function detectSectionsFromData(data: ConfigBundleData): ConfigBundleSectionKey[] {
+  const found: ConfigBundleSectionKey[] = [];
+  if (Array.isArray(data.faqs)) found.push('faqs');
+  if (Array.isArray(data.products)) found.push('products');
+  if (Array.isArray(data.knowledgeDocs)) found.push('knowledgeDocs');
+  if (Array.isArray(data.warmups)) found.push('warmups');
+  if (Array.isArray(data.scripts)) found.push('scripts');
+  if (Array.isArray(data.reminders)) found.push('reminders');
+  if (data.filterConfig) found.push('filterConfig');
+  if (data.llmPrompts) found.push('llmPrompts');
+  if (data.llmProviders) found.push('llmProviders');
+  if (data.idleWarmupConfig) found.push('idleWarmupConfig');
+  if (data.streamKeepaliveConfig) found.push('streamKeepaliveConfig');
+  if (Array.isArray(data.stores)) found.push('stores');
+  return found;
+}
+
+export function parseConfigBundle(
+  rawText: string,
+): { ok: true; bundle: ConfigBundlePackage } | { ok: false; error: string } {
+  const clean = (rawText || '').replace(/^\uFEFF/, '').trim();
+  if (!clean) {
+    return { ok: false, error: '配置包内容为空，请先选择 JSON 文件或粘贴配置文本' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(clean);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `JSON 格式解析失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) {
+      return { ok: false, error: '数组配置为空，未包含有效条目' };
+    }
+    const first = parsed[0] as Record<string, unknown>;
+    const data: ConfigBundleData = {};
+    if (first && typeof first.question === 'string' && typeof first.answer === 'string') {
+      data.faqs = (parsed as Partial<FaqItem>[]).map((f) => ({
+        id: f.id || generateId('faq'),
+        category: f.category || '导入分类',
+        question: String(f.question || ''),
+        keywords: Array.isArray(f.keywords) ? f.keywords.map(String) : [],
+        answer: String(f.answer || ''),
+        enabled: f.enabled ?? true,
+      }));
+    } else if (first && typeof first.text === 'string' && !('content' in first)) {
+      data.warmups = (parsed as Partial<WarmupTopicItem>[]).map((w) => ({
+        id: w.id || generateId('warmup'),
+        category: w.category || '暖场引导',
+        text: String(w.text || ''),
+        enabled: w.enabled ?? true,
+      }));
+    } else if (first && typeof first.linkNo === 'string' && typeof first.name === 'string') {
+      data.products = parsed as ProductItem[];
+    } else if (first && typeof first.title === 'string' && typeof first.content === 'string') {
+      if (Array.isArray(first.tags)) {
+        data.knowledgeDocs = parsed as KnowledgeDocItem[];
+      } else {
+        data.scripts = parsed as QuickScriptItem[];
+      }
+    } else {
+      return { ok: false, error: '无法识别该 JSON 数组属于哪类话术或配置模块' };
+    }
+    const sections = detectSectionsFromData(data);
+    return {
+      ok: true,
+      bundle: {
+        bundleFormat: 'jjzl-douyin-assistant-bundle',
+        bundleVersion: 1,
+        appVersion: APP_SEMVER,
+        exportedAt: Date.now(),
+        includeApiKeys: false,
+        sections,
+        data,
+      },
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    return { ok: false, error: '配置包根节点必须是 JSON 对象或数组' };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+
+  // Standard bundle package format
+  if (obj.bundleFormat === 'jjzl-douyin-assistant-bundle' && obj.data && typeof obj.data === 'object') {
+    const data = obj.data as ConfigBundleData;
+    const rawSections = Array.isArray(obj.sections)
+      ? (obj.sections as ConfigBundleSectionKey[])
+      : detectSectionsFromData(data);
+    const sections = rawSections.filter((s) => detectSectionsFromData(data).includes(s));
+    if (sections.length === 0) {
+      return { ok: false, error: '配置包中未包含任何有效配置模块' };
+    }
+    return {
+      ok: true,
+      bundle: {
+        bundleFormat: 'jjzl-douyin-assistant-bundle',
+        bundleVersion: 1,
+        appVersion: typeof obj.appVersion === 'string' ? obj.appVersion : APP_SEMVER,
+        exportedAt: typeof obj.exportedAt === 'number' ? obj.exportedAt : Date.now(),
+        exportedBy: typeof obj.exportedBy === 'string' ? obj.exportedBy : undefined,
+        sourceStoreName: typeof obj.sourceStoreName === 'string' ? obj.sourceStoreName : undefined,
+        includeApiKeys: Boolean(obj.includeApiKeys),
+        sections,
+        data,
+      },
+    };
+  }
+
+  // Raw AssistantStateBundle export or partial object
+  const dataObj: ConfigBundleData = {};
+  if (Array.isArray(obj.faqs)) dataObj.faqs = obj.faqs as FaqItem[];
+  if (Array.isArray(obj.products)) dataObj.products = obj.products as ProductItem[];
+  if (Array.isArray(obj.knowledgeDocs)) dataObj.knowledgeDocs = obj.knowledgeDocs as KnowledgeDocItem[];
+  if (Array.isArray(obj.warmups)) dataObj.warmups = obj.warmups as WarmupTopicItem[];
+  if (Array.isArray(obj.scripts)) dataObj.scripts = obj.scripts as QuickScriptItem[];
+  if (Array.isArray(obj.reminders)) dataObj.reminders = obj.reminders as ReminderRule[];
+  if (obj.filterConfig && typeof obj.filterConfig === 'object') {
+    dataObj.filterConfig = obj.filterConfig as FilterConfig;
+  }
+  if (obj.llmConfig && typeof obj.llmConfig === 'object') {
+    dataObj.llmPrompts = extractPromptsPayload(obj.llmConfig as LlmConfig);
+  }
+  if (Array.isArray(obj.llmProfiles)) {
+    const llmCfg = (obj.llmConfig as LlmConfig | undefined) || ({} as LlmConfig);
+    dataObj.llmProviders = {
+      activeLlmProfileId:
+        typeof obj.activeLlmProfileId === 'string' ? obj.activeLlmProfileId : '',
+      llmProfiles: obj.llmProfiles as LlmProfile[],
+      llmConfig: llmCfg,
+    };
+  }
+  if (obj.idleWarmupConfig && typeof obj.idleWarmupConfig === 'object') {
+    dataObj.idleWarmupConfig = obj.idleWarmupConfig as AssistantStateBundle['idleWarmupConfig'];
+  }
+  if (obj.streamKeepaliveConfig && typeof obj.streamKeepaliveConfig === 'object') {
+    dataObj.streamKeepaliveConfig =
+      obj.streamKeepaliveConfig as AssistantStateBundle['streamKeepaliveConfig'];
+  }
+  if (Array.isArray(obj.stores)) {
+    dataObj.stores = obj.stores as StoreProfile[];
+    if (typeof obj.activeStoreId === 'string') dataObj.activeStoreId = obj.activeStoreId;
+    if (typeof obj.autoSwitchStoreByRoom === 'boolean') {
+      dataObj.autoSwitchStoreByRoom = obj.autoSwitchStoreByRoom;
+    }
+  }
+
+  const detected = detectSectionsFromData(dataObj);
+  if (detected.length === 0) {
+    return { ok: false, error: '未在 JSON 中识别出任何受支持的配置模块' };
+  }
+
+  return {
+    ok: true,
+    bundle: {
+      bundleFormat: 'jjzl-douyin-assistant-bundle',
+      bundleVersion: 1,
+      appVersion: APP_SEMVER,
+      exportedAt: Date.now(),
+      includeApiKeys: true,
+      sections: detected,
+      data: dataObj,
+    },
+  };
+}
+
+function mergeArrayByKey<T extends { id?: string }>(
+  existing: T[],
+  incoming: T[],
+  keyFn: (item: T) => string,
+): { merged: T[]; addedCount: number; updatedCount: number } {
+  const result = existing.map((item) => cloneJson(item));
+  const idIndex = new Map<string, number>();
+  const keyIndex = new Map<string, number>();
+
+  result.forEach((item, idx) => {
+    if (item.id) idIndex.set(item.id, idx);
+    const k = keyFn(item);
+    if (k) keyIndex.set(k, idx);
+  });
+
+  let addedCount = 0;
+  let updatedCount = 0;
+  const newItems: T[] = [];
+
+  for (const rawItem of incoming) {
+    const item = cloneJson(rawItem);
+    const k = keyFn(item);
+    const matchById = item.id ? idIndex.get(item.id) : undefined;
+    const matchByKey = k ? keyIndex.get(k) : undefined;
+    const idx = matchById !== undefined ? matchById : matchByKey;
+
+    if (idx !== undefined) {
+      const existingId = result[idx].id;
+      result[idx] = { ...item, ...(existingId ? { id: existingId } : {}) };
+      updatedCount += 1;
+    } else {
+      newItems.push(item);
+      addedCount += 1;
+    }
+  }
+
+  return {
+    merged: [...newItems, ...result],
+    addedCount,
+    updatedCount,
+  };
+}
+
+function mergeBlockRules(
+  existing: BlockRule[],
+  incoming: BlockRule[],
+): { merged: BlockRule[]; addedCount: number; updatedCount: number } {
+  return mergeArrayByKey(
+    existing,
+    incoming,
+    (r) => `${r.mode}::${normalizeText(r.pattern)}`,
+  );
+}
+
+function mergeFilterConfig(
+  current: FilterConfig,
+  incoming: FilterConfig,
+): { merged: FilterConfig; addedCount: number; updatedCount: number } {
+  const rulesRes = mergeBlockRules(current.blockRules || [], incoming.blockRules || []);
+  const nicknames = [
+    ...new Set([...(current.ignoredNicknames || []), ...(incoming.ignoredNicknames || [])]),
+  ];
+  return {
+    merged: {
+      ...current,
+      ...incoming,
+      ignoredNicknames: nicknames,
+      blockRules: rulesRes.merged,
+    },
+    addedCount: rulesRes.addedCount,
+    updatedCount: rulesRes.updatedCount + 1,
+  };
+}
+
+function mergeCustomHeaders(existing: CustomHeader[], incoming: CustomHeader[]): CustomHeader[] {
+  const map = new Map<string, CustomHeader>();
+  for (const h of existing) {
+    if (h.name.trim()) map.set(h.name.trim().toLowerCase(), { ...h });
+  }
+  for (const h of incoming) {
+    const key = h.name.trim().toLowerCase();
+    if (!key) continue;
+    const prev = map.get(key);
+    const value = h.value.trim() ? h.value : prev?.value || '';
+    map.set(key, {
+      id: prev?.id || h.id || generateId('hdr'),
+      name: h.name,
+      value,
+      enabled: h.enabled,
+    });
+  }
+  return [...map.values()];
+}
+
+function mergeProvidersPayload(
+  current: AssistantStateBundle,
+  incoming: ConfigBundleLlmProvidersPayload,
+  mode: ConfigBundleImportMode,
+  preserveLocalApiKeys: boolean,
+): {
+  llmProfiles: LlmProfile[];
+  activeLlmProfileId: string;
+  llmConfig: LlmConfig;
+  addedCount: number;
+  updatedCount: number;
+} {
+  const existingProfiles = cloneJson(current.llmProfiles || []);
+  const incomingProfiles = cloneJson(incoming.llmProfiles || []);
+  let addedCount = 0;
+  let updatedCount = 0;
+
+  let nextProfiles: LlmProfile[];
+  if (mode === 'overwrite' && incomingProfiles.length > 0) {
+    nextProfiles = incomingProfiles.map((p) => {
+      const localMatch = existingProfiles.find((e) => e.id === p.id || e.preset === p.preset);
+      const keepKey =
+        preserveLocalApiKeys && !(p.apiKey || '').trim() && Boolean(localMatch?.apiKey?.trim());
+      return {
+        ...p,
+        apiKey: keepKey ? localMatch!.apiKey : p.apiKey,
+        customHeaders: mergeCustomHeaders(localMatch?.customHeaders || [], p.customHeaders || []),
+      };
+    });
+    updatedCount = nextProfiles.length;
+  } else {
+    nextProfiles = existingProfiles;
+    for (const p of incomingProfiles) {
+      const idx = nextProfiles.findIndex((e) => e.id === p.id || e.preset === p.preset);
+      if (idx !== -1) {
+        const local = nextProfiles[idx];
+        const keepKey =
+          preserveLocalApiKeys && !(p.apiKey || '').trim() && Boolean(local.apiKey?.trim());
+        nextProfiles[idx] = {
+          ...local,
+          ...p,
+          id: local.id,
+          apiKey: keepKey ? local.apiKey : p.apiKey,
+          customHeaders: mergeCustomHeaders(local.customHeaders || [], p.customHeaders || []),
+        };
+        updatedCount += 1;
+      } else {
+        nextProfiles.push(p);
+        addedCount += 1;
+      }
+    }
+  }
+
+  const nextActiveId =
+    incoming.activeLlmProfileId && nextProfiles.some((p) => p.id === incoming.activeLlmProfileId)
+      ? incoming.activeLlmProfileId
+      : current.activeLlmProfileId;
+
+  const activeProfile =
+    nextProfiles.find((p) => p.id === nextActiveId) || nextProfiles[0];
+
+  const incomingCfg = incoming.llmConfig || {};
+  const keepTopKey =
+    preserveLocalApiKeys &&
+    !(incomingCfg.apiKey || '').trim() &&
+    Boolean(activeProfile?.apiKey?.trim() || current.llmConfig.apiKey?.trim());
+
+  const nextLlmConfig: LlmConfig = {
+    ...current.llmConfig,
+    ...(activeProfile
+      ? {
+          preset: activeProfile.preset,
+          baseUrl: activeProfile.baseUrl,
+          chatPath: activeProfile.chatPath,
+          model: activeProfile.model,
+          apiKey: activeProfile.apiKey,
+          userAgent: activeProfile.userAgent,
+          sessionId: activeProfile.sessionId || current.llmConfig.sessionId,
+          customHeaders: activeProfile.customHeaders,
+          thinkingEnabled: activeProfile.thinkingEnabled,
+          thinkingBudget: activeProfile.thinkingBudget,
+          reasoningEffort: activeProfile.reasoningEffort,
+          thinkingParamStyle: activeProfile.thinkingParamStyle,
+          maxTokens: activeProfile.maxTokens,
+          enableStream: activeProfile.enableStream,
+        }
+      : {}),
+    ...(incomingCfg.preset ? { preset: incomingCfg.preset } : {}),
+    ...(incomingCfg.baseUrl ? { baseUrl: incomingCfg.baseUrl } : {}),
+    ...(incomingCfg.chatPath ? { chatPath: incomingCfg.chatPath } : {}),
+    ...(incomingCfg.model ? { model: incomingCfg.model } : {}),
+    ...(typeof incomingCfg.thinkingEnabled === 'boolean'
+      ? { thinkingEnabled: incomingCfg.thinkingEnabled }
+      : {}),
+    ...(typeof incomingCfg.enableStream === 'boolean'
+      ? { enableStream: incomingCfg.enableStream }
+      : {}),
+    apiKey: keepTopKey
+      ? activeProfile?.apiKey || current.llmConfig.apiKey
+      : incomingCfg.apiKey ?? activeProfile?.apiKey ?? '',
+    customHeaders: mergeCustomHeaders(
+      current.llmConfig.customHeaders || [],
+      incomingCfg.customHeaders || activeProfile?.customHeaders || [],
+    ),
+  };
+
+  return {
+    llmProfiles: nextProfiles,
+    activeLlmProfileId: nextActiveId,
+    llmConfig: nextLlmConfig,
+    addedCount,
+    updatedCount,
+  };
+}
+
+function mergeSingleStore(existing: StoreProfile, incoming: StoreProfile): StoreProfile {
+  const faqRes = mergeArrayByKey(
+    existing.faqs || [],
+    incoming.faqs || [],
+    (x) => normalizeText(x.question),
+  );
+  const prodRes = mergeArrayByKey(
+    existing.products || [],
+    incoming.products || [],
+    (x) => `${normalizeText(x.linkNo)}::${normalizeText(x.name)}`,
+  );
+  const docRes = mergeArrayByKey(
+    existing.knowledgeDocs || [],
+    incoming.knowledgeDocs || [],
+    (x) => normalizeText(x.title),
+  );
+  const scRes = mergeArrayByKey(
+    existing.scripts || [],
+    incoming.scripts || [],
+    (x) => `${normalizeText(x.category)}::${normalizeText(x.title)}`,
+  );
+  const wRes = mergeArrayByKey(
+    existing.warmups || [],
+    incoming.warmups || [],
+    (x) => normalizeText(x.text),
+  );
+  const remRes = mergeArrayByKey(
+    existing.reminders || [],
+    incoming.reminders || [],
+    (x) => normalizeText(x.title),
+  );
+  const filterRes = mergeFilterConfig(existing.filterConfig, incoming.filterConfig);
+
+  return {
+    ...existing,
+    ...incoming,
+    id: existing.id,
+    matchRules: {
+      roomIds: [
+        ...new Set([...(existing.matchRules?.roomIds || []), ...(incoming.matchRules?.roomIds || [])]),
+      ],
+      titleKeywords: [
+        ...new Set([
+          ...(existing.matchRules?.titleKeywords || []),
+          ...(incoming.matchRules?.titleKeywords || []),
+        ]),
+      ],
+      urlPatterns: [
+        ...new Set([
+          ...(existing.matchRules?.urlPatterns || []),
+          ...(incoming.matchRules?.urlPatterns || []),
+        ]),
+      ],
+    },
+    faqs: faqRes.merged,
+    products: prodRes.merged,
+    knowledgeDocs: docRes.merged,
+    scripts: scRes.merged,
+    warmups: wRes.merged,
+    reminders: remRes.merged,
+    filterConfig: filterRes.merged,
+    idleWarmupConfig: { ...existing.idleWarmupConfig, ...(incoming.idleWarmupConfig || {}) },
+    streamKeepaliveConfig: {
+      ...existing.streamKeepaliveConfig,
+      ...(incoming.streamKeepaliveConfig || {}),
+    },
+    llmOverride: {
+      ...existing.llmOverride,
+      ...(incoming.llmOverride || {}),
+    },
+  };
+}
+
+function getSectionLabel(key: ConfigBundleSectionKey): string {
+  return CONFIG_BUNDLE_SECTIONS.find((s) => s.key === key)?.label || key;
+}
+
+export function applyConfigBundleImport(
+  current: AssistantStateBundle,
+  bundle: ConfigBundlePackage,
+  options: {
+    mode: ConfigBundleImportMode;
+    selectedSections?: ConfigBundleSectionKey[];
+    preserveLocalApiKeys?: boolean;
+  },
+): { nextState: AssistantStateBundle; summary: ConfigBundleImportSummary } {
+  const base = normalizeStateBundle(cloneJson(current));
+  const mode = options.mode;
+  const preserveLocalApiKeys = options.preserveLocalApiKeys !== false;
+  const available = new Set(detectSectionsFromData(bundle.data));
+  const selected = (
+    options.selectedSections && options.selectedSections.length > 0
+      ? options.selectedSections
+      : bundle.sections
+  ).filter((s) => available.has(s));
+
+  const previews: ConfigBundleSectionPreview[] = [];
+  let totalAdded = 0;
+  let totalUpdated = 0;
+
+  for (const section of selected) {
+    const label = getSectionLabel(section);
+    switch (section) {
+      case 'faqs': {
+        const inc = bundle.data.faqs || [];
+        const existingCount = base.faqs.length;
+        if (mode === 'overwrite') {
+          base.faqs = cloneJson(inc);
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: inc.length,
+            updatedCount: 0,
+            mode,
+          });
+          totalAdded += inc.length;
+        } else {
+          const res = mergeArrayByKey(base.faqs, inc, (x) => normalizeText(x.question));
+          base.faqs = res.merged;
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: res.addedCount,
+            updatedCount: res.updatedCount,
+            mode,
+          });
+          totalAdded += res.addedCount;
+          totalUpdated += res.updatedCount;
+        }
+        break;
+      }
+      case 'products': {
+        const inc = bundle.data.products || [];
+        const existingCount = base.products.length;
+        if (mode === 'overwrite') {
+          base.products = cloneJson(inc);
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: inc.length,
+            updatedCount: 0,
+            mode,
+          });
+          totalAdded += inc.length;
+        } else {
+          const res = mergeArrayByKey(
+            base.products,
+            inc,
+            (x) => `${normalizeText(x.linkNo)}::${normalizeText(x.name)}`,
+          );
+          base.products = res.merged;
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: res.addedCount,
+            updatedCount: res.updatedCount,
+            mode,
+          });
+          totalAdded += res.addedCount;
+          totalUpdated += res.updatedCount;
+        }
+        break;
+      }
+      case 'knowledgeDocs': {
+        const inc = bundle.data.knowledgeDocs || [];
+        const existingCount = base.knowledgeDocs.length;
+        if (mode === 'overwrite') {
+          base.knowledgeDocs = cloneJson(inc);
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: inc.length,
+            updatedCount: 0,
+            mode,
+          });
+          totalAdded += inc.length;
+        } else {
+          const res = mergeArrayByKey(base.knowledgeDocs, inc, (x) => normalizeText(x.title));
+          base.knowledgeDocs = res.merged;
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: res.addedCount,
+            updatedCount: res.updatedCount,
+            mode,
+          });
+          totalAdded += res.addedCount;
+          totalUpdated += res.updatedCount;
+        }
+        break;
+      }
+      case 'warmups': {
+        const inc = bundle.data.warmups || [];
+        const existingCount = base.warmups.length;
+        if (mode === 'overwrite') {
+          base.warmups = cloneJson(inc);
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: inc.length,
+            updatedCount: 0,
+            mode,
+          });
+          totalAdded += inc.length;
+        } else {
+          const res = mergeArrayByKey(base.warmups, inc, (x) => normalizeText(x.text));
+          base.warmups = res.merged;
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: res.addedCount,
+            updatedCount: res.updatedCount,
+            mode,
+          });
+          totalAdded += res.addedCount;
+          totalUpdated += res.updatedCount;
+        }
+        break;
+      }
+      case 'scripts': {
+        const inc = bundle.data.scripts || [];
+        const existingCount = base.scripts.length;
+        if (mode === 'overwrite') {
+          base.scripts = cloneJson(inc);
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: inc.length,
+            updatedCount: 0,
+            mode,
+          });
+          totalAdded += inc.length;
+        } else {
+          const res = mergeArrayByKey(
+            base.scripts,
+            inc,
+            (x) => `${normalizeText(x.category)}::${normalizeText(x.title)}`,
+          );
+          base.scripts = res.merged;
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: res.addedCount,
+            updatedCount: res.updatedCount,
+            mode,
+          });
+          totalAdded += res.addedCount;
+          totalUpdated += res.updatedCount;
+        }
+        break;
+      }
+      case 'reminders': {
+        const inc = bundle.data.reminders || [];
+        const existingCount = base.reminders.length;
+        if (mode === 'overwrite') {
+          base.reminders = cloneJson(inc);
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: inc.length,
+            updatedCount: 0,
+            mode,
+          });
+          totalAdded += inc.length;
+        } else {
+          const res = mergeArrayByKey(base.reminders, inc, (x) => normalizeText(x.title));
+          base.reminders = res.merged;
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: inc.length,
+            addedCount: res.addedCount,
+            updatedCount: res.updatedCount,
+            mode,
+          });
+          totalAdded += res.addedCount;
+          totalUpdated += res.updatedCount;
+        }
+        break;
+      }
+      case 'filterConfig': {
+        const inc = bundle.data.filterConfig;
+        if (inc) {
+          const existingCount = base.filterConfig.blockRules.length;
+          const incCount = (inc.blockRules || []).length;
+          if (mode === 'overwrite') {
+            base.filterConfig = cloneJson(inc);
+            previews.push({
+              section,
+              label,
+              existingCount,
+              incomingCount: incCount,
+              addedCount: incCount,
+              updatedCount: 1,
+              mode,
+            });
+            totalUpdated += 1;
+          } else {
+            const res = mergeFilterConfig(base.filterConfig, inc);
+            base.filterConfig = res.merged;
+            previews.push({
+              section,
+              label,
+              existingCount,
+              incomingCount: incCount,
+              addedCount: res.addedCount,
+              updatedCount: res.updatedCount,
+              mode,
+            });
+            totalAdded += res.addedCount;
+            totalUpdated += res.updatedCount;
+          }
+        }
+        break;
+      }
+      case 'llmPrompts': {
+        const inc = bundle.data.llmPrompts;
+        if (inc) {
+          base.llmConfig = {
+            ...base.llmConfig,
+            ...cloneJson(inc),
+          };
+          previews.push({
+            section,
+            label,
+            existingCount: 1,
+            incomingCount: 1,
+            addedCount: 0,
+            updatedCount: 1,
+            mode,
+          });
+          totalUpdated += 1;
+        }
+        break;
+      }
+      case 'llmProviders': {
+        const inc = bundle.data.llmProviders;
+        if (inc) {
+          const existingCount = base.llmProfiles.length;
+          const incCount = (inc.llmProfiles || []).length;
+          const res = mergeProvidersPayload(base, inc, mode, preserveLocalApiKeys);
+          base.llmProfiles = res.llmProfiles;
+          base.activeLlmProfileId = res.activeLlmProfileId;
+          base.llmConfig = res.llmConfig;
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: incCount,
+            addedCount: res.addedCount,
+            updatedCount: res.updatedCount,
+            mode,
+          });
+          totalAdded += res.addedCount;
+          totalUpdated += res.updatedCount;
+        }
+        break;
+      }
+      case 'idleWarmupConfig': {
+        const inc = bundle.data.idleWarmupConfig;
+        if (inc) {
+          base.idleWarmupConfig =
+            mode === 'overwrite'
+              ? cloneJson(inc)
+              : { ...base.idleWarmupConfig, ...cloneJson(inc) };
+          previews.push({
+            section,
+            label,
+            existingCount: 1,
+            incomingCount: 1,
+            addedCount: 0,
+            updatedCount: 1,
+            mode,
+          });
+          totalUpdated += 1;
+        }
+        break;
+      }
+      case 'streamKeepaliveConfig': {
+        const inc = bundle.data.streamKeepaliveConfig;
+        if (inc) {
+          base.streamKeepaliveConfig =
+            mode === 'overwrite'
+              ? cloneJson(inc)
+              : {
+                  ...base.streamKeepaliveConfig,
+                  ...cloneJson(inc),
+                  promptKeywords: [
+                    ...new Set([
+                      ...(base.streamKeepaliveConfig.promptKeywords || []),
+                      ...(inc.promptKeywords || []),
+                    ]),
+                  ],
+                };
+          previews.push({
+            section,
+            label,
+            existingCount: 1,
+            incomingCount: 1,
+            addedCount: 0,
+            updatedCount: 1,
+            mode,
+          });
+          totalUpdated += 1;
+        }
+        break;
+      }
+      case 'stores': {
+        const incStores = bundle.data.stores || [];
+        const existingCount = base.stores.length;
+        if (mode === 'overwrite') {
+          base.stores = cloneJson(incStores);
+          if (bundle.data.activeStoreId && base.stores.some((s) => s.id === bundle.data.activeStoreId)) {
+            base.activeStoreId = bundle.data.activeStoreId;
+          } else if (base.stores[0]) {
+            base.activeStoreId = base.stores[0].id;
+          }
+          const activeStore = base.stores.find((s) => s.id === base.activeStoreId);
+          if (activeStore) {
+            base.faqs = cloneJson(activeStore.faqs);
+            base.products = cloneJson(activeStore.products);
+            base.knowledgeDocs = cloneJson(activeStore.knowledgeDocs);
+            base.scripts = cloneJson(activeStore.scripts);
+            base.warmups = cloneJson(activeStore.warmups);
+            base.reminders = cloneJson(activeStore.reminders);
+            base.idleWarmupConfig = cloneJson(activeStore.idleWarmupConfig);
+            base.filterConfig = cloneJson(activeStore.filterConfig);
+            base.streamKeepaliveConfig = cloneJson(activeStore.streamKeepaliveConfig);
+          }
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: incStores.length,
+            addedCount: incStores.length,
+            updatedCount: 0,
+            mode,
+          });
+          totalAdded += incStores.length;
+        } else {
+          let addedStores = 0;
+          let updatedStores = 0;
+          const nextStores = cloneJson(base.stores);
+          for (const incStore of incStores) {
+            const idx = nextStores.findIndex(
+              (s) => s.id === incStore.id || normalizeText(s.name) === normalizeText(incStore.name),
+            );
+            if (idx !== -1) {
+              nextStores[idx] = mergeSingleStore(nextStores[idx], incStore);
+              updatedStores += 1;
+            } else {
+              nextStores.push(cloneJson(incStore));
+              addedStores += 1;
+            }
+          }
+          base.stores = nextStores;
+          const activeStore = base.stores.find((s) => s.id === base.activeStoreId);
+          if (activeStore) {
+            base.faqs = cloneJson(activeStore.faqs);
+            base.products = cloneJson(activeStore.products);
+            base.knowledgeDocs = cloneJson(activeStore.knowledgeDocs);
+            base.scripts = cloneJson(activeStore.scripts);
+            base.warmups = cloneJson(activeStore.warmups);
+            base.reminders = cloneJson(activeStore.reminders);
+            base.idleWarmupConfig = cloneJson(activeStore.idleWarmupConfig);
+            base.filterConfig = cloneJson(activeStore.filterConfig);
+            base.streamKeepaliveConfig = cloneJson(activeStore.streamKeepaliveConfig);
+          }
+          previews.push({
+            section,
+            label,
+            existingCount,
+            incomingCount: incStores.length,
+            addedCount: addedStores,
+            updatedCount: updatedStores,
+            mode,
+          });
+          totalAdded += addedStores;
+          totalUpdated += updatedStores;
+        }
+        break;
+      }
+    }
+  }
+
+  const nextState = normalizeStateBundle(base);
+  return {
+    nextState,
+    summary: {
+      mode,
+      appliedSections: selected,
+      totalAdded,
+      totalUpdated,
+      previews,
+    },
+  };
+}
+
+export function previewConfigBundleImport(
+  current: AssistantStateBundle,
+  bundle: ConfigBundlePackage,
+  options: {
+    mode: ConfigBundleImportMode;
+    selectedSections?: ConfigBundleSectionKey[];
+  },
+): ConfigBundleImportSummary {
+  return applyConfigBundleImport(current, bundle, {
+    mode: options.mode,
+    selectedSections: options.selectedSections,
+    preserveLocalApiKeys: true,
+  }).summary;
+}

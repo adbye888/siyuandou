@@ -1,0 +1,525 @@
+import { formatDateKey, generateId } from './presets.js';
+import type {
+  BlockRule,
+  CommentFilterVerdict,
+  CommentItem,
+  FaqItem,
+  FaqMatchResult,
+  FilterConfig,
+  RoomStatus,
+  StoreProfile,
+  StreamPauseSample,
+  StreamPauseSummary,
+  TopicRecord,
+  UserContextTurn,
+  WarmupGroupStat,
+  WarmupTopicItem,
+} from './types.js';
+
+const QUESTION_PATTERNS = [
+  /[?？]$/,
+  /[?？]/,
+  /(吗|呢|么|嘛|啥|什么|怎么|怎样|多少|几|多高|多大|多长|多宽|多重|哪|有没有|是不是|能不能|可不可以|行不行|好不好|会吗|掉吗|送啥|发啥|包邮|有货|链接|看看|展示|区别|对比|值吗|差在哪)/,
+  /(颜色|金色|香槟|枪灰|银色|灰色|黑色|白色|奶白|材质|岩板|马鞍皮|不锈钢|304|电镀|掉色|掉漆|氧化|指纹|生锈|橡胶|合金|铁|钢|尺寸|cm|厘米|承重|拖地|安装|打孔|毛刺|勾丝|异味|甲醛|木地板|刮花|镜子|防爆|快递|发货|运费|破损|包赔|送货上门|售后|保修|质保|价格|多少钱|几号|贵|定制|发票|开票|奶油风|意式|轻奢)/i,
+];
+
+const TOPIC_RULES: Array<{ topic: string; pattern: RegExp }> = [
+  { topic: '质感价值', pattern: /(贵|值吗|区别|差在哪|一两百|铁艺|档次|做工|质感)/ },
+  { topic: '材质工艺', pattern: /(材质|材料|岩板|马鞍皮|不锈钢|304|电镀|掉色|掉漆|氧化|指纹|生锈|橡胶|硅胶|合金|铁|钢|实木|皮|塑料|脱皮|掉渣|渗色|贴皮)/ },
+  { topic: '尺寸规格', pattern: /(尺寸|多大|多高|多长|多宽|cm|厘米|米|占地|空间|小户型|规格|进深|床尾|门后|过道|踢脚线|拖地|178|120)/i },
+  { topic: '风格搭配', pattern: /(颜色|色差|金色|香槟|枪灰|银色|灰色|黑色|白色|奶白|奶油风|意式|轻奢|原木|百搭|土气|好看|颜值)/ },
+  { topic: '承重耐用', pattern: /(承重|结实|稳|晃|倒|歪|压弯|耐用|厚衣服|羽绒服|羊绒|大衣|多少斤)/ },
+  { topic: '环保细节', pattern: /(毛刺|焊点|光滑|勾丝|勾坏|真丝|异味|味道|甲醛|环保|宝宝|孕妇|卧室|木地板|柔光砖|刮花|划伤|防滑垫|静音)/ },
+  { topic: '功能收纳', pattern: /(镜子|试衣镜|全身镜|防爆|变形|旋转|收纳篮|滑轮|轮子|万向轮|刹车|锁止|包包)/ },
+  { topic: '价格优惠', pattern: /(多少钱|价格|优惠|券|划算|降价|便宜|搞活动|赠品|送什么|多件|两件|定制|开票|发票)/ },
+  { topic: '物流发货', pattern: /(发货|快递|物流|顺丰|德邦|包邮|运费|几天|现货|预售|偏远|地址|送货上门|破损|碎了|包赔|木架)/ },
+  { topic: '安装使用', pattern: /(安装|装|打孔|工具|说明书|拆卸|清洗|移动)/ },
+  { topic: '售后保障', pattern: /(售后|退换|保修|质保|坏了|少件|运费险)/ },
+  { topic: '看货展示', pattern: /(看看|展示|近景|细节|试穿|试挂|几号链接|小黄车|上链接|敲一下|擦一下)/ },
+];
+
+export function normalizeText(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[\s，。！？、,.!?:;"'“”‘’()（）【】[\]~～]+/g, '');
+}
+
+export function detectQuestion(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) return false;
+  return QUESTION_PATTERNS.some((re) => re.test(cleaned));
+}
+
+export function classifyTopics(text: string, matchedFaqCategory?: string): string[] {
+  const topics: string[] = [];
+  for (const rule of TOPIC_RULES) {
+    if (rule.pattern.test(text) && !topics.includes(rule.topic)) {
+      topics.push(rule.topic);
+    }
+  }
+  if (matchedFaqCategory && matchedFaqCategory.trim() && !topics.includes(matchedFaqCategory.trim())) {
+    topics.push(matchedFaqCategory.trim());
+  }
+  if (topics.length === 0) {
+    topics.push(detectQuestion(text) ? '其他咨询' : '普通互动');
+  }
+  return topics;
+}
+
+function bigrams(str: string): Set<string> {
+  const set = new Set<string>();
+  if (str.length < 2) {
+    if (str.length === 1) set.add(str);
+    return set;
+  }
+  for (let i = 0; i < str.length - 1; i += 1) {
+    set.add(str.slice(i, i + 2));
+  }
+  return set;
+}
+
+function diceSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const setA = bigrams(a);
+  const setB = bigrams(b);
+  let intersection = 0;
+  for (const item of setA) {
+    if (setB.has(item)) intersection += 1;
+  }
+  return (2 * intersection) / (setA.size + setB.size);
+}
+
+export function matchFaqs(text: string, faqs: FaqItem[], limit = 3): FaqMatchResult[] {
+  const normInput = normalizeText(text);
+  if (!normInput) return [];
+
+  const results: FaqMatchResult[] = [];
+  for (const faq of faqs) {
+    if (!faq.enabled) continue;
+    let score = 0;
+    const matchedKeywords: string[] = [];
+
+    for (const rawKw of faq.keywords) {
+      const kw = normalizeText(rawKw);
+      if (!kw) continue;
+      if (normInput.includes(kw)) {
+        matchedKeywords.push(rawKw);
+        score += kw.length >= 2 ? 0.45 : 0.25;
+      }
+    }
+
+    const normQ = normalizeText(faq.question);
+    const sim = diceSimilarity(normInput, normQ);
+    if (normQ && (normInput.includes(normQ) || normQ.includes(normInput))) {
+      score += 0.5;
+    } else {
+      score += sim * 0.65;
+    }
+
+    const clamped = Math.min(1, Number(score.toFixed(3)));
+    if (matchedKeywords.length > 0 || clamped >= 0.26) {
+      results.push({ faq, score: clamped, matchedKeywords });
+    }
+  }
+
+  results.sort((a, b) => b.score - a.score);
+  return results.slice(0, limit);
+}
+
+export function getWarmupGroups(warmups: WarmupTopicItem[]): WarmupGroupStat[] {
+  const map = new Map<string, { total: number; enabled: number }>();
+  for (const w of warmups) {
+    const name = (w.category || '默认分组').trim() || '默认分组';
+    const prev = map.get(name) || { total: 0, enabled: 0 };
+    prev.total += 1;
+    if (w.enabled) prev.enabled += 1;
+    map.set(name, prev);
+  }
+  return [...map.entries()]
+    .map(([name, stat]) => ({ name, ...stat }))
+    .sort((a, b) => b.enabled - a.enabled || b.total - a.total || a.name.localeCompare(b.name));
+}
+
+export function pickWarmupSuggestions(
+  warmups: WarmupTopicItem[],
+  faqs: FaqItem[],
+  recentTexts: string[],
+  count = 3,
+  groupFilter?: string,
+): WarmupTopicItem[] {
+  const recentSet = new Set(recentTexts.map((t) => normalizeText(t)));
+  const cleanGroup = (groupFilter || '').trim();
+  const hasGroup = Boolean(cleanGroup && cleanGroup !== 'ALL');
+
+  const enabledWarmups = warmups.filter((w) => w.enabled && w.text.trim());
+  const pool: WarmupTopicItem[] = hasGroup
+    ? enabledWarmups.filter((w) => (w.category || '默认分组').trim() === cleanGroup)
+    : [...enabledWarmups];
+
+  // Supplement from enabled FAQs matching the group (or general pool if no group specified)
+  if (pool.length < count) {
+    for (const faq of faqs) {
+      if (!faq.enabled || !faq.question.trim()) continue;
+      if (hasGroup && (faq.category || '').trim() !== cleanGroup) continue;
+      const exists = pool.some((p) => normalizeText(p.text) === normalizeText(faq.question));
+      if (!exists) {
+        pool.push({
+          id: `faq_warmup_${faq.id}`,
+          category: faq.category || '客户高频问题',
+          text: faq.question,
+          enabled: true,
+        });
+      }
+    }
+  }
+
+  const fresh = pool.filter((item) => !recentSet.has(normalizeText(item.text)));
+  const used = pool.filter((item) => recentSet.has(normalizeText(item.text)));
+  return [...fresh, ...used].slice(0, count);
+}
+
+export function hasSimilarWarmup(warmups: WarmupTopicItem[], text: string): boolean {
+  const norm = normalizeText(text);
+  if (!norm) return false;
+  return warmups.some((w) => normalizeText(w.text) === norm);
+}
+
+export function createWarmupFromQuestion(
+  questionText: string,
+  topics: string[] = [],
+  categoryOverride?: string,
+): WarmupTopicItem {
+  const cleaned = questionText.replace(/\s+/g, ' ').trim();
+  const category = (categoryOverride || topics[0] || '高频暖场').trim() || '高频暖场';
+  return {
+    id: generateId('warmup'),
+    category,
+    text: cleaned,
+    enabled: true,
+  };
+}
+
+export function buildTopicRecordFromComment(
+  comment: CommentItem,
+  matches: FaqMatchResult[],
+): TopicRecord {
+  const topMatch = matches[0];
+  const topics = comment.topics.length
+    ? comment.topics
+    : classifyTopics(comment.text, topMatch?.faq.category);
+
+  return {
+    id: comment.id,
+    date: formatDateKey(comment.timestamp),
+    timestamp: comment.timestamp,
+    roomId: comment.roomId,
+    roomTitle: comment.roomTitle,
+    author: comment.author,
+    text: comment.text,
+    isQuestion: comment.isQuestion,
+    topics,
+    matchedFaqId: topMatch?.faq.id,
+    matchedFaqQuestion: topMatch?.faq.question,
+  };
+}
+
+export interface ContextHistoryLike {
+  id: string;
+  author: string;
+  text: string;
+  timestamp: number;
+  filledText?: string;
+  isSystem?: boolean;
+  isAnchor?: boolean;
+}
+
+export function extractUserContext(
+  target: Pick<ContextHistoryLike, 'id' | 'author' | 'timestamp'>,
+  history: ContextHistoryLike[],
+  maxTurns = 5,
+  windowMs = 15 * 60_000,
+): UserContextTurn[] {
+  const author = (target.author || '').trim();
+  if (!author || author === '观众' || author === '系统提示' || maxTurns <= 0) {
+    return [];
+  }
+
+  const turns = history
+    .filter((item) => {
+      if (item.id === target.id) return false;
+      if (item.isSystem || item.isAnchor) return false;
+      if ((item.author || '').trim() !== author) return false;
+      if (item.timestamp > target.timestamp) return false;
+      return target.timestamp - item.timestamp <= windowMs;
+    })
+    .sort((a, b) => a.timestamp - b.timestamp)
+    .slice(-maxTurns)
+    .map((item) => ({
+      text: item.text,
+      timestamp: item.timestamp,
+      ...(item.filledText ? { reply: item.filledText } : {}),
+    }));
+
+  return turns;
+}
+
+export function summarizePauseSamples(samples: StreamPauseSample[]): StreamPauseSummary {
+  const valid = samples.filter(
+    (s) => s.trigger !== 'manual-pulse' && typeof s.pausedDurationSec === 'number' && s.pausedDurationSec >= 15,
+  );
+  if (valid.length === 0) {
+    return {
+      sampleCount: 0,
+      minTimeoutSec: 0,
+      avgTimeoutSec: 0,
+      recommendedPulseMinutes: 4,
+    };
+  }
+
+  const durations = valid.map((s) => s.pausedDurationSec);
+  const minTimeoutSec = Math.min(...durations);
+  const avgTimeoutSec = Math.round(durations.reduce((sum, n) => sum + n, 0) / durations.length);
+  const latestTimeoutSec = valid[0]?.pausedDurationSec;
+  const recommendedPulseMinutes = Math.max(1, Math.min(30, Math.floor((minTimeoutSec * 0.75) / 60)));
+
+  return {
+    sampleCount: valid.length,
+    minTimeoutSec,
+    avgTimeoutSec,
+    latestTimeoutSec,
+    recommendedPulseMinutes,
+  };
+}
+
+const SUBSTANTIVE_QUESTION_RE =
+  /(快递|物流|发货|何时|几天|多久|什么时候|顺丰|德邦|地址|修改|退换|售后|保修|质保|发票|开票|备注|颜色|尺寸|多大|多高|多长|多宽|材质|岩板|马鞍皮|不锈钢|电镀|价格|多少钱|差价|破损|承重|掉色|勾丝|地板|镜子|安装|打孔|优惠|赠品|能|可以|吗|呢)/i;
+
+const FILLER_PREFIX_OR_SUFFIX_RE =
+  /(主播|亲爱的|亲|宝宝|老师|麻烦|请问|一下|已经|刚刚|刚|我|这边的|这边|了|啦|哦|呀|啊|呢|吧|哈|嘛|一单|两单|单|号|链接|谢谢|感谢|[\d\s，。！？,.!?:;"'“”‘’()（）【】[\]~～])/gi;
+
+export function countMeaningfulChars(text: string): number {
+  return normalizeText(text).length;
+}
+
+export function countMeaningfulWords(text: string): number {
+  const cleaned = (text || '').trim();
+  if (!cleaned) return 0;
+
+  try {
+    const Seg = (
+      Intl as unknown as {
+        Segmenter?: new (
+          locale: string,
+          opts: { granularity: 'word' },
+        ) => { segment: (input: string) => Iterable<{ isWordLike?: boolean }> };
+      }
+    ).Segmenter;
+    if (typeof Seg === 'function') {
+      const seg = new Seg('zh-CN', { granularity: 'word' });
+      let count = 0;
+      for (const item of seg.segment(cleaned)) {
+        if (item.isWordLike) count += 1;
+      }
+      return count;
+    }
+  } catch {
+    // fallback below
+  }
+
+  const norm = normalizeText(cleaned);
+  return norm ? Math.max(1, norm.length) : 0;
+}
+
+export function matchBlockRule(text: string, rule: BlockRule): boolean {
+  const rawPattern = (rule.pattern || '').trim();
+  if (!rawPattern) return false;
+  const normText = normalizeText(text);
+  if (!normText) return false;
+
+  if (rule.mode === 'exact') {
+    return normText === normalizeText(rawPattern);
+  }
+
+  if (rule.mode === 'broad') {
+    const normPattern = normalizeText(rawPattern);
+    return Boolean(normPattern) && normText.includes(normPattern);
+  }
+
+  // 'core' mode
+  if (rawPattern.includes('+')) {
+    const tokens = rawPattern
+      .split('+')
+      .map((t) => normalizeText(t))
+      .filter(Boolean);
+    return tokens.length > 0 && tokens.every((tok) => normText.includes(tok));
+  }
+
+  const normPattern = normalizeText(rawPattern);
+  if (!normPattern || !normText.includes(normPattern)) return false;
+
+  if (SUBSTANTIVE_QUESTION_RE.test(text)) {
+    return false;
+  }
+
+  const stripped = normText
+    .replace(new RegExp(normPattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '')
+    .replace(FILLER_PREFIX_OR_SUFFIX_RE, '')
+    .trim();
+
+  return stripped.length <= 2;
+}
+
+export function evaluateCommentFilter(
+  comment: Pick<CommentItem, 'author' | 'text' | 'isAnchor' | 'isSystem' | 'isQuestion'>,
+  filterConfig: FilterConfig,
+): CommentFilterVerdict {
+  const charCount = countMeaningfulChars(comment.text);
+  const wordCount = countMeaningfulWords(comment.text);
+
+  if (filterConfig.hideSystem && comment.isSystem) {
+    return {
+      visibleInAdmin: false,
+      eligibleForAutoAi: false,
+      hiddenReason: '系统动态',
+      charCount,
+      wordCount,
+    };
+  }
+  if (filterConfig.hideAnchor && comment.isAnchor) {
+    return {
+      visibleInAdmin: false,
+      eligibleForAutoAi: false,
+      hiddenReason: '主播消息',
+      charCount,
+      wordCount,
+    };
+  }
+  const ignored = new Set((filterConfig.ignoredNicknames || []).map((n) => n.trim()).filter(Boolean));
+  if (ignored.has((comment.author || '').trim())) {
+    return {
+      visibleInAdmin: false,
+      eligibleForAutoAi: false,
+      hiddenReason: '忽略昵称',
+      charCount,
+      wordCount,
+    };
+  }
+
+  const trimmed = (comment.text || '').trim();
+  if (
+    filterConfig.hideNumericOnly &&
+    charCount <= 6 &&
+    /^[0-9a-zA-Z\s.,!?~，。！？·\-_+*#@]+$/.test(trimmed)
+  ) {
+    return {
+      visibleInAdmin: false,
+      eligibleForAutoAi: false,
+      hiddenReason: '纯数字/符号刷屏',
+      charCount,
+      wordCount,
+    };
+  }
+
+  if (filterConfig.enableBlockRules) {
+    for (const rule of filterConfig.blockRules || []) {
+      if (!rule.enabled) continue;
+      if (matchBlockRule(comment.text, rule)) {
+        return {
+          visibleInAdmin: false,
+          eligibleForAutoAi: false,
+          hiddenReason: `屏蔽(${rule.mode}): ${rule.pattern}`,
+          charCount,
+          wordCount,
+        };
+      }
+    }
+  }
+
+  if ((filterConfig.minDisplayChars || 0) > 0 && charCount < filterConfig.minDisplayChars) {
+    return {
+      visibleInAdmin: false,
+      eligibleForAutoAi: false,
+      hiddenReason: `字数少于 ${filterConfig.minDisplayChars}`,
+      charCount,
+      wordCount,
+    };
+  }
+
+  if ((filterConfig.minDisplayWords || 0) > 0 && wordCount < filterConfig.minDisplayWords) {
+    return {
+      visibleInAdmin: false,
+      eligibleForAutoAi: false,
+      hiddenReason: `词数少于 ${filterConfig.minDisplayWords}`,
+      charCount,
+      wordCount,
+    };
+  }
+
+  if (filterConfig.questionOnly && !comment.isQuestion) {
+    return {
+      visibleInAdmin: false,
+      eligibleForAutoAi: false,
+      hiddenReason: '非提问消息',
+      charCount,
+      wordCount,
+    };
+  }
+
+  const minAiChars = filterConfig.minAiDraftChars || 0;
+  const minAiWords = filterConfig.minAiDraftWords || 0;
+  const eligibleForAutoAi =
+    Boolean(comment.isQuestion) &&
+    (minAiChars <= 0 || charCount >= minAiChars) &&
+    (minAiWords <= 0 || wordCount >= minAiWords);
+
+  return {
+    visibleInAdmin: true,
+    eligibleForAutoAi,
+    charCount,
+    wordCount,
+  };
+}
+
+export function matchStoreForRoom(
+  stores: StoreProfile[],
+  room: Pick<RoomStatus, 'roomId' | 'roomTitle' | 'url'>,
+): { store: StoreProfile; matchedBy: 'roomId' | 'titleKeyword' | 'urlPattern' } | null {
+  const roomId = (room.roomId || '').trim();
+  const titleLower = (room.roomTitle || '').trim().toLowerCase();
+  const urlLower = (room.url || '').trim().toLowerCase();
+
+  if (roomId && roomId !== 'unknown') {
+    for (const store of stores) {
+      const ids = (store.matchRules?.roomIds || []).map((x) => x.trim()).filter(Boolean);
+      if (ids.includes(roomId)) {
+        return { store, matchedBy: 'roomId' };
+      }
+    }
+  }
+
+  if (titleLower) {
+    for (const store of stores) {
+      const kws = (store.matchRules?.titleKeywords || [])
+        .map((x) => x.trim().toLowerCase())
+        .filter(Boolean);
+      if (kws.some((kw) => titleLower.includes(kw))) {
+        return { store, matchedBy: 'titleKeyword' };
+      }
+    }
+  }
+
+  if (urlLower) {
+    for (const store of stores) {
+      const patterns = (store.matchRules?.urlPatterns || [])
+        .map((x) => x.trim().toLowerCase())
+        .filter(Boolean);
+      if (patterns.some((p) => urlLower.includes(p))) {
+        return { store, matchedBy: 'urlPattern' };
+      }
+    }
+  }
+
+  return null;
+}

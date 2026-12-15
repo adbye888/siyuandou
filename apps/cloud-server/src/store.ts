@@ -1,0 +1,600 @@
+import { randomBytes } from 'node:crypto';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import {
+  ALL_BUNDLE_SECTION_KEYS,
+  applyConfigBundleImport,
+  applyStoreToState,
+  createDefaultKpiTargets,
+  createDefaultStateBundle,
+  exportConfigBundle,
+  formatDateKey,
+  generateId,
+  normalizeStateBundle,
+  type AssistantStateBundle,
+  type CloudTeamConfig,
+  type CloudUserOverride,
+  type CloudUserPublic,
+  type CloudUserRole,
+  type ConfigBundleImportMode,
+  type ConfigBundleImportSummary,
+  type ConfigBundlePackage,
+  type ConfigBundleSectionKey,
+  type KpiTargetsConfig,
+  type OperatorActionEvent,
+} from '@douyin-assistant/shared';
+import { hashPassword } from './auth.js';
+
+export interface CloudUserRecord extends CloudUserPublic {
+  passwordHash: string;
+}
+
+interface StoredTeamConfig {
+  configVersion: number;
+  updatedAt: number;
+  updatedBy: string;
+  notice?: string;
+  state: AssistantStateBundle;
+  kpiTargets: KpiTargetsConfig;
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  renameSync(tmpPath, filePath);
+}
+
+function readJsonOrNull<T>(filePath: string): T | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+function isValidDateKey(date: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(date);
+}
+
+export function toPublicUser(u: CloudUserRecord): CloudUserPublic {
+  return {
+    id: u.id,
+    username: u.username,
+    displayName: u.displayName,
+    role: u.role,
+    enabled: u.enabled,
+    boundStoreId: u.boundStoreId,
+    notes: u.notes,
+    mustChangePassword: u.mustChangePassword,
+    createdAt: u.createdAt,
+    lastLoginAt: u.lastLoginAt,
+  };
+}
+
+export class CloudDataStore {
+  readonly dataDir: string;
+  readonly eventsDir: string;
+  readonly jwtSecret: string;
+
+  private users: CloudUserRecord[] = [];
+  private teamConfig!: StoredTeamConfig;
+  private overrides = new Map<string, CloudUserOverride>();
+  private eventIdsByDate = new Map<string, Set<string>>();
+
+  constructor(dataDir: string, options?: { jwtSecret?: string; adminPassword?: string }) {
+    this.dataDir = resolve(dataDir);
+    this.eventsDir = resolve(this.dataDir, 'events');
+    mkdirSync(this.dataDir, { recursive: true });
+    mkdirSync(this.eventsDir, { recursive: true });
+
+    this.jwtSecret = this.loadOrInitSecret(options?.jwtSecret || process.env.CLOUD_SECRET);
+    this.loadOrInitUsers(options?.adminPassword || process.env.ADMIN_PASSWORD);
+    this.loadOrInitTeamConfig();
+    this.loadOverrides();
+  }
+
+  private get secretPath() {
+    return resolve(this.dataDir, 'secret.key');
+  }
+  private get usersPath() {
+    return resolve(this.dataDir, 'users.json');
+  }
+  private get teamConfigPath() {
+    return resolve(this.dataDir, 'team-config.json');
+  }
+  private get overridesPath() {
+    return resolve(this.dataDir, 'user-overrides.json');
+  }
+
+  private eventFilePath(date: string): string {
+    const safe = isValidDateKey(date) ? date : formatDateKey();
+    return resolve(this.eventsDir, `events-${safe}.jsonl`);
+  }
+
+  private loadOrInitSecret(envSecret?: string): string {
+    if (envSecret && envSecret.trim().length >= 16) {
+      return envSecret.trim();
+    }
+    if (existsSync(this.secretPath)) {
+      const val = readFileSync(this.secretPath, 'utf8').trim();
+      if (val.length >= 16) return val;
+    }
+    const generated = randomBytes(32).toString('hex');
+    writeFileSync(this.secretPath, `${generated}\n`, 'utf8');
+    return generated;
+  }
+
+  private loadOrInitUsers(defaultAdminPassword?: string): void {
+    const loaded = readJsonOrNull<CloudUserRecord[]>(this.usersPath);
+    if (Array.isArray(loaded) && loaded.length > 0) {
+      this.users = loaded;
+      return;
+    }
+
+    const adminUsername = (process.env.ADMIN_USERNAME || 'admin').trim() || 'admin';
+    const adminPass = (defaultAdminPassword || 'jjzl123456').trim() || 'jjzl123456';
+    this.users = [
+      {
+        id: 'user_admin',
+        username: adminUsername,
+        displayName: '系统管理员(老板)',
+        role: 'admin',
+        enabled: true,
+        mustChangePassword: true,
+        notes: '默认超级管理员账号，首次登录后建议立即修改密码',
+        createdAt: Date.now(),
+        passwordHash: hashPassword(adminPass),
+      },
+    ];
+    writeJsonAtomic(this.usersPath, this.users);
+  }
+
+  private loadOrInitTeamConfig(): void {
+    const loaded = readJsonOrNull<StoredTeamConfig>(this.teamConfigPath);
+    if (loaded && loaded.state) {
+      this.teamConfig = {
+        configVersion: typeof loaded.configVersion === 'number' ? loaded.configVersion : 1,
+        updatedAt: loaded.updatedAt || Date.now(),
+        updatedBy: loaded.updatedBy || 'system',
+        notice: loaded.notice,
+        state: normalizeStateBundle(loaded.state),
+        kpiTargets: { ...createDefaultKpiTargets(), ...(loaded.kpiTargets || {}) },
+      };
+      return;
+    }
+
+    this.teamConfig = {
+      configVersion: 1,
+      updatedAt: Date.now(),
+      updatedBy: 'system',
+      state: createDefaultStateBundle(),
+      kpiTargets: createDefaultKpiTargets(),
+    };
+    writeJsonAtomic(this.teamConfigPath, this.teamConfig);
+  }
+
+  private loadOverrides(): void {
+    const loaded = readJsonOrNull<CloudUserOverride[]>(this.overridesPath);
+    this.overrides.clear();
+    if (Array.isArray(loaded)) {
+      for (const item of loaded) {
+        if (item?.userId) this.overrides.set(item.userId, item);
+      }
+    }
+  }
+
+  private saveUsers(): void {
+    writeJsonAtomic(this.usersPath, this.users);
+  }
+
+  private saveTeamConfig(): void {
+    writeJsonAtomic(this.teamConfigPath, this.teamConfig);
+  }
+
+  private saveOverrides(): void {
+    writeJsonAtomic(this.overridesPath, [...this.overrides.values()]);
+  }
+
+  // --- Users CRUD ---
+  listUsers(): CloudUserPublic[] {
+    return this.users.map(toPublicUser);
+  }
+
+  findUserById(id: string): CloudUserRecord | undefined {
+    return this.users.find((u) => u.id === id);
+  }
+
+  findUserByUsername(username: string): CloudUserRecord | undefined {
+    const clean = username.trim().toLowerCase();
+    return this.users.find((u) => u.username.trim().toLowerCase() === clean);
+  }
+
+  touchLogin(userId: string): CloudUserPublic | undefined {
+    const idx = this.users.findIndex((u) => u.id === userId);
+    if (idx === -1) return undefined;
+    this.users[idx] = { ...this.users[idx], lastLoginAt: Date.now() };
+    this.saveUsers();
+    return toPublicUser(this.users[idx]);
+  }
+
+  createUser(input: {
+    username: string;
+    password: string;
+    displayName: string;
+    role?: CloudUserRole;
+    boundStoreId?: string;
+    notes?: string;
+    enabled?: boolean;
+  }): { ok: true; user: CloudUserPublic } | { ok: false; error: string } {
+    const username = input.username.trim();
+    const displayName = input.displayName.trim() || username;
+    if (!username || username.length < 2) {
+      return { ok: false, error: '登录账号至少需要 2 个字符' };
+    }
+    if (!input.password || input.password.length < 4) {
+      return { ok: false, error: '登录密码至少需要 4 位' };
+    }
+    if (this.findUserByUsername(username)) {
+      return { ok: false, error: `账号「${username}」已存在` };
+    }
+
+    const record: CloudUserRecord = {
+      id: generateId('emp'),
+      username,
+      displayName,
+      role: input.role === 'admin' ? 'admin' : 'operator',
+      enabled: input.enabled ?? true,
+      boundStoreId: input.boundStoreId,
+      notes: input.notes?.trim() || '',
+      mustChangePassword: false,
+      createdAt: Date.now(),
+      passwordHash: hashPassword(input.password),
+    };
+    this.users.push(record);
+    this.saveUsers();
+    return { ok: true, user: toPublicUser(record) };
+  }
+
+  updateUser(
+    id: string,
+    patch: {
+      displayName?: string;
+      role?: CloudUserRole;
+      enabled?: boolean;
+      boundStoreId?: string;
+      notes?: string;
+      password?: string;
+      mustChangePassword?: boolean;
+    },
+  ): { ok: true; user: CloudUserPublic } | { ok: false; error: string } {
+    const idx = this.users.findIndex((u) => u.id === id);
+    if (idx === -1) {
+      return { ok: false, error: '用户不存在' };
+    }
+    const current = this.users[idx];
+    const next: CloudUserRecord = {
+      ...current,
+      ...(patch.displayName !== undefined ? { displayName: patch.displayName.trim() || current.displayName } : {}),
+      ...(patch.role !== undefined ? { role: patch.role } : {}),
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.boundStoreId !== undefined ? { boundStoreId: patch.boundStoreId } : {}),
+      ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
+      ...(patch.mustChangePassword !== undefined ? { mustChangePassword: patch.mustChangePassword } : {}),
+      ...(patch.password && patch.password.trim().length >= 4
+        ? { passwordHash: hashPassword(patch.password.trim()), mustChangePassword: false }
+        : {}),
+    };
+    this.users[idx] = next;
+    this.saveUsers();
+    return { ok: true, user: toPublicUser(next) };
+  }
+
+  deleteUser(id: string): { ok: boolean; error?: string } {
+    const target = this.findUserById(id);
+    if (!target) return { ok: false, error: '用户不存在' };
+    if (target.role === 'admin') {
+      const adminCount = this.users.filter((u) => u.role === 'admin').length;
+      if (adminCount <= 1) {
+        return { ok: false, error: '必须保留至少一名管理员账号' };
+      }
+    }
+    this.users = this.users.filter((u) => u.id !== id);
+    this.overrides.delete(id);
+    this.saveUsers();
+    this.saveOverrides();
+    return { ok: true };
+  }
+
+  // --- Team Config & Remote Overrides ---
+  getTeamRawState(): {
+    configVersion: number;
+    updatedAt: number;
+    updatedBy: string;
+    notice?: string;
+    state: AssistantStateBundle;
+    kpiTargets: KpiTargetsConfig;
+  } {
+    return this.teamConfig;
+  }
+
+  getTeamConfigView(includeApiKeys = true): CloudTeamConfig {
+    return {
+      configVersion: this.teamConfig.configVersion,
+      updatedAt: this.teamConfig.updatedAt,
+      updatedBy: this.teamConfig.updatedBy,
+      notice: this.teamConfig.notice,
+      bundle: exportConfigBundle(this.teamConfig.state, {
+        sections: ALL_BUNDLE_SECTION_KEYS,
+        includeApiKeys,
+        exportedBy: this.teamConfig.updatedBy,
+      }),
+      kpiTargets: this.teamConfig.kpiTargets,
+    };
+  }
+
+  updateTeamRawState(
+    patch: {
+      state?: Partial<AssistantStateBundle>;
+      kpiTargets?: Partial<KpiTargetsConfig>;
+      notice?: string;
+    },
+    updatedBy: string,
+  ): StoredTeamConfig {
+    const nextState = patch.state
+      ? normalizeStateBundle({
+          ...this.teamConfig.state,
+          ...patch.state,
+          llmConfig: { ...this.teamConfig.state.llmConfig, ...(patch.state.llmConfig || {}) },
+          filterConfig: {
+            ...this.teamConfig.state.filterConfig,
+            ...(patch.state.filterConfig || {}),
+          },
+          idleWarmupConfig: {
+            ...this.teamConfig.state.idleWarmupConfig,
+            ...(patch.state.idleWarmupConfig || {}),
+          },
+          streamKeepaliveConfig: {
+            ...this.teamConfig.state.streamKeepaliveConfig,
+            ...(patch.state.streamKeepaliveConfig || {}),
+          },
+        })
+      : this.teamConfig.state;
+
+    const nextKpiTargets: KpiTargetsConfig = {
+      ...this.teamConfig.kpiTargets,
+      ...(patch.kpiTargets || nextState.kpiTargets || {}),
+    };
+    nextState.kpiTargets = nextKpiTargets;
+
+    this.teamConfig = {
+      configVersion: this.teamConfig.configVersion + 1,
+      updatedAt: Date.now(),
+      updatedBy,
+      notice: patch.notice !== undefined ? patch.notice : this.teamConfig.notice,
+      state: nextState,
+      kpiTargets: nextKpiTargets,
+    };
+    this.saveTeamConfig();
+    return this.teamConfig;
+  }
+
+  importBundleToTeam(
+    bundle: ConfigBundlePackage,
+    options: {
+      mode: ConfigBundleImportMode;
+      selectedSections?: ConfigBundleSectionKey[];
+      preserveLocalApiKeys?: boolean;
+      updatedBy: string;
+      notice?: string;
+    },
+  ): { teamConfig: StoredTeamConfig; summary: ConfigBundleImportSummary } {
+    const applied = applyConfigBundleImport(this.teamConfig.state, bundle, {
+      mode: options.mode,
+      selectedSections: options.selectedSections,
+      preserveLocalApiKeys: options.preserveLocalApiKeys,
+    });
+    const nextKpiTargets = bundle.data.kpiTargets
+      ? { ...this.teamConfig.kpiTargets, ...bundle.data.kpiTargets }
+      : this.teamConfig.kpiTargets;
+
+    applied.nextState.kpiTargets = nextKpiTargets;
+    this.teamConfig = {
+      configVersion: this.teamConfig.configVersion + 1,
+      updatedAt: Date.now(),
+      updatedBy: options.updatedBy,
+      notice: options.notice ?? this.teamConfig.notice,
+      state: applied.nextState,
+      kpiTargets: nextKpiTargets,
+    };
+    this.saveTeamConfig();
+    return { teamConfig: this.teamConfig, summary: applied.summary };
+  }
+
+  getUserOverride(userId: string): CloudUserOverride | null {
+    return this.overrides.get(userId) || null;
+  }
+
+  listUserOverrides(): CloudUserOverride[] {
+    return [...this.overrides.values()];
+  }
+
+  saveUserOverride(
+    userId: string,
+    patch: {
+      forceRoleMode?: CloudUserOverride['forceRoleMode'];
+      assignedStoreId?: string;
+      bundlePatch?: ConfigBundlePackage | null;
+      clear?: boolean;
+    },
+    updatedBy: string,
+  ): CloudUserOverride | null {
+    if (patch.clear) {
+      this.overrides.delete(userId);
+      this.saveOverrides();
+      return null;
+    }
+    const prev = this.overrides.get(userId);
+    const next: CloudUserOverride = {
+      userId,
+      updatedAt: Date.now(),
+      updatedBy,
+      overrideVersion: (prev?.overrideVersion || 0) + 1,
+      forceRoleMode: patch.forceRoleMode !== undefined ? patch.forceRoleMode : prev?.forceRoleMode,
+      assignedStoreId:
+        patch.assignedStoreId !== undefined ? patch.assignedStoreId : prev?.assignedStoreId,
+      bundlePatch:
+        patch.bundlePatch === null
+          ? undefined
+          : patch.bundlePatch !== undefined
+            ? patch.bundlePatch
+            : prev?.bundlePatch,
+    };
+    this.overrides.set(userId, next);
+    this.saveOverrides();
+    return next;
+  }
+
+  buildEffectiveBundleForUser(
+    userId: string,
+    options: { sections?: ConfigBundleSectionKey[]; includeApiKeys?: boolean } = {},
+  ): {
+    configVersion: number;
+    bundle: ConfigBundlePackage;
+    forceRoleMode?: CloudUserOverride['forceRoleMode'];
+    assignedStoreId?: string;
+    kpiTargets: KpiTargetsConfig;
+  } {
+    const user = this.findUserById(userId);
+    const override = this.overrides.get(userId);
+    let effectiveState = normalizeStateBundle(this.teamConfig.state);
+
+    const assignedStoreId = override?.assignedStoreId || user?.boundStoreId;
+    if (assignedStoreId && effectiveState.stores.some((s) => s.id === assignedStoreId)) {
+      effectiveState = applyStoreToState(effectiveState, assignedStoreId);
+    }
+
+    if (override?.bundlePatch) {
+      effectiveState = applyConfigBundleImport(effectiveState, override.bundlePatch, {
+        mode: 'merge',
+        preserveLocalApiKeys: false,
+      }).nextState;
+    }
+
+    const bundle = exportConfigBundle(effectiveState, {
+      sections:
+        options.sections && options.sections.length > 0 ? options.sections : ALL_BUNDLE_SECTION_KEYS,
+      includeApiKeys: options.includeApiKeys !== false,
+      exportedBy: override?.updatedBy || this.teamConfig.updatedBy,
+    });
+
+    const combinedVersion =
+      this.teamConfig.configVersion * 10_000 + (override?.overrideVersion || 0);
+
+    return {
+      configVersion: combinedVersion,
+      bundle,
+      forceRoleMode: override?.forceRoleMode,
+      assignedStoreId,
+      kpiTargets: this.teamConfig.kpiTargets,
+    };
+  }
+
+  // --- Events / KPI JSONL storage ---
+  private getKnownIdsForDate(date: string): Set<string> {
+    const existing = this.eventIdsByDate.get(date);
+    if (existing) return existing;
+
+    const ids = new Set<string>();
+    const fp = this.eventFilePath(date);
+    if (existsSync(fp)) {
+      const lines = readFileSync(fp, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line) as { id?: string };
+          if (parsed?.id) ids.add(parsed.id);
+        } catch {
+          // ignore malformed line
+        }
+      }
+    }
+    this.eventIdsByDate.set(date, ids);
+    return ids;
+  }
+
+  appendEvents(events: OperatorActionEvent[]): { acceptedCount: number; accepted: OperatorActionEvent[] } {
+    const accepted: OperatorActionEvent[] = [];
+    for (const rawEv of events) {
+      if (!rawEv || !rawEv.id || !rawEv.actionType) continue;
+      const date = isValidDateKey(rawEv.date) ? rawEv.date : formatDateKey(rawEv.timestamp || Date.now());
+      const ids = this.getKnownIdsForDate(date);
+      if (ids.has(rawEv.id)) continue;
+
+      const clean: OperatorActionEvent = {
+        ...rawEv,
+        date,
+        timestamp: rawEv.timestamp || Date.now(),
+      };
+      ids.add(clean.id);
+      appendFileSync(this.eventFilePath(date), `${JSON.stringify(clean)}\n`, 'utf8');
+      accepted.push(clean);
+    }
+    return { acceptedCount: accepted.length, accepted };
+  }
+
+  listEventDates(): string[] {
+    const dates = new Set<string>([formatDateKey()]);
+    for (const name of readdirSync(this.eventsDir)) {
+      const m = name.match(/^events-(\d{4}-\d{2}-\d{2})\.jsonl$/);
+      if (m) dates.add(m[1]);
+    }
+    return [...dates].sort((a, b) => b.localeCompare(a));
+  }
+
+  queryEvents(options: {
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+    operatorId?: string;
+  } = {}): OperatorActionEvent[] {
+    let targetDates: string[];
+    if (options.date && isValidDateKey(options.date)) {
+      targetDates = [options.date];
+    } else if (options.startDate || options.endDate) {
+      const start = options.startDate && isValidDateKey(options.startDate) ? options.startDate : '0000-00-00';
+      const end = options.endDate && isValidDateKey(options.endDate) ? options.endDate : '9999-99-99';
+      targetDates = this.listEventDates().filter((d) => d >= start && d <= end);
+    } else {
+      targetDates = [formatDateKey()];
+    }
+
+    const events: OperatorActionEvent[] = [];
+    for (const d of targetDates) {
+      const fp = this.eventFilePath(d);
+      if (!existsSync(fp)) continue;
+      const lines = readFileSync(fp, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line) as OperatorActionEvent;
+          if (options.operatorId && parsed.operatorId !== options.operatorId) continue;
+          events.push(parsed);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return events.sort((a, b) => b.timestamp - a.timestamp);
+  }
+}

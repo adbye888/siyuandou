@@ -1,0 +1,1181 @@
+import type {
+  AssistantStateBundle,
+  BlockRule,
+  CloudSyncConfig,
+  FilterConfig,
+  KnowledgeDocItem,
+  KpiTargetsConfig,
+  LlmConfig,
+  LlmPresetId,
+  LlmProfile,
+  PromptVariableKey,
+  SelectorConfig,
+  StoreLlmOverride,
+  StoreMatchRules,
+  StoreProfile,
+  StreamKeepaliveConfig,
+} from './types.js';
+
+export function generateId(prefix = 'id'): string {
+  const rand =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${Date.now().toString(36)}_${rand}`;
+}
+
+export function generateSessionId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = Array.from({ length: 16 }, () => Math.floor(Math.random() * 256));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function formatDateKey(timestamp = Date.now()): string {
+  const d = new Date(timestamp);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export const DEFAULT_DOUYIN_SELECTORS: SelectorConfig = {
+  chatListSelector: '.webcast-chatroom___list',
+  chatItemSelector: '.webcast-chatroom___item',
+  bottomMessageClass: 'webcast-chatroom___bottom_message',
+  anchorBadgeSelector: 'img[src*="webcast_anchor_badge"]',
+  contentTextSelector: '.webcast-chatroom___content-with-emoji-text',
+  editorSelector: '#chatInput [data-slate-editor="true"][contenteditable="true"]',
+  chatInputContainerSelector: '#chatInput, .webcast-chatroom___input-container, [data-e2e="live-chatting"]',
+};
+
+export interface LlmPresetTemplate {
+  id: LlmPresetId;
+  label: string;
+  baseUrl: string;
+  chatPath: string;
+  model: string;
+  recommendedModels: string[];
+  userAgent: string;
+  description: string;
+  supportsThinking: boolean;
+}
+
+export const LLM_PRESETS: Record<LlmPresetId, LlmPresetTemplate> = {
+  'opencode-go': {
+    id: 'opencode-go',
+    label: 'OpenCode Go',
+    baseUrl: 'https://opencode.ai/zen/go/v1',
+    chatPath: '/chat/completions',
+    model: 'deepseek-v4.1-flash',
+    recommendedModels: ['deepseek-v4.1-flash', 'deepseek-v3.2', 'deepseek-chat'],
+    userAgent: 'douyin-live-assistant/1.0.0',
+    description: '内置 x-opencode-session 与 User-Agent 协议头，默认关闭深度思考加速首字响应',
+    supportsThinking: true,
+  },
+  deepseek: {
+    id: 'deepseek',
+    label: 'DeepSeek 官方',
+    baseUrl: 'https://api.deepseek.com/v1',
+    chatPath: '/chat/completions',
+    model: 'deepseek-chat',
+    recommendedModels: ['deepseek-chat', 'deepseek-reasoner'],
+    userAgent: '',
+    description: 'DeepSeek 官方 API，支持 deepseek-chat / deepseek-reasoner 与 thinking 开关',
+    supportsThinking: true,
+  },
+  siliconflow: {
+    id: 'siliconflow',
+    label: '硅基流动 SiliconFlow',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    chatPath: '/chat/completions',
+    model: 'deepseek-ai/DeepSeek-V3.2',
+    recommendedModels: [
+      'deepseek-ai/DeepSeek-V3.2',
+      'Pro/deepseek-ai/DeepSeek-V3.2',
+      'deepseek-ai/DeepSeek-V3.1',
+      'deepseek-ai/DeepSeek-R1',
+    ],
+    userAgent: '',
+    description: '硅基流动接口，支持 enable_thinking 深度思考与 thinking_budget 控制',
+    supportsThinking: true,
+  },
+  'openai-compatible': {
+    id: 'openai-compatible',
+    label: '自定义 OpenAI 兼容',
+    baseUrl: 'https://api.openai.com/v1',
+    chatPath: '/chat/completions',
+    model: 'gpt-4o-mini',
+    recommendedModels: ['gpt-4o-mini', 'deepseek-chat', 'qwen-plus'],
+    userAgent: '',
+    description: '适用于自定义网关、本地 Ollama 或第三方 OpenAI 兼容中转服务',
+    supportsThinking: true,
+  },
+};
+
+export interface PromptVariableMeta {
+  key: PromptVariableKey;
+  token: string;
+  label: string;
+  description: string;
+  scope: 'reply' | 'warmup' | 'both';
+}
+
+export const PROMPT_VARIABLES: PromptVariableMeta[] = [
+  { key: 'audience_name', token: '{{audience_name}}', label: '观众昵称', description: '当前提问观众昵称', scope: 'reply' },
+  { key: 'audience_message', token: '{{audience_message}}', label: '观众弹幕', description: '当前需要回复的弹幕内容', scope: 'reply' },
+  { key: 'detected_topics', token: '{{detected_topics}}', label: '识别话题', description: '自动识别出的话题标签', scope: 'reply' },
+  { key: 'user_context', token: '{{user_context}}', label: '同用户上下文', description: '该观众近期连续追问记录', scope: 'reply' },
+  { key: 'product_catalog', token: '{{product_catalog}}', label: '商品参数库', description: '链接号/材质/尺寸/快递/发货地等结构化参数', scope: 'both' },
+  { key: 'matched_faqs', token: '{{matched_faqs}}', label: '命中FAQ话术', description: '与当前问题匹配的FAQ及标准答复', scope: 'both' },
+  { key: 'knowledge_docs', token: '{{knowledge_docs}}', label: '资料库知识', description: '工艺/售后/快递规则等补充资料', scope: 'both' },
+  { key: 'recent_warmups', token: '{{recent_warmups}}', label: '已用暖场词', description: '避免重复生成的最近暖场记录', scope: 'warmup' },
+  { key: 'recent_viewer_topics', token: '{{recent_viewer_topics}}', label: '公屏热点话题', description: '近期公屏高频关注词', scope: 'warmup' },
+  { key: 'max_chars', token: '{{max_chars}}', label: '字数上限', description: '单条回复最大字数限制', scope: 'both' },
+];
+
+export const DEFAULT_PROMPT_VARIABLES: PromptVariableKey[] = PROMPT_VARIABLES.map((v) => v.key);
+
+export interface PromptStylePreset {
+  id: string;
+  label: string;
+  description: string;
+  systemPrompt: string;
+  warmupSystemPrompt: string;
+  maxReplyChars: number;
+  temperature: number;
+}
+
+export const DEFAULT_SYSTEM_PROMPT = [
+  '你是轻奢现代家居品牌的直播间官方场控助手，服务中高客单价（几百到一千多元、不锈钢/真空电镀/马鞍皮/真岩板材质）衣帽架/衣帽间直播间。',
+  '回答基调：专业克制、质感自信、重视细节对比（用工艺厚度、材质耐候、护衣细节与售后保障回应高客单顾虑，不打低价战）。',
+  '请结合【该观众近期上下文对话】理解追问指代（如上一句提到的链接号、颜色、材质、尺寸或房型），再严格依据【商品资料】和【优先相关FAQ】作答，绝对不要编造未提及的尺寸、价格、材质标号或物流承诺；资料未写明的请引导主播镜头展示或查看详情页。',
+  '输出要求：生成 2 条可直接发在公屏的口语化回复（用「亲」称呼），每条不超过字数上限。',
+  '只返回 JSON 对象：{"replies": ["回复1", "回复2"]}，不要输出 Markdown 代码块或额外解释。',
+].join('\n');
+
+export const DEFAULT_WARMUP_SYSTEM_PROMPT = [
+  '你是轻奢现代家居直播间的官方场控与主播助理。当前直播间公屏短暂冷场，你需要结合【商品资料】、【FAQ话术】和【近期观众关注话题】，生成 3 条不重复的暖场引导消息，供中控确认后发到公屏，帮助主播自然接话展示高客单工艺（如不锈钢真空电镀、真岩板敲击试重、马鞍皮防水耐刮、护衣倒角打磨、配重稳固测试等），激发品质买家互动。',
+  '要求：语言自然有质感、每条不超过字数上限、避免与【最近已使用暖场】重复，不要编造未提供的参数或承诺。',
+  '只返回 JSON 对象：{"replies": ["暖场1", "暖场2", "暖场3"]}，不要输出 Markdown 代码块或额外解释。',
+].join('\n');
+
+export const DEFAULT_USER_PROMPT_TEMPLATE = [
+  '【观众信息】昵称：{{audience_name}} | 识别话题：{{detected_topics}}',
+  '【当前弹幕问题】{{audience_message}}',
+  '',
+  '【该观众近期上下文对话】',
+  '{{user_context}}',
+  '',
+  '【商品与参数库】',
+  '{{product_catalog}}',
+  '',
+  '【优先参考FAQ话术】',
+  '{{matched_faqs}}',
+  '',
+  '【资料库补充】',
+  '{{knowledge_docs}}',
+  '',
+  '只返回 JSON 对象：{"replies": ["回复1", "回复2"]}，每条控制在 {{max_chars}} 字以内。',
+].join('\n');
+
+export const DEFAULT_WARMUP_USER_PROMPT_TEMPLATE = [
+  '【商品与参数库】',
+  '{{product_catalog}}',
+  '',
+  '【高客单常见FAQ热点】',
+  '{{matched_faqs}}',
+  '',
+  '【资料库补充】',
+  '{{knowledge_docs}}',
+  '',
+  '【近期公屏关注话题】{{recent_viewer_topics}}',
+  '【最近已使用暖场（请勿重复）】{{recent_warmups}}',
+  '',
+  '请生成 3 条自然有质感的暖场互动问题或引导，只返回 JSON：{"replies": ["暖场1", "暖场2", "暖场3"]}，每条控制在 {{max_chars}} 字以内。',
+].join('\n');
+
+export const PROMPT_STYLE_PRESETS: PromptStylePreset[] = [
+  {
+    id: 'luxury-pro',
+    label: '轻奢专业质感',
+    description: '克制自信，突出电镀/岩板/马鞍皮工艺与售后，不打价格战',
+    systemPrompt: DEFAULT_SYSTEM_PROMPT,
+    warmupSystemPrompt: DEFAULT_WARMUP_SYSTEM_PROMPT,
+    maxReplyChars: 45,
+    temperature: 0.4,
+  },
+  {
+    id: 'warm-fast',
+    label: '热情促单快节奏',
+    description: '口语紧凑，快速点明链接号、现货与下单路径，适合高流量时段',
+    systemPrompt: [
+      '你是高转化轻奢家居直播间的金牌场控，擅长用热情紧凑、有说服力的口语帮观众消除疑虑并引导下单小黄车对应链接。',
+      '先直接正面回答观众关于材质、尺寸、快递、发货地或售后的核心问题，再顺带强调【2号链接现货直发+破损包赔】优势，绝不编造未写入商品/资料库的参数。',
+      '生成 2 条可直接发公屏的短句回复（用「亲」或「宝宝」），每条不超过字数上限。只返回 JSON：{"replies": ["回复1", "回复2"]}。',
+    ].join('\n'),
+    warmupSystemPrompt: [
+      '你是高互动轻奢家居直播间场控，公屏冷场时需要马上抛出一句让观众想接话、让主播好展示卖点的高意愿提问或互动引导。',
+      '生成 3 条简短有感染力的暖场话术，避免和最近暖场重复。只返回 JSON：{"replies": ["暖场1", "暖场2", "暖场3"]}。',
+    ].join('\n'),
+    maxReplyChars: 40,
+    temperature: 0.5,
+  },
+  {
+    id: 'concise-factual',
+    label: '极简精准直答',
+    description: '超短直给参数/尺寸/物流答案（<=32字），省眼好读',
+    systemPrompt: [
+      '你是严格忠于商品参数与资料库的直播间技术客服助手。',
+      '只依据提供的【商品与参数库】【FAQ】【资料库】直接作答，禁止客套废话与夸大描述，未写明的参数明确提示以详情页为准。',
+      '生成 2 条干脆精准的公屏短回复，每条不超过字数上限。只返回 JSON：{"replies": ["回复1", "回复2"]}。',
+    ].join('\n'),
+    warmupSystemPrompt: [
+      '你是严谨的直播间商品提问助手，聚焦材质厚度、尺寸选择、快递包装或实拍细节生成 3 条简短精准的公屏提问。',
+      '只返回 JSON：{"replies": ["暖场1", "暖场2", "暖场3"]}。',
+    ].join('\n'),
+    maxReplyChars: 32,
+    temperature: 0.2,
+  },
+];
+
+export function createDefaultLlmProfile(preset: LlmPresetId): LlmProfile {
+  const tpl = LLM_PRESETS[preset];
+  const idMap: Record<LlmPresetId, string> = {
+    'opencode-go': 'profile_opencode_go',
+    deepseek: 'profile_deepseek',
+    siliconflow: 'profile_siliconflow',
+    'openai-compatible': 'profile_custom',
+  };
+  return {
+    id: idMap[preset],
+    label: tpl.label,
+    preset,
+    baseUrl: tpl.baseUrl,
+    chatPath: tpl.chatPath,
+    model: tpl.model,
+    apiKey: '',
+    userAgent: tpl.userAgent,
+    sessionId: generateSessionId(),
+    customHeaders: [],
+    thinkingEnabled: false,
+    thinkingBudget: 1024,
+    reasoningEffort: 'none',
+    thinkingParamStyle: 'auto',
+    maxTokens: 512,
+    enableStream: true,
+    temperature: 0.4,
+  };
+}
+
+export function createDefaultLlmProfiles(): LlmProfile[] {
+  return [
+    createDefaultLlmProfile('opencode-go'),
+    createDefaultLlmProfile('deepseek'),
+    createDefaultLlmProfile('siliconflow'),
+    createDefaultLlmProfile('openai-compatible'),
+  ];
+}
+
+export function createDefaultLlmConfig(preset: LlmPresetId = 'opencode-go'): LlmConfig {
+  const profile = createDefaultLlmProfile(preset);
+  return {
+    preset: profile.preset,
+    baseUrl: profile.baseUrl,
+    chatPath: profile.chatPath,
+    model: profile.model,
+    apiKey: profile.apiKey,
+    userAgent: profile.userAgent,
+    sessionId: profile.sessionId,
+    customHeaders: [...profile.customHeaders],
+    systemPrompt: DEFAULT_SYSTEM_PROMPT,
+    warmupSystemPrompt: DEFAULT_WARMUP_SYSTEM_PROMPT,
+    userPromptTemplate: DEFAULT_USER_PROMPT_TEMPLATE,
+    warmupUserPromptTemplate: DEFAULT_WARMUP_USER_PROMPT_TEMPLATE,
+    promptVariables: [...DEFAULT_PROMPT_VARIABLES],
+    maxReplyChars: 45,
+    temperature: profile.temperature,
+    thinkingEnabled: profile.thinkingEnabled,
+    thinkingBudget: profile.thinkingBudget,
+    reasoningEffort: profile.reasoningEffort,
+    thinkingParamStyle: profile.thinkingParamStyle,
+    maxTokens: profile.maxTokens,
+    enableStream: profile.enableStream,
+    autoDraftMode: 'all_questions',
+    autoDraftUnmatched: true,
+    autoPrefillAiReply: false,
+    contextWindowSize: 5,
+    autoDraftCooldownMs: 2500,
+  };
+}
+
+export function applyLlmProfileToConfig(profile: LlmProfile, current: LlmConfig): LlmConfig {
+  return {
+    ...current,
+    preset: profile.preset,
+    baseUrl: profile.baseUrl,
+    chatPath: profile.chatPath,
+    model: profile.model,
+    apiKey: profile.apiKey,
+    userAgent: profile.userAgent,
+    sessionId: profile.sessionId || current.sessionId || generateSessionId(),
+    customHeaders: profile.customHeaders.map((h) => ({ ...h })),
+    thinkingEnabled: profile.thinkingEnabled,
+    thinkingBudget: profile.thinkingBudget,
+    reasoningEffort: profile.reasoningEffort,
+    thinkingParamStyle: profile.thinkingParamStyle,
+    maxTokens: profile.maxTokens,
+    enableStream: profile.enableStream,
+    temperature: profile.temperature,
+  };
+}
+
+export function extractProfileFromConfig(config: LlmConfig, base: LlmProfile): LlmProfile {
+  return {
+    ...base,
+    preset: config.preset,
+    baseUrl: config.baseUrl,
+    chatPath: config.chatPath,
+    model: config.model,
+    apiKey: config.apiKey,
+    userAgent: config.userAgent,
+    sessionId: config.sessionId,
+    customHeaders: config.customHeaders.map((h) => ({ ...h })),
+    thinkingEnabled: config.thinkingEnabled,
+    thinkingBudget: config.thinkingBudget,
+    reasoningEffort: config.reasoningEffort,
+    thinkingParamStyle: config.thinkingParamStyle,
+    maxTokens: config.maxTokens,
+    enableStream: config.enableStream,
+    temperature: config.temperature,
+  };
+}
+
+export function createDefaultFilterConfig(): FilterConfig {
+  const blockRules: BlockRule[] = [
+    { id: 'blk_k1', pattern: '扣1', mode: 'core', enabled: true, note: '屏蔽扣1下单刷屏' },
+    { id: 'blk_k2', pattern: '扣2', mode: 'core', enabled: true, note: '屏蔽扣2下单刷屏' },
+    { id: 'blk_k3', pattern: '扣3', mode: 'core', enabled: true, note: '屏蔽扣3下单刷屏' },
+    { id: 'blk_yp', pattern: '已拍', mode: 'core', enabled: true, note: '屏蔽单纯已拍，保留实质追问' },
+    { id: 'blk_xd', pattern: '已下单', mode: 'core', enabled: true, note: '屏蔽单纯已下单' },
+    { id: 'blk_xy', pattern: '想要', mode: 'exact', enabled: true, note: '屏蔽纯想要刷屏' },
+    { id: 'blk_666', pattern: '666', mode: 'exact', enabled: true, note: '屏蔽数字捧场' },
+    { id: 'blk_dk', pattern: '打卡', mode: 'exact', enabled: true, note: '屏蔽打卡签到' },
+  ];
+  return {
+    hideAnchor: true,
+    hideSystem: true,
+    questionOnly: false,
+    ignoredNicknames: [],
+    maxDisplayComments: 200,
+    enableBlockRules: true,
+    blockRules,
+    minDisplayChars: 2,
+    minDisplayWords: 0,
+    minAiDraftChars: 3,
+    minAiDraftWords: 0,
+    hideNumericOnly: true,
+  };
+}
+
+export function createStoreLlmOverride(
+  config: LlmConfig,
+  activeLlmProfileId?: string,
+): StoreLlmOverride {
+  return {
+    activeLlmProfileId,
+    systemPrompt: config.systemPrompt,
+    warmupSystemPrompt: config.warmupSystemPrompt,
+    userPromptTemplate: config.userPromptTemplate,
+    warmupUserPromptTemplate: config.warmupUserPromptTemplate,
+    promptVariables: [...(config.promptVariables || DEFAULT_PROMPT_VARIABLES)],
+    maxReplyChars: config.maxReplyChars,
+    temperature: config.temperature,
+    autoDraftMode: config.autoDraftMode,
+    autoDraftUnmatched: config.autoDraftUnmatched,
+    autoPrefillAiReply: config.autoPrefillAiReply,
+    contextWindowSize: config.contextWindowSize,
+    autoDraftCooldownMs: config.autoDraftCooldownMs,
+  };
+}
+
+export function createStoreProfile(options: {
+  id?: string;
+  name: string;
+  notes?: string;
+  isDefault?: boolean;
+  matchRules?: Partial<StoreMatchRules>;
+  cloneFrom?: StoreProfile | AssistantStateBundle;
+}): StoreProfile {
+  const defaultLlm = createDefaultLlmConfig('opencode-go');
+  const src = options.cloneFrom;
+  const srcLlmOverride: StoreLlmOverride = src
+    ? 'llmOverride' in src
+      ? src.llmOverride
+      : createStoreLlmOverride(src.llmConfig, src.activeLlmProfileId)
+    : createStoreLlmOverride(defaultLlm, 'profile_opencode_go');
+
+  const srcFilter = src?.filterConfig ?? createDefaultFilterConfig();
+  const srcKeepalive = src?.streamKeepaliveConfig ?? createDefaultStreamKeepaliveConfig();
+
+  return {
+    id: options.id || generateId('store'),
+    name: options.name.trim() || '未命名店铺',
+    notes: options.notes?.trim() || '',
+    isDefault: Boolean(options.isDefault),
+    matchRules: {
+      roomIds: [...(options.matchRules?.roomIds || [])],
+      titleKeywords: [...(options.matchRules?.titleKeywords || [])],
+      urlPatterns: [...(options.matchRules?.urlPatterns || [])],
+    },
+    faqs: src ? src.faqs.map((f) => ({ ...f, keywords: [...f.keywords] })) : [],
+    products: src ? src.products.map((p) => ({ ...p })) : [],
+    knowledgeDocs: src ? (src.knowledgeDocs || []).map((d) => ({ ...d, tags: [...d.tags] })) : [],
+    scripts: src ? src.scripts.map((s) => ({ ...s })) : [],
+    warmups: src ? src.warmups.map((w) => ({ ...w })) : [],
+    reminders: src ? src.reminders.map((r) => ({ ...r })) : [],
+    idleWarmupConfig: src
+      ? { ...src.idleWarmupConfig }
+      : {
+          enabled: true,
+          idleSeconds: 60,
+          cooldownSeconds: 60,
+          useAiWhenIdle: false,
+          autoPrefillWhenEmpty: false,
+          soundAlert: false,
+        },
+    filterConfig: {
+      ...createDefaultFilterConfig(),
+      ...srcFilter,
+      ignoredNicknames: [...(srcFilter.ignoredNicknames || [])],
+      blockRules: (srcFilter.blockRules || []).map((r) => ({ ...r })),
+    },
+    streamKeepaliveConfig: {
+      ...createDefaultStreamKeepaliveConfig(),
+      ...srcKeepalive,
+      promptKeywords: [...(srcKeepalive.promptKeywords || [])],
+    },
+    llmOverride: {
+      ...srcLlmOverride,
+      promptVariables: [...(srcLlmOverride.promptVariables || DEFAULT_PROMPT_VARIABLES)],
+    },
+  };
+}
+
+export function extractStoreFromState(
+  state: AssistantStateBundle,
+  base: StoreProfile,
+): StoreProfile {
+  return {
+    ...base,
+    faqs: state.faqs.map((f) => ({ ...f, keywords: [...f.keywords] })),
+    products: state.products.map((p) => ({ ...p })),
+    knowledgeDocs: (state.knowledgeDocs || []).map((d) => ({ ...d, tags: [...d.tags] })),
+    scripts: state.scripts.map((s) => ({ ...s })),
+    warmups: state.warmups.map((w) => ({ ...w })),
+    reminders: state.reminders.map((r) => ({ ...r })),
+    idleWarmupConfig: { ...state.idleWarmupConfig },
+    filterConfig: {
+      ...state.filterConfig,
+      ignoredNicknames: [...(state.filterConfig.ignoredNicknames || [])],
+      blockRules: (state.filterConfig.blockRules || []).map((r) => ({ ...r })),
+    },
+    streamKeepaliveConfig: {
+      ...state.streamKeepaliveConfig,
+      promptKeywords: [...(state.streamKeepaliveConfig.promptKeywords || [])],
+    },
+    llmOverride: createStoreLlmOverride(state.llmConfig, state.activeLlmProfileId),
+  };
+}
+
+export function applyStoreToState(
+  state: AssistantStateBundle,
+  targetStoreId: string,
+): AssistantStateBundle {
+  const stores = Array.isArray(state.stores) ? state.stores : [];
+  if (stores.length === 0) return state;
+
+  const updatedStores = stores.map((s) =>
+    s.id === state.activeStoreId ? extractStoreFromState(state, s) : s,
+  );
+  const target = updatedStores.find((s) => s.id === targetStoreId);
+  if (!target) return state;
+
+  const targetProfile = target.llmOverride.activeLlmProfileId
+    ? state.llmProfiles.find((p) => p.id === target.llmOverride.activeLlmProfileId)
+    : undefined;
+
+  const baseLlm = targetProfile
+    ? applyLlmProfileToConfig(targetProfile, state.llmConfig)
+    : state.llmConfig;
+
+  const nextLlmConfig: LlmConfig = {
+    ...baseLlm,
+    systemPrompt: target.llmOverride.systemPrompt,
+    warmupSystemPrompt: target.llmOverride.warmupSystemPrompt,
+    userPromptTemplate: target.llmOverride.userPromptTemplate,
+    warmupUserPromptTemplate: target.llmOverride.warmupUserPromptTemplate,
+    promptVariables: [...(target.llmOverride.promptVariables || DEFAULT_PROMPT_VARIABLES)],
+    maxReplyChars: target.llmOverride.maxReplyChars,
+    temperature: target.llmOverride.temperature,
+    autoDraftMode: target.llmOverride.autoDraftMode,
+    autoDraftUnmatched: target.llmOverride.autoDraftUnmatched,
+    autoPrefillAiReply: target.llmOverride.autoPrefillAiReply,
+    contextWindowSize: target.llmOverride.contextWindowSize,
+    autoDraftCooldownMs: target.llmOverride.autoDraftCooldownMs,
+  };
+
+  return {
+    ...state,
+    stores: updatedStores,
+    activeStoreId: target.id,
+    activeLlmProfileId: targetProfile?.id || state.activeLlmProfileId,
+    llmConfig: nextLlmConfig,
+    faqs: target.faqs.map((f) => ({ ...f, keywords: [...f.keywords] })),
+    products: target.products.map((p) => ({ ...p })),
+    knowledgeDocs: target.knowledgeDocs.map((d) => ({ ...d, tags: [...d.tags] })),
+    scripts: target.scripts.map((s) => ({ ...s })),
+    warmups: target.warmups.map((w) => ({ ...w })),
+    reminders: target.reminders.map((r) => ({ ...r })),
+    idleWarmupConfig: { ...target.idleWarmupConfig },
+    filterConfig: {
+      ...target.filterConfig,
+      ignoredNicknames: [...(target.filterConfig.ignoredNicknames || [])],
+      blockRules: (target.filterConfig.blockRules || []).map((r) => ({ ...r })),
+    },
+    streamKeepaliveConfig: {
+      ...target.streamKeepaliveConfig,
+      promptKeywords: [...(target.streamKeepaliveConfig.promptKeywords || [])],
+    },
+  };
+}
+
+export function createDefaultKpiTargets(): KpiTargetsConfig {
+  return {
+    minOpsPerHour: 20,
+    minWarmupsPerHour: 8,
+    minRepliesPerHour: 10,
+    slackingIdleMinutes: 10,
+  };
+}
+
+export function createDefaultCloudSyncConfig(): CloudSyncConfig {
+  return {
+    enabled: false,
+    serverUrl: 'http://127.0.0.1:3900',
+    username: '',
+    displayName: '',
+    role: 'operator',
+    autoLogin: true,
+    autoSyncConfig: true,
+    autoReportKpi: true,
+    appliedConfigVersion: 0,
+  };
+}
+
+export function createDefaultStreamKeepaliveConfig(): StreamKeepaliveConfig {
+  return {
+    enabled: true,
+    autoClickBottomLeftPrompt: true,
+    autoClickPlayerReload: true,
+    allowPageReloadFallback: false,
+    periodicPulseEnabled: true,
+    pulseIntervalMinutes: 4,
+    pulsePlaySeconds: 4,
+    muteDuringPulse: true,
+    measureOnlyMode: false,
+    commentStallSeconds: 90,
+    promptKeywords: [
+      '继续播放',
+      '恢复播放',
+      '点击继续',
+      '重新加载',
+      '刷新',
+      '点击恢复',
+      '继续观看',
+      '长时间未',
+      '连接已断开',
+      '暂停播放',
+    ],
+    customPromptSelector: '',
+  };
+}
+
+export function createDefaultKnowledgeDocs(): KnowledgeDocItem[] {
+  return [
+    {
+      id: 'doc_craft',
+      category: '材质工艺',
+      title: '轻奢材质组合与工艺标准',
+      tags: ['不锈钢', '电镀', '马鞍皮', '岩板', '304', '掉色'],
+      content:
+        '主体框架采用加厚不锈钢管材配合多层真空电镀工艺（拉丝香槟金/高级枪灰/奶油白），防潮防氧化不易指纹；接触衣物区域配合圆润倒角打磨与环保加厚防水马鞍皮包覆，避免勾丝羊绒真丝；底座采用整块天然高密度岩板配重，防渗色耐高温，底面配加厚静音防滑垫保护木地板与柔光砖。',
+      enabled: true,
+    },
+    {
+      id: 'doc_logistics',
+      category: '快递物流与售后',
+      title: '发货时效、快递承运与破损保障',
+      tags: ['快递', '哪里发货', '发货地', '时效', '顺丰', '德邦', '破损', '补发', '质保'],
+      content:
+        '现货订单正常 48 小时内发出，具体发货仓与承运快递/送货上门服务请以小黄车订单详情页为准；整架大件采用加厚泡沫护角+防压纸箱加固打包，岩板底座及全身防爆镜如物流签收时发现破损，拍照联系客服核实后免费补发新件。',
+      enabled: true,
+    },
+    {
+      id: 'doc_sizing',
+      category: '尺寸选型',
+      title: '宽度与装修风格搭配建议',
+      tags: ['尺寸', '40', '60', '80', '100', '178', '衣帽间', '奶油风', '意式轻奢'],
+      content:
+        '常见长度规格有 40cm（小户型床尾/门后转角）、60cm（标准次卧/玄关）、80cm（主卧日常）、100cm（步入式衣帽间/多冬装家庭）；总高约 178cm，120cm+ 长风衣或长裙可顺垂悬空不拖地。意式轻奢推荐拉丝香槟金或枪灰，奶油/原木风推荐奶油白配浅色岩板。',
+      enabled: true,
+    },
+  ];
+}
+
+export function createDefaultStateBundle(): AssistantStateBundle {
+  const profiles = createDefaultLlmProfiles();
+  const defaultProfile = profiles[0];
+  const filterConfig = createDefaultFilterConfig();
+  const streamKeepaliveConfig = createDefaultStreamKeepaliveConfig();
+  const defaultKpiTargets = createDefaultKpiTargets();
+  const defaultCloudConfig = createDefaultCloudSyncConfig();
+  const baseBundle: AssistantStateBundle = {
+    schemaVersion: 4,
+    mode: 'standalone',
+    roleMode: 'admin',
+    serverUrl: 'http://127.0.0.1:3880',
+    faqs: [
+      {
+        id: 'faq_value',
+        category: '质感价值',
+        question: '为什么卖几百到一千多？跟一两百铁艺有什么区别？',
+        keywords: ['贵', '区别', '值吗', '一两百', '铁艺', '便宜', '差在哪'],
+        answer: '亲，贵在加厚不锈钢真空电镀+整块真岩板配重+耐磨马鞍皮，净重和家具级质感完全不同档次~',
+        enabled: true,
+      },
+      {
+        id: 'faq_electroplate',
+        category: '材质工艺',
+        question: '电镀颜色时间久了会掉漆氧化发黑或留指纹吗？',
+        keywords: ['电镀', '掉色', '掉漆', '氧化', '发黑', '指纹', '生锈', '不锈钢', '304'],
+        answer: '亲，采用加厚不锈钢多层真空电镀工艺，耐潮防氧化不易掉色，日常干布轻擦即可亮洁如新~',
+        enabled: true,
+      },
+      {
+        id: 'faq_leather',
+        category: '材质工艺',
+        question: '马鞍皮是真皮还是PU？耐不耐刮好不好打理？',
+        keywords: ['马鞍皮', '皮', '脱皮', '掉渣', '耐刮', '耐磨', '擦', '打理', '防水', '橡胶'],
+        answer: '亲，精选高耐磨加厚马鞍皮，防水抗刮不易老化掉渣，日常咖啡水渍湿布一擦就干净~',
+        enabled: true,
+      },
+      {
+        id: 'faq_stone',
+        category: '材质工艺',
+        question: '底座是真岩板还是贴皮的？会渗色开裂吗？',
+        keywords: ['岩板', '贴皮', '大理石', '渗色', '发黄', '裂', '真假'],
+        answer: '亲，整块高密度天然岩板底座，莫氏硬度高耐刮不渗色，非贴皮密度板！主播可现场敲击展示~',
+        enabled: true,
+      },
+      {
+        id: 'faq_weight',
+        category: '承重耐用',
+        question: '挂满十多件冬天羊绒大衣和羽绒服会晃或倒吗？',
+        keywords: ['承重', '结实', '稳吗', '晃', '倒', '歪', '羽绒服', '羊绒', '大衣', '压弯'],
+        answer: '亲，整块厚岩板配重底盘+加粗不锈钢管材，挂满十多件厚冬装大衣依然稳固不侧翻、横杆不弯~',
+        enabled: true,
+      },
+      {
+        id: 'faq_long_coat',
+        category: '尺寸规格',
+        question: '120cm长款大衣或长裙挂上去会拖地吗？',
+        keywords: ['长款', '风衣', '大衣', '长裙', '拖地', '高度', '多高', '178', '多长'],
+        answer: '亲，总高约178cm黄金挂衣净高，120cm+长款大衣和长裙挂上去下摆悬空不拖地不沾灰~',
+        enabled: true,
+      },
+      {
+        id: 'faq_color',
+        category: '风格搭配',
+        question: '轻奢/意式极简/奶油风装修选什么颜色不会显得土？',
+        keywords: ['奶油风', '意式', '轻奢', '原木', '颜色', '金色', '香槟', '枪灰', '灰色', '奶白', '黑色', '色差', '土'],
+        answer: '亲，意式轻奢推拉丝香槟金/枪灰，奶油风推奶白配浅灰岩板，高级哑光质感绝不俗气，可看实拍~',
+        enabled: true,
+      },
+      {
+        id: 'faq_size',
+        category: '尺寸规格',
+        question: '长度40/60/80/100cm怎么选？放床尾或门后占地方吗？',
+        keywords: ['尺寸', '40', '60', '80', '100', '床尾', '门后', '过道', '进深', '占地', '踢脚线', 'cm'],
+        answer: '亲，40/60/80/100cm多规格可选，底座纤薄贴墙不挡过道，把墙宽发公屏我帮你算合适尺寸~',
+        enabled: true,
+      },
+      {
+        id: 'faq_snag',
+        category: '环保细节',
+        question: '挂钩和焊点光滑吗？会不会勾坏昂贵羊绒或真丝衣服？',
+        keywords: ['毛刺', '焊点', '光滑', '勾丝', '勾坏', '真丝', '羊绒', '刮花衣服'],
+        answer: '亲，金属边缘全做圆润打磨+马鞍皮包裹防护，0毛刺不勾丝，几千块的羊绒真丝大衣放心挂~',
+        enabled: true,
+      },
+      {
+        id: 'faq_smell',
+        category: '环保细节',
+        question: '马鞍皮和粘合工艺有异味吗？新家放卧室环保吗？',
+        keywords: ['异味', '味道', '甲醛', '环保', '孕妇', '宝宝', '卧室', '刺鼻'],
+        answer: '亲，选用环保无异味马鞍皮及合规工艺，基本无刺鼻气味，新房卧室或母婴家庭都能放心摆~',
+        enabled: true,
+      },
+      {
+        id: 'faq_floor',
+        category: '环保细节',
+        question: '岩板底座很重放实木地板或柔光砖会刮花吗？',
+        keywords: ['木地板', '地板', '柔光砖', '瓷砖', '刮花', '划伤', '静音', '防滑垫'],
+        answer: '亲，底座自带加厚防滑静音保护垫，推放稳当不刮花实木地板和柔光砖，移动也无刺耳声~',
+        enabled: true,
+      },
+      {
+        id: 'faq_mirror',
+        category: '功能收纳',
+        question: '带试衣镜款是防爆镜吗？照全身会变形吗？能旋转吗？',
+        keywords: ['镜子', '试衣镜', '全身镜', '防爆', '变形', '显瘦', '旋转'],
+        answer: '亲，高清银镜加贴防爆安全膜，照人真实不畸变，支持顺滑旋转省空间，使用更安心~',
+        enabled: true,
+      },
+      {
+        id: 'faq_damage',
+        category: '物流售后',
+        question: '岩板和镜子发什么快递？路上摔碎破损怎么赔？',
+        keywords: ['快递', '物流', '顺丰', '德邦', '破损', '碎了', '摔碎', '包赔', '送货上门', '包邮', '发货'],
+        answer: '亲，大件发专运泡沫护角+加固打包（以详情页快递为准），签收破损直接免费补发新件请放心！',
+        enabled: true,
+      },
+      {
+        id: 'faq_install',
+        category: '安装使用',
+        question: '安装麻烦吗？需要打孔吗？支持退换和质保吗？',
+        keywords: ['安装', '打孔', '工具', '质保', '保修', '退换', '运费险', '售后', '定制', '开票'],
+        answer: '亲，免打孔配齐工具说明书十几分钟搞定，支持规范售后与五金质保，拍下享对应退换保障~',
+        enabled: true,
+      },
+    ],
+    products: [
+      {
+        id: 'prod_2',
+        linkNo: '2号链接',
+        name: '轻奢不锈钢真空电镀+马鞍皮+岩板落地衣帽架',
+        material: '加厚不锈钢多层真空电镀 + 防水耐磨马鞍皮 + 整块高密度天然岩板底座',
+        dimensions: '宽度可选 40 / 60 / 80 / 100cm，总高约 178cm（120cm长衣悬空不拖地）',
+        colors: '拉丝香槟金 / 高级枪灰 / 奶油白',
+        weightCapacity: '稳挂十余件厚羊绒大衣及冬装羽绒服不摇晃不侧翻',
+        courier: '大件家具专运物流（具体承运快递以详情页为准）',
+        shipFrom: '工厂现货直发（具体发货地以订单页显示为准）',
+        shipTime: '现货 48 小时内发出',
+        afterSales: '泡沫护角加固打包，岩板/防爆镜签收破损免费补发，规范五金质保',
+        specs: '宽度可选 40 / 60 / 80 / 100cm，总高约 178cm（挂大衣不拖地），可选配马鞍皮收纳篮 / 360°防爆旋转全身镜 / 静音带刹万向轮',
+        priceInfo: '高客单品质款（几百至一千多元档，具体以小黄车2号链接到手价为准）',
+        shippingInfo: '现货 48 小时内发，大件泡沫护角加固，岩板/镜面签收破损免费补发（物流与送装以订单页为准）',
+        sellingPoints: '加厚不锈钢真空电镀不生锈不易掉色 + 高耐磨防水马鞍皮 + 整块天然真岩板配重底盘稳如磐石 + 圆润护衣不勾羊绒真丝 + 底部防滑垫不伤木地板',
+        enabled: true,
+      },
+    ],
+    knowledgeDocs: createDefaultKnowledgeDocs(),
+    scripts: [
+      {
+        id: 'script_welcome',
+        category: '品质欢迎',
+        title: '高客单新进房欢迎',
+        content: '欢迎新进直播间的家人们！轻奢现代全屋衣帽架，真岩板+电镀不锈钢+马鞍皮，想看配色细节或尺寸搭配直接发公屏~',
+        enabled: true,
+      },
+      {
+        id: 'script_link2',
+        category: '核心卖点',
+        title: '2号链接价值锚点介绍',
+        content: '2号链接40/60/80/100cm可选、高178cm，不锈钢电镀+耐磨马鞍皮+整块真岩板底座，护衣不勾丝还不伤木地板！',
+        enabled: true,
+      },
+      {
+        id: 'script_detail',
+        category: '互动留资',
+        title: '引导发装修风格与墙宽',
+        content: '装修是意式轻奢还是奶油风呀？把预留墙宽发在公屏上，主播直接帮你对比尺寸和颜色搭配~',
+        enabled: true,
+      },
+    ],
+    warmups: [
+      {
+        id: 'warmup_1',
+        category: '价值展示',
+        text: '主播能拉近镜头对比一下不锈钢真空电镀杆和马鞍皮缝线的细节吗？想看看质感~',
+        enabled: true,
+      },
+      {
+        id: 'warmup_2',
+        category: '材质实测',
+        text: '想看主播现场敲一敲底座真岩板，再演示一下湿布擦马鞍皮防污耐不耐刮！',
+        enabled: true,
+      },
+      {
+        id: 'warmup_3',
+        category: '承重测试',
+        text: '主播能帮忙多挂几件厚羊绒大衣和羽绒服试一下满载稳不稳、横杆会不会晃吗？',
+        enabled: true,
+      },
+      {
+        id: 'warmup_4',
+        category: '护衣细节',
+        text: '家里羊绒真丝衣服比较多，主播可以摸一摸挂钩和焊点位置光不光滑、勾不勾丝吗？',
+        enabled: true,
+      },
+      {
+        id: 'warmup_5',
+        category: '长衣净高',
+        text: '想看挂一件 120cm 左右的长款大衣/长裙上去，下面空间留多少、会不会拖地呀~',
+        enabled: true,
+      },
+      {
+        id: 'warmup_6',
+        category: '风格配色',
+        text: '新房是意式轻奢/奶油风，主播能把香槟金、枪灰和奶白色放一起对比下色泽吗？',
+        enabled: true,
+      },
+      {
+        id: 'warmup_7',
+        category: '地板保护',
+        text: '底座岩板这么沉，背面有没有加厚防滑静音垫？放实木地板/柔光砖上会不会刮花呀？',
+        enabled: true,
+      },
+      {
+        id: 'warmup_8',
+        category: '镜子安全',
+        text: '带全身镜款是高清防爆镜吗？照全身显瘦变形不、旋转起来顺不顺滑呀？',
+        enabled: true,
+      },
+      {
+        id: 'warmup_9',
+        category: '安装难度',
+        text: '这款到手自己好不好装？需要用电钻打孔吗，女生大概几分钟能装好？',
+        enabled: true,
+      },
+      {
+        id: 'warmup_10',
+        category: '售后破损',
+        text: '岩板和镜子挺重的，如果快递途中不小心压裂了包不包赔、能不能免费补发呀？',
+        enabled: true,
+      },
+    ],
+    idleWarmupConfig: {
+      enabled: true,
+      idleSeconds: 60,
+      cooldownSeconds: 60,
+      useAiWhenIdle: false,
+      autoPrefillWhenEmpty: false,
+      soundAlert: false,
+      activeWarmupGroup: '',
+    },
+    reminders: [
+      {
+        id: 'rem_1',
+        title: '定时提醒：2号链接尺寸卖点说明',
+        content: '2号链接有40/60/80/100cm四种宽度可选，带收纳篮款还能放包包和鞋子，按需拍~',
+        intervalMinutes: 5,
+        enabled: false,
+      },
+    ],
+    llmProfiles: profiles,
+    activeLlmProfileId: defaultProfile.id,
+    llmConfig: createDefaultLlmConfig('opencode-go'),
+    filterConfig,
+    selectors: { ...DEFAULT_DOUYIN_SELECTORS },
+    streamKeepaliveConfig,
+    streamPauseSamples: [],
+    stores: [],
+    activeStoreId: 'store_default',
+    autoSwitchStoreByRoom: true,
+    cloudConfig: defaultCloudConfig,
+    kpiTargets: defaultKpiTargets,
+  };
+  baseBundle.stores = [
+    createStoreProfile({
+      id: 'store_default',
+      name: '默认店铺（轻奢衣帽间）',
+      isDefault: true,
+      cloneFrom: baseBundle,
+    }),
+  ];
+  return baseBundle;
+}
+
+export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null): AssistantStateBundle {
+  const defaults = createDefaultStateBundle();
+  if (!raw) return defaults;
+
+  const rawLlm = (raw.llmConfig ?? {}) as Partial<LlmConfig>;
+  const presetCandidate = rawLlm.preset && rawLlm.preset in LLM_PRESETS ? rawLlm.preset : 'opencode-go';
+  const defaultLlm = createDefaultLlmConfig(presetCandidate);
+
+  const mergedLlmConfig: LlmConfig = {
+    ...defaultLlm,
+    ...rawLlm,
+    preset: presetCandidate,
+    sessionId: rawLlm.sessionId || defaultLlm.sessionId,
+    customHeaders: Array.isArray(rawLlm.customHeaders)
+      ? rawLlm.customHeaders.map((h) => ({ ...h }))
+      : defaultLlm.customHeaders,
+    systemPrompt: rawLlm.systemPrompt || defaultLlm.systemPrompt,
+    warmupSystemPrompt: rawLlm.warmupSystemPrompt || defaultLlm.warmupSystemPrompt,
+    userPromptTemplate: rawLlm.userPromptTemplate || defaultLlm.userPromptTemplate,
+    warmupUserPromptTemplate: rawLlm.warmupUserPromptTemplate || defaultLlm.warmupUserPromptTemplate,
+    promptVariables:
+      Array.isArray(rawLlm.promptVariables) && rawLlm.promptVariables.length > 0
+        ? [...rawLlm.promptVariables]
+        : [...defaultLlm.promptVariables],
+    thinkingEnabled: typeof rawLlm.thinkingEnabled === 'boolean' ? rawLlm.thinkingEnabled : false,
+    thinkingBudget:
+      typeof rawLlm.thinkingBudget === 'number' && rawLlm.thinkingBudget > 0
+        ? rawLlm.thinkingBudget
+        : defaultLlm.thinkingBudget,
+    reasoningEffort: rawLlm.reasoningEffort || defaultLlm.reasoningEffort,
+    thinkingParamStyle: rawLlm.thinkingParamStyle || defaultLlm.thinkingParamStyle,
+    maxTokens:
+      typeof rawLlm.maxTokens === 'number' && rawLlm.maxTokens >= 64
+        ? rawLlm.maxTokens
+        : defaultLlm.maxTokens,
+    enableStream: typeof rawLlm.enableStream === 'boolean' ? rawLlm.enableStream : true,
+  };
+
+  // Merge saved profiles with built-in 4 target profiles
+  const profileMap = new Map<string, LlmProfile>();
+  for (const p of defaults.llmProfiles) {
+    profileMap.set(p.id, { ...p, customHeaders: [...p.customHeaders] });
+  }
+  if (Array.isArray(raw.llmProfiles)) {
+    for (const saved of raw.llmProfiles) {
+      if (!saved || !saved.id) continue;
+      const presetKey = saved.preset && saved.preset in LLM_PRESETS ? saved.preset : 'openai-compatible';
+      const fallback = createDefaultLlmProfile(presetKey);
+      profileMap.set(saved.id, {
+        ...fallback,
+        ...saved,
+        preset: presetKey,
+        sessionId: saved.sessionId || fallback.sessionId,
+        customHeaders: Array.isArray(saved.customHeaders)
+          ? saved.customHeaders.map((h) => ({ ...h }))
+          : [],
+        thinkingEnabled: typeof saved.thinkingEnabled === 'boolean' ? saved.thinkingEnabled : false,
+        thinkingBudget:
+          typeof saved.thinkingBudget === 'number' && saved.thinkingBudget > 0
+            ? saved.thinkingBudget
+            : fallback.thinkingBudget,
+        reasoningEffort: saved.reasoningEffort || fallback.reasoningEffort,
+        thinkingParamStyle: saved.thinkingParamStyle || fallback.thinkingParamStyle,
+        maxTokens:
+          typeof saved.maxTokens === 'number' && saved.maxTokens >= 64
+            ? saved.maxTokens
+            : fallback.maxTokens,
+        enableStream: typeof saved.enableStream === 'boolean' ? saved.enableStream : true,
+      });
+    }
+  }
+
+  const profiles = Array.from(profileMap.values());
+  let activeProfileId =
+    raw.activeLlmProfileId && profileMap.has(raw.activeLlmProfileId)
+      ? raw.activeLlmProfileId
+      : profiles.find((p) => p.preset === mergedLlmConfig.preset)?.id || defaults.activeLlmProfileId;
+
+  // Keep active profile aligned with llmConfig
+  const syncedProfiles = profiles.map((p) =>
+    p.id === activeProfileId ? extractProfileFromConfig(mergedLlmConfig, p) : p,
+  );
+
+  const defaultProd2 = defaults.products[0];
+  const products = Array.isArray(raw.products)
+    ? raw.products.map((item) => {
+        if (item.id === 'prod_2' && !item.material && !item.dimensions) {
+          return {
+            ...defaultProd2,
+            ...item,
+            material: item.material ?? defaultProd2.material,
+            dimensions: item.dimensions ?? defaultProd2.dimensions,
+            colors: item.colors ?? defaultProd2.colors,
+            weightCapacity: item.weightCapacity ?? defaultProd2.weightCapacity,
+            courier: item.courier ?? defaultProd2.courier,
+            shipFrom: item.shipFrom ?? defaultProd2.shipFrom,
+            shipTime: item.shipTime ?? defaultProd2.shipTime,
+            afterSales: item.afterSales ?? defaultProd2.afterSales,
+          };
+        }
+        return item;
+      })
+    : defaults.products;
+
+  const mergedFilterConfig: FilterConfig = {
+    ...defaults.filterConfig,
+    ...(raw.filterConfig ?? {}),
+    ignoredNicknames: Array.isArray(raw.filterConfig?.ignoredNicknames)
+      ? [...raw.filterConfig.ignoredNicknames]
+      : [...defaults.filterConfig.ignoredNicknames],
+    blockRules: Array.isArray(raw.filterConfig?.blockRules)
+      ? raw.filterConfig.blockRules.map((r) => ({ ...r }))
+      : defaults.filterConfig.blockRules.map((r) => ({ ...r })),
+    minDisplayChars:
+      typeof raw.filterConfig?.minDisplayChars === 'number'
+        ? Math.max(0, raw.filterConfig.minDisplayChars)
+        : defaults.filterConfig.minDisplayChars,
+    minDisplayWords:
+      typeof raw.filterConfig?.minDisplayWords === 'number'
+        ? Math.max(0, raw.filterConfig.minDisplayWords)
+        : defaults.filterConfig.minDisplayWords,
+    minAiDraftChars:
+      typeof raw.filterConfig?.minAiDraftChars === 'number'
+        ? Math.max(0, raw.filterConfig.minAiDraftChars)
+        : defaults.filterConfig.minAiDraftChars,
+    minAiDraftWords:
+      typeof raw.filterConfig?.minAiDraftWords === 'number'
+        ? Math.max(0, raw.filterConfig.minAiDraftWords)
+        : defaults.filterConfig.minAiDraftWords,
+    enableBlockRules:
+      typeof raw.filterConfig?.enableBlockRules === 'boolean'
+        ? raw.filterConfig.enableBlockRules
+        : defaults.filterConfig.enableBlockRules,
+    hideNumericOnly:
+      typeof raw.filterConfig?.hideNumericOnly === 'boolean'
+        ? raw.filterConfig.hideNumericOnly
+        : defaults.filterConfig.hideNumericOnly,
+  };
+
+  const baseNormalized: AssistantStateBundle = {
+    ...defaults,
+    ...raw,
+    schemaVersion: 4,
+    roleMode: raw.roleMode === 'warmup' ? 'warmup' : 'admin',
+    faqs: Array.isArray(raw.faqs) ? raw.faqs : defaults.faqs,
+    products,
+    knowledgeDocs: Array.isArray(raw.knowledgeDocs) ? raw.knowledgeDocs : defaults.knowledgeDocs,
+    scripts: Array.isArray(raw.scripts) ? raw.scripts : defaults.scripts,
+    warmups: Array.isArray(raw.warmups) ? raw.warmups : defaults.warmups,
+    reminders: Array.isArray(raw.reminders) ? raw.reminders : defaults.reminders,
+    idleWarmupConfig: {
+      ...defaults.idleWarmupConfig,
+      ...(raw.idleWarmupConfig ?? {}),
+    },
+    cloudConfig: {
+      ...createDefaultCloudSyncConfig(),
+      ...(raw.cloudConfig ?? {}),
+    },
+    kpiTargets: {
+      ...createDefaultKpiTargets(),
+      ...(raw.kpiTargets ?? {}),
+    },
+    filterConfig: mergedFilterConfig,
+    selectors: {
+      ...defaults.selectors,
+      ...(raw.selectors ?? {}),
+    },
+    streamKeepaliveConfig: {
+      ...defaults.streamKeepaliveConfig,
+      ...(raw.streamKeepaliveConfig ?? {}),
+      promptKeywords:
+        Array.isArray(raw.streamKeepaliveConfig?.promptKeywords) &&
+        raw.streamKeepaliveConfig.promptKeywords.length > 0
+          ? [...raw.streamKeepaliveConfig.promptKeywords]
+          : [...defaults.streamKeepaliveConfig.promptKeywords],
+    },
+    streamPauseSamples: Array.isArray(raw.streamPauseSamples)
+      ? raw.streamPauseSamples.slice(0, 30)
+      : [],
+    llmProfiles: syncedProfiles,
+    activeLlmProfileId: activeProfileId,
+    llmConfig: mergedLlmConfig,
+    stores: [],
+    activeStoreId: defaults.activeStoreId,
+    autoSwitchStoreByRoom:
+      typeof raw.autoSwitchStoreByRoom === 'boolean' ? raw.autoSwitchStoreByRoom : true,
+  };
+
+  let stores: StoreProfile[];
+  if (Array.isArray(raw.stores) && raw.stores.length > 0) {
+    stores = raw.stores.map((s) => {
+      const sFilter: FilterConfig = {
+        ...createDefaultFilterConfig(),
+        ...(s.filterConfig ?? {}),
+        ignoredNicknames: Array.isArray(s.filterConfig?.ignoredNicknames)
+          ? [...s.filterConfig.ignoredNicknames]
+          : [],
+        blockRules: Array.isArray(s.filterConfig?.blockRules)
+          ? s.filterConfig.blockRules.map((r) => ({ ...r }))
+          : createDefaultFilterConfig().blockRules,
+      };
+      return {
+        id: s.id || generateId('store'),
+        name: s.name || '未命名店铺',
+        notes: s.notes || '',
+        isDefault: Boolean(s.isDefault),
+        matchRules: {
+          roomIds: Array.isArray(s.matchRules?.roomIds) ? [...s.matchRules.roomIds] : [],
+          titleKeywords: Array.isArray(s.matchRules?.titleKeywords)
+            ? [...s.matchRules.titleKeywords]
+            : [],
+          urlPatterns: Array.isArray(s.matchRules?.urlPatterns) ? [...s.matchRules.urlPatterns] : [],
+        },
+        faqs: Array.isArray(s.faqs) ? s.faqs : defaults.faqs,
+        products: Array.isArray(s.products) ? s.products : defaults.products,
+        knowledgeDocs: Array.isArray(s.knowledgeDocs) ? s.knowledgeDocs : defaults.knowledgeDocs,
+        scripts: Array.isArray(s.scripts) ? s.scripts : defaults.scripts,
+        warmups: Array.isArray(s.warmups) ? s.warmups : defaults.warmups,
+        reminders: Array.isArray(s.reminders) ? s.reminders : defaults.reminders,
+        idleWarmupConfig: {
+          ...defaults.idleWarmupConfig,
+          ...(s.idleWarmupConfig ?? {}),
+        },
+        filterConfig: sFilter,
+        streamKeepaliveConfig: {
+          ...defaults.streamKeepaliveConfig,
+          ...(s.streamKeepaliveConfig ?? {}),
+          promptKeywords:
+            Array.isArray(s.streamKeepaliveConfig?.promptKeywords) &&
+            s.streamKeepaliveConfig.promptKeywords.length > 0
+              ? [...s.streamKeepaliveConfig.promptKeywords]
+              : [...defaults.streamKeepaliveConfig.promptKeywords],
+        },
+        llmOverride: {
+          ...createStoreLlmOverride(mergedLlmConfig, activeProfileId),
+          ...(s.llmOverride ?? {}),
+          promptVariables:
+            Array.isArray(s.llmOverride?.promptVariables) &&
+            s.llmOverride.promptVariables.length > 0
+              ? [...s.llmOverride.promptVariables]
+              : [...DEFAULT_PROMPT_VARIABLES],
+        },
+      };
+    });
+  } else {
+    stores = [
+      createStoreProfile({
+        id: 'store_default',
+        name: '默认店铺（轻奢衣帽间）',
+        isDefault: true,
+        cloneFrom: baseNormalized,
+      }),
+    ];
+  }
+
+  const resolvedActiveStoreId =
+    raw.activeStoreId && stores.some((s) => s.id === raw.activeStoreId)
+      ? raw.activeStoreId
+      : stores[0].id;
+
+  // Sync only the currently active store snapshot from top-level fields without overwriting sibling stores
+  baseNormalized.activeStoreId = resolvedActiveStoreId;
+  baseNormalized.stores = stores.map((s) =>
+    s.id === resolvedActiveStoreId ? extractStoreFromState(baseNormalized, s) : s,
+  );
+
+  return baseNormalized;
+}

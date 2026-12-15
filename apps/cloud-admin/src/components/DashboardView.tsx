@@ -1,0 +1,507 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  formatDateKey,
+  formatStatusLabel,
+  type CloudOnlineOperator,
+  type CloudUserPublic,
+  type KpiStatusLevel,
+  type KpiTargetsConfig,
+  type OperatorActionEvent,
+  type OperatorKpiReportRow,
+  type OperatorKpiSummary,
+} from '@douyin-assistant/shared';
+import { cloudAdminApi, getStoredToken } from '../api';
+
+interface DashboardViewProps {
+  users: CloudUserPublic[];
+  onlineOperators: CloudOnlineOperator[];
+  onOpenUserOverride: (userId: string) => void;
+  onNotify: (msg: string, err?: boolean) => void;
+}
+
+const STATUS_TAG_CLASS: Record<KpiStatusLevel, string> = {
+  excellent: 'ok',
+  normal: 'q',
+  warning: 'amber',
+  slacking: 'danger',
+};
+
+function formatClock(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+}
+
+export function DashboardView({
+  users,
+  onlineOperators,
+  onOpenUserOverride,
+  onNotify,
+}: DashboardViewProps) {
+  const [date, setDate] = useState(formatDateKey);
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [filterOperatorId, setFilterOperatorId] = useState('');
+  const [dates, setDates] = useState<string[]>([formatDateKey()]);
+  const [summary, setSummary] = useState<OperatorKpiSummary | null>(null);
+  const [targets, setTargets] = useState<KpiTargetsConfig | null>(null);
+  const [events, setEvents] = useState<OperatorActionEvent[]>([]);
+  const [selectedRow, setSelectedRow] = useState<OperatorKpiReportRow | null>(null);
+  const [noticeText, setNoticeText] = useState('');
+  const [noticeTargetId, setNoticeTargetId] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const params =
+        startDate || endDate
+          ? { startDate: startDate || undefined, endDate: endDate || undefined, operatorId: filterOperatorId || undefined }
+          : { date, operatorId: filterOperatorId || undefined };
+      const [kpiRes, evRes] = await Promise.all([
+        cloudAdminApi.getKpiReport(params),
+        cloudAdminApi.getEvents(params),
+      ]);
+      if (kpiRes.ok) {
+        setSummary(kpiRes.summary);
+        setTargets(kpiRes.targets);
+        if (kpiRes.dates?.length) setDates(kpiRes.dates);
+        if (selectedRow) {
+          const refreshed = kpiRes.summary.rows.find((r) => r.operatorId === selectedRow.operatorId);
+          setSelectedRow(refreshed || null);
+        }
+      }
+      if (evRes.ok) {
+        setEvents(evRes.events);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [date, startDate, endDate, filterOperatorId, selectedRow]);
+
+  useEffect(() => {
+    void loadData();
+  }, [date, startDate, endDate, filterOperatorId]);
+
+  const token = getStoredToken();
+  const buildExportUrl = (kind: 'kpi' | 'events') => {
+    const q = new URLSearchParams({ kind, format: 'csv', token });
+    if (startDate || endDate) {
+      if (startDate) q.set('startDate', startDate);
+      if (endDate) q.set('endDate', endDate);
+    } else {
+      q.set('date', date);
+    }
+    if (filterOperatorId) q.set('operatorId', filterOperatorId);
+    return `/api/admin/reports/export?${q.toString()}`;
+  };
+
+  const maxHourlyTotal = Math.max(1, ...(summary?.hourlyBreakdown || []).map((h) => h.total));
+  const slackingLimitSec = Math.max(120, (targets?.slackingIdleMinutes || 10) * 60);
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {/* Top KPI Cards */}
+      <div className="kpi-grid">
+        <div className="kpi-card">
+          <div className="kpi-num" style={{ color: '#4ade80' }}>
+            {onlineOperators.length}
+          </div>
+          <div className="muted">当前在线中控人数</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num">{summary?.totalOps ?? 0}</div>
+          <div className="muted">筛选时段总有效操作</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num" style={{ color: '#fbbf24' }}>
+            {summary?.totalWarmups ?? 0}
+          </div>
+          <div className="muted">暖场发言次数</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num">{summary?.totalReplies ?? 0}</div>
+          <div className="muted">答疑回复次数</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num">
+            {summary?.avgResponseSec ? `${summary.avgResponseSec}s` : '-'}
+          </div>
+          <div className="muted">平均回答响应速度</div>
+        </div>
+        <div className="kpi-card">
+          <div
+            className="kpi-num"
+            style={{ color: (summary?.slackingOperators ?? 0) > 0 ? '#f87171' : '#4ade80' }}
+          >
+            {summary?.slackingOperators ?? 0}
+          </div>
+          <div className="muted">偷懒 / 空窗预警人数</div>
+        </div>
+      </div>
+
+      {/* Live Online Monitor + Quick Notice */}
+      <div className="card">
+        <div className="between" style={{ flexWrap: 'wrap' }}>
+          <strong>实时在线中控监控墙（自动监测是否长时间未操作 / 偷懒）</strong>
+          <div className="row wrap">
+            <select
+              className="select"
+              style={{ width: 150 }}
+              value={noticeTargetId}
+              onChange={(e) => setNoticeTargetId(e.target.value)}
+            >
+              <option value="">发给全部在线中控</option>
+              {onlineOperators.map((o) => (
+                <option key={o.userId} value={o.userId}>
+                  只发给：{o.displayName}
+                </option>
+              ))}
+            </select>
+            <input
+              className="input"
+              style={{ width: 240 }}
+              placeholder="输入督导提醒（如：公屏静默了请及时暖场）"
+              value={noticeText}
+              onChange={(e) => setNoticeText(e.target.value)}
+            />
+            <button
+              className="btn amber"
+              onClick={async () => {
+                if (!noticeText.trim()) return;
+                const res = await cloudAdminApi.sendNotice({
+                  targetUserIds: noticeTargetId ? [noticeTargetId] : undefined,
+                  message: noticeText.trim(),
+                  level: 'warning',
+                });
+                if (res.ok) {
+                  setNoticeText('');
+                  onNotify(`已向 ${res.sentCount} 个在线客户端弹窗督导提醒`);
+                } else {
+                  onNotify(res.error || '发送失败', true);
+                }
+              }}
+            >
+              发送实时提醒
+            </button>
+          </div>
+        </div>
+
+        {onlineOperators.length === 0 ? (
+          <div className="muted">暂无员工客户端在线。员工在插件或本地工作台登录云端账号后会立即出现在此处。</div>
+        ) : (
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>员工</th>
+                <th>客户端</th>
+                <th>所在直播间 & 店铺</th>
+                <th>当前模式</th>
+                <th>本场操作 (暖场 / 答疑)</th>
+                <th>已空闲时长</th>
+                <th>活跃状态</th>
+                <th>远程操控</th>
+              </tr>
+            </thead>
+            <tbody>
+              {onlineOperators.map((op) => {
+                const isIdleAlert = op.idleSeconds >= slackingLimitSec;
+                return (
+                  <tr key={`${op.userId}_${op.clientType}`}>
+                    <td>
+                      <strong>{op.displayName}</strong>
+                      <div className="muted">{op.username}</div>
+                    </td>
+                    <td>
+                      <span className="tag">
+                        {op.clientType === 'extension' ? 'Chrome 插件' : '本地工作台'}
+                      </span>
+                    </td>
+                    <td>
+                      <div>{op.roomTitle || '待连直播间'}</div>
+                      <div className="muted">{op.storeName}</div>
+                    </td>
+                    <td>
+                      <span className={`tag ${op.roleMode === 'warmup' ? 'amber' : 'q'}`}>
+                        {op.roleMode === 'warmup' ? '暖场 · 提问' : '管理员 · 答疑'}
+                      </span>
+                    </td>
+                    <td>
+                      <strong>{op.sessionOps}</strong> 次（暖场 {op.sessionWarmups} · 答疑{' '}
+                      {op.sessionReplies}）
+                      {op.lastActionText && (
+                        <div className="muted">最近：{op.lastActionText.slice(0, 22)}</div>
+                      )}
+                    </td>
+                    <td>
+                      <strong style={{ color: isIdleAlert ? '#f87171' : '#86efac' }}>
+                        {Math.floor(op.idleSeconds / 60)}分{op.idleSeconds % 60}秒
+                      </strong>
+                    </td>
+                    <td>
+                      <span className={`tag ${isIdleAlert ? 'danger' : 'ok'}`}>
+                        {isIdleAlert ? '疑似空闲超时' : '活跃值班中'}
+                      </span>
+                    </td>
+                    <td>
+                      <button
+                        className="btn primary"
+                        onClick={() => onOpenUserOverride(op.userId)}
+                      >
+                        远程调配置
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* Filters & KPI Table */}
+      <div className="card">
+        <div className="between" style={{ flexWrap: 'wrap' }}>
+          <strong>中控员工业绩与偷懒考核报表</strong>
+          <div className="row wrap">
+            <select
+              className="select"
+              style={{ width: 135 }}
+              value={date}
+              onChange={(e) => {
+                setDate(e.target.value);
+                setStartDate('');
+                setEndDate('');
+              }}
+            >
+              {dates.map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+            <input
+              className="input"
+              style={{ width: 130 }}
+              type="date"
+              title="开始日期(可选范围查询)"
+              value={startDate}
+              onChange={(e) => setStartDate(e.target.value)}
+            />
+            <span className="muted">至</span>
+            <input
+              className="input"
+              style={{ width: 130 }}
+              type="date"
+              title="结束日期"
+              value={endDate}
+              onChange={(e) => setEndDate(e.target.value)}
+            />
+            <select
+              className="select"
+              style={{ width: 145 }}
+              value={filterOperatorId}
+              onChange={(e) => setFilterOperatorId(e.target.value)}
+            >
+              <option value="">全部中控员工</option>
+              {users
+                .filter((u) => u.role === 'operator' || u.id === filterOperatorId)
+                .map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.displayName} ({u.username})
+                  </option>
+                ))}
+            </select>
+            <button className="btn" onClick={() => void loadData()} disabled={loading}>
+              {loading ? '刷新中...' : '刷新报表'}
+            </button>
+            <a className="btn primary" href={buildExportUrl('kpi')} download>
+              导出考核 CSV
+            </a>
+            <a className="btn" href={buildExportUrl('events')} download>
+              导出操作流水 CSV
+            </a>
+          </div>
+        </div>
+
+        <table className="tbl">
+          <thead>
+            <tr>
+              <th>员工姓名</th>
+              <th>场次数</th>
+              <th>在线时长</th>
+              <th>总操作</th>
+              <th>暖场提问</th>
+              <th>观众答疑</th>
+              <th>AI 辅助</th>
+              <th>每小时频率</th>
+              <th>平均响应</th>
+              <th>最长空窗</th>
+              <th>考核结论</th>
+              <th>明细</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(summary?.rows || []).length === 0 ? (
+              <tr>
+                <td colSpan={12} className="muted">
+                  该日期/筛选条件下暂无中控操作流水。
+                </td>
+              </tr>
+            ) : (
+              summary!.rows.map((r) => (
+                <tr key={r.operatorId}>
+                  <td>
+                    <strong>{r.operatorName}</strong>
+                  </td>
+                  <td>{r.sessionCount} 场</td>
+                  <td>{r.onlineMinutes} 分钟</td>
+                  <td>
+                    <strong>{r.totalOps}</strong>
+                  </td>
+                  <td style={{ color: '#fbbf24' }}>{r.warmupCount}</td>
+                  <td style={{ color: '#60a5fa' }}>{r.replyCount}</td>
+                  <td>{r.aiAssistCount}</td>
+                  <td>{r.opsPerHour}/h</td>
+                  <td>{r.avgResponseSec ? `${r.avgResponseSec}s` : '-'}</td>
+                  <td>
+                    {r.maxIdleGapMinutes} 分钟
+                    {r.slackingAlertCount > 0 && (
+                      <div className="muted" style={{ color: '#fca5a5' }}>
+                        超时 {r.slackingAlertCount} 次
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    <span className={`tag ${STATUS_TAG_CLASS[r.status]}`}>
+                      {formatStatusLabel(r.status)}
+                    </span>
+                  </td>
+                  <td>
+                    <button className="btn" onClick={() => setSelectedRow(r)}>
+                      查看场次
+                    </button>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Selected operator session breakdown */}
+      {selectedRow && (
+        <div className="card">
+          <div className="between">
+            <strong>
+              「{selectedRow.operatorName}」单场直播与考核明细 ({selectedRow.sessions.length} 场)
+            </strong>
+            <button className="btn" onClick={() => setSelectedRow(null)}>
+              关闭明细
+            </button>
+          </div>
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>直播间 & 店铺</th>
+                <th>时段</th>
+                <th>在线</th>
+                <th>总操作</th>
+                <th>暖场 / 答疑 / 快捷</th>
+                <th>每小时</th>
+                <th>最长空窗</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {selectedRow.sessions.map((s) => (
+                <tr key={s.sessionId}>
+                  <td>
+                    <div>{s.roomTitle}</div>
+                    <div className="muted">{s.storeName}</div>
+                  </td>
+                  <td className="muted">
+                    {formatClock(s.startedAt)} ~ {formatClock(s.endedAt)}
+                  </td>
+                  <td>{s.onlineMinutes}m</td>
+                  <td>
+                    <strong>{s.totalOps}</strong>
+                  </td>
+                  <td>
+                    暖 {s.warmupCount} / 答 {s.replyCount} / 捷 {s.scriptCount}
+                  </td>
+                  <td>{s.opsPerHour}/h</td>
+                  <td>{s.maxIdleGapMinutes}m</td>
+                  <td>
+                    <span className={`tag ${STATUS_TAG_CLASS[s.status]}`}>
+                      {formatStatusLabel(s.status)}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Hourly Activity Distribution & Recent Event Stream */}
+      <div className="grid-2">
+        <div className="card">
+          <strong>24 小时中控互动分布（蓝色=总操作，暖场+答疑节奏一眼看清）</strong>
+          <div className="hourly-chart">
+            {(summary?.hourlyBreakdown || []).map((b, idx) => {
+              const pct = Math.round((b.total / maxHourlyTotal) * 100);
+              return (
+                <div
+                  key={b.hour}
+                  className="hourly-col"
+                  title={`${b.hour}：总计 ${b.total}（暖场 ${b.warmups}，答疑 ${b.replies}）`}
+                >
+                  <div
+                    className="hourly-bar"
+                    style={{ height: `${Math.max(4, pct)}%`, opacity: b.total > 0 ? 1 : 0.18 }}
+                  />
+                  <span className="hourly-lbl">{idx % 3 === 0 ? idx : ''}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="between">
+            <strong>最近操作流水 ({events.length} 条)</strong>
+          </div>
+          <div style={{ maxHeight: 220, overflowY: 'auto' }}>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>员工</th>
+                  <th>动作</th>
+                  <th>内容摘要</th>
+                </tr>
+              </thead>
+              <tbody>
+                {events.slice(0, 40).map((ev) => (
+                  <tr key={ev.id}>
+                    <td className="muted">{formatClock(ev.timestamp)}</td>
+                    <td>{ev.operatorName}</td>
+                    <td>
+                      <span className="tag">{ev.actionType}</span>
+                    </td>
+                    <td>
+                      {ev.textPreview || ev.commentText || '-'}
+                      {typeof ev.responseLatencyMs === 'number' && ev.responseLatencyMs > 0 && (
+                        <span className="muted"> ({Math.round(ev.responseLatencyMs / 1000)}s响应)</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,30 @@
+{
+  "name": "douyin-live-assistant",
+  "private": true,
+  "version": "1.1.0",
+  "description": "抖音直播间中控辅助助手（纯 MV3 插件 + 本地双屏工作台双方案）",
+  "scripts": {
+    "sync:version": "node scripts/sync-version.mjs",
+    "version:bump": "node scripts/sync-version.mjs --bump",
+    "build:shared": "node scripts/sync-version.mjs && pnpm --filter @douyin-assistant/shared build",
+    "build:ext": "pnpm --filter @douyin-assistant/extension build",
+    "build:workbench": "pnpm --filter @douyin-assistant/workbench build",
+    "build:server": "pnpm --filter @douyin-assistant/server build",
+    "build:cloud-admin": "pnpm --filter @douyin-assistant/cloud-admin build",
+    "build:cloud-server": "pnpm --filter @douyin-assistant/cloud-server build",
+    "build": "node scripts/sync-version.mjs && pnpm build:shared && pnpm build:ext && pnpm build:workbench && pnpm build:server && pnpm build:cloud-admin && pnpm build:cloud-server",
+    "typecheck": "pnpm build:shared && pnpm --filter @douyin-assistant/shared typecheck && pnpm --filter @douyin-assistant/extension typecheck && pnpm --filter @douyin-assistant/workbench typecheck && pnpm --filter @douyin-assistant/server typecheck && pnpm --filter @douyin-assistant/cloud-admin typecheck && pnpm --filter @douyin-assistant/cloud-server typecheck",
+    "test": "vitest run",
+    "dev:server": "pnpm --filter @douyin-assistant/server dev",
+    "dev:workbench": "pnpm --filter @douyin-assistant/workbench dev",
+    "dev:cloud": "pnpm --filter @douyin-assistant/cloud-server dev",
+    "start": "pnpm --filter @douyin-assistant/server start",
+    "start:cloud": "pnpm --filter @douyin-assistant/cloud-server start"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
+  }
+}

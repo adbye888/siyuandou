@@ -1,0 +1,1933 @@
+import {
+  ALL_BUNDLE_SECTION_KEYS,
+  applyConfigBundleImport,
+  applyStoreToState,
+  buildChatCompletionBody,
+  buildChatCompletionUrl,
+  buildLlmHeaders,
+  buildModeratorMessages,
+  buildTopicRecordFromComment,
+  buildWarmupMessages,
+  classifyFillActionType,
+  computeOperatorKpi,
+  exportConfigBundle,
+  extractUserContext,
+  formatDateKey,
+  formatEmptyCompletionDiagnostic,
+  generateId,
+  isActiveOperatorAction,
+  matchFaqs,
+  matchStoreForRoom,
+  normalizeStateBundle,
+  parseConfigBundle,
+  parseDraftReplies,
+  parseSseStream,
+  type AssistantStateBundle,
+  type BridgeWsMessage,
+  type ChatMessagePayload,
+  type CloudClientStatus,
+  type CloudUserPublic,
+  type CloudWsClientMessage,
+  type CloudWsServerMessage,
+  type CommentItem,
+  type ConfigBundleImportMode,
+  type ConfigBundleSectionKey,
+  type FillResult,
+  type KpiTargetsConfig,
+  type LlmConfig,
+  type LlmDraftResult,
+  type LlmLogEntry,
+  type LlmTestResult,
+  type OperatorActionEvent,
+  type OperatorActionType,
+  type RoomStatus,
+  type StreamKeepaliveStatus,
+  type StreamPauseSample,
+  type TopicRecord,
+  type UserContextTurn,
+  type WorkspaceRoleMode,
+} from '@douyin-assistant/shared';
+
+const STORAGE_KEYS = {
+  state: 'assistantState',
+  topics: 'topicRecords',
+  comments: 'recentComments',
+  logs: 'llmLogs',
+  room: 'roomStatus',
+  cloudAuth: 'cloudAuthData',
+  kpiEvents: 'kpiEventsData',
+} as const;
+
+const DNR_RULE_ID = 9001;
+
+// Register side panel open behavior on action click (no default_popup in manifest)
+chrome.sidePanel
+  .setPanelBehavior({ openPanelOnActionClick: true })
+  .catch((err) => console.error('setPanelBehavior error:', err));
+
+let activeLiveTabPort: chrome.runtime.Port | null = null;
+let activeLiveTabId: number | null = null;
+let latestKeepaliveStatus: StreamKeepaliveStatus | null = null;
+let lastAutoMatchedRoomKey = '';
+let lastCommentAt = Date.now();
+const swSessionId = generateId('ext_sess');
+const sidepanelPorts = new Set<chrome.runtime.Port>();
+
+interface ExtCloudAuth {
+  token: string;
+  user?: CloudUserPublic;
+  pendingEvents: OperatorActionEvent[];
+}
+
+let cloudWs: WebSocket | null = null;
+let cloudWsConnected = false;
+let cloudHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let cloudReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let cloudLastError = '';
+let cachedCloudStatus: CloudClientStatus | null = null;
+let extSessionOps = 0;
+let extSessionWarmups = 0;
+let extSessionReplies = 0;
+let extLastActionAt: number | undefined;
+let extLastActionText: string | undefined;
+let cloudBootChecked = false;
+
+let wsClient: WebSocket | null = null;
+let wsConnected = false;
+let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let wsHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let wsLastPongAt = 0;
+let wsBackoffMs = 2000;
+const pendingBridgeFills = new Map<
+  string,
+  { commentId?: string; text: string; source?: string; resolve?: (res: FillResult) => void }
+>();
+
+async function getState(): Promise<AssistantStateBundle> {
+  const stored = await chrome.storage.local.get(STORAGE_KEYS.state);
+  const raw = stored[STORAGE_KEYS.state] as Partial<AssistantStateBundle> | undefined;
+  const normalized = normalizeStateBundle(raw);
+  if (!raw) {
+    await chrome.storage.local.set({ [STORAGE_KEYS.state]: normalized });
+  }
+  return normalized;
+}
+
+async function saveState(next: AssistantStateBundle): Promise<AssistantStateBundle> {
+  const normalized = normalizeStateBundle(next);
+  await chrome.storage.local.set({ [STORAGE_KEYS.state]: normalized });
+  await syncDnrRules(normalized.llmConfig);
+  broadcastToUi({ type: 'STATE_CHANGED', payload: normalized });
+  if (activeLiveTabPort) {
+    try {
+      activeLiveTabPort.postMessage({ type: 'STATE_CHANGED', payload: normalized });
+    } catch {
+      // port may have closed
+    }
+  }
+  if (normalized.mode === 'bridge') {
+    closeCloudSocket();
+    ensureBridgeSocket(normalized);
+  } else {
+    closeBridgeSocket();
+    if (normalized.cloudConfig?.enabled && normalized.cloudConfig.autoLogin) {
+      void ensureCloudConnection(normalized);
+    }
+  }
+  return normalized;
+}
+
+async function getCloudAuth(): Promise<ExtCloudAuth> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.cloudAuth);
+  const raw = res[STORAGE_KEYS.cloudAuth] as ExtCloudAuth | undefined;
+  return {
+    token: raw?.token || '',
+    user: raw?.user,
+    pendingEvents: Array.isArray(raw?.pendingEvents) ? raw!.pendingEvents : [],
+  };
+}
+
+async function saveCloudAuth(auth: ExtCloudAuth): Promise<void> {
+  await chrome.storage.local.set({ [STORAGE_KEYS.cloudAuth]: auth });
+}
+
+async function getKpiEvents(): Promise<OperatorActionEvent[]> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.kpiEvents);
+  return Array.isArray(res[STORAGE_KEYS.kpiEvents])
+    ? (res[STORAGE_KEYS.kpiEvents] as OperatorActionEvent[])
+    : [];
+}
+
+async function appendLocalKpiEvent(ev: OperatorActionEvent): Promise<boolean> {
+  const list = await getKpiEvents();
+  if (list.some((x) => x.id === ev.id)) return false;
+  list.unshift(ev);
+  if (list.length > 2000) list.length = 2000;
+  await chrome.storage.local.set({ [STORAGE_KEYS.kpiEvents]: list });
+  return true;
+}
+
+async function computeExtCloudStatus(stateOverride?: AssistantStateBundle): Promise<CloudClientStatus> {
+  const st = stateOverride || (await getState());
+  if (st.mode === 'bridge' && cachedCloudStatus) {
+    return cachedCloudStatus;
+  }
+  const auth = await getCloudAuth();
+  const cloud = st.cloudConfig;
+  return {
+    enabled: Boolean(cloud?.enabled),
+    connected: st.mode === 'bridge' ? Boolean(cachedCloudStatus?.connected) : cloudWsConnected,
+    loggedIn: st.mode === 'bridge' ? Boolean(cachedCloudStatus?.loggedIn) : Boolean(auth.token && auth.user),
+    serverUrl: cloud?.serverUrl || 'http://127.0.0.1:3900',
+    user: st.mode === 'bridge' ? cachedCloudStatus?.user : auth.user,
+    appliedConfigVersion: cloud?.appliedConfigVersion || 0,
+    pendingEventsCount: auth.pendingEvents.length,
+    lastSyncAt: cloud?.lastSyncAt,
+    lastError: cloudLastError || undefined,
+  };
+}
+
+function broadcastCloudStatus(status: CloudClientStatus): void {
+  cachedCloudStatus = status;
+  broadcastToUi({ type: 'CLOUD_STATUS', payload: status });
+  if (activeLiveTabPort) {
+    try {
+      activeLiveTabPort.postMessage({ type: 'CLOUD_STATUS', payload: status });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function broadcastCloudNotice(notice: {
+  id: string;
+  message: string;
+  level?: 'info' | 'warning';
+  from: string;
+  timestamp: number;
+}): void {
+  broadcastToUi({ type: 'CLOUD_NOTICE', payload: notice });
+  if (activeLiveTabPort) {
+    try {
+      activeLiveTabPort.postMessage({ type: 'CLOUD_NOTICE', payload: notice });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function closeCloudSocket(): void {
+  if (cloudReconnectTimer) {
+    clearTimeout(cloudReconnectTimer);
+    cloudReconnectTimer = null;
+  }
+  if (cloudHeartbeatTimer) {
+    clearInterval(cloudHeartbeatTimer);
+    cloudHeartbeatTimer = null;
+  }
+  if (cloudWs) {
+    try {
+      cloudWs.close();
+    } catch {
+      // ignore
+    }
+    cloudWs = null;
+  }
+  cloudWsConnected = false;
+}
+
+function sendCloudWs(msg: CloudWsClientMessage): boolean {
+  if (!cloudWs || cloudWs.readyState !== WebSocket.OPEN) return false;
+  try {
+    cloudWs.send(JSON.stringify(msg));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function applyRemoteCloudConfig(payload: {
+  configVersion: number;
+  mode?: ConfigBundleImportMode;
+  bundle: Parameters<typeof applyConfigBundleImport>[1];
+  forceRoleMode?: WorkspaceRoleMode;
+  assignedStoreId?: string;
+  kpiTargets?: KpiTargetsConfig;
+  notice?: string;
+  pushedBy?: string;
+}): Promise<AssistantStateBundle> {
+  let cur = await getState();
+  const includesStores = (payload.bundle.sections || []).includes('stores');
+  if (
+    !includesStores &&
+    payload.assignedStoreId &&
+    cur.stores.some((s) => s.id === payload.assignedStoreId) &&
+    cur.activeStoreId !== payload.assignedStoreId
+  ) {
+    cur = applyStoreToState(cur, payload.assignedStoreId);
+  }
+  const res = applyConfigBundleImport(cur, payload.bundle, {
+    mode: payload.mode || 'merge',
+    preserveLocalApiKeys: true,
+  });
+  let next = res.nextState;
+  if (
+    includesStores &&
+    payload.assignedStoreId &&
+    next.stores.some((s) => s.id === payload.assignedStoreId) &&
+    next.activeStoreId !== payload.assignedStoreId
+  ) {
+    next = applyStoreToState(next, payload.assignedStoreId);
+  }
+  if (payload.forceRoleMode) {
+    next = { ...next, roleMode: payload.forceRoleMode };
+  }
+  if (payload.kpiTargets) {
+    next = { ...next, kpiTargets: payload.kpiTargets };
+  }
+  next = {
+    ...next,
+    cloudConfig: {
+      ...cur.cloudConfig!,
+      ...(next.cloudConfig || {}),
+      appliedConfigVersion: payload.configVersion,
+      lastSyncAt: Date.now(),
+    },
+  };
+  const saved = await saveState(next);
+  sendCloudWs({
+    type: 'CONFIG_ACK',
+    payload: { configVersion: payload.configVersion, appliedAt: Date.now() },
+  });
+  if (payload.notice) {
+    broadcastCloudNotice({
+      id: generateId('notice'),
+      message: payload.notice,
+      level: 'info',
+      from: payload.pushedBy || '管理员',
+      timestamp: Date.now(),
+    });
+  }
+  broadcastCloudStatus(await computeExtCloudStatus(saved));
+  return saved;
+}
+
+async function flushCloudPendingEvents(): Promise<void> {
+  const st = await getState();
+  if (st.mode !== 'standalone' || !st.cloudConfig?.enabled) return;
+  const auth = await getCloudAuth();
+  if (!auth.token || auth.pendingEvents.length === 0) return;
+  const base = (st.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return;
+  const batch = auth.pendingEvents.slice(0, 100);
+  try {
+    const resp = await fetch(`${base}/api/client/events`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.token}`,
+      },
+      body: JSON.stringify({ events: batch }),
+    });
+    if (resp.ok) {
+      const ids = new Set(batch.map((b) => b.id));
+      auth.pendingEvents = auth.pendingEvents.filter((e) => !ids.has(e.id));
+      await saveCloudAuth(auth);
+      broadcastCloudStatus(await computeExtCloudStatus(st));
+    }
+  } catch {
+    // retry later
+  }
+}
+
+async function syncFromCloud(forceApply = false): Promise<{ ok: boolean; error?: string; state?: AssistantStateBundle }> {
+  const st = await getState();
+  const auth = await getCloudAuth();
+  const base = (st.cloudConfig?.serverUrl || '').trim().replace(/\/+$/, '');
+  if (!base || !auth.token) return { ok: false, error: '尚未登录云端账号' };
+
+  try {
+    const resp = await fetch(`${base}/api/client/bootstrap`, {
+      headers: { Authorization: `Bearer ${auth.token}` },
+    });
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      user?: CloudUserPublic;
+      token?: string;
+      configVersion?: number;
+      bundle?: Parameters<typeof applyConfigBundleImport>[1];
+      forceRoleMode?: WorkspaceRoleMode;
+      assignedStoreId?: string;
+      kpiTargets?: KpiTargetsConfig;
+      error?: string;
+    };
+    if (!resp.ok || !data.ok || !data.bundle) {
+      return { ok: false, error: data.error || `HTTP ${resp.status}` };
+    }
+    if (data.token) auth.token = data.token;
+    if (data.user) auth.user = data.user;
+    await saveCloudAuth(auth);
+
+    const serverVer = data.configVersion || 1;
+    const localVer = st.cloudConfig?.appliedConfigVersion || 0;
+    if (forceApply || serverVer !== localVer) {
+      const saved = await applyRemoteCloudConfig({
+        configVersion: serverVer,
+        mode: 'merge',
+        bundle: data.bundle,
+        forceRoleMode: data.forceRoleMode,
+        assignedStoreId: data.assignedStoreId,
+        kpiTargets: data.kpiTargets,
+      });
+      return { ok: true, state: saved };
+    }
+    return { ok: true, state: st };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '同步失败' };
+  }
+}
+
+async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Promise<void> {
+  const st = stateOverride || (await getState());
+  if (st.mode === 'bridge' || !st.cloudConfig?.enabled || !st.cloudConfig.autoLogin) {
+    return;
+  }
+  const auth = await getCloudAuth();
+  const base = (st.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
+  if (!auth.token || !base) return;
+
+  if (!cloudBootChecked) {
+    cloudBootChecked = true;
+    try {
+      const resp = await fetch(`${base}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${auth.token}` },
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        user?: CloudUserPublic;
+        token?: string;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok || !data.user) {
+        cloudLastError = data.error || '自动登录校验失败';
+        if (resp.status === 401 || resp.status === 403) {
+          await saveCloudAuth({ token: '', user: undefined, pendingEvents: auth.pendingEvents });
+        }
+        broadcastCloudStatus(await computeExtCloudStatus(st));
+        return;
+      }
+      if (data.token) auth.token = data.token;
+      auth.user = data.user;
+      await saveCloudAuth(auth);
+      cloudLastError = '';
+      if (st.cloudConfig.autoSyncConfig !== false) {
+        await syncFromCloud(false);
+      }
+    } catch (err) {
+      cloudLastError = err instanceof Error ? err.message : '无法连接云端';
+      broadcastCloudStatus(await computeExtCloudStatus(st));
+    }
+  }
+
+  if (cloudWs && (cloudWs.readyState === WebSocket.OPEN || cloudWs.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+  const sock = new WebSocket(`${wsBase}/ws/cloud?clientType=extension&token=${encodeURIComponent(auth.token)}`);
+  cloudWs = sock;
+
+  const sendExtHeartbeat = async () => {
+    const latest = await getState();
+    const room = await getRoomStatus();
+    const store = latest.stores.find((s) => s.id === latest.activeStoreId);
+    sendCloudWs({
+      type: 'CLIENT_HEARTBEAT',
+      payload: {
+        clientType: 'extension',
+        roomId: room.roomId,
+        roomTitle: room.roomTitle,
+        storeName: store?.name || '默认店铺',
+        roleMode: latest.roleMode,
+        idleSeconds: Math.round((Date.now() - lastCommentAt) / 1000),
+        configVersion: latest.cloudConfig?.appliedConfigVersion || 0,
+        sessionOps: extSessionOps,
+        sessionWarmups: extSessionWarmups,
+        sessionReplies: extSessionReplies,
+        lastActionAt: extLastActionAt,
+        lastActionText: extLastActionText,
+      },
+    });
+  };
+
+  sock.addEventListener('open', async () => {
+    cloudWsConnected = true;
+    cloudLastError = '';
+    void sendExtHeartbeat();
+    void flushCloudPendingEvents();
+    broadcastCloudStatus(await computeExtCloudStatus());
+    if (cloudHeartbeatTimer) clearInterval(cloudHeartbeatTimer);
+    cloudHeartbeatTimer = setInterval(() => {
+      void sendExtHeartbeat();
+      void flushCloudPendingEvents();
+    }, 45_000);
+  });
+
+  sock.addEventListener('message', async (ev) => {
+    try {
+      const msg = JSON.parse(String(ev.data)) as CloudWsServerMessage;
+      if (msg.type === 'REMOTE_CONFIG_PUSH') {
+        await applyRemoteCloudConfig(msg.payload);
+      } else if (msg.type === 'REMOTE_NOTICE') {
+        broadcastCloudNotice(msg.payload);
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  sock.addEventListener('close', async () => {
+    cloudWsConnected = false;
+    cloudWs = null;
+    if (cloudHeartbeatTimer) {
+      clearInterval(cloudHeartbeatTimer);
+      cloudHeartbeatTimer = null;
+    }
+    broadcastCloudStatus(await computeExtCloudStatus());
+    const latest = await getState();
+    if (latest.mode === 'standalone' && latest.cloudConfig?.enabled && (activeLiveTabPort || sidepanelPorts.size > 0)) {
+      cloudReconnectTimer = setTimeout(() => {
+        void ensureCloudConnection();
+      }, 6000);
+    }
+  });
+}
+
+async function recordExtKpiEvent(patch: {
+  actionType: OperatorActionType;
+  source?: string;
+  textPreview?: string;
+  commentId?: string;
+  commentAuthor?: string;
+  commentText?: string;
+  responseLatencyMs?: number;
+}): Promise<OperatorActionEvent> {
+  const [st, room, auth] = await Promise.all([getState(), getRoomStatus(), getCloudAuth()]);
+  const store = st.stores.find((s) => s.id === st.activeStoreId);
+  const now = Date.now();
+  const ev: OperatorActionEvent = {
+    id: generateId('kpi'),
+    timestamp: now,
+    date: formatDateKey(now),
+    sessionId: swSessionId,
+    operatorId: auth.user?.id || st.cloudConfig?.username || 'local_operator',
+    operatorName: auth.user?.displayName || st.cloudConfig?.displayName || '本地中控',
+    storeId: st.activeStoreId,
+    storeName: store?.name || '默认店铺',
+    roomId: room.roomId || 'douyin',
+    roomTitle: room.roomTitle || '抖音直播间',
+    roleMode: st.roleMode,
+    actionType: patch.actionType,
+    source: patch.source,
+    textPreview: patch.textPreview,
+    commentId: patch.commentId,
+    commentAuthor: patch.commentAuthor,
+    commentText: patch.commentText,
+    responseLatencyMs: patch.responseLatencyMs,
+  };
+
+  await appendLocalKpiEvent(ev);
+  if (isActiveOperatorAction(ev.actionType)) {
+    extSessionOps += 1;
+    if (ev.actionType === 'warmup_fill') extSessionWarmups += 1;
+    if (ev.actionType === 'reply_fill') extSessionReplies += 1;
+    extLastActionAt = ev.timestamp;
+    extLastActionText = ev.textPreview || ev.actionType;
+  }
+
+  if (st.mode === 'bridge') {
+    sendWs({ type: 'OPERATOR_KPI_EVENT', payload: ev });
+  } else if (st.cloudConfig?.enabled && st.cloudConfig.autoReportKpi !== false && auth.token) {
+    if (!sendCloudWs({ type: 'CLIENT_EVENT', payload: ev })) {
+      auth.pendingEvents.push(ev);
+      if (auth.pendingEvents.length > 500) auth.pendingEvents = auth.pendingEvents.slice(-500);
+      await saveCloudAuth(auth);
+      void flushCloudPendingEvents();
+    }
+  }
+  broadcastToUi({ type: 'KPI_UPDATED', payload: ev });
+  return ev;
+}
+
+async function pushStateToServerIfBridge(state: AssistantStateBundle): Promise<void> {
+  if (state.mode !== 'bridge') return;
+  const base = (state.serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
+  try {
+    await fetch(`${base}/api/state`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(state),
+    });
+  } catch {
+    // local server may not be running
+  }
+}
+
+async function getTopics(): Promise<TopicRecord[]> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.topics);
+  return Array.isArray(res[STORAGE_KEYS.topics]) ? (res[STORAGE_KEYS.topics] as TopicRecord[]) : [];
+}
+
+async function appendTopic(record: TopicRecord): Promise<void> {
+  const list = await getTopics();
+  list.unshift(record);
+  if (list.length > 3000) list.length = 3000;
+  await chrome.storage.local.set({ [STORAGE_KEYS.topics]: list });
+}
+
+async function updateTopicRecord(
+  commentId: string,
+  patch: Partial<TopicRecord>,
+): Promise<TopicRecord | null> {
+  const list = await getTopics();
+  const idx = list.findIndex((r) => r.id === commentId);
+  if (idx === -1) return null;
+  list[idx] = { ...list[idx], ...patch };
+  await chrome.storage.local.set({ [STORAGE_KEYS.topics]: list });
+  broadcastToUi({ type: 'TOPIC_UPDATED', payload: list[idx] });
+  return list[idx];
+}
+
+async function getRecentComments(): Promise<CommentItem[]> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.comments);
+  return Array.isArray(res[STORAGE_KEYS.comments]) ? (res[STORAGE_KEYS.comments] as CommentItem[]) : [];
+}
+
+async function appendComment(comment: CommentItem): Promise<void> {
+  const list = await getRecentComments();
+  list.unshift(comment);
+  if (list.length > 250) list.length = 250;
+  await chrome.storage.local.set({ [STORAGE_KEYS.comments]: list });
+}
+
+async function getLlmLogs(): Promise<LlmLogEntry[]> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.logs);
+  return Array.isArray(res[STORAGE_KEYS.logs]) ? (res[STORAGE_KEYS.logs] as LlmLogEntry[]) : [];
+}
+
+async function appendLlmLog(entry: LlmLogEntry): Promise<void> {
+  const list = await getLlmLogs();
+  list.unshift(entry);
+  if (list.length > 50) list.length = 50;
+  await chrome.storage.local.set({ [STORAGE_KEYS.logs]: list });
+  broadcastToUi({ type: 'LLM_LOG_ADDED', payload: entry });
+}
+
+async function getRoomStatus(): Promise<RoomStatus> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.room);
+  return (
+    (res[STORAGE_KEYS.room] as RoomStatus) || {
+      connected: false,
+      roomId: '',
+      roomTitle: '未连接直播间',
+      url: '',
+      lastUpdated: 0,
+    }
+  );
+}
+
+async function setRoomStatus(status: RoomStatus): Promise<void> {
+  await chrome.storage.local.set({ [STORAGE_KEYS.room]: status });
+  broadcastToUi({ type: 'ROOM_STATUS', payload: status });
+  sendWs({ type: 'ROOM_STATUS', payload: status });
+}
+
+function broadcastToUi(msg: Record<string, unknown>): void {
+  for (const port of sidepanelPorts) {
+    try {
+      port.postMessage(msg);
+    } catch {
+      sidepanelPorts.delete(port);
+    }
+  }
+}
+
+function sendWs(msg: BridgeWsMessage): boolean {
+  if (!wsClient || wsClient.readyState !== WebSocket.OPEN) return false;
+  try {
+    wsClient.send(JSON.stringify(msg));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function closeBridgeSocket(): void {
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  if (wsHeartbeatTimer) {
+    clearInterval(wsHeartbeatTimer);
+    wsHeartbeatTimer = null;
+  }
+  if (wsClient) {
+    try {
+      wsClient.close();
+    } catch {
+      // ignore
+    }
+    wsClient = null;
+  }
+  if (wsConnected) {
+    wsConnected = false;
+    broadcastToUi({ type: 'BRIDGE_STATUS', payload: { connected: false } });
+    if (activeLiveTabPort) {
+      try {
+        activeLiveTabPort.postMessage({ type: 'BRIDGE_STATUS', payload: { connected: false } });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function buildWsUrl(serverUrl: string): string {
+  const clean = (serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
+  const wsBase = clean.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+  return `${wsBase}/ws?role=extension`;
+}
+
+async function ensureBridgeSocket(stateOverride?: AssistantStateBundle): Promise<void> {
+  const state = stateOverride || (await getState());
+  if (state.mode !== 'bridge') {
+    closeBridgeSocket();
+    return;
+  }
+  if (wsClient && (wsClient.readyState === WebSocket.OPEN || wsClient.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  try {
+    const socket = new WebSocket(buildWsUrl(state.serverUrl));
+    wsClient = socket;
+
+    socket.addEventListener('open', async () => {
+      wsConnected = true;
+      wsBackoffMs = 2000;
+      wsLastPongAt = Date.now();
+      if (wsHeartbeatTimer) clearInterval(wsHeartbeatTimer);
+      wsHeartbeatTimer = setInterval(() => {
+        if (!wsClient || wsClient.readyState !== WebSocket.OPEN) return;
+        if (Date.now() - wsLastPongAt > 45_000) {
+          try {
+            wsClient.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        sendWs({ type: 'PING', payload: Date.now() });
+      }, 20_000);
+
+      broadcastToUi({ type: 'BRIDGE_STATUS', payload: { connected: true } });
+      if (activeLiveTabPort) {
+        try {
+          activeLiveTabPort.postMessage({ type: 'BRIDGE_STATUS', payload: { connected: true } });
+        } catch {
+          // ignore
+        }
+      }
+      const room = await getRoomStatus();
+      sendWs({ type: 'ROOM_STATUS', payload: room });
+    });
+
+    socket.addEventListener('message', async (ev) => {
+      wsLastPongAt = Date.now();
+      try {
+        const msg = JSON.parse(String(ev.data)) as BridgeWsMessage;
+        if (msg.type === 'PONG') return;
+        if (msg.type === 'FILL_INPUT') {
+          const { requestId, text, onlyIfEmpty, commentId, source } = msg.payload;
+          const result = await dispatchFillToLiveTab(text, onlyIfEmpty, commentId, source);
+          sendWs({
+            type: 'FILL_RESULT',
+            payload: { requestId, result, text, commentId, source },
+          });
+        } else if (msg.type === 'INTERACTION_RESET') {
+          broadcastToUi({ type: 'INTERACTION_RESET', payload: msg.payload });
+          if (activeLiveTabPort) {
+            try {
+              activeLiveTabPort.postMessage({ type: 'INTERACTION_RESET', payload: msg.payload });
+            } catch {
+              // ignore
+            }
+          }
+        } else if (msg.type === 'STATE_UPDATED') {
+          await saveState(msg.payload);
+        } else if (msg.type === 'STREAM_KEEPALIVE_CMD') {
+          if (activeLiveTabPort) {
+            try {
+              activeLiveTabPort.postMessage({ type: 'STREAM_KEEPALIVE_CMD', payload: msg.payload });
+            } catch {
+              // ignore
+            }
+          }
+        } else if (msg.type === 'CLOUD_STATUS') {
+          broadcastCloudStatus(msg.payload);
+        } else if (msg.type === 'CLOUD_NOTICE') {
+          broadcastCloudNotice(msg.payload);
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    });
+
+    socket.addEventListener('close', async () => {
+      if (wsHeartbeatTimer) {
+        clearInterval(wsHeartbeatTimer);
+        wsHeartbeatTimer = null;
+      }
+      wsClient = null;
+      if (wsConnected) {
+        wsConnected = false;
+        broadcastToUi({ type: 'BRIDGE_STATUS', payload: { connected: false } });
+        if (activeLiveTabPort) {
+          try {
+            activeLiveTabPort.postMessage({ type: 'BRIDGE_STATUS', payload: { connected: false } });
+          } catch {
+            // ignore
+          }
+        }
+      }
+      const latest = await getState();
+      if (latest.mode === 'bridge' && (activeLiveTabPort || sidepanelPorts.size > 0)) {
+        wsReconnectTimer = setTimeout(() => {
+          void ensureBridgeSocket();
+        }, wsBackoffMs);
+        wsBackoffMs = Math.min(10_000, Math.round(wsBackoffMs * 1.5));
+      }
+    });
+
+    socket.addEventListener('error', () => {
+      // close event handles reconnect
+    });
+  } catch {
+    // ignore WS constructor errors
+  }
+}
+
+async function syncDnrRules(config: LlmConfig): Promise<string[]> {
+  const url = buildChatCompletionUrl(config);
+  const { forbiddenHeaders } = buildLlmHeaders(config);
+  const forbiddenNames = Object.keys(forbiddenHeaders);
+
+  if (!url || forbiddenNames.length === 0) {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [DNR_RULE_ID],
+      addRules: [],
+    });
+    return [];
+  }
+
+  let urlFilter = '';
+  try {
+    const parsed = new URL(url);
+    urlFilter = `|${parsed.origin}${parsed.pathname}*`;
+  } catch {
+    return [];
+  }
+
+  const requestHeaders: chrome.declarativeNetRequest.ModifyHeaderInfo[] = Object.entries(
+    forbiddenHeaders,
+  ).map(([header, value]) => ({
+    header: header.toLowerCase(),
+    operation: chrome.declarativeNetRequest.HeaderOperation.SET,
+    value,
+  }));
+
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [DNR_RULE_ID],
+    addRules: [
+      {
+        id: DNR_RULE_ID,
+        priority: 1,
+        action: {
+          type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
+          requestHeaders,
+        },
+        condition: {
+          urlFilter,
+          resourceTypes: [
+            chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST,
+            chrome.declarativeNetRequest.ResourceType.OTHER,
+          ],
+        },
+      },
+    ],
+  });
+
+  return forbiddenNames;
+}
+
+async function callServerLlm<T>(
+  state: AssistantStateBundle,
+  endpoint: string,
+  body: unknown,
+): Promise<T | null> {
+  if (state.mode !== 'bridge') return null;
+  const base = (state.serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20_000);
+  try {
+    const resp = await fetch(`${base}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    const data = (await resp.json()) as T;
+    return data;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function executeDirectLlmRequest(
+  kind: 'test' | 'draft' | 'warmup',
+  config: LlmConfig,
+  messages: ChatMessagePayload[],
+): Promise<{
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  ttftMs?: number;
+  completionTokens?: number;
+  promptTokens?: number;
+  reasoningTokens?: number;
+  tokensPerSec?: number;
+  tokensEstimated?: boolean;
+  thinkingEnabled: boolean;
+  finishReason?: string;
+  reasoningPreview?: string;
+  streamed: boolean;
+  url: string;
+  rawText: string;
+  error?: string;
+  forbiddenMoved: string[];
+  logEntry: LlmLogEntry;
+}> {
+  const url = buildChatCompletionUrl(config);
+  const { fetchHeaders, forbiddenHeaders, redactedHeaders } = buildLlmHeaders(config);
+  const forbiddenMoved = await syncDnrRules(config);
+  const started = Date.now();
+  const thinkingEnabled = Boolean(config.thinkingEnabled);
+
+  if (!url) {
+    const err = '未配置 Base URL 或接口路径';
+    const logEntry: LlmLogEntry = {
+      id: generateId('log'),
+      timestamp: started,
+      kind,
+      model: config.model,
+      url: '',
+      status: 0,
+      ok: false,
+      latencyMs: 0,
+      thinkingEnabled,
+      headerKeys: Object.keys(redactedHeaders),
+      redactedHeaders,
+      error: err,
+    };
+    await appendLlmLog(logEntry);
+    return {
+      ok: false,
+      status: 0,
+      latencyMs: 0,
+      thinkingEnabled,
+      streamed: false,
+      url: '',
+      rawText: '',
+      error: err,
+      forbiddenMoved: Object.keys(forbiddenHeaders),
+      logEntry,
+    };
+  }
+
+  const ctrl = new AbortController();
+  const timeoutMs = thinkingEnabled ? 60_000 : 35_000;
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+
+  try {
+    const bodyPayload = buildChatCompletionBody(kind, config, messages);
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: fetchHeaders,
+      body: JSON.stringify(bodyPayload),
+      signal: ctrl.signal,
+    });
+
+    if (!resp.ok) {
+      const latencyMs = Math.max(1, Date.now() - started);
+      const rawErr = await resp.text();
+      const error = `HTTP ${resp.status}: ${rawErr.slice(0, 300)}`;
+      const logEntry: LlmLogEntry = {
+        id: generateId('log'),
+        timestamp: started,
+        kind,
+        model: config.model,
+        url,
+        status: resp.status,
+        ok: false,
+        latencyMs,
+        thinkingEnabled,
+        streamed: false,
+        headerKeys: Object.keys(redactedHeaders),
+        redactedHeaders,
+        error,
+      };
+      await appendLlmLog(logEntry);
+      return {
+        ok: false,
+        status: resp.status,
+        latencyMs,
+        thinkingEnabled,
+        streamed: false,
+        url,
+        rawText: '',
+        error,
+        forbiddenMoved,
+        logEntry,
+      };
+    }
+
+    const parsed = await parseSseStream(resp, started);
+    const content = parsed.content;
+    const ok = Boolean(!parsed.rawError && content.length > 0);
+    const error = parsed.rawError
+      ? parsed.rawError
+      : content
+        ? undefined
+        : formatEmptyCompletionDiagnostic(parsed, thinkingEnabled);
+    const reasoningPreview = parsed.reasoning ? parsed.reasoning.slice(0, 160) : undefined;
+
+    const logEntry: LlmLogEntry = {
+      id: generateId('log'),
+      timestamp: started,
+      kind,
+      model: config.model,
+      url,
+      status: resp.status,
+      ok,
+      latencyMs: parsed.latencyMs,
+      ttftMs: parsed.ttftMs,
+      completionTokens: parsed.completionTokens,
+      promptTokens: parsed.promptTokens,
+      reasoningTokens: parsed.reasoningTokens,
+      tokensPerSec: parsed.tokensPerSec,
+      tokensEstimated: parsed.tokensEstimated,
+      thinkingEnabled,
+      finishReason: parsed.finishReason,
+      reasoningPreview,
+      streamed: parsed.streamed,
+      headerKeys: Object.keys(redactedHeaders),
+      redactedHeaders,
+      error,
+      preview: content.slice(0, 120),
+    };
+    await appendLlmLog(logEntry);
+
+    return {
+      ok,
+      status: resp.status,
+      latencyMs: parsed.latencyMs,
+      ttftMs: parsed.ttftMs,
+      completionTokens: parsed.completionTokens,
+      promptTokens: parsed.promptTokens,
+      reasoningTokens: parsed.reasoningTokens,
+      tokensPerSec: parsed.tokensPerSec,
+      tokensEstimated: parsed.tokensEstimated,
+      thinkingEnabled,
+      finishReason: parsed.finishReason,
+      reasoningPreview,
+      streamed: parsed.streamed,
+      url,
+      rawText: content,
+      error,
+      forbiddenMoved,
+      logEntry,
+    };
+  } catch (err) {
+    const latencyMs = Math.max(1, Date.now() - started);
+    const message = err instanceof Error ? err.message : String(err);
+    const hint = message.includes('Failed to fetch')
+      ? `${message}（如使用非内置域名，请先在扩展侧边栏点击“授权该接口域名”或确认网络连通）`
+      : message;
+
+    const logEntry: LlmLogEntry = {
+      id: generateId('log'),
+      timestamp: started,
+      kind,
+      model: config.model,
+      url,
+      status: 0,
+      ok: false,
+      latencyMs,
+      thinkingEnabled,
+      headerKeys: Object.keys(redactedHeaders),
+      redactedHeaders,
+      error: hint,
+    };
+    await appendLlmLog(logEntry);
+
+    return {
+      ok: false,
+      status: 0,
+      latencyMs,
+      thinkingEnabled,
+      streamed: false,
+      url,
+      rawText: '',
+      error: hint,
+      forbiddenMoved,
+      logEntry,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult> {
+  const state = await getState();
+  const config = overrideConfig || state.llmConfig;
+
+  if (state.mode === 'bridge') {
+    const proxied = await callServerLlm<LlmTestResult>(state, '/api/llm/test', { llmConfig: config });
+    if (proxied) {
+      if (proxied.logEntry) await appendLlmLog(proxied.logEntry);
+      return proxied;
+    }
+  }
+
+  const { redactedHeaders } = buildLlmHeaders(config);
+  const res = await executeDirectLlmRequest('test', config, [
+    { role: 'user', content: '请只回复 OK' },
+  ]);
+
+  return {
+    ok: res.ok,
+    status: res.status,
+    latencyMs: res.latencyMs,
+    ttftMs: res.ttftMs,
+    completionTokens: res.completionTokens,
+    promptTokens: res.promptTokens,
+    reasoningTokens: res.reasoningTokens,
+    tokensPerSec: res.tokensPerSec,
+    tokensEstimated: res.tokensEstimated,
+    thinkingEnabled: res.thinkingEnabled,
+    finishReason: res.finishReason,
+    reasoningPreview: res.reasoningPreview,
+    streamed: res.streamed,
+    url: res.url,
+    model: config.model,
+    appliedHeaders: redactedHeaders,
+    forbiddenHeadersMovedToDnr: res.forbiddenMoved,
+    rawReply: res.rawText,
+    error: res.error,
+    logEntry: res.logEntry,
+  };
+}
+
+async function handleLlmDraft(
+  input: CommentItem | { comment: CommentItem; userContext?: UserContextTurn[] },
+): Promise<LlmDraftResult> {
+  const comment = 'comment' in input ? input.comment : input;
+  const state = await getState();
+  const providedCtx = 'comment' in input ? input.userContext : undefined;
+  const userContext =
+    providedCtx && providedCtx.length > 0
+      ? providedCtx
+      : extractUserContext(
+          comment,
+          await getTopics(),
+          state.llmConfig.contextWindowSize || 5,
+        );
+
+  if (state.mode === 'bridge') {
+    const proxied = await callServerLlm<LlmDraftResult>(state, '/api/llm/draft', {
+      comment,
+      faqs: state.faqs,
+      products: state.products,
+      knowledgeDocs: state.knowledgeDocs,
+      llmConfig: state.llmConfig,
+      userContext,
+    });
+    if (proxied) {
+      if (proxied.logEntry) await appendLlmLog(proxied.logEntry);
+      if (proxied.ok && proxied.replies.length > 0) {
+        await updateTopicRecord(comment.id, { aiDrafts: proxied.replies });
+      }
+      return proxied;
+    }
+  }
+
+  const messages = buildModeratorMessages(
+    comment,
+    state.faqs,
+    state.products,
+    state.llmConfig,
+    userContext,
+    state.knowledgeDocs,
+  );
+  const res = await executeDirectLlmRequest('draft', state.llmConfig, messages);
+  const replies = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
+  if (replies.length > 0) {
+    await updateTopicRecord(comment.id, { aiDrafts: replies });
+    await recordExtKpiEvent({
+      actionType: 'ai_draft',
+      source: 'ai',
+      commentId: comment.id,
+      commentAuthor: comment.author,
+      commentText: comment.text,
+      textPreview: replies[0].slice(0, 60),
+    });
+  }
+  return {
+    ok: res.ok && replies.length > 0,
+    replies,
+    rawText: res.rawText,
+    latencyMs: res.latencyMs,
+    ttftMs: res.ttftMs,
+    completionTokens: res.completionTokens,
+    promptTokens: res.promptTokens,
+    reasoningTokens: res.reasoningTokens,
+    tokensPerSec: res.tokensPerSec,
+    tokensEstimated: res.tokensEstimated,
+    thinkingEnabled: res.thinkingEnabled,
+    finishReason: res.finishReason,
+    reasoningPreview: res.reasoningPreview,
+    streamed: res.streamed,
+    error: res.error || (replies.length === 0 ? '模型未返回可用话术' : undefined),
+    logEntry: res.logEntry,
+  };
+}
+
+async function handleLlmWarmup(payload: {
+  recentWarmups?: string[];
+  recentViewerTopics?: string[];
+}): Promise<LlmDraftResult> {
+  const state = await getState();
+  const recentWarmups = payload.recentWarmups || [];
+  const recentViewerTopics = payload.recentViewerTopics || [];
+
+  if (state.mode === 'bridge') {
+    const proxied = await callServerLlm<LlmDraftResult>(state, '/api/llm/warmup', {
+      products: state.products,
+      faqs: state.faqs,
+      knowledgeDocs: state.knowledgeDocs,
+      recentWarmups,
+      recentViewerTopics,
+      llmConfig: state.llmConfig,
+    });
+    if (proxied) {
+      if (proxied.logEntry) await appendLlmLog(proxied.logEntry);
+      return proxied;
+    }
+  }
+
+  const messages = buildWarmupMessages(
+    state.products,
+    state.faqs,
+    recentWarmups,
+    recentViewerTopics,
+    state.llmConfig,
+    state.knowledgeDocs,
+  );
+  const res = await executeDirectLlmRequest('warmup', state.llmConfig, messages);
+  const replies = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
+  if (replies.length > 0) {
+    await recordExtKpiEvent({
+      actionType: 'ai_warmup',
+      source: 'warmup',
+      textPreview: replies[0].slice(0, 60),
+    });
+  }
+  return {
+    ok: res.ok && replies.length > 0,
+    replies,
+    rawText: res.rawText,
+    latencyMs: res.latencyMs,
+    ttftMs: res.ttftMs,
+    completionTokens: res.completionTokens,
+    promptTokens: res.promptTokens,
+    reasoningTokens: res.reasoningTokens,
+    tokensPerSec: res.tokensPerSec,
+    tokensEstimated: res.tokensEstimated,
+    thinkingEnabled: res.thinkingEnabled,
+    finishReason: res.finishReason,
+    reasoningPreview: res.reasoningPreview,
+    streamed: res.streamed,
+    error: res.error || (replies.length === 0 ? '模型未返回暖场话术' : undefined),
+    logEntry: res.logEntry,
+  };
+}
+
+async function dispatchFillToLiveTab(
+  text: string,
+  onlyIfEmpty = false,
+  commentId?: string,
+  source?: string,
+): Promise<FillResult> {
+  if (!activeLiveTabPort && activeLiveTabId === null) {
+    const tabs = await chrome.tabs.query({ url: 'https://live.douyin.com/*' });
+    if (tabs[0]?.id) activeLiveTabId = tabs[0].id;
+  }
+
+  const requestId = generateId('fill');
+  if (activeLiveTabPort) {
+    return new Promise<FillResult>((resolve) => {
+      const timeout = setTimeout(() => {
+        pendingBridgeFills.delete(requestId);
+        resolve({
+          ok: false,
+          method: 'failed',
+          message: '等待直播间页面响应超时，请刷新直播间页面重试',
+          textLength: text.length,
+        });
+      }, 4000);
+
+      pendingBridgeFills.set(requestId, {
+        commentId,
+        text,
+        source,
+        resolve: (res) => {
+          clearTimeout(timeout);
+          resolve(res);
+        },
+      });
+
+      try {
+        activeLiveTabPort!.postMessage({
+          type: 'DOUYIN_FILL_INPUT',
+          payload: { requestId, text, onlyIfEmpty, commentId, source },
+        });
+      } catch {
+        clearTimeout(timeout);
+        pendingBridgeFills.delete(requestId);
+        resolve({
+          ok: false,
+          method: 'failed',
+          message: '直播间连接已断开，请刷新直播间标签页',
+          textLength: text.length,
+        });
+      }
+    });
+  }
+
+  if (activeLiveTabId !== null) {
+    try {
+      const res = (await chrome.tabs.sendMessage(activeLiveTabId, {
+        type: 'DOUYIN_FILL_INPUT',
+        payload: { requestId, text, onlyIfEmpty, commentId, source },
+      })) as FillResult | undefined;
+      if (res?.ok && commentId) {
+        await updateTopicRecord(commentId, { filledText: text, filledAt: Date.now() });
+      }
+      return (
+        res || {
+          ok: false,
+          method: 'failed',
+          message: '未能连接直播间脚本',
+          textLength: text.length,
+        }
+      );
+    } catch {
+      // fall through
+    }
+  }
+
+  return {
+    ok: false,
+    method: 'failed',
+    message: '未检测到已打开的抖音直播间标签页',
+    textLength: text.length,
+  };
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name === 'douyin-live-tab') {
+    activeLiveTabPort = port;
+    if (port.sender?.tab?.id) activeLiveTabId = port.sender.tab.id;
+
+    void ensureBridgeSocket();
+
+    port.onMessage.addListener(async (msg: { type: string; payload?: unknown }) => {
+      if (msg.type === 'HEARTBEAT') {
+        void ensureBridgeSocket();
+        void ensureCloudConnection();
+      } else if (msg.type === 'ROOM_META') {
+        const meta = msg.payload as { roomId: string; roomTitle: string; url: string };
+        const roomStatusPayload: RoomStatus = {
+          connected: true,
+          roomId: meta.roomId,
+          roomTitle: meta.roomTitle,
+          url: meta.url,
+          lastUpdated: Date.now(),
+        };
+        await setRoomStatus(roomStatusPayload);
+        const roomKey = `${meta.roomId}::${meta.roomTitle}`;
+        if (roomKey !== lastAutoMatchedRoomKey) {
+          lastAutoMatchedRoomKey = roomKey;
+          const st = await getState();
+          if (st.autoSwitchStoreByRoom) {
+            const matched = matchStoreForRoom(st.stores, roomStatusPayload);
+            if (matched && matched.store.id !== st.activeStoreId) {
+              const switched = await saveState(applyStoreToState(st, matched.store.id));
+              await pushStateToServerIfBridge(switched);
+            }
+          }
+        }
+      } else if (msg.type === 'COMMENT_CAPTURED') {
+        const comment = msg.payload as CommentItem;
+        if (!comment.isSystem && !comment.isAnchor) lastCommentAt = Date.now();
+        const state = await getState();
+        const matches = matchFaqs(comment.text, state.faqs);
+        const record = buildTopicRecordFromComment(comment, matches);
+
+        await appendComment(comment);
+        await appendTopic(record);
+        broadcastToUi({
+          type: 'COMMENT_NEW',
+          payload: { comment, record, matches },
+        });
+        sendWs({
+          type: 'COMMENT_NEW',
+          payload: { comment, record, matches },
+        });
+      } else if (msg.type === 'DOUYIN_FILL_RESULT') {
+        const data = msg.payload as {
+          requestId: string;
+          result: FillResult;
+          text: string;
+          commentId?: string;
+          source?: string;
+        };
+        if (data.result.ok && data.commentId) {
+          await updateTopicRecord(data.commentId, {
+            filledText: data.text,
+            filledAt: Date.now(),
+          });
+        }
+        const pending = pendingBridgeFills.get(data.requestId);
+        if (pending?.resolve) {
+          pendingBridgeFills.delete(data.requestId);
+          pending.resolve(data.result);
+        }
+        broadcastToUi({ type: 'FILL_RESULT', payload: data });
+      } else if (msg.type === 'STREAM_KEEPALIVE_STATUS') {
+        latestKeepaliveStatus = msg.payload as StreamKeepaliveStatus;
+        broadcastToUi({ type: 'STREAM_KEEPALIVE_STATUS', payload: latestKeepaliveStatus });
+        sendWs({ type: 'STREAM_KEEPALIVE_STATUS', payload: latestKeepaliveStatus });
+      } else if (msg.type === 'STREAM_KEEPALIVE_SAMPLE') {
+        const sample = msg.payload as StreamPauseSample;
+        const st = await getState();
+        const nextSamples = [sample, ...(st.streamPauseSamples || [])].slice(0, 30);
+        const saved = await saveState({ ...st, streamPauseSamples: nextSamples });
+        await pushStateToServerIfBridge(saved);
+        if (sample.recovered) {
+          await recordExtKpiEvent({
+            actionType: 'keepalive_recover',
+            source: 'keepalive',
+            textPreview: sample.actionTaken,
+          });
+        }
+      }
+    });
+
+    port.onDisconnect.addListener(async () => {
+      if (activeLiveTabPort === port) {
+        activeLiveTabPort = null;
+        latestKeepaliveStatus = null;
+        await setRoomStatus({
+          connected: false,
+          roomId: '',
+          roomTitle: '直播间已关闭或刷新',
+          url: '',
+          lastUpdated: Date.now(),
+        });
+      }
+    });
+  } else if (port.name === 'sidepanel') {
+    sidepanelPorts.add(port);
+    void ensureBridgeSocket();
+    port.onDisconnect.addListener(() => {
+      sidepanelPorts.delete(port);
+    });
+  }
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  (async () => {
+    const type = message?.type as string;
+    const payload = message?.payload;
+
+    if (type === 'GET_INIT_DATA') {
+      const [state, roomStatus, recentComments, topicRecords, llmLogs, kpiEvents] = await Promise.all([
+        getState(),
+        getRoomStatus(),
+        getRecentComments(),
+        getTopics(),
+        getLlmLogs(),
+        getKpiEvents(),
+      ]);
+      void syncDnrRules(state.llmConfig);
+      if (state.mode === 'bridge') {
+        void ensureBridgeSocket(state);
+      } else if (state.cloudConfig?.enabled && state.cloudConfig.autoLogin) {
+        void ensureCloudConnection(state);
+      }
+      const cloudStatus = await computeExtCloudStatus(state);
+      sendResponse({
+        state,
+        roomStatus,
+        recentComments,
+        topicRecords,
+        llmLogs,
+        kpiEvents: kpiEvents.slice(0, 150),
+        cloudStatus,
+        keepaliveStatus: latestKeepaliveStatus,
+        bridgeConnected: wsConnected,
+        todayDate: formatDateKey(),
+      });
+      return;
+    }
+
+    if (type === 'GET_CLOUD_STATUS') {
+      sendResponse({ ok: true, status: await computeExtCloudStatus() });
+      return;
+    }
+
+    if (type === 'CLOUD_LOGIN') {
+      const { serverUrl, username, password } = (payload || {}) as {
+        serverUrl: string;
+        username: string;
+        password: string;
+      };
+      const st = await getState();
+      const base = (serverUrl || st.cloudConfig?.serverUrl || '').trim().replace(/\/+$/, '');
+      if (st.mode === 'bridge') {
+        try {
+          const localBase = (st.serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
+          const resp = await fetch(`${localBase}/api/cloud/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ serverUrl: base, username, password }),
+          });
+          const data = (await resp.json()) as {
+            ok: boolean;
+            status: CloudClientStatus;
+            error?: string;
+          };
+          if (data.status) broadcastCloudStatus(data.status);
+          sendResponse(data);
+        } catch (err) {
+          sendResponse({ ok: false, error: err instanceof Error ? err.message : '连接本地工作台失败' });
+        }
+        return;
+      }
+
+      if (!base) {
+        sendResponse({ ok: false, error: '请填写云端服务器地址' });
+        return;
+      }
+      try {
+        const resp = await fetch(`${base}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: (username || '').trim(), password }),
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          token?: string;
+          user?: CloudUserPublic;
+          error?: string;
+        };
+        if (!resp.ok || !data.ok || !data.token || !data.user) {
+          sendResponse({ ok: false, error: data.error || `HTTP ${resp.status}` });
+          return;
+        }
+        const prevAuth = await getCloudAuth();
+        await saveCloudAuth({
+          token: data.token,
+          user: data.user,
+          pendingEvents: prevAuth.pendingEvents,
+        });
+        cloudBootChecked = true;
+        cloudLastError = '';
+        const updated = await saveState({
+          ...st,
+          cloudConfig: {
+            ...st.cloudConfig!,
+            enabled: true,
+            serverUrl: base,
+            username: data.user.username,
+            displayName: data.user.displayName,
+            role: data.user.role,
+            autoLogin: true,
+          },
+        });
+        if (updated.cloudConfig?.autoSyncConfig !== false) {
+          await syncFromCloud(false);
+        }
+        await ensureCloudConnection(updated);
+        const cloudStatus = await computeExtCloudStatus(updated);
+        broadcastCloudStatus(cloudStatus);
+        sendResponse({ ok: true, status: cloudStatus, state: await getState() });
+      } catch (err) {
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : '网络请求失败（请先授权域名权限）' });
+      }
+      return;
+    }
+
+    if (type === 'CLOUD_LOGOUT') {
+      const st = await getState();
+      if (st.mode === 'bridge') {
+        const localBase = (st.serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
+        try {
+          const resp = await fetch(`${localBase}/api/cloud/logout`, { method: 'POST' });
+          const data = (await resp.json()) as { ok: boolean; status: CloudClientStatus };
+          if (data.status) broadcastCloudStatus(data.status);
+          sendResponse(data);
+        } catch (err) {
+          sendResponse({ ok: false, error: String(err) });
+        }
+        return;
+      }
+      closeCloudSocket();
+      const prevAuth = await getCloudAuth();
+      await saveCloudAuth({ token: '', user: undefined, pendingEvents: prevAuth.pendingEvents });
+      const saved = await saveState({
+        ...st,
+        cloudConfig: { ...st.cloudConfig!, enabled: false },
+      });
+      const status = await computeExtCloudStatus(saved);
+      broadcastCloudStatus(status);
+      sendResponse({ ok: true, status });
+      return;
+    }
+
+    if (type === 'CLOUD_SYNC_NOW') {
+      const st = await getState();
+      if (st.mode === 'bridge') {
+        const localBase = (st.serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
+        try {
+          const resp = await fetch(`${localBase}/api/cloud/sync-now`, { method: 'POST' });
+          const data = (await resp.json()) as {
+            ok: boolean;
+            status: CloudClientStatus;
+            state?: AssistantStateBundle;
+            error?: string;
+          };
+          if (data.state) await saveState(data.state);
+          if (data.status) broadcastCloudStatus(data.status);
+          sendResponse(data);
+        } catch (err) {
+          sendResponse({ ok: false, error: String(err) });
+        }
+        return;
+      }
+      const res = await syncFromCloud(true);
+      sendResponse({ ...res, status: await computeExtCloudStatus() });
+      return;
+    }
+
+    if (type === 'GET_LOCAL_KPI') {
+      const date = ((payload as { date?: string })?.date || formatDateKey()).trim();
+      const st = await getState();
+      const all = (await getKpiEvents()).filter((e) => e.date === date);
+      sendResponse({
+        ok: true,
+        summary: computeOperatorKpi(all, st.kpiTargets),
+        events: all.slice(0, 120),
+      });
+      return;
+    }
+
+    if (type === 'RECORD_KPI_EVENT') {
+      const ev = await recordExtKpiEvent(
+        payload as {
+          actionType: OperatorActionType;
+          source?: string;
+          textPreview?: string;
+          commentId?: string;
+          commentAuthor?: string;
+          commentText?: string;
+        },
+      );
+      sendResponse({ ok: true, event: ev });
+      return;
+    }
+
+    if (type === 'EXPORT_BUNDLE') {
+      const { sections, includeApiKeys } = (payload || {}) as {
+        sections?: ConfigBundleSectionKey[];
+        includeApiKeys?: boolean;
+      };
+      const [st, auth] = await Promise.all([getState(), getCloudAuth()]);
+      const bundle = exportConfigBundle(st, {
+        sections: sections && sections.length ? sections : ALL_BUNDLE_SECTION_KEYS,
+        includeApiKeys: Boolean(includeApiKeys),
+        exportedBy: auth.user?.displayName || st.cloudConfig?.displayName || 'Chrome扩展端',
+      });
+      sendResponse({ ok: true, bundle });
+      return;
+    }
+
+    if (type === 'IMPORT_BUNDLE') {
+      const { rawText, mode, selectedSections, preserveLocalApiKeys } = (payload || {}) as {
+        rawText: string;
+        mode?: ConfigBundleImportMode;
+        selectedSections?: ConfigBundleSectionKey[];
+        preserveLocalApiKeys?: boolean;
+      };
+      const parsed = parseConfigBundle(rawText || '');
+      if (!parsed.ok) {
+        sendResponse({ ok: false, error: parsed.error });
+        return;
+      }
+      const cur = await getState();
+      const { nextState, summary } = applyConfigBundleImport(cur, parsed.bundle, {
+        mode: mode === 'overwrite' ? 'overwrite' : 'merge',
+        selectedSections,
+        preserveLocalApiKeys: preserveLocalApiKeys !== false,
+      });
+      const saved = await saveState(nextState);
+      await pushStateToServerIfBridge(saved);
+      sendResponse({ ok: true, summary, state: saved });
+      return;
+    }
+
+    if (type === 'SAVE_STATE') {
+      const next = await saveState(payload as AssistantStateBundle);
+      await pushStateToServerIfBridge(next);
+      sendResponse({ ok: true, state: next });
+      return;
+    }
+
+    if (type === 'SWITCH_STORE') {
+      const { storeId } = (payload || {}) as { storeId?: string };
+      if (!storeId) {
+        sendResponse({ ok: false, error: '缺少 storeId' });
+        return;
+      }
+      const st = await getState();
+      const switched = await saveState(applyStoreToState(st, storeId));
+      await pushStateToServerIfBridge(switched);
+      sendResponse({ ok: true, state: switched });
+      return;
+    }
+
+    if (type === 'BIND_CURRENT_ROOM_TO_STORE') {
+      const { storeId, bindBy } = (payload || {}) as {
+        storeId?: string;
+        bindBy?: 'roomId' | 'title' | 'both';
+      };
+      const [st, room] = await Promise.all([getState(), getRoomStatus()]);
+      const targetId = storeId || st.activeStoreId;
+      const roomId = (room.roomId || '').trim();
+      const roomTitle = (room.roomTitle || '').trim();
+      const mode = bindBy || 'both';
+      const nextStores = st.stores.map((s) => {
+        if (s.id !== targetId) return s;
+        const roomIds = new Set(s.matchRules.roomIds || []);
+        const titleKeywords = new Set(s.matchRules.titleKeywords || []);
+        if ((mode === 'roomId' || mode === 'both') && roomId && roomId !== 'unknown') {
+          roomIds.add(roomId);
+        }
+        if ((mode === 'title' || mode === 'both') && roomTitle) {
+          titleKeywords.add(roomTitle);
+        }
+        return {
+          ...s,
+          matchRules: {
+            ...s.matchRules,
+            roomIds: [...roomIds],
+            titleKeywords: [...titleKeywords],
+          },
+        };
+      });
+      const saved = await saveState({ ...st, stores: nextStores });
+      await pushStateToServerIfBridge(saved);
+      sendResponse({ ok: true, state: saved });
+      return;
+    }
+
+    if (type === 'STREAM_KEEPALIVE_CMD') {
+      if (!activeLiveTabPort) {
+        sendResponse({ ok: false, error: '当前未连接到抖音直播间标签页' });
+        return;
+      }
+      try {
+        activeLiveTabPort.postMessage({ type: 'STREAM_KEEPALIVE_CMD', payload });
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+      }
+      return;
+    }
+
+    if (type === 'SYNC_PULL_FROM_SERVER') {
+      const state = await getState();
+      const base = (state.serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
+      try {
+        const resp = await fetch(`${base}/api/state`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const remote = (await resp.json()) as AssistantStateBundle;
+        const merged: AssistantStateBundle = {
+          ...remote,
+          mode: state.mode,
+          serverUrl: state.serverUrl,
+        };
+        await saveState(merged);
+        sendResponse({ ok: true, state: merged });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : '无法连接本地工作台',
+        });
+      }
+      return;
+    }
+
+    if (type === 'SYNC_PUSH_TO_SERVER') {
+      const state = await getState();
+      const base = (state.serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
+      try {
+        const resp = await fetch(`${base}/api/state`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(state),
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : '无法连接本地工作台',
+        });
+      }
+      return;
+    }
+
+    if (type === 'FILL_LIVE_TAB') {
+      const { text, onlyIfEmpty, commentId, source } = (payload || {}) as {
+        text: string;
+        onlyIfEmpty?: boolean;
+        commentId?: string;
+        source?: string;
+      };
+      const result = await dispatchFillToLiveTab(text, Boolean(onlyIfEmpty), commentId, source);
+      if (result.ok) {
+        let rec: TopicRecord | null = null;
+        if (commentId) {
+          rec = await updateTopicRecord(commentId, { filledText: text, filledAt: Date.now() });
+        }
+        const st = await getState();
+        const actionType = classifyFillActionType(source, commentId, st.roleMode);
+        await recordExtKpiEvent({
+          actionType,
+          source,
+          textPreview: (text || '').slice(0, 80),
+          commentId,
+          commentAuthor: rec?.author,
+          commentText: rec?.text,
+          responseLatencyMs: rec ? Math.max(100, Date.now() - rec.timestamp) : undefined,
+        });
+      }
+      sendResponse(result);
+      return;
+    }
+
+    if (type === 'MARK_TOPIC_FILLED') {
+      const { commentId, text, source } = (payload || {}) as {
+        commentId?: string;
+        text: string;
+        source?: string;
+      };
+      let rec: TopicRecord | null = null;
+      if (commentId) {
+        rec = await updateTopicRecord(commentId, { filledText: text, filledAt: Date.now() });
+      }
+      const st = await getState();
+      const actionType = classifyFillActionType(source, commentId, st.roleMode);
+      await recordExtKpiEvent({
+        actionType,
+        source,
+        textPreview: (text || '').slice(0, 80),
+        commentId,
+        commentAuthor: rec?.author,
+        commentText: rec?.text,
+        responseLatencyMs: rec ? Math.max(100, Date.now() - rec.timestamp) : undefined,
+      });
+      broadcastToUi({ type: 'INTERACTION_RESET', payload: { timestamp: Date.now() } });
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (type === 'LLM_TEST') {
+      const res = await handleLlmTest(payload as LlmConfig | undefined);
+      sendResponse(res);
+      return;
+    }
+
+    if (type === 'LLM_DRAFT') {
+      const res = await handleLlmDraft(
+        payload as CommentItem | { comment: CommentItem; userContext?: UserContextTurn[] },
+      );
+      sendResponse(res);
+      return;
+    }
+
+    if (type === 'LLM_WARMUP') {
+      const res = await handleLlmWarmup(
+        (payload || {}) as { recentWarmups?: string[]; recentViewerTopics?: string[] },
+      );
+      sendResponse(res);
+      return;
+    }
+
+    if (type === 'CLEAR_TOPICS') {
+      await chrome.storage.local.set({ [STORAGE_KEYS.topics]: [] });
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (type === 'CLEAR_LOGS') {
+      await chrome.storage.local.set({ [STORAGE_KEYS.logs]: [] });
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (type === 'OPEN_SIDEPANEL') {
+      try {
+        const winId = sender.tab?.windowId;
+        if (winId !== undefined) {
+          await chrome.sidePanel.open({ windowId: winId });
+          sendResponse({ ok: true });
+          return;
+        }
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+        return;
+      }
+      sendResponse({ ok: false, error: '无法获取当前窗口 ID' });
+      return;
+    }
+
+    sendResponse({ ok: false, error: `Unknown message type: ${type}` });
+  })();
+
+  return true;
+});
