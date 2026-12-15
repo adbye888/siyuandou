@@ -600,6 +600,164 @@ export interface CloudClientStatus {
   lastError?: string;
 }
 
+export type RemoteNoticeDisplayMode = 'toast' | 'modal' | 'fullscreen_danmaku';
+
+export interface RemoteNoticePayload {
+  id: string;
+  message: string;
+  level?: 'info' | 'warning';
+  from: string;
+  timestamp: number;
+  displayMode?: RemoteNoticeDisplayMode;
+  autoCloseSeconds?: number;
+}
+
+export interface ExtensionPreconfig {
+  format: 'jjzl-extension-preconfig';
+  version: 1;
+  packageId: string;
+  packageName: string;
+  serverUrl: string;
+  activationKey: string;
+  userId: string;
+  storeId?: string;
+  configVersion: number;
+  createdAt: number;
+}
+
+export interface CloudExtensionPackage {
+  id: string;
+  name: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  storeId?: string;
+  storeName?: string;
+  configVersion: number;
+  sections: ConfigBundleSectionKey[];
+  enabled: boolean;
+  createdAt: number;
+  createdBy: string;
+  expiresAt?: number;
+  downloadCount: number;
+  lastDownloadedAt?: number;
+  lastActivatedAt?: number;
+  activationCount: number;
+}
+
+export interface CloudTopicRecord extends TopicRecord {
+  operatorId: string;
+  operatorName: string;
+  storeId?: string;
+  storeName?: string;
+  clientType?: 'extension' | 'workbench';
+  syncedAt?: number;
+}
+
+export interface CloudQuestionInsight {
+  text: string;
+  normalizedText: string;
+  count: number;
+  latestTimestamp: number;
+  topics: string[];
+  matchedFaqId?: string;
+  matchedFaqQuestion?: string;
+  filledCount: number;
+  unmatchedCount: number;
+  operatorNames: string[];
+  storeNames: string[];
+}
+
+export interface CloudTopicInsights {
+  totalMessages: number;
+  totalQuestions: number;
+  answeredQuestions: number;
+  faqHitCount: number;
+  unmatchedQuestionCount: number;
+  faqHitRate: number;
+  aiAssistedCount: number;
+  topTopics: Array<{ topic: string; count: number }>;
+  topQuestions: CloudQuestionInsight[];
+  unmatchedQuestions: CloudQuestionInsight[];
+  byDate: Array<{
+    date: string;
+    totalMessages: number;
+    questionCount: number;
+    unmatchedCount: number;
+  }>;
+  byStore: Array<{
+    storeName: string;
+    totalMessages: number;
+    questionCount: number;
+    unmatchedCount: number;
+  }>;
+}
+
+export type AiAnalysisScope = 'faqs' | 'warmups' | 'both';
+
+export interface AiPainPoint {
+  topic: string;
+  insight: string;
+  evidence?: string[];
+}
+
+export interface AiFaqSuggestion {
+  id: string;
+  category: string;
+  question: string;
+  keywords: string[];
+  answer: string;
+  reason: string;
+}
+
+export interface AiWarmupSuggestion {
+  id: string;
+  category: string;
+  text: string;
+  reason: string;
+}
+
+export interface AiReplySuggestion {
+  id: string;
+  faqId?: string;
+  question: string;
+  originalAnswer?: string;
+  improvedAnswer: string;
+  reason: string;
+}
+
+export interface CloudAiAnalysisResult {
+  id: string;
+  createdAt: number;
+  createdBy: string;
+  model: string;
+  scope: AiAnalysisScope;
+  startDate?: string;
+  endDate?: string;
+  storeId?: string;
+  sourceRecordCount: number;
+  sourceQuestionCount: number;
+  summary: string;
+  buyerPainPoints: AiPainPoint[];
+  suggestedFaqs: AiFaqSuggestion[];
+  suggestedWarmups: AiWarmupSuggestion[];
+  improvedReplies: AiReplySuggestion[];
+  appliedAt?: number;
+  appliedBy?: string;
+}
+
+export interface CloudDeployStatus {
+  status: 'idle' | 'running' | 'success' | 'failed' | 'restart_required';
+  taskId?: string;
+  branch?: string;
+  startedAt?: number;
+  finishedAt?: number;
+  commitBefore?: string;
+  commitAfter?: string;
+  message?: string;
+  logTail?: string;
+}
+
 export type CloudWsServerMessage =
   | {
       type: 'REMOTE_CONFIG_PUSH';
@@ -616,13 +774,7 @@ export type CloudWsServerMessage =
     }
   | {
       type: 'REMOTE_NOTICE';
-      payload: {
-        id: string;
-        message: string;
-        level?: 'info' | 'warning';
-        from: string;
-        timestamp: number;
-      };
+      payload: RemoteNoticePayload;
     }
   | { type: 'ONLINE_SNAPSHOT'; payload: CloudOnlineOperator[] }
   | { type: 'EVENT_LIVE'; payload: OperatorActionEvent }
@@ -831,7 +983,7 @@ export type BridgeWsMessage =
   | { type: 'STREAM_KEEPALIVE_STATUS'; payload: StreamKeepaliveStatus }
   | { type: 'STREAM_KEEPALIVE_CMD'; payload: { action: 'pulse_now' | 'recover_now' } }
   | { type: 'CLOUD_STATUS'; payload: CloudClientStatus }
-  | { type: 'CLOUD_NOTICE'; payload: { id: string; message: string; level?: 'info' | 'warning'; from: string; timestamp: number } }
+  | { type: 'CLOUD_NOTICE'; payload: RemoteNoticePayload }
   | { type: 'OPERATOR_KPI_EVENT'; payload: OperatorActionEvent }
   | { type: 'PING'; payload?: number }
   | { type: 'PONG'; payload?: number };

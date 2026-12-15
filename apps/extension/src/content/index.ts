@@ -117,8 +117,8 @@ function connectPort(): void {
     } else if (msg.type === 'CLOUD_STATUS') {
       drawer?.setCloudStatus(msg.payload as CloudClientStatus);
     } else if (msg.type === 'CLOUD_NOTICE') {
-      const n = msg.payload as { message: string; level?: 'info' | 'warning'; from: string };
-      drawer?.showRemoteNotice(`【${n.from}】${n.message}`, n.level === 'warning');
+      const n = msg.payload as Parameters<AssistantDrawer['showRemoteNotice']>[0];
+      drawer?.showRemoteNotice(n);
     } else if (msg.type === 'INTERACTION_RESET') {
       drawer?.resetInteractionTimer();
     } else if (msg.type === 'DOUYIN_FILL_INPUT') {

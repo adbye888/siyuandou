@@ -9,6 +9,7 @@ import {
   type OperatorActionEvent,
   type OperatorKpiReportRow,
   type OperatorKpiSummary,
+  type RemoteNoticeDisplayMode,
 } from '@douyin-assistant/shared';
 import { cloudAdminApi, getStoredToken } from '../api';
 
@@ -48,6 +49,7 @@ export function DashboardView({
   const [selectedRow, setSelectedRow] = useState<OperatorKpiReportRow | null>(null);
   const [noticeText, setNoticeText] = useState('');
   const [noticeTargetId, setNoticeTargetId] = useState('');
+  const [noticeMode, setNoticeMode] = useState<RemoteNoticeDisplayMode>('modal');
   const [loading, setLoading] = useState(false);
 
   const loadData = useCallback(async () => {
@@ -157,6 +159,17 @@ export function DashboardView({
                 </option>
               ))}
             </select>
+            <select
+              className="select"
+              style={{ width: 145 }}
+              value={noticeMode}
+              onChange={(e) => setNoticeMode(e.target.value as RemoteNoticeDisplayMode)}
+              title="在线中控收到提醒时的展示方式"
+            >
+              <option value="modal">醒目弹窗提醒</option>
+              <option value="fullscreen_danmaku">全屏弹幕强提醒</option>
+              <option value="toast">普通顶部提示</option>
+            </select>
             <input
               className="input"
               style={{ width: 240 }}
@@ -172,6 +185,7 @@ export function DashboardView({
                   targetUserIds: noticeTargetId ? [noticeTargetId] : undefined,
                   message: noticeText.trim(),
                   level: 'warning',
+                  displayMode: noticeMode,
                 });
                 if (res.ok) {
                   setNoticeText('');

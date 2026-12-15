@@ -46,6 +46,7 @@ import {
   type ProductItem,
   type PromptVariableKey,
   type ReasoningEffort,
+  type RemoteNoticePayload,
   type RoomStatus,
   type StreamKeepaliveStatus,
   type ThinkingParamStyle,
@@ -141,6 +142,7 @@ function SidePanelApp() {
   const [cloudUserIn, setCloudUserIn] = useState('');
   const [cloudPwdIn, setCloudPwdIn] = useState('');
   const [cloudBusy, setCloudBusy] = useState(false);
+  const [remoteAlert, setRemoteAlert] = useState<RemoteNoticePayload | null>(null);
   const [kpiEvents, setKpiEvents] = useState<OperatorActionEvent[]>([]);
   const [bundleRawIn, setBundleRawIn] = useState('');
   const [bundleModeIn, setBundleModeIn] = useState<ConfigBundleImportMode>('merge');
@@ -156,6 +158,12 @@ function SidePanelApp() {
   useEffect(() => {
     document.title = APP_FULL_TITLE;
   }, []);
+
+  useEffect(() => {
+    if (!remoteAlert?.autoCloseSeconds || remoteAlert.autoCloseSeconds <= 0) return;
+    const timer = window.setTimeout(() => setRemoteAlert(null), remoteAlert.autoCloseSeconds * 1000);
+    return () => window.clearTimeout(timer);
+  }, [remoteAlert]);
 
   useEffect(() => {
     if (!toast) return;
@@ -228,8 +236,12 @@ function SidePanelApp() {
         } else if (msg.type === 'CLOUD_STATUS') {
           setCloudStatus(msg.payload as CloudClientStatus);
         } else if (msg.type === 'CLOUD_NOTICE') {
-          const n = msg.payload as { message: string; level?: 'info' | 'warning'; from: string };
-          notify(`【云端 · ${n.from}】${n.message}`, n.level === 'warning');
+          const n = msg.payload as RemoteNoticePayload;
+          if (n.displayMode === 'modal' || n.displayMode === 'fullscreen_danmaku') {
+            setRemoteAlert(n);
+          } else {
+            notify(`【云端 · ${n.from}】${n.message}`, n.level === 'warning');
+          }
         } else if (msg.type === 'KPI_UPDATED') {
           const ev = msg.payload as OperatorActionEvent;
           setKpiEvents((prev) => [ev, ...prev.filter((x) => x.id !== ev.id)].slice(0, 150));
@@ -631,6 +643,24 @@ function SidePanelApp() {
       </div>
 
       {toast && <div className={`sp-toast ${toast.err ? 'err' : ''}`}>{toast.msg}</div>}
+      {remoteAlert && (
+        <div
+          className={`sp-remote-alert ${remoteAlert.level === 'warning' ? 'warning' : ''} ${
+            remoteAlert.displayMode === 'fullscreen_danmaku' ? 'danmaku' : ''
+          }`}
+        >
+          <div className="sp-between">
+            <span className="sp-tag amber">
+              {remoteAlert.displayMode === 'fullscreen_danmaku' ? '全屏弹幕提醒' : '后台强提醒'}
+            </span>
+            <button className="sp-btn" onClick={() => setRemoteAlert(null)}>
+              我已知悉
+            </button>
+          </div>
+          <div className="sp-remote-alert-msg">{remoteAlert.message}</div>
+          <div className="sp-muted">来自：{remoteAlert.from}</div>
+        </div>
+      )}
 
       <div className="sp-body">
         {page === 'workspace' && state.roleMode === 'admin' && (

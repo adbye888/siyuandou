@@ -9,11 +9,14 @@ import {
 } from '@douyin-assistant/shared';
 import { cloudAdminApi, getStoredToken, setStoredToken } from './api';
 import { DashboardView } from './components/DashboardView';
+import { ExtensionCenterView } from './components/ExtensionCenterView';
+import { HelpView } from './components/HelpView';
+import { InsightsView } from './components/InsightsView';
 import { LoginView } from './components/LoginView';
 import { RemoteControlView } from './components/RemoteControlView';
 import { UsersView } from './components/UsersView';
 
-type TabKey = 'dashboard' | 'users' | 'remote';
+type TabKey = 'dashboard' | 'users' | 'remote' | 'insights' | 'plugins' | 'help';
 
 export function App() {
   const [user, setUser] = useState<CloudUserPublic | null>(null);
@@ -112,6 +115,13 @@ export function App() {
     };
   }, [user]);
 
+  useEffect(() => {
+    if (!user) return;
+    if (tab === 'users' || tab === 'plugins') {
+      void loadMetadata();
+    }
+  }, [tab, user, loadMetadata]);
+
   if (checkingAuth) {
     return (
       <div className="login-shell muted">
@@ -160,6 +170,24 @@ export function App() {
             onClick={() => setTab('remote')}
           >
             远程配置与提示词下发
+          </button>
+          <button
+            className={`nav-btn ${tab === 'insights' ? 'active' : ''}`}
+            onClick={() => setTab('insights')}
+          >
+            问题分析与 AI 话术优化
+          </button>
+          <button
+            className={`nav-btn ${tab === 'plugins' ? 'active' : ''}`}
+            onClick={() => setTab('plugins')}
+          >
+            预配置插件与登录包
+          </button>
+          <button
+            className={`nav-btn ${tab === 'help' ? 'active' : ''}`}
+            onClick={() => setTab('help')}
+          >
+            使用说明与自动部署
           </button>
         </nav>
 
@@ -273,6 +301,16 @@ export function App() {
             onNotify={notify}
           />
         )}
+
+        {tab === 'insights' && (
+          <InsightsView users={users} stores={stores} onNotify={notify} />
+        )}
+
+        {tab === 'plugins' && (
+          <ExtensionCenterView users={users} stores={stores} onNotify={notify} />
+        )}
+
+        {tab === 'help' && <HelpView />}
       </main>
     </div>
   );

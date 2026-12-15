@@ -740,6 +740,7 @@ export function createAppServer(options: ServerOptions = {}) {
             aiDrafts: result.replies,
           });
           if (updated) {
+            cloudBridge.reportTopic(updated);
             broadcastTo(workbenchSockets, { type: 'TOPIC_RECORD_UPDATED', payload: updated });
           }
           recordOperatorEvent({
@@ -912,6 +913,7 @@ export function createAppServer(options: ServerOptions = {}) {
           } else if (msg.type === 'COMMENT_NEW') {
             lastInteractionAt = Date.now();
             storage.appendTopicRecord(msg.payload.record);
+            cloudBridge.reportTopic(msg.payload.record);
             broadcastTo(workbenchSockets, msg);
           } else if (msg.type === 'FILL_RESULT') {
             if (msg.payload.result.ok) {
@@ -923,6 +925,7 @@ export function createAppServer(options: ServerOptions = {}) {
                   filledAt: Date.now(),
                 });
                 if (updatedRec) {
+                  cloudBridge.reportTopic(updatedRec);
                   broadcastTo(workbenchSockets, { type: 'TOPIC_RECORD_UPDATED', payload: updatedRec });
                 }
               }

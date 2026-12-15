@@ -458,4 +458,113 @@ pre.diag {
   border-color: #f59e0b;
   color: #fde68a;
 }
+
+.remote-notice-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(3, 6, 12, 0.76);
+  backdrop-filter: blur(4px);
+  padding: 24px;
+}
+
+.remote-notice-overlay.fullscreen_danmaku {
+  background:
+    radial-gradient(circle at 50% 18%, rgba(245, 158, 11, 0.24), transparent 42%),
+    rgba(3, 6, 12, 0.88);
+  pointer-events: none;
+}
+
+.remote-danmaku-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.remote-danmaku-item {
+  position: absolute;
+  top: calc(6% + var(--lane) * 14%);
+  left: 100%;
+  white-space: nowrap;
+  font-size: clamp(24px, 3.2vw, 52px);
+  font-weight: 900;
+  letter-spacing: 0;
+  color: #fde68a;
+  text-shadow: 0 3px 0 rgba(0, 0, 0, 0.65), 0 0 22px rgba(245, 158, 11, 0.85);
+  animation: remote-notice-flow var(--duration) linear var(--delay) infinite;
+}
+
+.remote-notice-card {
+  position: relative;
+  width: min(620px, calc(100vw - 48px));
+  border: 2px solid rgba(245, 158, 11, 0.78);
+  border-radius: 14px;
+  padding: 22px;
+  background: #111521;
+  color: #f8fafc;
+  box-shadow: 0 0 0 8px rgba(245, 158, 11, 0.12), 0 28px 90px rgba(0, 0, 0, 0.82);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  pointer-events: auto;
+}
+
+.fullscreen_danmaku .remote-notice-card {
+  width: min(760px, calc(100vw - 64px));
+  padding: 30px;
+}
+
+.remote-notice-top,
+.remote-notice-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.remote-notice-badge {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.25);
+  color: #bfdbfe;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.remote-notice-badge.warning {
+  background: rgba(245, 158, 11, 0.25);
+  color: #fde68a;
+}
+
+.remote-notice-from {
+  color: #cbd5e1;
+  font-size: 12px;
+}
+
+.remote-notice-message {
+  font-size: clamp(20px, 2.2vw, 30px);
+  font-weight: 800;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.remote-notice-footer .btn {
+  padding: 8px 16px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+@keyframes remote-notice-flow {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(calc(-100vw - 100%));
+  }
+}
 `;

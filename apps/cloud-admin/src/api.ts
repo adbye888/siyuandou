@@ -1,6 +1,12 @@
 import type {
+  AiAnalysisScope,
   AssistantStateBundle,
+  CloudAiAnalysisResult,
+  CloudDeployStatus,
+  CloudExtensionPackage,
   CloudOnlineOperator,
+  CloudTopicInsights,
+  CloudTopicRecord,
   CloudUserOverride,
   CloudUserPublic,
   CloudUserRole,
@@ -11,6 +17,7 @@ import type {
   KpiTargetsConfig,
   OperatorActionEvent,
   OperatorKpiSummary,
+  RemoteNoticeDisplayMode,
 } from '@douyin-assistant/shared';
 
 const TOKEN_STORAGE_KEY = 'jjzl_cloud_admin_token';
@@ -239,9 +246,118 @@ export const cloudAdminApi = {
       body: JSON.stringify(payload),
     }),
 
-  sendNotice: (payload: { targetUserIds?: string[]; message: string; level?: 'info' | 'warning' }) =>
+  sendNotice: (payload: {
+    targetUserIds?: string[];
+    message: string;
+    level?: 'info' | 'warning';
+    displayMode?: RemoteNoticeDisplayMode;
+    autoCloseSeconds?: number;
+  }) =>
     apiFetch<{ ok: boolean; sentCount: number; error?: string }>('/api/admin/notify', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getTopicInsights: (params: {
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+    operatorId?: string;
+    storeId?: string;
+  }) => {
+    const q = new URLSearchParams();
+    if (params.date) q.set('date', params.date);
+    if (params.startDate) q.set('startDate', params.startDate);
+    if (params.endDate) q.set('endDate', params.endDate);
+    if (params.operatorId) q.set('operatorId', params.operatorId);
+    if (params.storeId) q.set('storeId', params.storeId);
+    return apiFetch<{
+      ok: boolean;
+      date: string;
+      dates: string[];
+      insights: CloudTopicInsights;
+      records: CloudTopicRecord[];
+    }>(`/api/admin/topics/insights?${q.toString()}`);
+  },
+
+  getAiAnalyses: () =>
+    apiFetch<{ ok: boolean; analyses: CloudAiAnalysisResult[]; dates: string[] }>(
+      '/api/admin/ai/analyses',
+    ),
+
+  analyzeScripts: (payload: {
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+    storeId?: string;
+    scope: AiAnalysisScope;
+  }) =>
+    apiFetch<{ ok: boolean; analysis?: CloudAiAnalysisResult; error?: string }>(
+      '/api/admin/ai/analyze',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  markAiAnalysisApplied: (id: string, appliedFaqCount: number, appliedWarmupCount: number) =>
+    apiFetch<{ ok: boolean; analysis?: CloudAiAnalysisResult; error?: string }>(
+      `/api/admin/ai/analyses/${encodeURIComponent(id)}/applied`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ appliedFaqCount, appliedWarmupCount }),
+      },
+    ),
+
+  getExtensionPackages: () =>
+    apiFetch<{
+      ok: boolean;
+      packages: CloudExtensionPackage[];
+      extensionReady: boolean;
+      extensionDistDir: string;
+      publicServerUrl?: string;
+    }>('/api/admin/extension-packages'),
+
+  createExtensionPackage: (payload: {
+    name?: string;
+    userId: string;
+    storeId?: string;
+    sections?: ConfigBundleSectionKey[];
+    expiresInDays?: number;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      package?: CloudExtensionPackage;
+      activationKey?: string;
+      error?: string;
+    }>('/api/admin/extension-packages', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateExtensionPackage: (
+    id: string,
+    payload: { enabled?: boolean; name?: string; expiresAt?: number | null },
+  ) =>
+    apiFetch<{ ok: boolean; package?: CloudExtensionPackage; error?: string }>(
+      `/api/admin/extension-packages/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteExtensionPackage: (id: string) =>
+    apiFetch<{ ok: boolean; error?: string }>(
+      `/api/admin/extension-packages/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  getDeployStatus: () =>
+    apiFetch<{
+      ok: boolean;
+      webhookEnabled: boolean;
+      branch: string;
+      status: CloudDeployStatus;
+    }>('/api/admin/deploy/status'),
 };

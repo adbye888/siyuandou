@@ -1,0 +1,238 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
+import type { CloudTopicRecord, ConfigBundlePackage } from '@douyin-assistant/shared';
+import { createCloudServer } from './index.js';
+
+const cleanupDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of cleanupDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function jsonRequest<T>(
+  url: string,
+  options: RequestInit & { token?: string } = {},
+): Promise<T> {
+  const { token, ...init } = options;
+  const resp = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init.headers || {}),
+    },
+  });
+  return (await resp.json()) as T;
+}
+
+describe('cloud-server preconfigured extension and topic workflow', () => {
+  it('creates a package, activates it, syncs buyer questions and sends fullscreen notice', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-cloud-test-'));
+    cleanupDirs.push(tempRoot);
+    const extensionDistDir = resolve(tempRoot, 'extension-dist');
+    mkdirSync(extensionDistDir, { recursive: true });
+    writeFileSync(
+      resolve(extensionDistDir, 'manifest.json'),
+      JSON.stringify({
+        manifest_version: 3,
+        name: 'test-extension',
+        version: '1.0.0',
+        background: { service_worker: 'background.js' },
+      }),
+    );
+    writeFileSync(resolve(extensionDistDir, 'background.js'), 'console.log("ok");\n');
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'cloud-data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir,
+      jwtSecret: 'test-secret-that-is-long-enough-123456',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const login = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      expect(login.ok).toBe(true);
+      const adminToken = login.token;
+
+      const createdUser = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: adminToken,
+          body: JSON.stringify({
+            username: 'xiaoli',
+            password: 'pass1234',
+            displayName: '小李',
+            role: 'operator',
+          }),
+        },
+      );
+      expect(createdUser.ok).toBe(true);
+
+      const createdPkg = await jsonRequest<{
+        ok: boolean;
+        activationKey: string;
+        package: { id: string; userId: string };
+      }>(`${base}/api/admin/extension-packages`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          name: '小李晚班插件',
+          userId: createdUser.user.id,
+          expiresInDays: 30,
+        }),
+      });
+      expect(createdPkg.ok).toBe(true);
+      expect(createdPkg.activationKey.length).toBeGreaterThan(20);
+
+      const downloadResp = await fetch(
+        `${base}/api/admin/extension-packages/${createdPkg.package.id}/download?token=${encodeURIComponent(adminToken)}`,
+      );
+      expect(downloadResp.status).toBe(200);
+      expect(downloadResp.headers.get('content-type')).toContain('application/zip');
+      const zipBuffer = Buffer.from(await downloadResp.arrayBuffer());
+      expect(zipBuffer.subarray(0, 2).toString('utf8')).toBe('PK');
+      expect(zipBuffer.includes(Buffer.from('preconfig.json'))).toBe(true);
+      expect(zipBuffer.includes(Buffer.from('manifest.json'))).toBe(true);
+
+      const activated = await jsonRequest<{
+        ok: boolean;
+        token: string;
+        user: { id: string; displayName: string };
+        bundle: ConfigBundlePackage;
+      }>(`${base}/api/client/activate`, {
+        method: 'POST',
+        body: JSON.stringify({ activationKey: createdPkg.activationKey }),
+      });
+      expect(activated.ok).toBe(true);
+      expect(activated.user.id).toBe(createdUser.user.id);
+      expect(activated.bundle.bundleFormat).toBe('jjzl-douyin-assistant-bundle');
+
+      const topic: Partial<CloudTopicRecord> = {
+        id: 'ext_topic_1',
+        date: '2026-12-16',
+        timestamp: Date.now(),
+        roomId: 'room_88',
+        roomTitle: '轻奢家居直播间',
+        author: '买家A',
+        text: '马鞍皮会掉皮吗',
+        isQuestion: true,
+        topics: ['材质工艺'],
+      };
+      const synced = await jsonRequest<{ ok: boolean; acceptedCount: number }>(
+        `${base}/api/client/topics`,
+        {
+          method: 'POST',
+          token: activated.token,
+          body: JSON.stringify({ records: [topic], clientType: 'extension' }),
+        },
+      );
+      expect(synced.ok).toBe(true);
+      expect(synced.acceptedCount).toBe(1);
+
+      const insight = await jsonRequest<{
+        ok: boolean;
+        insights: { totalMessages: number; totalQuestions: number; topQuestions: Array<{ text: string }> };
+      }>(`${base}/api/admin/topics/insights?date=2026-12-16`, { token: adminToken });
+      expect(insight.ok).toBe(true);
+      expect(insight.insights.totalMessages).toBe(1);
+      expect(insight.insights.totalQuestions).toBe(1);
+      expect(insight.insights.topQuestions[0].text).toBe('马鞍皮会掉皮吗');
+
+      const ws = new WebSocket(
+        `${base.replace(/^http/, 'ws')}/ws/cloud?clientType=extension&token=${encodeURIComponent(activated.token)}`,
+      );
+      await new Promise<void>((resolveOpen, rejectOpen) => {
+        ws.once('open', () => resolveOpen());
+        ws.once('error', rejectOpen);
+      });
+      const noticePromise = new Promise<{
+        type: string;
+        payload: { message: string; displayMode: string; from: string };
+      }>((resolveNotice) => {
+        ws.once('message', (raw) => resolveNotice(JSON.parse(String(raw))));
+      });
+      const sent = await jsonRequest<{ ok: boolean; sentCount: number }>(`${base}/api/admin/notify`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          targetUserIds: [createdUser.user.id],
+          message: '马上检查公屏暖场',
+          level: 'warning',
+          displayMode: 'fullscreen_danmaku',
+        }),
+      });
+      expect(sent.ok).toBe(true);
+      expect(sent.sentCount).toBe(1);
+      const notice = await noticePromise;
+      expect(notice.type).toBe('REMOTE_NOTICE');
+      expect(notice.payload.message).toBe('马上检查公屏暖场');
+      expect(notice.payload.displayMode).toBe('fullscreen_danmaku');
+      ws.close();
+
+      const deploy = await jsonRequest<{ ok: boolean; webhookEnabled: boolean }>(
+        `${base}/api/admin/deploy/status`,
+        { token: adminToken },
+      );
+      expect(deploy.ok).toBe(true);
+      expect(deploy.webhookEnabled).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('verifies GitHub HMAC webhook signatures and ignores non-target branches without running deploy', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-webhook-test-'));
+    cleanupDirs.push(tempRoot);
+    const secret = 'webhook-test-secret-123456';
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-654321',
+      adminPassword: 'admin-test-pass',
+      deployWebhookSecret: secret,
+      deployBranch: 'main',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const raw = JSON.stringify({ ref: 'refs/heads/feature/demo' });
+      const bad = await fetch(`${base}/api/deploy/webhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-webhook-secret': 'wrong-secret' },
+        body: raw,
+      });
+      expect(bad.status).toBe(401);
+
+      const signature = `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
+      const ignored = await fetch(`${base}/api/deploy/webhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': signature },
+        body: raw,
+      });
+      expect(ignored.status).toBe(200);
+      const data = (await ignored.json()) as { ok: boolean; ignored: boolean };
+      expect(data.ok).toBe(true);
+      expect(data.ignored).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+});

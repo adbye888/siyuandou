@@ -32,6 +32,7 @@ import {
   type CommentItem,
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
+  type ExtensionPreconfig,
   type FillResult,
   type KpiTargetsConfig,
   type LlmConfig,
@@ -40,6 +41,7 @@ import {
   type LlmTestResult,
   type OperatorActionEvent,
   type OperatorActionType,
+  type RemoteNoticePayload,
   type RoomStatus,
   type StreamKeepaliveStatus,
   type StreamPauseSample,
@@ -56,6 +58,7 @@ const STORAGE_KEYS = {
   room: 'roomStatus',
   cloudAuth: 'cloudAuthData',
   kpiEvents: 'kpiEventsData',
+  preconfigApplied: 'preconfigAppliedData',
 } as const;
 
 const DNR_RULE_ID = 9001;
@@ -77,12 +80,14 @@ interface ExtCloudAuth {
   token: string;
   user?: CloudUserPublic;
   pendingEvents: OperatorActionEvent[];
+  pendingTopics: TopicRecord[];
 }
 
 let cloudWs: WebSocket | null = null;
 let cloudWsConnected = false;
 let cloudHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let cloudReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let cloudTopicFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let cloudLastError = '';
 let cachedCloudStatus: CloudClientStatus | null = null;
 let extSessionOps = 0;
@@ -91,6 +96,7 @@ let extSessionReplies = 0;
 let extLastActionAt: number | undefined;
 let extLastActionText: string | undefined;
 let cloudBootChecked = false;
+let preconfigChecked = false;
 
 let wsClient: WebSocket | null = null;
 let wsConnected = false;
@@ -144,6 +150,7 @@ async function getCloudAuth(): Promise<ExtCloudAuth> {
     token: raw?.token || '',
     user: raw?.user,
     pendingEvents: Array.isArray(raw?.pendingEvents) ? raw!.pendingEvents : [],
+    pendingTopics: Array.isArray(raw?.pendingTopics) ? raw!.pendingTopics : [],
   };
 }
 
@@ -199,13 +206,7 @@ function broadcastCloudStatus(status: CloudClientStatus): void {
   }
 }
 
-function broadcastCloudNotice(notice: {
-  id: string;
-  message: string;
-  level?: 'info' | 'warning';
-  from: string;
-  timestamp: number;
-}): void {
+function broadcastCloudNotice(notice: RemoteNoticePayload): void {
   broadcastToUi({ type: 'CLOUD_NOTICE', payload: notice });
   if (activeLiveTabPort) {
     try {
@@ -306,6 +307,8 @@ async function applyRemoteCloudConfig(payload: {
       level: 'info',
       from: payload.pushedBy || '管理员',
       timestamp: Date.now(),
+      displayMode: 'toast',
+      autoCloseSeconds: 8,
     });
   }
   broadcastCloudStatus(await computeExtCloudStatus(saved));
@@ -338,6 +341,60 @@ async function flushCloudPendingEvents(): Promise<void> {
   } catch {
     // retry later
   }
+}
+
+async function flushCloudPendingTopics(): Promise<void> {
+  if (cloudTopicFlushTimer) {
+    clearTimeout(cloudTopicFlushTimer);
+    cloudTopicFlushTimer = null;
+  }
+  const st = await getState();
+  if (st.mode !== 'standalone' || !st.cloudConfig?.enabled) return;
+  const auth = await getCloudAuth();
+  if (!auth.token || auth.pendingTopics.length === 0) return;
+  const base = (st.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return;
+  const batch = auth.pendingTopics.slice(0, 60);
+  try {
+    const resp = await fetch(`${base}/api/client/topics`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.token}`,
+      },
+      body: JSON.stringify({ records: batch, clientType: 'extension' }),
+    });
+    if (resp.ok) {
+      const ids = new Set(batch.map((item) => item.id));
+      const latestAuth = await getCloudAuth();
+      latestAuth.pendingTopics = latestAuth.pendingTopics.filter((item) => !ids.has(item.id));
+      await saveCloudAuth(latestAuth);
+      if (latestAuth.pendingTopics.length > 0) scheduleCloudTopicFlush(1200);
+    }
+  } catch {
+    // retry on next heartbeat
+  }
+}
+
+function scheduleCloudTopicFlush(delayMs = 2000): void {
+  if (cloudTopicFlushTimer) return;
+  cloudTopicFlushTimer = setTimeout(() => {
+    cloudTopicFlushTimer = null;
+    void flushCloudPendingTopics();
+  }, delayMs);
+}
+
+async function queueCloudTopic(record: TopicRecord): Promise<void> {
+  const st = await getState();
+  if (st.mode !== 'standalone' || !st.cloudConfig?.enabled) return;
+  const auth = await getCloudAuth();
+  if (!auth.token) return;
+  auth.pendingTopics = [
+    record,
+    ...auth.pendingTopics.filter((item) => item.id !== record.id),
+  ].slice(0, 500);
+  await saveCloudAuth(auth);
+  scheduleCloudTopicFlush(1800);
 }
 
 async function syncFromCloud(forceApply = false): Promise<{ ok: boolean; error?: string; state?: AssistantStateBundle }> {
@@ -387,6 +444,113 @@ async function syncFromCloud(forceApply = false): Promise<{ ok: boolean; error?:
   }
 }
 
+async function bootstrapPreconfiguredExtension(): Promise<void> {
+  if (preconfigChecked) return;
+  preconfigChecked = true;
+  try {
+    const resp = await fetch(chrome.runtime.getURL('preconfig.json'), { cache: 'no-store' });
+    if (!resp.ok) return;
+    const raw = (await resp.json()) as Partial<ExtensionPreconfig>;
+    if (
+      raw.format !== 'jjzl-extension-preconfig' ||
+      raw.version !== 1 ||
+      !raw.serverUrl ||
+      !raw.activationKey ||
+      !raw.packageId
+    ) {
+      return;
+    }
+    const preconfig = raw as ExtensionPreconfig;
+    const storedMarker = await chrome.storage.local.get(STORAGE_KEYS.preconfigApplied);
+    const marker = storedMarker[STORAGE_KEYS.preconfigApplied] as
+      | { packageId?: string; activationKey?: string }
+      | undefined;
+    if (marker?.packageId === preconfig.packageId && marker?.activationKey === preconfig.activationKey) {
+      return;
+    }
+
+    const base = preconfig.serverUrl.trim().replace(/\/+$/, '');
+    const activateResp = await fetch(`${base}/api/client/activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activationKey: preconfig.activationKey }),
+    });
+    const data = (await activateResp.json()) as {
+      ok?: boolean;
+      token?: string;
+      user?: CloudUserPublic;
+      configVersion?: number;
+      bundle?: Parameters<typeof applyConfigBundleImport>[1];
+      forceRoleMode?: WorkspaceRoleMode;
+      assignedStoreId?: string;
+      kpiTargets?: KpiTargetsConfig;
+      error?: string;
+    };
+    if (!activateResp.ok || !data.ok || !data.token || !data.user || !data.bundle) {
+      cloudLastError = data.error || `预登录插件激活失败 (HTTP ${activateResp.status})`;
+      broadcastCloudStatus(await computeExtCloudStatus());
+      preconfigChecked = false;
+      return;
+    }
+
+    const prevAuth = await getCloudAuth();
+    await saveCloudAuth({
+      token: data.token,
+      user: data.user,
+      pendingEvents: prevAuth.pendingEvents,
+      pendingTopics: prevAuth.pendingTopics,
+    });
+    cloudBootChecked = true;
+    cloudLastError = '';
+
+    const cur = await getState();
+    const imported = applyConfigBundleImport(cur, data.bundle, {
+      mode: 'overwrite',
+      preserveLocalApiKeys: false,
+    }).nextState;
+    let next = imported;
+    if (
+      data.assignedStoreId &&
+      next.stores.some((s) => s.id === data.assignedStoreId) &&
+      next.activeStoreId !== data.assignedStoreId
+    ) {
+      next = applyStoreToState(next, data.assignedStoreId);
+    }
+    if (data.forceRoleMode) next = { ...next, roleMode: data.forceRoleMode };
+    if (data.kpiTargets) next = { ...next, kpiTargets: data.kpiTargets };
+    next = {
+      ...next,
+      mode: 'standalone',
+      cloudConfig: {
+        ...next.cloudConfig!,
+        enabled: true,
+        serverUrl: base,
+        username: data.user.username,
+        displayName: data.user.displayName,
+        role: data.user.role,
+        autoLogin: true,
+        autoSyncConfig: true,
+        autoReportKpi: true,
+        appliedConfigVersion: data.configVersion || preconfig.configVersion || 1,
+        lastSyncAt: Date.now(),
+      },
+    };
+    const saved = await saveState(next);
+    await chrome.storage.local.set({
+      [STORAGE_KEYS.preconfigApplied]: {
+        packageId: preconfig.packageId,
+        activationKey: preconfig.activationKey,
+        appliedAt: Date.now(),
+      },
+    });
+    broadcastCloudStatus(await computeExtCloudStatus(saved));
+    void ensureCloudConnection(saved);
+  } catch {
+    // A regular unpacked build does not include preconfig.json; retry on next service-worker wake.
+    preconfigChecked = false;
+  }
+}
+
 async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Promise<void> {
   const st = stateOverride || (await getState());
   if (st.mode === 'bridge' || !st.cloudConfig?.enabled || !st.cloudConfig.autoLogin) {
@@ -411,7 +575,14 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
       if (!resp.ok || !data.ok || !data.user) {
         cloudLastError = data.error || '自动登录校验失败';
         if (resp.status === 401 || resp.status === 403) {
-          await saveCloudAuth({ token: '', user: undefined, pendingEvents: auth.pendingEvents });
+          await saveCloudAuth({
+            token: '',
+            user: undefined,
+            pendingEvents: auth.pendingEvents,
+            pendingTopics: auth.pendingTopics,
+          });
+          await chrome.storage.local.remove(STORAGE_KEYS.preconfigApplied);
+          preconfigChecked = false;
         }
         broadcastCloudStatus(await computeExtCloudStatus(st));
         return;
@@ -465,11 +636,13 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
     cloudLastError = '';
     void sendExtHeartbeat();
     void flushCloudPendingEvents();
+    void flushCloudPendingTopics();
     broadcastCloudStatus(await computeExtCloudStatus());
     if (cloudHeartbeatTimer) clearInterval(cloudHeartbeatTimer);
     cloudHeartbeatTimer = setInterval(() => {
       void sendExtHeartbeat();
       void flushCloudPendingEvents();
+      void flushCloudPendingTopics();
     }, 45_000);
   });
 
@@ -583,6 +756,7 @@ async function appendTopic(record: TopicRecord): Promise<void> {
   list.unshift(record);
   if (list.length > 3000) list.length = 3000;
   await chrome.storage.local.set({ [STORAGE_KEYS.topics]: list });
+  void queueCloudTopic(record);
 }
 
 async function updateTopicRecord(
@@ -595,6 +769,7 @@ async function updateTopicRecord(
   list[idx] = { ...list[idx], ...patch };
   await chrome.storage.local.set({ [STORAGE_KEYS.topics]: list });
   broadcastToUi({ type: 'TOPIC_UPDATED', payload: list[idx] });
+  void queueCloudTopic(list[idx]);
   return list[idx];
 }
 
@@ -1483,6 +1658,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         getKpiEvents(),
       ]);
       void syncDnrRules(state.llmConfig);
+      void bootstrapPreconfiguredExtension();
       if (state.mode === 'bridge') {
         void ensureBridgeSocket(state);
       } else if (state.cloudConfig?.enabled && state.cloudConfig.autoLogin) {
@@ -1563,6 +1739,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           token: data.token,
           user: data.user,
           pendingEvents: prevAuth.pendingEvents,
+          pendingTopics: prevAuth.pendingTopics,
         });
         cloudBootChecked = true;
         cloudLastError = '';
@@ -1607,7 +1784,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       closeCloudSocket();
       const prevAuth = await getCloudAuth();
-      await saveCloudAuth({ token: '', user: undefined, pendingEvents: prevAuth.pendingEvents });
+      await saveCloudAuth({
+        token: '',
+        user: undefined,
+        pendingEvents: prevAuth.pendingEvents,
+        pendingTopics: prevAuth.pendingTopics,
+      });
       const saved = await saveState({
         ...st,
         cloudConfig: { ...st.cloudConfig!, enabled: false },
@@ -1931,3 +2113,5 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   return true;
 });
+
+void bootstrapPreconfiguredExtension();

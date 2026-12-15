@@ -15,6 +15,7 @@ import {
   type ConfigBundlePackage,
   type KpiTargetsConfig,
   type OperatorActionEvent,
+  type TopicRecord,
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
 import type { KpiLocalStorage } from './kpi-storage.js';
@@ -24,6 +25,7 @@ interface CloudAuthDiskState {
   token: string;
   user?: CloudUserPublic;
   pendingEvents: OperatorActionEvent[];
+  pendingTopics?: TopicRecord[];
 }
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
@@ -69,6 +71,7 @@ export class CloudBridgeManager {
   private wsConnected = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private topicFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs = 2000;
   private closed = false;
   private lastError = '';
@@ -85,9 +88,13 @@ export class CloudBridgeManager {
     this.authState = readJsonOrNull<CloudAuthDiskState>(this.authFilePath) || {
       token: '',
       pendingEvents: [],
+      pendingTopics: [],
     };
     if (!Array.isArray(this.authState.pendingEvents)) {
       this.authState.pendingEvents = [];
+    }
+    if (!Array.isArray(this.authState.pendingTopics)) {
+      this.authState.pendingTopics = [];
     }
   }
 
@@ -186,6 +193,7 @@ export class CloudBridgeManager {
       }
       this.connectWs();
       void this.flushPendingEvents();
+      void this.flushPendingTopics();
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : '无法连接云端服务器';
       this.hooks.onStatusChange(this.getStatus());
@@ -244,6 +252,7 @@ export class CloudBridgeManager {
       }
       await this.connectWsAndWait(1500);
       void this.flushPendingEvents();
+      void this.flushPendingTopics();
       return { ok: true, status: this.getStatus() };
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : '网络请求失败';
@@ -440,6 +449,55 @@ export class CloudBridgeManager {
     }
   }
 
+  reportTopic(record: TopicRecord): void {
+    const st = this.hooks.storage.loadState();
+    if (!st.cloudConfig?.enabled || !this.authState.token) return;
+    const list = this.authState.pendingTopics || [];
+    const next = [record, ...list.filter((item) => item.id !== record.id)].slice(0, 500);
+    this.authState.pendingTopics = next;
+    this.saveAuth();
+    this.scheduleTopicFlush(1800);
+  }
+
+  private scheduleTopicFlush(delayMs = 2000): void {
+    if (this.topicFlushTimer) return;
+    this.topicFlushTimer = setTimeout(() => {
+      this.topicFlushTimer = null;
+      void this.flushPendingTopics();
+    }, delayMs);
+  }
+
+  async flushPendingTopics(): Promise<void> {
+    if (this.topicFlushTimer) {
+      clearTimeout(this.topicFlushTimer);
+      this.topicFlushTimer = null;
+    }
+    const pending = this.authState.pendingTopics || [];
+    if (pending.length === 0 || !this.authState.token) return;
+    const st = this.hooks.storage.loadState();
+    const base = (st.cloudConfig?.serverUrl || '').trim().replace(/\/+$/, '');
+    if (!base) return;
+    const batch = pending.slice(0, 80);
+    try {
+      const resp = await fetch(`${base}/api/client/topics`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.authState.token}`,
+        },
+        body: JSON.stringify({ records: batch, clientType: 'workbench' }),
+      });
+      if (resp.ok) {
+        const sentIds = new Set(batch.map((item) => item.id));
+        this.authState.pendingTopics = pending.filter((item) => !sentIds.has(item.id));
+        this.saveAuth();
+        if (this.authState.pendingTopics.length > 0) this.scheduleTopicFlush(1200);
+      }
+    } catch {
+      // retry next cycle
+    }
+  }
+
   private sendWs(msg: CloudWsClientMessage): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     try {
@@ -522,11 +580,13 @@ export class CloudBridgeManager {
       this.hooks.onStatusChange(this.getStatus());
       onSettled?.();
       void this.flushPendingEvents();
+      void this.flushPendingTopics();
 
       if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = setInterval(() => {
         this.sendHeartbeat();
         void this.flushPendingEvents();
+        void this.flushPendingTopics();
       }, 45_000);
     });
 
@@ -590,6 +650,10 @@ export class CloudBridgeManager {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.topicFlushTimer) {
+      clearTimeout(this.topicFlushTimer);
+      this.topicFlushTimer = null;
     }
     if (this.ws) {
       try {

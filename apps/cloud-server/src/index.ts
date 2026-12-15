@@ -7,16 +7,21 @@ import {
   ALL_BUNDLE_SECTION_KEYS,
   APP_FULL_TITLE,
   APP_SEMVER,
+  aggregateTopicInsights,
   computeOperatorKpi,
   exportConfigBundle,
   exportOperatorEventsToCsv,
   exportOperatorKpiToCsv,
+  exportTopicsToCsv,
   formatDateKey,
   generateId,
   isActiveOperatorAction,
+  matchStoreForRoom,
   parseConfigBundle,
+  type AiAnalysisScope,
   type AssistantStateBundle,
   type CloudOnlineOperator,
+  type CloudTopicRecord,
   type CloudUserOverride,
   type CloudUserRole,
   type CloudWsClientMessage,
@@ -24,10 +29,19 @@ import {
   type ConfigBundleImportMode,
   type ConfigBundlePackage,
   type ConfigBundleSectionKey,
+  type ExtensionPreconfig,
   type KpiTargetsConfig,
   type OperatorActionEvent,
+  type RemoteNoticeDisplayMode,
 } from '@douyin-assistant/shared';
+import { analyzeScriptsWithLlm } from './ai-analysis.js';
 import { signToken, verifyPassword, verifyToken, type CloudTokenClaims } from './auth.js';
+import {
+  readDeployStatus,
+  triggerWebhookDeploy,
+  verifyDeployWebhookSecret,
+} from './deploy.js';
+import { buildPreconfiguredExtensionZip } from './extension-package.js';
 import { CloudDataStore, toPublicUser } from './store.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -55,18 +69,22 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+async function readRawBody(req: IncomingMessage, limitBytes = 10 * 1024 * 1024): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > 10 * 1024 * 1024) {
+    if (total > limitBytes) {
       throw new Error('请求体过大（限制 10MB）');
     }
     chunks.push(buf);
   }
-  const text = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+  const text = (await readRawBody(req)).toString('utf8').trim();
   if (!text) return {} as T;
   return JSON.parse(text) as T;
 }
@@ -84,8 +102,13 @@ export interface CloudServerOptions {
   port?: number;
   dataDir?: string;
   adminDistDir?: string;
+  extensionDistDir?: string;
   jwtSecret?: string;
   adminPassword?: string;
+  publicServerUrl?: string;
+  deployWebhookSecret?: string;
+  deployBranch?: string;
+  deployRestartCommand?: string;
 }
 
 interface ConnectedOperatorClient {
@@ -104,12 +127,34 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     options.adminDistDir ||
     process.env.CLOUD_ADMIN_DIST_DIR ||
     resolve(REPO_ROOT, 'apps/cloud-admin/dist');
+  const extensionDistDir =
+    options.extensionDistDir ||
+    process.env.EXTENSION_DIST_DIR ||
+    resolve(REPO_ROOT, 'apps/extension/dist');
+  const publicServerUrl =
+    (options.publicServerUrl || process.env.PUBLIC_SERVER_URL || '').trim().replace(/\/+$/, '');
+  const deployWebhookSecret =
+    options.deployWebhookSecret ?? process.env.DEPLOY_WEBHOOK_SECRET ?? '';
+  const deployBranch = options.deployBranch || process.env.DEPLOY_BRANCH || 'main';
+  const deployRestartCommand =
+    options.deployRestartCommand || process.env.DEPLOY_RESTART_CMD || '';
 
   const store = new CloudDataStore(dataDir, {
     jwtSecret: options.jwtSecret,
     adminPassword: options.adminPassword,
   });
   const startedAt = Date.now();
+
+  const resolvePublicServerUrl = (req: IncomingMessage): string => {
+    if (publicServerUrl) return publicServerUrl;
+    const forwardedProto = req.headers['x-forwarded-proto'];
+    const protoRaw = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
+    const proto = (protoRaw || '').split(',')[0].trim() || 'http';
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const hostRaw = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost;
+    const requestHost = hostRaw || req.headers.host || `127.0.0.1:${port}`;
+    return `${proto}://${requestHost}`.replace(/\/+$/, '');
+  };
 
   const operatorClients = new Map<WebSocket, ConnectedOperatorClient>();
   const adminSockets = new Set<WebSocket>();
@@ -262,6 +307,51 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         return;
       }
 
+      // --- Git Webhook Auto Deploy (Baota / PM2 Git checkout) ---
+      if (pathname === '/api/deploy/webhook' && req.method === 'POST') {
+        if (!deployWebhookSecret || deployWebhookSecret.trim().length < 12) {
+          sendJson(res, 503, {
+            ok: false,
+            error: '服务端未启用自动部署：请配置 DEPLOY_WEBHOOK_SECRET（至少12位）',
+          });
+          return;
+        }
+        const rawBody = await readRawBody(req, 2 * 1024 * 1024);
+        if (!verifyDeployWebhookSecret(rawBody, req.headers, deployWebhookSecret)) {
+          sendJson(res, 401, { ok: false, error: 'Webhook 密钥或签名校验失败' });
+          return;
+        }
+        let payload: { ref?: string; repository?: { full_name?: string } } = {};
+        try {
+          payload = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'Webhook 请求体不是合法 JSON' });
+          return;
+        }
+        if (payload.ref && payload.ref !== `refs/heads/${deployBranch}`) {
+          sendJson(res, 200, {
+            ok: true,
+            ignored: true,
+            message: `已忽略非 ${deployBranch} 分支推送：${payload.ref}`,
+          });
+          return;
+        }
+        const task = triggerWebhookDeploy({
+          repoRoot: REPO_ROOT,
+          dataDir,
+          branch: deployBranch,
+          restartCommand: deployRestartCommand || undefined,
+        });
+        sendJson(res, 202, {
+          ok: true,
+          accepted: true,
+          taskId: task.taskId,
+          branch: deployBranch,
+          message: '已启动后台自动拉取、构建和重启任务',
+        });
+        return;
+      }
+
       // --- Auth ---
       if (pathname === '/api/auth/login' && req.method === 'POST') {
         const body = await readJsonBody<{ username?: string; password?: string }>(req);
@@ -351,6 +441,120 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           assignedStoreId: effective.assignedStoreId,
           kpiTargets: effective.kpiTargets,
         });
+        return;
+      }
+
+      if (pathname === '/api/client/activate' && req.method === 'POST') {
+        const body = await readJsonBody<{ activationKey?: string }>(req);
+        const pkg = store.findExtensionPackageByActivationKey(body.activationKey || '');
+        if (!pkg || !pkg.enabled) {
+          sendJson(res, 401, { ok: false, error: '插件预登录激活码无效或已被停用' });
+          return;
+        }
+        if (pkg.expiresAt && pkg.expiresAt < Date.now()) {
+          sendJson(res, 410, { ok: false, error: '该预登录插件包已过期，请联系管理员重新生成' });
+          return;
+        }
+        const user = store.findUserById(pkg.userId);
+        if (!user || !user.enabled) {
+          sendJson(res, 403, { ok: false, error: '绑定的员工账号已停用或不存在' });
+          return;
+        }
+        const pub = store.touchLogin(user.id) || toPublicUser(user);
+        const token = signToken(
+          {
+            sub: pub.id,
+            username: pub.username,
+            displayName: pub.displayName,
+            role: pub.role,
+          },
+          store.jwtSecret,
+        );
+        const packageSections: ConfigBundleSectionKey[] =
+          pkg.storeId && !pkg.sections.includes('stores')
+            ? [...pkg.sections, 'stores']
+            : pkg.sections;
+        const effective = store.buildEffectiveBundleForUser(user.id, {
+          sections: packageSections,
+          includeApiKeys: true,
+        });
+        store.markExtensionPackageActivated(pkg.id);
+        sendJson(res, 200, {
+          ok: true,
+          token,
+          user: pub,
+          configVersion: effective.configVersion,
+          bundle: effective.bundle,
+          forceRoleMode: effective.forceRoleMode,
+          assignedStoreId: pkg.storeId || effective.assignedStoreId,
+          kpiTargets: effective.kpiTargets,
+        });
+        return;
+      }
+
+      if (pathname === '/api/client/topics' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const user = store.findUserById(auth.claims.sub);
+        if (!user) {
+          sendJson(res, 401, { ok: false, error: '用户不存在' });
+          return;
+        }
+        const body = await readJsonBody<{
+          records?: Partial<CloudTopicRecord>[];
+          clientType?: 'extension' | 'workbench';
+        }>(req);
+        const rawRecords = Array.isArray(body.records) ? body.records.slice(0, 500) : [];
+        const effectiveStores = store.buildEffectiveBundleForUser(user.id, {
+          sections: ['stores'],
+          includeApiKeys: false,
+        }).bundle.data.stores || [];
+        const fallbackStoreId = user.boundStoreId;
+
+        const records: CloudTopicRecord[] = rawRecords
+          .filter((r) => r && typeof r.id === 'string' && typeof r.text === 'string')
+          .map((raw) => {
+            const matched = matchStoreForRoom(effectiveStores, {
+              roomId: String(raw.roomId || ''),
+              roomTitle: String(raw.roomTitle || ''),
+              url: '',
+            });
+            const resolvedStore =
+              matched?.store ||
+              effectiveStores.find((s) => s.id === fallbackStoreId) ||
+              undefined;
+            const timestamp = Number(raw.timestamp) || Date.now();
+            return {
+              id: String(raw.id),
+              date: typeof raw.date === 'string' ? raw.date : formatDateKey(timestamp),
+              timestamp,
+              roomId: String(raw.roomId || ''),
+              roomTitle: String(raw.roomTitle || ''),
+              author: String(raw.author || '匿名观众'),
+              text: String(raw.text || '').slice(0, 1000),
+              isQuestion: Boolean(raw.isQuestion),
+              topics: Array.isArray(raw.topics) ? raw.topics.map(String).slice(0, 12) : [],
+              matchedFaqId:
+                typeof raw.matchedFaqId === 'string' ? raw.matchedFaqId : undefined,
+              matchedFaqQuestion:
+                typeof raw.matchedFaqQuestion === 'string'
+                  ? raw.matchedFaqQuestion.slice(0, 300)
+                  : undefined,
+              aiDrafts: Array.isArray(raw.aiDrafts)
+                ? raw.aiDrafts.map(String).slice(0, 5)
+                : undefined,
+              filledText:
+                typeof raw.filledText === 'string' ? raw.filledText.slice(0, 1000) : undefined,
+              filledAt: typeof raw.filledAt === 'number' ? raw.filledAt : undefined,
+              operatorId: user.id,
+              operatorName: user.displayName,
+              storeId: resolvedStore?.id,
+              storeName: resolvedStore?.name || '未绑定店铺',
+              clientType: body.clientType === 'extension' ? 'extension' : 'workbench',
+            };
+          });
+        const result = store.appendTopicRecords(records);
+        sendJson(res, 200, { ok: true, acceptedCount: result.acceptedCount });
         return;
       }
 
@@ -520,6 +724,263 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           });
         }
         sendJson(res, 200, { ok: true, override: saved, pushedClients });
+        return;
+      }
+
+      // --- Buyer Question Sync & Insights ---
+      if (pathname === '/api/admin/topics/insights' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const dateParam = reqUrl.searchParams.get('date') || '';
+        const startDate = reqUrl.searchParams.get('startDate') || undefined;
+        const endDate = reqUrl.searchParams.get('endDate') || undefined;
+        const operatorId = reqUrl.searchParams.get('operatorId') || undefined;
+        const storeId = reqUrl.searchParams.get('storeId') || undefined;
+        const useRange = Boolean(startDate || endDate);
+        const date = useRange ? undefined : dateParam || formatDateKey();
+        const records = store.queryTopicRecords({
+          date,
+          startDate,
+          endDate,
+          operatorId,
+          storeId,
+        });
+        const insights = aggregateTopicInsights(records);
+        sendJson(res, 200, {
+          ok: true,
+          date: date || formatDateKey(),
+          dates: store.listTopicDates(),
+          insights,
+          records: records.slice(0, 300),
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/topics/export' && req.method === 'GET') {
+        const urlToken = reqUrl.searchParams.get('token');
+        const auth = authenticateRequest(req, res, true, urlToken);
+        if (!auth) return;
+        const dateParam = reqUrl.searchParams.get('date') || '';
+        const startDate = reqUrl.searchParams.get('startDate') || undefined;
+        const endDate = reqUrl.searchParams.get('endDate') || undefined;
+        const operatorId = reqUrl.searchParams.get('operatorId') || undefined;
+        const storeId = reqUrl.searchParams.get('storeId') || undefined;
+        const useRange = Boolean(startDate || endDate);
+        const date = useRange ? undefined : dateParam || formatDateKey();
+        const records = store.queryTopicRecords({
+          date,
+          startDate,
+          endDate,
+          operatorId,
+          storeId,
+        });
+        const csv = exportTopicsToCsv(records);
+        const filename = `buyer-questions-${date || `${startDate || 'start'}_${endDate || 'end'}`}.csv`;
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${filename}"`,
+        });
+        res.end(csv);
+        return;
+      }
+
+      // --- AI Script Optimization ---
+      if (pathname === '/api/admin/ai/analyses' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        sendJson(res, 200, {
+          ok: true,
+          analyses: store.listAiAnalyses(),
+          dates: store.listTopicDates(),
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/ai/analyze' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          date?: string;
+          startDate?: string;
+          endDate?: string;
+          storeId?: string;
+          scope?: AiAnalysisScope;
+        }>(req);
+        const useRange = Boolean(body.startDate || body.endDate);
+        const records = store.queryTopicRecords({
+          date: useRange ? undefined : body.date || formatDateKey(),
+          startDate: useRange ? body.startDate : undefined,
+          endDate: useRange ? body.endDate : undefined,
+          storeId: body.storeId || undefined,
+        });
+        const analysis = await analyzeScriptsWithLlm({
+          records,
+          state: store.getTeamRawState().state,
+          scope: body.scope || 'both',
+          createdBy: auth.claims.displayName,
+          startDate: useRange ? body.startDate : body.date || formatDateKey(),
+          endDate: useRange ? body.endDate : body.date || formatDateKey(),
+          storeId: body.storeId || undefined,
+        });
+        store.saveAiAnalysis(analysis);
+        sendJson(res, 200, { ok: true, analysis });
+        return;
+      }
+
+      const analysisAppliedMatch = pathname.match(
+        /^\/api\/admin\/ai\/analyses\/([^/]+)\/applied$/,
+      );
+      if (analysisAppliedMatch && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          appliedFaqCount?: number;
+          appliedWarmupCount?: number;
+        }>(req);
+        const updated = store.markAiAnalysisApplied(
+          decodeURIComponent(analysisAppliedMatch[1]),
+          auth.claims.displayName,
+          Math.max(0, Number(body.appliedFaqCount) || 0),
+          Math.max(0, Number(body.appliedWarmupCount) || 0),
+        );
+        sendJson(res, updated.ok ? 200 : 404, updated);
+        return;
+      }
+
+      // --- Preconfigured Extension Packages ---
+      if (pathname === '/api/admin/extension-packages' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        sendJson(res, 200, {
+          ok: true,
+          packages: store.listExtensionPackages(),
+          extensionReady: existsSync(resolve(extensionDistDir, 'manifest.json')),
+          extensionDistDir,
+          publicServerUrl: publicServerUrl || undefined,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/extension-packages' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          name?: string;
+          userId?: string;
+          storeId?: string;
+          sections?: ConfigBundleSectionKey[];
+          expiresInDays?: number;
+        }>(req);
+        if (!body.userId) {
+          sendJson(res, 400, { ok: false, error: '请选择要绑定登录的中控员工账号' });
+          return;
+        }
+        const days = Math.max(1, Math.min(3650, Number(body.expiresInDays) || 365));
+        const created = store.createExtensionPackage(
+          {
+            name: body.name,
+            userId: body.userId,
+            storeId: body.storeId || undefined,
+            sections: body.sections || ALL_BUNDLE_SECTION_KEYS,
+            expiresAt: Date.now() + days * 24 * 3600 * 1000,
+          },
+          auth.claims.displayName,
+        );
+        sendJson(res, created.ok ? 200 : 400, created);
+        return;
+      }
+
+      const extensionDownloadMatch = pathname.match(
+        /^\/api\/admin\/extension-packages\/([^/]+)\/download$/,
+      );
+      if (extensionDownloadMatch && req.method === 'GET') {
+        const urlToken = reqUrl.searchParams.get('token');
+        const auth = authenticateRequest(req, res, true, urlToken);
+        if (!auth) return;
+        const pkgId = decodeURIComponent(extensionDownloadMatch[1]);
+        const pkg = store.findExtensionPackageById(pkgId);
+        if (!pkg) {
+          sendJson(res, 404, { ok: false, error: '插件包不存在' });
+          return;
+        }
+        if (!pkg.enabled) {
+          sendJson(res, 410, { ok: false, error: '插件包已停用，请重新生成' });
+          return;
+        }
+        if (pkg.expiresAt && pkg.expiresAt < Date.now()) {
+          sendJson(res, 410, { ok: false, error: '插件包已过期，请重新生成' });
+          return;
+        }
+        const serverUrl = resolvePublicServerUrl(req);
+        const preconfig: ExtensionPreconfig = {
+          format: 'jjzl-extension-preconfig',
+          version: 1,
+          packageId: pkg.id,
+          packageName: pkg.name,
+          serverUrl,
+          activationKey: pkg.activationKey,
+          userId: pkg.userId,
+          storeId: pkg.storeId,
+          configVersion: pkg.configVersion,
+          createdAt: pkg.createdAt,
+        };
+        const zip = buildPreconfiguredExtensionZip({
+          extensionDistDir,
+          serverUrl,
+          preconfig,
+          packageName: pkg.name,
+          expiresAt: pkg.expiresAt,
+        });
+        store.markExtensionPackageDownloaded(pkg.id);
+        const safeFileName = `${pkg.displayName || pkg.username}-预登录插件-v${APP_SEMVER}.zip`.replace(
+          /[\\/:*?"<>|]/g,
+          '_',
+        );
+        res.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Length': String(zip.length),
+          'Content-Disposition': `attachment; filename="extension-package.zip"; filename*=UTF-8''${encodeURIComponent(safeFileName)}`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(zip);
+        return;
+      }
+
+      const extensionPackageMatch = pathname.match(/^\/api\/admin\/extension-packages\/([^/]+)$/);
+      if (extensionPackageMatch && req.method === 'PUT') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          enabled?: boolean;
+          name?: string;
+          expiresAt?: number | null;
+        }>(req);
+        const updated = store.updateExtensionPackage(
+          decodeURIComponent(extensionPackageMatch[1]),
+          body,
+        );
+        sendJson(res, updated.ok ? 200 : 404, updated);
+        return;
+      }
+      if (extensionPackageMatch && req.method === 'DELETE') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const deleted = store.deleteExtensionPackage(
+          decodeURIComponent(extensionPackageMatch[1]),
+        );
+        sendJson(res, deleted.ok ? 200 : 404, deleted);
+        return;
+      }
+
+      if (pathname === '/api/admin/deploy/status' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        sendJson(res, 200, {
+          ok: true,
+          webhookEnabled: Boolean(deployWebhookSecret && deployWebhookSecret.trim().length >= 12),
+          branch: deployBranch,
+          status: readDeployStatus(dataDir),
+        });
         return;
       }
 
@@ -734,12 +1195,24 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           targetUserIds?: string[];
           message?: string;
           level?: 'info' | 'warning';
+          displayMode?: RemoteNoticeDisplayMode;
+          autoCloseSeconds?: number;
         }>(req);
         const message = (body.message || '').trim();
         if (!message) {
           sendJson(res, 400, { ok: false, error: '提醒内容不能为空' });
           return;
         }
+        const displayMode: RemoteNoticeDisplayMode =
+          body.displayMode === 'fullscreen_danmaku' || body.displayMode === 'modal' || body.displayMode === 'toast'
+            ? body.displayMode
+            : body.level === 'warning'
+              ? 'modal'
+              : 'toast';
+        const autoCloseSeconds =
+          displayMode === 'toast'
+            ? Math.max(3, Math.min(30, Number(body.autoCloseSeconds) || 8))
+            : Math.max(0, Math.min(300, Number(body.autoCloseSeconds) || 0));
         const targetSet =
           body.targetUserIds && body.targetUserIds.length > 0 ? new Set(body.targetUserIds) : null;
         let sentCount = 0;
@@ -751,6 +1224,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             level: body.level || 'info',
             from: auth.claims.displayName,
             timestamp: Date.now(),
+            displayMode,
+            autoCloseSeconds,
           },
         } satisfies CloudWsServerMessage);
         for (const c of operatorClients.values()) {

@@ -14,8 +14,9 @@ fi
 echo "[2/4] 安装工作区依赖..."
 pnpm install --frozen-lockfile || pnpm install
 
-echo "[3/4] 同步版本号并构建 shared / cloud-admin / cloud-server..."
+echo "[3/4] 同步版本号并构建 shared / extension / cloud-admin / cloud-server..."
 pnpm build:shared
+pnpm build:ext
 pnpm build:cloud-admin
 pnpm build:cloud-server
 

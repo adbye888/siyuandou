@@ -3,7 +3,9 @@ import {
   ALL_BUNDLE_SECTION_KEYS,
   APP_SEMVER,
   applyLlmProfileToConfig,
+  applyStoreToState,
   CONFIG_BUNDLE_SECTIONS,
+  createStoreProfile,
   DEFAULT_KPI_TARGETS,
   extractProfileFromConfig,
   extractProvidersPayload,
@@ -50,6 +52,9 @@ export function RemoteControlView({
   const [newDocContent, setNewDocContent] = useState('');
   const [newWarmupCat, setNewWarmupCat] = useState('材质实测');
   const [newWarmupText, setNewWarmupText] = useState('');
+  const [newStoreName, setNewStoreName] = useState('');
+  const [newStoreRoomIds, setNewStoreRoomIds] = useState('');
+  const [newStoreTitleKeywords, setNewStoreTitleKeywords] = useState('');
 
   // Per-user remote override state
   const [selectedUserId, setSelectedUserId] = useState(focusUserId || '');
@@ -588,6 +593,162 @@ export function RemoteControlView({
                   />
                 </div>
               </div>
+            </div>
+          </div>
+
+          <div className="card">
+            <strong>多店铺配置与直播间自动识别（当前 {state.stores.length} 个店铺）</strong>
+            <div className="muted">
+              修改店铺名称或房间号/标题关键词后，点击右上角“保存并立即远程下发给员工”；员工插件进入匹配直播间会自动切店。
+            </div>
+            {state.stores.map((store) => (
+              <div key={store.id} className="subbox">
+                <div className="row wrap">
+                  <input
+                    className="input"
+                    style={{ width: 180 }}
+                    value={store.name}
+                    onChange={(e) =>
+                      setState({
+                        ...state,
+                        stores: state.stores.map((s) =>
+                          s.id === store.id ? { ...s, name: e.target.value } : s,
+                        ),
+                      })
+                    }
+                    placeholder="店铺名称"
+                  />
+                  <input
+                    className="input"
+                    style={{ flex: 1, minWidth: 240 }}
+                    value={(store.matchRules.roomIds || []).join(',')}
+                    onChange={(e) =>
+                      setState({
+                        ...state,
+                        stores: state.stores.map((s) =>
+                          s.id === store.id
+                            ? {
+                                ...s,
+                                matchRules: {
+                                  ...s.matchRules,
+                                  roomIds: e.target.value
+                                    .split(/[,，\s]+/)
+                                    .map((x) => x.trim())
+                                    .filter(Boolean),
+                                },
+                              }
+                            : s,
+                        ),
+                      })
+                    }
+                    placeholder="直播间房间 ID（逗号分隔）"
+                  />
+                  <input
+                    className="input"
+                    style={{ flex: 1, minWidth: 260 }}
+                    value={(store.matchRules.titleKeywords || []).join(',')}
+                    onChange={(e) =>
+                      setState({
+                        ...state,
+                        stores: state.stores.map((s) =>
+                          s.id === store.id
+                            ? {
+                                ...s,
+                                matchRules: {
+                                  ...s.matchRules,
+                                  titleKeywords: e.target.value
+                                    .split(/[,，]+/)
+                                    .map((x) => x.trim())
+                                    .filter(Boolean),
+                                },
+                              }
+                            : s,
+                        ),
+                      })
+                    }
+                    placeholder="直播间标题识别词（逗号分隔）"
+                  />
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      setState(applyStoreToState(state, store.id));
+                      onNotify(`已切换到店铺「${store.name}」的团队话术草稿`);
+                    }}
+                  >
+                    {store.id === state.activeStoreId ? '当前编辑中' : '编辑该店话术'}
+                  </button>
+                  <button
+                    className="btn danger"
+                    disabled={state.stores.length <= 1 || store.id === state.activeStoreId}
+                    onClick={() =>
+                      setState({
+                        ...state,
+                        stores: state.stores.filter((s) => s.id !== store.id),
+                      })
+                    }
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+            ))}
+            <div className="row wrap">
+              <input
+                className="input"
+                style={{ width: 180 }}
+                placeholder="新店铺名称"
+                value={newStoreName}
+                onChange={(e) => setNewStoreName(e.target.value)}
+              />
+              <input
+                className="input"
+                style={{ width: 210 }}
+                placeholder="房间 ID（可选，逗号分隔）"
+                value={newStoreRoomIds}
+                onChange={(e) => setNewStoreRoomIds(e.target.value)}
+              />
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 220 }}
+                placeholder="直播间标题关键词（可选，逗号分隔）"
+                value={newStoreTitleKeywords}
+                onChange={(e) => setNewStoreTitleKeywords(e.target.value)}
+              />
+              <button
+                className="btn primary"
+                onClick={() => {
+                  if (!newStoreName.trim()) {
+                    onNotify('请填写新店铺名称', true);
+                    return;
+                  }
+                  if (state.stores.some((s) => s.name.trim() === newStoreName.trim())) {
+                    onNotify('已存在同名店铺', true);
+                    return;
+                  }
+                  const profile = createStoreProfile({
+                    name: newStoreName.trim(),
+                    matchRules: {
+                      roomIds: newStoreRoomIds
+                        .split(/[,，\s]+/)
+                        .map((x) => x.trim())
+                        .filter(Boolean),
+                      titleKeywords: newStoreTitleKeywords
+                        .split(/[,，]+/)
+                        .map((x) => x.trim())
+                        .filter(Boolean),
+                      urlPatterns: [],
+                    },
+                    cloneFrom: state,
+                  });
+                  setState({ ...state, stores: [...state.stores, profile] });
+                  setNewStoreName('');
+                  setNewStoreRoomIds('');
+                  setNewStoreTitleKeywords('');
+                  onNotify('已创建店铺档案，记得点击保存并下发');
+                }}
+              >
+                + 新增店铺
+              </button>
             </div>
           </div>
         </>

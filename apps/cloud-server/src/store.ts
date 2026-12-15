@@ -20,6 +20,9 @@ import {
   generateId,
   normalizeStateBundle,
   type AssistantStateBundle,
+  type CloudAiAnalysisResult,
+  type CloudExtensionPackage,
+  type CloudTopicRecord,
   type CloudTeamConfig,
   type CloudUserOverride,
   type CloudUserPublic,
@@ -35,6 +38,10 @@ import { hashPassword } from './auth.js';
 
 export interface CloudUserRecord extends CloudUserPublic {
   passwordHash: string;
+}
+
+interface StoredExtensionPackage extends CloudExtensionPackage {
+  activationKey: string;
 }
 
 interface StoredTeamConfig {
@@ -84,23 +91,30 @@ export function toPublicUser(u: CloudUserRecord): CloudUserPublic {
 export class CloudDataStore {
   readonly dataDir: string;
   readonly eventsDir: string;
+  readonly topicsDir: string;
   readonly jwtSecret: string;
 
   private users: CloudUserRecord[] = [];
   private teamConfig!: StoredTeamConfig;
   private overrides = new Map<string, CloudUserOverride>();
   private eventIdsByDate = new Map<string, Set<string>>();
+  private extensionPackages: StoredExtensionPackage[] = [];
+  private aiAnalyses: CloudAiAnalysisResult[] = [];
 
   constructor(dataDir: string, options?: { jwtSecret?: string; adminPassword?: string }) {
     this.dataDir = resolve(dataDir);
     this.eventsDir = resolve(this.dataDir, 'events');
+    this.topicsDir = resolve(this.dataDir, 'topics');
     mkdirSync(this.dataDir, { recursive: true });
     mkdirSync(this.eventsDir, { recursive: true });
+    mkdirSync(this.topicsDir, { recursive: true });
 
     this.jwtSecret = this.loadOrInitSecret(options?.jwtSecret || process.env.CLOUD_SECRET);
     this.loadOrInitUsers(options?.adminPassword || process.env.ADMIN_PASSWORD);
     this.loadOrInitTeamConfig();
     this.loadOverrides();
+    this.loadExtensionPackages();
+    this.loadAiAnalyses();
   }
 
   private get secretPath() {
@@ -115,10 +129,21 @@ export class CloudDataStore {
   private get overridesPath() {
     return resolve(this.dataDir, 'user-overrides.json');
   }
+  private get extensionPackagesPath() {
+    return resolve(this.dataDir, 'extension-packages.json');
+  }
+  private get aiAnalysesPath() {
+    return resolve(this.dataDir, 'ai-analyses.json');
+  }
 
   private eventFilePath(date: string): string {
     const safe = isValidDateKey(date) ? date : formatDateKey();
     return resolve(this.eventsDir, `events-${safe}.jsonl`);
+  }
+
+  private topicFilePath(date: string): string {
+    const safe = isValidDateKey(date) ? date : formatDateKey();
+    return resolve(this.topicsDir, `topics-${safe}.jsonl`);
   }
 
   private loadOrInitSecret(envSecret?: string): string {
@@ -193,6 +218,18 @@ export class CloudDataStore {
     }
   }
 
+  private loadExtensionPackages(): void {
+    const loaded = readJsonOrNull<StoredExtensionPackage[]>(this.extensionPackagesPath);
+    this.extensionPackages = Array.isArray(loaded)
+      ? loaded.filter((item) => item?.id && item?.activationKey)
+      : [];
+  }
+
+  private loadAiAnalyses(): void {
+    const loaded = readJsonOrNull<CloudAiAnalysisResult[]>(this.aiAnalysesPath);
+    this.aiAnalyses = Array.isArray(loaded) ? loaded.filter((item) => item?.id) : [];
+  }
+
   private saveUsers(): void {
     writeJsonAtomic(this.usersPath, this.users);
   }
@@ -203,6 +240,14 @@ export class CloudDataStore {
 
   private saveOverrides(): void {
     writeJsonAtomic(this.overridesPath, [...this.overrides.values()]);
+  }
+
+  private saveExtensionPackages(): void {
+    writeJsonAtomic(this.extensionPackagesPath, this.extensionPackages);
+  }
+
+  private saveAiAnalyses(): void {
+    writeJsonAtomic(this.aiAnalysesPath, this.aiAnalyses);
   }
 
   // --- Users CRUD ---
@@ -507,6 +552,242 @@ export class CloudDataStore {
       assignedStoreId,
       kpiTargets: this.teamConfig.kpiTargets,
     };
+  }
+
+  // --- Preconfigured Extension Packages ---
+  private toPublicExtensionPackage(pkg: StoredExtensionPackage): CloudExtensionPackage {
+    const { activationKey: _key, ...publicPackage } = pkg;
+    return publicPackage;
+  }
+
+  listExtensionPackages(): CloudExtensionPackage[] {
+    return [...this.extensionPackages]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((item) => this.toPublicExtensionPackage(item));
+  }
+
+  findExtensionPackageById(id: string): StoredExtensionPackage | undefined {
+    return this.extensionPackages.find((item) => item.id === id);
+  }
+
+  findExtensionPackageByActivationKey(key: string): StoredExtensionPackage | undefined {
+    const clean = (key || '').trim();
+    if (!clean) return undefined;
+    return this.extensionPackages.find((item) => item.activationKey === clean);
+  }
+
+  createExtensionPackage(
+    input: {
+      name?: string;
+      userId: string;
+      storeId?: string;
+      sections: ConfigBundleSectionKey[];
+      expiresAt?: number;
+    },
+    createdBy: string,
+  ): { ok: true; package: CloudExtensionPackage; activationKey: string } | { ok: false; error: string } {
+    const user = this.findUserById(input.userId);
+    if (!user) return { ok: false, error: '目标员工账号不存在' };
+    if (!user.enabled) return { ok: false, error: '目标员工账号已停用，无法生成插件包' };
+
+    const store = input.storeId
+      ? this.teamConfig.state.stores.find((s) => s.id === input.storeId)
+      : undefined;
+    if (input.storeId && !store) return { ok: false, error: '指定店铺不存在' };
+
+    const activationKey = randomBytes(24).toString('base64url');
+    const name =
+      input.name?.trim() ||
+      `${user.displayName}${store ? ` · ${store.name}` : ''} · 预登录插件`;
+    const record: StoredExtensionPackage = {
+      id: generateId('extpkg'),
+      name,
+      userId: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      storeId: store?.id,
+      storeName: store?.name,
+      configVersion: this.teamConfig.configVersion,
+      sections:
+        input.sections && input.sections.length > 0
+          ? [...new Set(input.sections)]
+          : [...ALL_BUNDLE_SECTION_KEYS],
+      enabled: true,
+      createdAt: Date.now(),
+      createdBy,
+      expiresAt: input.expiresAt,
+      downloadCount: 0,
+      activationCount: 0,
+      activationKey,
+    };
+    this.extensionPackages.unshift(record);
+    this.saveExtensionPackages();
+    return {
+      ok: true,
+      package: this.toPublicExtensionPackage(record),
+      activationKey,
+    };
+  }
+
+  updateExtensionPackage(
+    id: string,
+    patch: { enabled?: boolean; name?: string; expiresAt?: number | null },
+  ): { ok: true; package: CloudExtensionPackage } | { ok: false; error: string } {
+    const idx = this.extensionPackages.findIndex((item) => item.id === id);
+    if (idx === -1) return { ok: false, error: '插件包不存在' };
+    const current = this.extensionPackages[idx];
+    const next: StoredExtensionPackage = {
+      ...current,
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.name !== undefined && patch.name.trim() ? { name: patch.name.trim() } : {}),
+      ...(patch.expiresAt !== undefined
+        ? { expiresAt: patch.expiresAt === null ? undefined : patch.expiresAt }
+        : {}),
+    };
+    this.extensionPackages[idx] = next;
+    this.saveExtensionPackages();
+    return { ok: true, package: this.toPublicExtensionPackage(next) };
+  }
+
+  deleteExtensionPackage(id: string): { ok: boolean; error?: string } {
+    const next = this.extensionPackages.filter((item) => item.id !== id);
+    if (next.length === this.extensionPackages.length) {
+      return { ok: false, error: '插件包不存在' };
+    }
+    this.extensionPackages = next;
+    this.saveExtensionPackages();
+    return { ok: true };
+  }
+
+  markExtensionPackageDownloaded(id: string): void {
+    const idx = this.extensionPackages.findIndex((item) => item.id === id);
+    if (idx === -1) return;
+    this.extensionPackages[idx] = {
+      ...this.extensionPackages[idx],
+      downloadCount: this.extensionPackages[idx].downloadCount + 1,
+      lastDownloadedAt: Date.now(),
+    };
+    this.saveExtensionPackages();
+  }
+
+  markExtensionPackageActivated(id: string): void {
+    const idx = this.extensionPackages.findIndex((item) => item.id === id);
+    if (idx === -1) return;
+    this.extensionPackages[idx] = {
+      ...this.extensionPackages[idx],
+      activationCount: this.extensionPackages[idx].activationCount + 1,
+      lastActivatedAt: Date.now(),
+    };
+    this.saveExtensionPackages();
+  }
+
+  // --- AI Script Analysis History ---
+  listAiAnalyses(): CloudAiAnalysisResult[] {
+    return [...this.aiAnalyses].sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  findAiAnalysis(id: string): CloudAiAnalysisResult | undefined {
+    return this.aiAnalyses.find((item) => item.id === id);
+  }
+
+  saveAiAnalysis(result: CloudAiAnalysisResult): CloudAiAnalysisResult {
+    this.aiAnalyses = [result, ...this.aiAnalyses.filter((item) => item.id !== result.id)].slice(
+      0,
+      40,
+    );
+    this.saveAiAnalyses();
+    return result;
+  }
+
+  markAiAnalysisApplied(
+    id: string,
+    appliedBy: string,
+    appliedFaqCount: number,
+    appliedWarmupCount: number,
+  ): { ok: true; analysis: CloudAiAnalysisResult } | { ok: false; error: string } {
+    const idx = this.aiAnalyses.findIndex((item) => item.id === id);
+    if (idx === -1) return { ok: false, error: '分析记录不存在' };
+    const next: CloudAiAnalysisResult = {
+      ...this.aiAnalyses[idx],
+      appliedAt: Date.now(),
+      appliedBy: `${appliedBy}（FAQ ${appliedFaqCount} 条 / 暖场 ${appliedWarmupCount} 条）`,
+    };
+    this.aiAnalyses[idx] = next;
+    this.saveAiAnalyses();
+    return { ok: true, analysis: next };
+  }
+
+  // --- Topic / Buyer Question Sync Storage ---
+  appendTopicRecords(records: CloudTopicRecord[]): { acceptedCount: number; accepted: CloudTopicRecord[] } {
+    const accepted: CloudTopicRecord[] = [];
+    for (const raw of records) {
+      if (!raw || !raw.id || !raw.text || !raw.operatorId) continue;
+      const date = isValidDateKey(raw.date) ? raw.date : formatDateKey(raw.timestamp || Date.now());
+      const clean: CloudTopicRecord = {
+        ...raw,
+        date,
+        timestamp: raw.timestamp || Date.now(),
+        syncedAt: Date.now(),
+      };
+      appendFileSync(this.topicFilePath(date), `${JSON.stringify(clean)}\n`, 'utf8');
+      accepted.push(clean);
+    }
+    return { acceptedCount: accepted.length, accepted };
+  }
+
+  listTopicDates(): string[] {
+    const dates = new Set<string>([formatDateKey()]);
+    for (const name of readdirSync(this.topicsDir)) {
+      const m = name.match(/^topics-(\d{4}-\d{2}-\d{2})\.jsonl$/);
+      if (m) dates.add(m[1]);
+    }
+    return [...dates].sort((a, b) => b.localeCompare(a));
+  }
+
+  queryTopicRecords(options: {
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+    operatorId?: string;
+    storeId?: string;
+  } = {}): CloudTopicRecord[] {
+    let targetDates: string[];
+    if (options.date && isValidDateKey(options.date)) {
+      targetDates = [options.date];
+    } else if (options.startDate || options.endDate) {
+      const start =
+        options.startDate && isValidDateKey(options.startDate) ? options.startDate : '0000-00-00';
+      const end =
+        options.endDate && isValidDateKey(options.endDate) ? options.endDate : '9999-99-99';
+      targetDates = this.listTopicDates().filter((d) => d >= start && d <= end);
+    } else {
+      targetDates = [formatDateKey()];
+    }
+
+    const byKey = new Map<string, CloudTopicRecord>();
+    for (const date of targetDates) {
+      const filePath = this.topicFilePath(date);
+      if (!existsSync(filePath)) continue;
+      try {
+        const lines = readFileSync(filePath, 'utf8').split(/\r?\n/);
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const rec = JSON.parse(line) as CloudTopicRecord;
+            if (!rec?.id || !rec?.operatorId) continue;
+            if (options.operatorId && rec.operatorId !== options.operatorId) continue;
+            if (options.storeId && rec.storeId !== options.storeId) continue;
+            byKey.set(`${rec.operatorId}::${rec.id}`, rec);
+          } catch {
+            // ignore malformed line
+          }
+        }
+      } catch {
+        // ignore unreadable date file
+      }
+    }
+
+    return [...byKey.values()].sort((a, b) => b.timestamp - a.timestamp);
   }
 
   // --- Events / KPI JSONL storage ---

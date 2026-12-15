@@ -1,0 +1,764 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  formatDateKey,
+  generateId,
+  type AiAnalysisScope,
+  type AiFaqSuggestion,
+  type AiReplySuggestion,
+  type AiWarmupSuggestion,
+  type CloudAiAnalysisResult,
+  type CloudTopicInsights,
+  type CloudTopicRecord,
+  type CloudUserPublic,
+  type StoreProfile,
+} from '@douyin-assistant/shared';
+import { cloudAdminApi, getStoredToken } from '../api';
+
+interface InsightsViewProps {
+  users: CloudUserPublic[];
+  stores: StoreProfile[];
+  onNotify: (msg: string, err?: boolean) => void;
+}
+
+interface FaqDraft {
+  category: string;
+  question: string;
+  keywords: string;
+  answer: string;
+}
+
+const EMPTY_INSIGHTS: CloudTopicInsights = {
+  totalMessages: 0,
+  totalQuestions: 0,
+  answeredQuestions: 0,
+  faqHitCount: 0,
+  unmatchedQuestionCount: 0,
+  faqHitRate: 0,
+  aiAssistedCount: 0,
+  topTopics: [],
+  topQuestions: [],
+  unmatchedQuestions: [],
+  byDate: [],
+  byStore: [],
+};
+
+function normalizeKey(text: string): string {
+  return text.trim().toLowerCase().replace(/\s+/g, '');
+}
+
+export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
+  const [date, setDate] = useState(formatDateKey);
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [storeId, setStoreId] = useState('');
+  const [operatorId, setOperatorId] = useState('');
+  const [dates, setDates] = useState<string[]>([formatDateKey()]);
+  const [insights, setInsights] = useState<CloudTopicInsights>(EMPTY_INSIGHTS);
+  const [records, setRecords] = useState<CloudTopicRecord[]>([]);
+  const [analyses, setAnalyses] = useState<CloudAiAnalysisResult[]>([]);
+  const [selectedAnalysis, setSelectedAnalysis] = useState<CloudAiAnalysisResult | null>(null);
+  const [scope, setScope] = useState<AiAnalysisScope>('both');
+  const [loading, setLoading] = useState(false);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [faqDraft, setFaqDraft] = useState<FaqDraft | null>(null);
+
+  const rangeParams = useMemo(
+    () =>
+      startDate || endDate
+        ? {
+            startDate: startDate || undefined,
+            endDate: endDate || undefined,
+            storeId: storeId || undefined,
+            operatorId: operatorId || undefined,
+          }
+        : {
+            date,
+            storeId: storeId || undefined,
+            operatorId: operatorId || undefined,
+          },
+    [date, startDate, endDate, storeId, operatorId],
+  );
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [insightRes, analysisRes] = await Promise.all([
+        cloudAdminApi.getTopicInsights(rangeParams),
+        cloudAdminApi.getAiAnalyses(),
+      ]);
+      if (insightRes.ok) {
+        setInsights(insightRes.insights);
+        setRecords(insightRes.records);
+        if (insightRes.dates?.length) setDates(insightRes.dates);
+      }
+      if (analysisRes.ok) {
+        setAnalyses(analysisRes.analyses);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [rangeParams]);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const exportUrl = useMemo(() => {
+    const q = new URLSearchParams({ token: getStoredToken() });
+    if (startDate || endDate) {
+      if (startDate) q.set('startDate', startDate);
+      if (endDate) q.set('endDate', endDate);
+    } else {
+      q.set('date', date);
+    }
+    if (storeId) q.set('storeId', storeId);
+    if (operatorId) q.set('operatorId', operatorId);
+    return `/api/admin/topics/export?${q.toString()}`;
+  }, [date, startDate, endDate, storeId, operatorId]);
+
+  const runAnalysis = async () => {
+    setAnalyzing(true);
+    try {
+      const res = await cloudAdminApi.analyzeScripts({
+        ...rangeParams,
+        scope,
+      });
+      if (res.ok && res.analysis) {
+        setSelectedAnalysis(res.analysis);
+        setAnalyses((prev) => [res.analysis!, ...prev.filter((x) => x.id !== res.analysis!.id)].slice(0, 40));
+        onNotify('AI 已完成买家问题与话术分析，可在下方查看并一键应用');
+        await loadData();
+      } else {
+        onNotify(res.error || 'AI 分析失败', true);
+      }
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const applySuggestions = async (
+    sourceAnalysis: CloudAiAnalysisResult,
+    faqSuggestions: AiFaqSuggestion[],
+    warmupSuggestions: AiWarmupSuggestion[],
+    replySuggestions: AiReplySuggestion[] = [],
+  ) => {
+    setApplying(true);
+    try {
+      const cfg = await cloudAdminApi.getTeamConfig();
+      if (!cfg.ok || !cfg.state) {
+        onNotify('无法读取团队配置', true);
+        return;
+      }
+      let nextState = JSON.parse(JSON.stringify(cfg.state)) as typeof cfg.state;
+      let addedFaqs = 0;
+      let addedWarmups = 0;
+      let improvedReplies = 0;
+
+      const existingFaqQuestions = new Set(nextState.faqs.map((f) => normalizeKey(f.question)));
+      for (const item of faqSuggestions) {
+        if (!item.question.trim() || !item.answer.trim()) continue;
+        if (existingFaqQuestions.has(normalizeKey(item.question))) continue;
+        nextState.faqs.unshift({
+          id: generateId('faq'),
+          category: item.category || 'AI优化建议',
+          question: item.question,
+          keywords:
+            item.keywords.length > 0
+              ? item.keywords
+              : item.question
+                  .split(/[，。？?!\s]+/)
+                  .map((x) => x.trim())
+                  .filter(Boolean)
+                  .slice(0, 6),
+          answer: item.answer,
+          enabled: true,
+        });
+        existingFaqQuestions.add(normalizeKey(item.question));
+        addedFaqs += 1;
+      }
+
+      const existingWarmups = new Set(nextState.warmups.map((w) => normalizeKey(w.text)));
+      for (const item of warmupSuggestions) {
+        if (!item.text.trim() || existingWarmups.has(normalizeKey(item.text))) continue;
+        nextState.warmups.unshift({
+          id: generateId('warmup'),
+          category: item.category || 'AI暖场优化',
+          text: item.text,
+          enabled: true,
+        });
+        existingWarmups.add(normalizeKey(item.text));
+        addedWarmups += 1;
+      }
+
+      for (const item of replySuggestions) {
+        if (!item.improvedAnswer.trim()) continue;
+        const target = item.faqId
+          ? nextState.faqs.find((f) => f.id === item.faqId)
+          : nextState.faqs.find((f) => normalizeKey(f.question) === normalizeKey(item.question));
+        if (!target) continue;
+        target.answer = item.improvedAnswer;
+        improvedReplies += 1;
+      }
+
+      if (addedFaqs === 0 && addedWarmups === 0 && improvedReplies === 0) {
+        onNotify('这些建议已经全部存在于当前话术库中，无需重复添加');
+        return;
+      }
+
+      const sections = [
+        ...(addedFaqs > 0 || improvedReplies > 0 ? (['faqs'] as const) : []),
+        ...(addedWarmups > 0 ? (['warmups'] as const) : []),
+      ];
+      const saved = await cloudAdminApi.saveTeamConfig({
+        state: nextState,
+        pushImmediately: true,
+        pushSections: [...sections],
+        pushMode: 'merge',
+      });
+      if (!saved.ok) {
+        onNotify(saved.error || '应用建议失败', true);
+        return;
+      }
+      await cloudAdminApi.markAiAnalysisApplied(sourceAnalysis.id, addedFaqs, addedWarmups);
+      onNotify(
+        `已应用到团队配置：FAQ ${addedFaqs} 条、暖场 ${addedWarmups} 条、优化回复 ${improvedReplies} 条，并推送给 ${saved.pushedClients} 个在线中控`,
+      );
+      await loadData();
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const addQuestionToWarmup = async (text: string, topics: string[]) => {
+    const cfg = await cloudAdminApi.getTeamConfig();
+    if (!cfg.ok || !cfg.state) return;
+    const exists = cfg.state.warmups.some((w) => normalizeKey(w.text) === normalizeKey(text));
+    if (exists) {
+      onNotify('暖场库已存在相似问题');
+      return;
+    }
+    const saved = await cloudAdminApi.saveTeamConfig({
+      state: {
+        ...cfg.state,
+        warmups: [
+          {
+            id: generateId('warmup'),
+            category: topics[0] || '高频问题暖场',
+            text,
+            enabled: true,
+          },
+          ...cfg.state.warmups,
+        ],
+      },
+      pushImmediately: true,
+      pushSections: ['warmups'],
+      pushMode: 'merge',
+    });
+    if (saved.ok) {
+      onNotify(`已把高频问题加入暖场库并推送到 ${saved.pushedClients} 个在线中控`);
+    } else {
+      onNotify(saved.error || '加入失败', true);
+    }
+  };
+
+  const saveDraftFaq = async () => {
+    if (!faqDraft || !faqDraft.question.trim() || !faqDraft.answer.trim()) {
+      onNotify('请填写完整的问题和答复', true);
+      return;
+    }
+    const cfg = await cloudAdminApi.getTeamConfig();
+    if (!cfg.ok || !cfg.state) return;
+    if (cfg.state.faqs.some((f) => normalizeKey(f.question) === normalizeKey(faqDraft.question))) {
+      onNotify('FAQ 库已有相同问题');
+      return;
+    }
+    const keywords = faqDraft.keywords
+      .split(/[|｜,，、\s]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const saved = await cloudAdminApi.saveTeamConfig({
+      state: {
+        ...cfg.state,
+        faqs: [
+          {
+            id: generateId('faq'),
+            category: faqDraft.category.trim() || '常见问题',
+            question: faqDraft.question.trim(),
+            keywords: keywords.length > 0 ? keywords : [faqDraft.question.trim()],
+            answer: faqDraft.answer.trim(),
+            enabled: true,
+          },
+          ...cfg.state.faqs,
+        ],
+      },
+      pushImmediately: true,
+      pushSections: ['faqs'],
+      pushMode: 'merge',
+    });
+    if (saved.ok) {
+      setFaqDraft(null);
+      onNotify(`FAQ 已加入团队话术库并推送到 ${saved.pushedClients} 个在线中控`);
+    } else {
+      onNotify(saved.error || '保存 FAQ 失败', true);
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div className="kpi-grid">
+        <div className="kpi-card">
+          <div className="kpi-num">{insights.totalMessages}</div>
+          <div className="muted">同步弹幕总数</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num">{insights.totalQuestions}</div>
+          <div className="muted">买家提问数</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num" style={{ color: '#4ade80' }}>
+            {Math.round(insights.faqHitRate * 100)}%
+          </div>
+          <div className="muted">FAQ 命中覆盖率</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num" style={{ color: '#fbbf24' }}>
+            {insights.unmatchedQuestionCount}
+          </div>
+          <div className="muted">未命中 / 待补话术</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num">{insights.answeredQuestions}</div>
+          <div className="muted">已填入回复</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num">{insights.aiAssistedCount}</div>
+          <div className="muted">AI 辅助处理</div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="between" style={{ flexWrap: 'wrap' }}>
+          <strong>同步问题筛选（中控插件/工作台自动上报）</strong>
+          <div className="row wrap">
+            <select
+              className="select"
+              style={{ width: 140 }}
+              value={date}
+              onChange={(e) => {
+                setDate(e.target.value);
+                setStartDate('');
+                setEndDate('');
+              }}
+            >
+              {dates.map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+            <input
+              className="input"
+              style={{ width: 130 }}
+              type="date"
+              value={startDate}
+              onChange={(e) => setStartDate(e.target.value)}
+              title="开始日期"
+            />
+            <span className="muted">至</span>
+            <input
+              className="input"
+              style={{ width: 130 }}
+              type="date"
+              value={endDate}
+              onChange={(e) => setEndDate(e.target.value)}
+              title="结束日期"
+            />
+            <select
+              className="select"
+              style={{ width: 170 }}
+              value={storeId}
+              onChange={(e) => setStoreId(e.target.value)}
+            >
+              <option value="">全部店铺</option>
+              {stores.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+            <select
+              className="select"
+              style={{ width: 150 }}
+              value={operatorId}
+              onChange={(e) => setOperatorId(e.target.value)}
+            >
+              <option value="">全部中控</option>
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.displayName}
+                </option>
+              ))}
+            </select>
+            <button className="btn" onClick={() => void loadData()} disabled={loading}>
+              {loading ? '同步中...' : '刷新同步数据'}
+            </button>
+            <a className="btn" href={exportUrl} download>
+              导出问题 CSV
+            </a>
+          </div>
+        </div>
+        <div className="muted">
+          已同步 {records.length} 条记录。插件与工作台会把观众弹幕、提问、FAQ 命中和已填回复自动上传到此处。
+        </div>
+      </div>
+
+      {faqDraft && (
+        <div className="card" style={{ borderColor: '#f59e0b' }}>
+          <div className="between">
+            <strong>从高频问题补充 FAQ</strong>
+            <button className="btn" onClick={() => setFaqDraft(null)}>
+              取消
+            </button>
+          </div>
+          <div className="row wrap">
+            <input
+              className="input"
+              style={{ width: 140 }}
+              placeholder="分类"
+              value={faqDraft.category}
+              onChange={(e) => setFaqDraft({ ...faqDraft, category: e.target.value })}
+            />
+            <input
+              className="input"
+              style={{ flex: 1, minWidth: 260 }}
+              placeholder="标准问题"
+              value={faqDraft.question}
+              onChange={(e) => setFaqDraft({ ...faqDraft, question: e.target.value })}
+            />
+            <input
+              className="input"
+              style={{ width: 240 }}
+              placeholder="关键词（空格/逗号分隔）"
+              value={faqDraft.keywords}
+              onChange={(e) => setFaqDraft({ ...faqDraft, keywords: e.target.value })}
+            />
+          </div>
+          <textarea
+            className="textarea"
+            placeholder="输入可直接发公屏的标准答复话术..."
+            value={faqDraft.answer}
+            onChange={(e) => setFaqDraft({ ...faqDraft, answer: e.target.value })}
+          />
+          <div className="row" style={{ justifyContent: 'flex-end' }}>
+            <button className="btn primary" onClick={() => void saveDraftFaq()}>
+              保存 FAQ 并实时下发
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="grid-2">
+        <div className="card">
+          <div className="between">
+            <strong>高频买家问题榜（同步聚合）</strong>
+            <span className="muted">最多显示 20 条</span>
+          </div>
+          <div style={{ maxHeight: 430, overflowY: 'auto' }}>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>问题</th>
+                  <th>次数</th>
+                  <th>未命中</th>
+                  <th>话题</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {insights.topQuestions.slice(0, 20).map((q) => (
+                  <tr key={q.normalizedText}>
+                    <td>{q.text}</td>
+                    <td>
+                      <strong>{q.count}</strong>
+                    </td>
+                    <td style={{ color: q.unmatchedCount > 0 ? '#fbbf24' : undefined }}>
+                      {q.unmatchedCount}
+                    </td>
+                    <td className="muted">{q.topics.join(' / ') || '-'}</td>
+                    <td>
+                      <div className="row wrap">
+                        <button
+                          className="btn"
+                          onClick={() =>
+                            setFaqDraft({
+                              category: q.topics[0] || '买家常见问题',
+                              question: q.text,
+                              keywords: q.topics.join(' '),
+                              answer: '',
+                            })
+                          }
+                        >
+                          转 FAQ
+                        </button>
+                        <button
+                          className="btn amber"
+                          onClick={() => void addQuestionToWarmup(q.text, q.topics)}
+                        >
+                          加暖场
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {insights.topQuestions.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="muted">
+                      当前筛选条件下暂无已同步问题。请让中控使用预配置插件打开抖音直播间，并先发送一条测试弹幕。
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="card">
+          <strong>问题热点与未命中问题</strong>
+          <div className="chip-row">
+            {insights.topTopics.slice(0, 14).map((topic) => (
+              <span key={topic.topic} className="tag q">
+                {topic.topic} · {topic.count}
+              </span>
+            ))}
+            {insights.topTopics.length === 0 && <span className="muted">暂无话题数据</span>}
+          </div>
+          <div style={{ maxHeight: 365, overflowY: 'auto' }}>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>未命中 FAQ 的问题</th>
+                  <th>出现</th>
+                  <th>店铺</th>
+                </tr>
+              </thead>
+              <tbody>
+                {insights.unmatchedQuestions.slice(0, 20).map((q) => (
+                  <tr key={q.normalizedText}>
+                    <td>{q.text}</td>
+                    <td>{q.unmatchedCount || q.count}</td>
+                    <td className="muted">{q.storeNames.join(' / ') || '-'}</td>
+                  </tr>
+                ))}
+                {insights.unmatchedQuestions.length === 0 && (
+                  <tr>
+                    <td colSpan={3} className="muted">
+                      暂无未命中的问题，或尚未同步到提问数据。
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="between" style={{ flexWrap: 'wrap' }}>
+          <div>
+            <strong>AI 自动分析话术与暖场优化</strong>
+            <div className="muted">
+              使用后台已配置的团队 AI 接口，分析同步问题、现有 FAQ、快捷话术与暖场库，输出可直接入库的建议。
+            </div>
+          </div>
+          <div className="row wrap">
+            <select
+              className="select"
+              style={{ width: 190 }}
+              value={scope}
+              onChange={(e) => setScope(e.target.value as AiAnalysisScope)}
+            >
+              <option value="both">同时优化 FAQ + 暖场</option>
+              <option value="faqs">重点优化 FAQ / 答疑</option>
+              <option value="warmups">重点优化暖场话术</option>
+            </select>
+            <button
+              className="btn primary"
+              disabled={analyzing}
+              onClick={() => void runAnalysis()}
+            >
+              {analyzing ? 'AI 分析中，请稍候...' : '开始 AI 分析并生成优化方案'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {selectedAnalysis && (
+        <div className="card" style={{ borderColor: '#3b82f6' }}>
+          <div className="between" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <strong>AI 分析结果</strong>
+              <span className="muted">
+                {' '}
+                · {selectedAnalysis.model} · 来源提问 {selectedAnalysis.sourceQuestionCount} 条
+              </span>
+            </div>
+            <div className="row wrap">
+              <button
+                className="btn success"
+                disabled={applying}
+                onClick={() =>
+                  void applySuggestions(
+                    selectedAnalysis,
+                    selectedAnalysis.suggestedFaqs,
+                    selectedAnalysis.suggestedWarmups,
+                    selectedAnalysis.improvedReplies,
+                  )
+                }
+              >
+                {applying ? '应用中...' : '一键应用全部建议并下发给中控'}
+              </button>
+              <button className="btn" onClick={() => setSelectedAnalysis(null)}>
+                关闭结果
+              </button>
+            </div>
+          </div>
+
+          <div className="insight-summary">{selectedAnalysis.summary}</div>
+
+          {selectedAnalysis.buyerPainPoints.length > 0 && (
+            <div className="subbox">
+              <strong>买家核心痛点</strong>
+              {selectedAnalysis.buyerPainPoints.map((item, idx) => (
+                <div key={`${item.topic}_${idx}`} className="insight-row">
+                  <span className="tag amber">{item.topic}</span>
+                  <span>{item.insight}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="grid-2">
+            <div className="subbox">
+              <strong>建议新增 / 补充 FAQ（{selectedAnalysis.suggestedFaqs.length}）</strong>
+              {selectedAnalysis.suggestedFaqs.map((item) => (
+                <div key={item.id} className="suggest-card">
+                  <div className="between">
+                    <strong>{item.question}</strong>
+                    <button
+                      className="btn"
+                      disabled={applying}
+                      onClick={() => void applySuggestions(selectedAnalysis, [item], [], [])}
+                    >
+                      应用此条
+                    </button>
+                  </div>
+                  <div className="muted">[{item.category}] {item.keywords.join(' / ')}</div>
+                  <div>{item.answer}</div>
+                  {item.reason && <div className="muted">理由：{item.reason}</div>}
+                </div>
+              ))}
+              {selectedAnalysis.suggestedFaqs.length === 0 && (
+                <span className="muted">本次未生成新增 FAQ 建议</span>
+              )}
+            </div>
+
+            <div className="subbox">
+              <strong>建议暖场提问（{selectedAnalysis.suggestedWarmups.length}）</strong>
+              {selectedAnalysis.suggestedWarmups.map((item) => (
+                <div key={item.id} className="suggest-card">
+                  <div className="between">
+                    <strong>{item.text}</strong>
+                    <button
+                      className="btn amber"
+                      disabled={applying}
+                      onClick={() => void applySuggestions(selectedAnalysis, [], [item], [])}
+                    >
+                      应用此条
+                    </button>
+                  </div>
+                  <div className="muted">[{item.category}]</div>
+                  {item.reason && <div className="muted">理由：{item.reason}</div>}
+                </div>
+              ))}
+              {selectedAnalysis.suggestedWarmups.length === 0 && (
+                <span className="muted">本次未生成暖场建议</span>
+              )}
+            </div>
+          </div>
+
+          {selectedAnalysis.improvedReplies.length > 0 && (
+            <div className="subbox">
+              <strong>现有话术优化（{selectedAnalysis.improvedReplies.length}）</strong>
+              {selectedAnalysis.improvedReplies.map((item) => (
+                <div key={item.id} className="suggest-card">
+                  <div className="between">
+                    <strong>{item.question || item.faqId || '现有 FAQ 话术'}</strong>
+                    <button
+                      className="btn"
+                      disabled={applying}
+                      onClick={() => void applySuggestions(selectedAnalysis, [], [], [item])}
+                    >
+                      应用优化
+                    </button>
+                  </div>
+                  {item.originalAnswer && <div className="muted">原话术：{item.originalAnswer}</div>}
+                  <div>优化后：{item.improvedAnswer}</div>
+                  {item.reason && <div className="muted">理由：{item.reason}</div>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="card">
+        <strong>AI 分析历史 ({analyses.length})</strong>
+        <table className="tbl">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>范围</th>
+              <th>模型</th>
+              <th>建议</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {analyses.slice(0, 12).map((item) => (
+              <tr key={item.id}>
+                <td className="muted">{new Date(item.createdAt).toLocaleString('zh-CN')}</td>
+                <td>
+                  {item.startDate} {item.endDate && item.endDate !== item.startDate ? `~ ${item.endDate}` : ''}
+                </td>
+                <td>{item.model}</td>
+                <td>
+                  FAQ {item.suggestedFaqs.length} / 暖场 {item.suggestedWarmups.length} / 优化{' '}
+                  {item.improvedReplies.length}
+                </td>
+                <td>
+                  <span className={`tag ${item.appliedAt ? 'ok' : ''}`}>
+                    {item.appliedAt ? '已应用' : '待确认'}
+                  </span>
+                </td>
+                <td>
+                  <button className="btn" onClick={() => setSelectedAnalysis(item)}>
+                    查看
+                  </button>
+                </td>
+              </tr>
+            ))}
+            {analyses.length === 0 && (
+              <tr>
+                <td colSpan={6} className="muted">
+                  暂无 AI 分析记录。
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

@@ -6,3 +6,4 @@ export * from './importExport.js';
 export * from './llm.js';
 export * from './bundle.js';
 export * from './kpi.js';
+export * from './insights.js';

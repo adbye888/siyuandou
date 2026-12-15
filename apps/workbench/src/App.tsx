@@ -16,6 +16,7 @@ import {
   type CloudClientStatus,
   type CommentItem,
   type LlmLogEntry,
+  type RemoteNoticePayload,
   type ReminderRule,
   type RoomStatus,
   type StreamKeepaliveStatus,
@@ -68,6 +69,7 @@ function App() {
   const [liveKpiCount, setLiveKpiCount] = useState(0);
   const [librarySectionHint, setLibrarySectionHint] = useState<LibSection | undefined>(undefined);
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
+  const [remoteNotice, setRemoteNotice] = useState<RemoteNoticePayload | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pauseRef = useRef(pauseScroll);
@@ -98,6 +100,12 @@ function App() {
     const t = window.setTimeout(() => setToast(null), 3500);
     return () => window.clearTimeout(t);
   }, [toast]);
+
+  useEffect(() => {
+    if (!remoteNotice?.autoCloseSeconds || remoteNotice.autoCloseSeconds <= 0) return;
+    const timer = window.setTimeout(() => setRemoteNotice(null), remoteNotice.autoCloseSeconds * 1000);
+    return () => window.clearTimeout(timer);
+  }, [remoteNotice]);
 
   const refreshLogs = useCallback(async () => {
     try {
@@ -316,7 +324,17 @@ function App() {
           } else if (msg.type === 'CLOUD_STATUS') {
             setCloudStatus(msg.payload);
           } else if (msg.type === 'CLOUD_NOTICE') {
-            notify(`【云端通知 · ${msg.payload.from}】${msg.payload.message}`, msg.payload.level === 'warning');
+            if (
+              msg.payload.displayMode === 'modal' ||
+              msg.payload.displayMode === 'fullscreen_danmaku'
+            ) {
+              setRemoteNotice(msg.payload);
+            } else {
+              notify(
+                `【云端通知 · ${msg.payload.from}】${msg.payload.message}`,
+                msg.payload.level === 'warning',
+              );
+            }
           } else if (msg.type === 'OPERATOR_KPI_EVENT') {
             setLiveKpiCount((n) => n + 1);
           } else if (msg.type === 'LLM_LOG_NEW') {
@@ -616,6 +634,50 @@ function App() {
           <button className="btn" onClick={() => setToast(null)}>
             关闭
           </button>
+        </div>
+      )}
+
+      {remoteNotice && (
+        <div
+          className={`workbench-remote-notice ${
+            remoteNotice.displayMode === 'fullscreen_danmaku' ? 'fullscreen' : ''
+          } ${remoteNotice.level === 'warning' ? 'warning' : ''}`}
+        >
+          {remoteNotice.displayMode === 'fullscreen_danmaku' && (
+            <div className="workbench-danmaku-layer" aria-hidden="true">
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <span
+                  key={idx}
+                  style={{
+                    top: `${8 + (idx % 5) * 16}%`,
+                    animationDelay: `${idx * 0.45}s`,
+                    animationDuration: `${7.5 + (idx % 3)}s`,
+                  }}
+                >
+                  {remoteNotice.message}
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="workbench-remote-card">
+            <div className="between">
+              <span className="tag amber">
+                {remoteNotice.displayMode === 'fullscreen_danmaku'
+                  ? '全屏弹幕强提醒'
+                  : '后台强提醒'}
+              </span>
+              <span className="muted">来自：{remoteNotice.from}</span>
+            </div>
+            <div className="workbench-remote-message">{remoteNotice.message}</div>
+            <div className="between">
+              <span className="muted">
+                {new Date(remoteNotice.timestamp).toLocaleTimeString('zh-CN', { hour12: false })}
+              </span>
+              <button className="btn amber" onClick={() => setRemoteNotice(null)}>
+                我已知悉
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

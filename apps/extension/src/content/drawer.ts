@@ -33,6 +33,7 @@ import {
   type LlmDraftResult,
   type LlmTestResult,
   type PromptVariableKey,
+  type RemoteNoticePayload,
   type StreamKeepaliveStatus,
   type TopicRecord,
   type UserContextTurn,
@@ -243,8 +244,84 @@ export class AssistantDrawer {
     if (this.page === 'settings') this.renderPage();
   }
 
-  showRemoteNotice(message: string, err = false): void {
-    this.showToast(message, err);
+  showRemoteNotice(notice: RemoteNoticePayload): void {
+    const displayMode =
+      notice.displayMode || (notice.level === 'warning' ? 'modal' : 'toast');
+    if (displayMode === 'toast') {
+      this.showToast(`【${notice.from}】${notice.message}`, notice.level === 'warning');
+      return;
+    }
+
+    this.shadow.querySelector('.remote-notice-overlay')?.remove();
+    const overlay = el('div', `remote-notice-overlay ${displayMode}`);
+    const danmakuLayer = el('div', 'remote-danmaku-layer');
+    if (displayMode === 'fullscreen_danmaku') {
+      for (let i = 0; i < 12; i += 1) {
+        const item = el('div', 'remote-danmaku-item', notice.message);
+        item.style.setProperty('--lane', String(i % 6));
+        item.style.setProperty('--delay', `${(i * 0.43) % 3.2}s`);
+        item.style.setProperty('--duration', `${7 + (i % 4) * 1.2}s`);
+        danmakuLayer.appendChild(item);
+      }
+    }
+
+    const card = el('div', 'remote-notice-card');
+    const top = el('div', 'remote-notice-top');
+    top.appendChild(
+      el(
+        'span',
+        `remote-notice-badge ${notice.level === 'warning' ? 'warning' : ''}`,
+        notice.level === 'warning' ? '⚠ 强提醒' : '后台通知',
+      ),
+    );
+    top.appendChild(el('span', 'remote-notice-from', `来自：${notice.from}`));
+    const message = el('div', 'remote-notice-message', notice.message);
+    const footer = el('div', 'remote-notice-footer');
+    footer.appendChild(
+      el(
+        'span',
+        'muted',
+        new Date(notice.timestamp || Date.now()).toLocaleTimeString('zh-CN', {
+          hour12: false,
+        }),
+      ),
+    );
+    const closeBtn = el(
+      'button',
+      'btn btn-amber',
+      displayMode === 'fullscreen_danmaku' ? '我已知悉 · 关闭全屏弹幕' : '我已知悉',
+    );
+    footer.appendChild(closeBtn);
+    card.append(top, message, footer);
+    overlay.append(danmakuLayer, card);
+
+    let autoCloseTimer: number | null = null;
+    const close = () => {
+      if (autoCloseTimer !== null) window.clearTimeout(autoCloseTimer);
+      overlay.remove();
+    };
+    closeBtn.addEventListener('click', close);
+    if (notice.autoCloseSeconds && notice.autoCloseSeconds > 0) {
+      autoCloseTimer = window.setTimeout(close, notice.autoCloseSeconds * 1000);
+    }
+    this.shadow.appendChild(overlay);
+
+    try {
+      const audioCtx = new AudioContext();
+      const oscillator = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      oscillator.type = 'sine';
+      oscillator.frequency.setValueAtTime(notice.level === 'warning' ? 880 : 660, audioCtx.currentTime);
+      gain.gain.setValueAtTime(0.0001, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.08, audioCtx.currentTime + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.35);
+      oscillator.connect(gain).connect(audioCtx.destination);
+      oscillator.start();
+      oscillator.stop(audioCtx.currentTime + 0.36);
+      oscillator.addEventListener('ended', () => void audioCtx.close());
+    } catch {
+      // Browser may block audio until the user interacts with the page.
+    }
   }
 
   setInitialData(
