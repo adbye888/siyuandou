@@ -217,6 +217,7 @@ export function buildTopicRecordFromComment(
     roomId: comment.roomId,
     roomTitle: comment.roomTitle,
     author: comment.author,
+    authorKey: comment.authorKey,
     text: comment.text,
     isQuestion: comment.isQuestion,
     isAnchor: comment.isAnchor,
@@ -230,6 +231,7 @@ export function buildTopicRecordFromComment(
 export interface ContextHistoryLike {
   id: string;
   author: string;
+  authorKey?: string;
   text: string;
   timestamp: number;
   filledText?: string;
@@ -237,14 +239,26 @@ export interface ContextHistoryLike {
   isAnchor?: boolean;
 }
 
+function normalizeAuthorText(author: string): string {
+  return (author || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function isMaskedAuthor(author: string): boolean {
+  return /[*＊]/.test(author || '');
+}
+
 export function extractUserContext(
-  target: Pick<ContextHistoryLike, 'id' | 'author' | 'timestamp'>,
+  target: Pick<ContextHistoryLike, 'id' | 'author' | 'authorKey' | 'timestamp'>,
   history: ContextHistoryLike[],
   maxTurns = 5,
   windowMs = 15 * 60_000,
 ): UserContextTurn[] {
-  const author = (target.author || '').trim();
-  if (!author || author === '观众' || author === '系统提示' || maxTurns <= 0) {
+  const author = normalizeAuthorText(target.author);
+  const authorKey = (target.authorKey || '').trim();
+  if (
+    (!authorKey && (!author || author === '观众' || author === '系统提示')) ||
+    maxTurns <= 0
+  ) {
     return [];
   }
 
@@ -252,7 +266,17 @@ export function extractUserContext(
     .filter((item) => {
       if (item.id === target.id) return false;
       if (item.isSystem || item.isAnchor) return false;
-      if ((item.author || '').trim() !== author) return false;
+      const itemAuthorKey = (item.authorKey || '').trim();
+      if (authorKey || itemAuthorKey) {
+        if (!authorKey || !itemAuthorKey) return false;
+        if (itemAuthorKey !== authorKey) return false;
+      } else {
+        const itemAuthor = normalizeAuthorText(item.author);
+        if (!itemAuthor || itemAuthor !== author) return false;
+        // Masked names such as "林*****" are not globally unique.
+        // Without a stable authorKey, do not merge contexts across masked users.
+        if (isMaskedAuthor(item.author) || isMaskedAuthor(target.author)) return false;
+      }
       if (item.timestamp > target.timestamp) return false;
       return target.timestamp - item.timestamp <= windowMs;
     })

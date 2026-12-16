@@ -3,6 +3,7 @@ export interface CommentItem {
   roomId: string;
   roomTitle: string;
   author: string;
+  authorKey?: string;
   text: string;
   isAnchor: boolean;
   isSystem: boolean;
@@ -900,6 +901,7 @@ export interface TopicRecord {
   roomId: string;
   roomTitle: string;
   author: string;
+  authorKey?: string;
   text: string;
   isQuestion: boolean;
   isAnchor?: boolean;

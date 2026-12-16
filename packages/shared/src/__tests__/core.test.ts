@@ -271,11 +271,11 @@ describe('LLM headers, presets, and prompt builders', () => {
     const state = createDefaultStateBundle();
     const baseTs = 1_700_000_000_000;
     const history = [
-      { id: 'c0', author: '林*****', text: '半小时前的问题', timestamp: baseTs - 30 * 60_000 },
-      { id: 'c1', author: '林*****', text: '2号链接有香槟金吗？', timestamp: baseTs - 40_000, filledText: '亲，有拉丝香槟金哦~' },
-      { id: 'c2', author: '其他***', text: '多少钱', timestamp: baseTs - 20_000 },
-      { id: 'c3', author: '林*****', text: '能挂冬天长款大衣吗？', timestamp: baseTs - 10_000 },
-      { id: 'c4', author: '林*****', text: '会刮花实木地板吗', timestamp: baseTs },
+      { id: 'c0', author: '林*****', authorKey: 'uid:lin', text: '半小时前的问题', timestamp: baseTs - 30 * 60_000 },
+      { id: 'c1', author: '林*****', authorKey: 'uid:lin', text: '2号链接有香槟金吗？', timestamp: baseTs - 40_000, filledText: '亲，有拉丝香槟金哦~' },
+      { id: 'c2', author: '其他***', authorKey: 'uid:other', text: '多少钱', timestamp: baseTs - 20_000 },
+      { id: 'c3', author: '林*****', authorKey: 'uid:lin', text: '能挂冬天长款大衣吗？', timestamp: baseTs - 10_000 },
+      { id: 'c4', author: '林*****', authorKey: 'uid:lin', text: '会刮花实木地板吗', timestamp: baseTs },
       { id: 'c5', author: '观众', text: '匿名发言', timestamp: baseTs - 5_000 },
     ];
 
@@ -286,6 +286,29 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(ctx[1].text).toBe('能挂冬天长款大衣吗？');
 
     expect(extractUserContext(history[5], history)).toEqual([]);
+
+    const duplicateMaskHistory = [
+      { id: 'm1', author: '林*****', authorKey: 'uid:a', text: 'A 的问题', timestamp: baseTs - 30_000 },
+      { id: 'm2', author: '林*****', authorKey: 'uid:b', text: 'B 的问题', timestamp: baseTs - 20_000 },
+      { id: 'm3', author: '林*****', authorKey: 'uid:a', text: 'A 继续追问', timestamp: baseTs - 10_000 },
+    ];
+    const duplicateMaskCtx = extractUserContext(duplicateMaskHistory[2], duplicateMaskHistory);
+    expect(duplicateMaskCtx.map((turn) => turn.text)).toEqual(['A 的问题']);
+
+    // Masked names without stable identity keys must not be merged.
+    expect(
+      extractUserContext(
+        { id: 'x2', author: '林*****', timestamp: baseTs },
+        [{ id: 'x1', author: '林*****', text: '另一个人', timestamp: baseTs - 1000 }],
+      ),
+    ).toEqual([]);
+
+    expect(
+      extractUserContext(
+        { id: 'y2', author: '普通昵称', timestamp: baseTs },
+        [{ id: 'y1', author: '普通昵称', text: '未脱敏同一昵称', timestamp: baseTs - 1000 }],
+      ),
+    ).toHaveLength(1);
 
     const promptMsgs = buildModeratorMessages(
       { author: '林*****', text: '会刮花实木地板吗', topics: ['环保细节'] },

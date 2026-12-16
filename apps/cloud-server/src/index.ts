@@ -710,6 +710,10 @@ export function createCloudServer(options: CloudServerOptions = {}) {
               roomId: String(raw.roomId || ''),
               roomTitle: String(raw.roomTitle || ''),
               author: String(raw.author || '匿名观众'),
+              authorKey:
+                typeof raw.authorKey === 'string' && raw.authorKey.trim()
+                  ? raw.authorKey.trim().slice(0, 160)
+                  : undefined,
               text,
               isQuestion,
               isAnchor,

@@ -20,6 +20,92 @@ export interface ObserverCallbacks {
   onRoomChange?: (room: { roomId: string; roomTitle: string; url: string }) => void;
 }
 
+function stableIdentityHash(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function extractAuthorKeyFromElement(el: Element): string | undefined {
+  const attrNames = [
+    'data-user-id',
+    'data-uid',
+    'data-sec-uid',
+    'data-userid',
+    'data-user-key',
+    'data-e2e-user-id',
+  ];
+  const attrSelector = attrNames.map((name) => `[${name}]`).join(',');
+  const nodes = [el, ...el.querySelectorAll(attrSelector)];
+  for (const node of nodes) {
+    for (const attr of attrNames) {
+      const raw = (node.getAttribute(attr) || '').trim();
+      if (raw.length >= 2 && !raw.includes('*') && raw !== '0') {
+        return `uid:${stableIdentityHash(raw)}`;
+      }
+    }
+  }
+
+  for (const anchor of el.querySelectorAll('a[href]')) {
+    const href = anchor.getAttribute('href') || '';
+    if (!href || (!href.includes('/user/') && !/sec_uid=|user_id=|uid=/i.test(href))) continue;
+    try {
+      const url = new URL(href, location.href);
+      const id =
+        url.searchParams.get('sec_uid') ||
+        url.searchParams.get('user_id') ||
+        url.searchParams.get('uid') ||
+        url.pathname.match(/\/user\/([^/?#]+)/)?.[1];
+      if (id && id !== 'self' && id.length >= 2) {
+        return `uid:${stableIdentityHash(id)}`;
+      }
+      if (url.pathname.includes('/user/')) {
+        return `profile:${stableIdentityHash(`${url.origin}${url.pathname}`)}`;
+      }
+    } catch {
+      // Ignore malformed profile links.
+    }
+  }
+
+  const avatarNodes = el.querySelectorAll(
+    'img[class*="avatar"], [class*="avatar"] img, a[href*="/user/"] img, a[href*="sec_uid"] img, a[href*="user_id"] img, img[src*="/aweme/"]',
+  );
+  for (const node of avatarNodes) {
+    const raw =
+      node instanceof HTMLImageElement
+        ? node.currentSrc || node.getAttribute('src') || node.getAttribute('data-src') || ''
+        : '';
+    if (!raw || /^(data|blob):/i.test(raw)) continue;
+    try {
+      const url = new URL(raw, location.href);
+      const normalized = `${url.origin}${url.pathname}`;
+      if (/(default|placeholder|emoji)/i.test(normalized)) continue;
+      return `avatar:${stableIdentityHash(normalized)}`;
+    } catch {
+      // Ignore invalid image URLs.
+    }
+  }
+
+  for (const node of el.querySelectorAll('[class*="avatar"]')) {
+    const style = node instanceof HTMLElement ? node.style.backgroundImage : '';
+    const match = style.match(/url\(["']?([^"')]+)["']?\)/i);
+    if (!match?.[1] || /^(data|blob):/i.test(match[1])) continue;
+    try {
+      const url = new URL(match[1], location.href);
+      const normalized = `${url.origin}${url.pathname}`;
+      if (/(default|placeholder|emoji)/i.test(normalized)) continue;
+      return `avatar:${stableIdentityHash(normalized)}`;
+    } catch {
+      // Ignore invalid background images.
+    }
+  }
+
+  return undefined;
+}
+
 export class DouyinChatObserver {
   private selectors: SelectorConfig;
   private callbacks: ObserverCallbacks;
@@ -159,6 +245,7 @@ export class DouyinChatObserver {
       roomId,
       roomTitle,
       author: parsed.author,
+      authorKey: parsed.authorKey,
       text: parsed.text,
       isAnchor,
       isSystem: parsed.isSystem,
@@ -170,7 +257,7 @@ export class DouyinChatObserver {
 
   private extractAuthorAndText(
     el: Element,
-  ): { author: string; text: string; isSystem: boolean } | null {
+  ): { author: string; authorKey?: string; text: string; isSystem: boolean } | null {
     const contentSpans = [...el.querySelectorAll(this.selectors.contentTextSelector)];
     const firstContentSpan = contentSpans[0];
     const allSpans = [...el.querySelectorAll('span')].filter(
@@ -187,6 +274,7 @@ export class DouyinChatObserver {
         break;
       }
     }
+    const authorKey = extractAuthorKeyFromElement(el);
 
     if (contentSpans.length > 0) {
       const text = contentSpans
@@ -198,6 +286,7 @@ export class DouyinChatObserver {
       if (!text) return null;
       return {
         author: author || '观众',
+        authorKey,
         text,
         isSystem: false,
       };
@@ -216,7 +305,7 @@ export class DouyinChatObserver {
       const textAfter =
         colonIdx !== -1 ? rawText.slice(colonIdx + author.length + 1).trim() : rawText;
       if (!textAfter) return null;
-      return { author, text: textAfter, isSystem: isSystemLike };
+      return { author, authorKey, text: textAfter, isSystem: isSystemLike };
     }
 
     return {
