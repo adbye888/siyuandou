@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyBuiltinStorePresetToState,
   applyStoreToState,
   buildBlankProductLinkTemplate,
   BUILTIN_STORE_PRESETS,
+  convertLiveProductToKnowledgeItem,
   COURIER_OPTIONS,
   duplicateProductForNextLink,
   FAQ_CATEGORY_OPTIONS,
@@ -24,9 +25,20 @@ import {
   type BuiltinStorePresetKey,
   type FaqItem,
   type KnowledgeDocItem,
+  type LiveProductAnalyticsItem,
   type ProductItem,
   type WarmupTopicItem,
 } from '@douyin-assistant/shared';
+import {
+  Check,
+  Image as ImageIcon,
+  PackageCheck,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+} from 'lucide-react';
+import { cloudAdminApi } from '../api';
 
 interface KnowledgeLibraryEditorProps {
   state: AssistantStateBundle;
@@ -36,10 +48,14 @@ interface KnowledgeLibraryEditorProps {
 
 type LibrarySubTab = 'products' | 'knowledge' | 'faqs' | 'warmups';
 
-function emptyProductDraft(linkNo = '1号链接'): Omit<ProductItem, 'id' | 'enabled'> {
+function emptyProductDraft(
+  linkNo = '1号链接',
+): Omit<ProductItem, 'id' | 'enabled'> {
   return {
     linkNo,
     name: '',
+    douyinProductId: '',
+    thumbnailUrl: '',
     productType: '',
     material: '',
     dimensions: '',
@@ -56,6 +72,119 @@ function emptyProductDraft(linkNo = '1号链接'): Omit<ProductItem, 'id' | 'ena
     shippingInfo: '',
     sellingPoints: '',
   };
+}
+
+function normalizeLinkMatchKey(raw?: string): string {
+  const txt = String(raw || '').trim();
+  if (!txt) return '';
+  const m = txt.match(/(\d+)/);
+  return m ? `${Number(m[1])}号` : txt;
+}
+
+function inferProductDraftFromLiveItem(
+  item: LiveProductAnalyticsItem,
+): Omit<ProductItem, 'id' | 'enabled'> {
+  const base = convertLiveProductToKnowledgeItem(item);
+  const text = `${item.title || ''} ${item.sellingPointNote || ''}`;
+
+  const inferredType =
+    text.includes('穿衣镜') && text.includes('衣帽架')
+      ? '实木带防爆穿衣镜衣帽架'
+      : text.includes('衣帽架')
+        ? '落地衣帽架'
+        : text.includes('餐边柜')
+          ? '实木餐边柜'
+          : text.includes('矮柜')
+            ? '矮柜'
+            : text.includes('斗柜')
+              ? '斗柜'
+              : text.includes('鞋柜')
+                ? '鞋柜'
+                : text.includes('边柜')
+                  ? '边柜'
+                  : '';
+
+  const materialHints = [
+    '全实木',
+    '白蜡木',
+    '胡桃木',
+    '黑金岩板',
+    '真岩板',
+    '岩板',
+    '不锈钢',
+    '真空电镀',
+    '马鞍皮',
+    '防爆镜',
+  ].filter((k) => text.includes(k));
+  if (materialHints.length === 0 && text.includes('实木')) {
+    materialHints.push('实木材质');
+  }
+
+  const colorHints = [
+    '胡桃色',
+    '原木色',
+    '奶油白',
+    '白色',
+    '香槟金',
+    '高级枪灰',
+    '枪灰',
+    '中古风',
+    '黑色',
+  ].filter((k) => text.includes(k));
+
+  const dimMatches =
+    text.match(/(?:\d+(?:\.\d+)?\s*(?:米|m|cm|厘米|公分)(?:\s*[×*x]\s*\d+(?:\.\d+)?\s*(?:米|m|cm|厘米|公分)){0,2})/gi) ||
+    [];
+
+  const sellingHints = [
+    '360°旋转穿衣镜',
+    '旋转全身镜',
+    '穿衣镜',
+    '高清防爆镜',
+    '抽屉收纳',
+    '洞洞板',
+    '电力滑轨',
+    '灯带',
+    '带滑轮',
+    '免打孔',
+  ].filter((k) => text.includes(k));
+
+  const combinedSelling = [
+    item.sellingPointNote?.trim(),
+    sellingHints.length > 0 ? sellingHints.join('、') : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
+  return {
+    linkNo: base.linkNo,
+    name: base.name,
+    douyinProductId: item.productId || base.douyinProductId || '',
+    thumbnailUrl: item.thumbnailUrl || base.thumbnailUrl || '',
+    productType: inferredType,
+    material: materialHints.join(' + '),
+    dimensions: [...new Set(dimMatches.map((d) => d.trim()))].slice(0, 4).join(' / '),
+    colors: colorHints.join(' / '),
+    weightCapacity: '',
+    courier: '',
+    shipFrom: '',
+    shipTime: '',
+    freeShipping: text.includes('运费险')
+      ? '支持运费险（具体包邮范围以订单页为准）'
+      : '',
+    installationInfo: text.includes('免安装') || text.includes('整装') ? '整装免安装（按SKU为准）' : '',
+    afterSales: text.includes('运费险') ? '含大件运费险' : '',
+    specs: base.specs,
+    priceInfo: base.priceInfo,
+    shippingInfo: base.shippingInfo,
+    sellingPoints: combinedSelling || base.sellingPoints,
+  };
+}
+
+function formatYuanCompact(val?: number): string {
+  const num = Number(val) || 0;
+  if (num >= 10_000) return `¥${(num / 10_000).toFixed(2)}万`;
+  return `¥${num.toFixed(2).replace(/\.00$/, '')}`;
 }
 
 async function copyTextWithFallback(text: string): Promise<boolean> {
@@ -94,6 +223,16 @@ export function KnowledgeLibraryEditor({
   const [editingProd, setEditingProd] = useState<ProductItem | null>(null);
   const [showImportPanel, setShowImportPanel] = useState(false);
   const [templatePasteText, setTemplatePasteText] = useState('');
+
+  // Live Console Synced Products Bridge
+  const [liveProducts, setLiveProducts] = useState<LiveProductAnalyticsItem[]>([]);
+  const [liveSyncDate, setLiveSyncDate] = useState('');
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveSearch, setLiveSearch] = useState('');
+  const [liveSort, setLiveSort] = useState<'index' | 'mentions' | 'gmv'>('index');
+  const [liveFilter, setLiveFilter] = useState<'all' | 'missing_kb' | 'in_kb' | 'explaining'>('all');
+  const [selectedLivePreview, setSelectedLivePreview] = useState<LiveProductAnalyticsItem | null>(null);
+  const addFormRef = useRef<HTMLDivElement | null>(null);
 
   // Knowledge Docs
   const [newDocCat, setNewDocCat] = useState(KNOWLEDGE_CATEGORY_OPTIONS[0]);
@@ -137,6 +276,126 @@ export function KnowledgeLibraryEditor({
     suggestPresetForStore(activeStoreName),
   );
 
+  const loadLiveProducts = useCallback(async () => {
+    setLiveLoading(true);
+    try {
+      const res = await cloudAdminApi.getLiveProducts({
+        storeId: state.activeStoreId,
+        sortBy: liveSort,
+        fallbackLatest: true,
+      });
+      if (res.ok && res.summary) {
+        setLiveProducts(res.summary.items || []);
+        setLiveSyncDate(res.date || '');
+      }
+    } finally {
+      setLiveLoading(false);
+    }
+  }, [state.activeStoreId, liveSort]);
+
+  useEffect(() => {
+    void loadLiveProducts();
+  }, [loadLiveProducts]);
+
+  const liveMatchMaps = useMemo(() => {
+    const byId = new Map<string, LiveProductAnalyticsItem>();
+    const byLink = new Map<string, LiveProductAnalyticsItem>();
+    for (const lp of liveProducts) {
+      if (lp.productId) byId.set(lp.productId.trim(), lp);
+      const lk = normalizeLinkMatchKey(lp.linkNo || `${lp.linkIndex}号链接`);
+      if (lk && !byLink.has(lk)) byLink.set(lk, lp);
+    }
+    return { byId, byLink };
+  }, [liveProducts]);
+
+  const findConfiguredProductForLive = (item: LiveProductAnalyticsItem): ProductItem | undefined => {
+    if (item.productId) {
+      const byPid = state.products.find(
+        (p) => p.douyinProductId && p.douyinProductId.trim() === item.productId.trim(),
+      );
+      if (byPid) return byPid;
+    }
+    const normKey = normalizeLinkMatchKey(item.linkNo || `${item.linkIndex}号链接`);
+    return state.products.find((p) => normalizeLinkMatchKey(p.linkNo) === normKey);
+  };
+
+  const filteredLiveProducts = useMemo(() => {
+    const kw = liveSearch.trim().toLowerCase();
+    return liveProducts.filter((item) => {
+      const configured = Boolean(findConfiguredProductForLive(item));
+      if (liveFilter === 'missing_kb' && configured) return false;
+      if (liveFilter === 'in_kb' && !configured) return false;
+      if (liveFilter === 'explaining' && !item.isExplaining) return false;
+      if (!kw) return true;
+      return (
+        item.title.toLowerCase().includes(kw) ||
+        item.linkNo.toLowerCase().includes(kw) ||
+        item.productId.toLowerCase().includes(kw)
+      );
+    });
+  }, [liveProducts, liveSearch, liveFilter, state.products]);
+
+  const handlePickLiveProduct = (item: LiveProductAnalyticsItem) => {
+    const existing = findConfiguredProductForLive(item);
+    if (existing) {
+      const enriched = convertLiveProductToKnowledgeItem(item, existing);
+      setEditingProd(enriched);
+      setSelectedLivePreview(item);
+      onNotify(`已定位到已有「${enriched.linkNo}」，可直接补全参数或同步价格/图片`);
+      window.setTimeout(() => {
+        document.getElementById(`kb-prod-${existing.id}`)?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'center',
+        });
+      }, 40);
+      return;
+    }
+    setEditingProd(null);
+    setSelectedLivePreview(item);
+    setNewProd(inferProductDraftFromLiveItem(item));
+    onNotify(`已将中控台「${item.linkNo} · ${item.title.slice(0, 14)}」填入上方参数表单`);
+    addFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const handleQuickImportLiveProduct = (item: LiveProductAnalyticsItem) => {
+    const existing = findConfiguredProductForLive(item);
+    const draft = inferProductDraftFromLiveItem(item);
+    if (existing) {
+      const merged = convertLiveProductToKnowledgeItem(item, existing);
+      onChangeState({
+        ...state,
+        products: state.products.map((p) => (p.id === existing.id ? merged : p)),
+      });
+      onNotify(`已将「${item.linkNo}」最新图片、商品 ID 与价格同步到现有参数条目`);
+      return;
+    }
+    const created: ProductItem = {
+      ...draft,
+      id: generateId('prod'),
+      enabled: true,
+    };
+    onChangeState({ ...state, products: [created, ...state.products] });
+    onNotify(`已一键入库「${created.linkNo} · ${created.name.slice(0, 16)}」，点右上角即可保存下发`);
+  };
+
+  const handleBatchImportMissingLive = () => {
+    const missingItems = liveProducts.filter((lp) => !findConfiguredProductForLive(lp));
+    if (missingItems.length === 0) {
+      onNotify('当前同步的商品已全部在店铺知识库中');
+      return;
+    }
+    const createdItems: ProductItem[] = missingItems.map((lp) => ({
+      ...inferProductDraftFromLiveItem(lp),
+      id: generateId('prod'),
+      enabled: true,
+    }));
+    onChangeState({
+      ...state,
+      products: [...createdItems, ...state.products],
+    });
+    onNotify(`已批量导入 ${createdItems.length} 款直播商品到「${activeStoreName}」，点击右上角保存并下发生效`);
+  };
+
   const handleStoreChange = (targetStoreId: string) => {
     if (!targetStoreId || targetStoreId === state.activeStoreId) return;
     const nextState = applyStoreToState(state, targetStoreId);
@@ -144,6 +403,7 @@ export function KnowledgeLibraryEditor({
     setEditingDoc(null);
     setEditingFaq(null);
     setEditingWarmup(null);
+    setSelectedLivePreview(null);
     setNewProd(emptyProductDraft(suggestNextLinkNo(nextState.products)));
     onChangeState(nextState);
     const targetName = nextState.stores.find((s) => s.id === targetStoreId)?.name || '目标店铺';
@@ -492,7 +752,7 @@ export function KnowledgeLibraryEditor({
             </details>
 
             {showImportPanel && (
-              <div className="subbox" style={{ borderLeftColor: '#2ebd74' }}>
+              <div className="subbox success-box">
                 <div className="between" style={{ flexWrap: 'wrap' }}>
                   <strong>
                     粘贴填好的 1号 / 2号 / 3号链接模板文本（多个链接用 --- 分隔即可一次导入）
@@ -528,7 +788,181 @@ export function KnowledgeLibraryEditor({
               </div>
             )}
 
-            <div className="subbox">
+            {/* Synced Live Console Products Quick Picker */}
+            <div className="live-picker-panel">
+              <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div className="row wrap" style={{ gap: 8 }}>
+                  <PackageCheck size={16} className="tone-blue" />
+                  <strong>中控台同步商品快捷点选（按图片 / 标题 / 链接一键填入配置）</strong>
+                  {liveSyncDate && (
+                    <span className="tag q">
+                      数据日期 {liveSyncDate} · 共 {liveProducts.length} 款
+                    </span>
+                  )}
+                </div>
+                <div className="row wrap" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={liveLoading}
+                    onClick={() => void loadLiveProducts()}
+                  >
+                    <RefreshCw size={12} className={liveLoading ? 'war-spin' : ''} />
+                    <span>{liveLoading ? '拉取中...' : '刷新中控商品'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={handleBatchImportMissingLive}
+                    disabled={liveProducts.every((lp) => Boolean(findConfiguredProductForLive(lp)))}
+                  >
+                    <Sparkles size={12} />
+                    <span>
+                      一键导入未配置 (
+                      {liveProducts.filter((lp) => !findConfiguredProductForLive(lp)).length})
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="row wrap" style={{ justifyContent: 'space-between', gap: 8 }}>
+                <div className="row wrap" style={{ gap: 5 }}>
+                  {(
+                    [
+                      ['all', '全部'],
+                      ['missing_kb', '待配置参数'],
+                      ['in_kb', '已入库'],
+                      ['explaining', '讲解中'],
+                    ] as const
+                  ).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`chip ${liveFilter === k ? 'active' : ''}`}
+                      onClick={() => setLiveFilter(k)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                <div className="row wrap" style={{ gap: 6 }}>
+                  <select
+                    className="select"
+                    style={{ width: 135 }}
+                    value={liveSort}
+                    onChange={(e) => setLiveSort(e.target.value as 'index' | 'mentions' | 'gmv')}
+                  >
+                    <option value="index">按链接编号</option>
+                    <option value="mentions">按评论求看</option>
+                    <option value="gmv">按成交金额</option>
+                  </select>
+                  <div className="war-search-box">
+                    <Search size={13} />
+                    <input
+                      placeholder="搜链接号/标题/商品ID..."
+                      value={liveSearch}
+                      onChange={(e) => setLiveSearch(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {filteredLiveProducts.length === 0 ? (
+                <div className="muted" style={{ padding: '8px 2px' }}>
+                  {liveLoading
+                    ? '正在加载中控台同步的商品列表...'
+                    : `暂无「${activeStoreName}」中控台商品快照。打开抖店直播中控台并启用插件后会自动同步商品主图、标题、到手价与成交数据。`}
+                </div>
+              ) : (
+                <div className="live-picker-grid">
+                  {filteredLiveProducts.map((item) => {
+                    const configured = Boolean(findConfiguredProductForLive(item));
+                    const isPicked = selectedLivePreview?.productId === item.productId;
+                    return (
+                      <div
+                        key={`${item.roomId}_${item.productId}_${item.linkIndex}`}
+                        className={`live-picker-card ${isPicked ? 'selected' : ''}`}
+                        onClick={() => handlePickLiveProduct(item)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handlePickLiveProduct(item);
+                          }
+                        }}
+                      >
+                        {item.thumbnailUrl ? (
+                          <img
+                            className="live-picker-thumb"
+                            src={item.thumbnailUrl}
+                            alt={item.title}
+                          />
+                        ) : (
+                          <div className="live-picker-thumb empty">
+                            <ImageIcon size={16} />
+                          </div>
+                        )}
+                        <div className="live-picker-body">
+                          <div className="row wrap" style={{ gap: 4 }}>
+                            <span className="tag q">{item.linkNo}</span>
+                            {item.isExplaining && <span className="tag ok">讲解中</span>}
+                            <span className={`tag ${configured ? 'ok' : 'amber'}`}>
+                              {configured ? (
+                                <>
+                                  <Check size={10} /> 已入库
+                                </>
+                              ) : (
+                                '待配置'
+                              )}
+                            </span>
+                          </div>
+                          <div className="live-picker-title" title={item.title}>
+                            {item.title}
+                          </div>
+                          <div className="muted tabular-nums" style={{ fontSize: 11 }}>
+                            到手{' '}
+                            <strong className="tone-blue">
+                              {item.minPriceYuan > 0 ? `¥${item.minPriceYuan}` : '-'}
+                            </strong>
+                            {' · '}成交 {formatYuanCompact(item.payOrderGmvYuan)}
+                            {item.stockNum !== undefined ? ` · 库存 ${item.stockNum}` : ''}
+                            {item.mentionCount > 0 ? ` · 提${item.mentionCount}次` : ''}
+                          </div>
+                          <div className="row wrap" style={{ gap: 5, marginTop: 2 }}>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ minHeight: 24, padding: '2px 8px', fontSize: 11 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handlePickLiveProduct(item);
+                              }}
+                            >
+                              {configured ? '打开编辑' : '点选填入表单'}
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn ${configured ? '' : 'primary'}`}
+                              style={{ minHeight: 24, padding: '2px 8px', fontSize: 11 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleQuickImportLiveProduct(item);
+                              }}
+                            >
+                              <Plus size={11} />
+                              <span>{configured ? '同步图/价' : '一键入库'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="subbox" ref={addFormRef}>
               <div className="between" style={{ flexWrap: 'wrap' }}>
                 <strong>为「{activeStoreName}」新增商品链接参数</strong>
                 <div className="row wrap">
@@ -557,6 +991,45 @@ export function KnowledgeLibraryEditor({
                 </div>
               </div>
 
+              {selectedLivePreview && !editingProd && (
+                <div className="live-picker-selected-banner">
+                  <div className="row" style={{ gap: 10 }}>
+                    {selectedLivePreview.thumbnailUrl && (
+                      <img
+                        className="war-product-thumb"
+                        src={selectedLivePreview.thumbnailUrl}
+                        alt={selectedLivePreview.title}
+                      />
+                    )}
+                    <div>
+                      <div className="row wrap" style={{ gap: 6 }}>
+                        <span className="tag q">已关联中控 {selectedLivePreview.linkNo}</span>
+                        <strong style={{ fontSize: 12 }}>
+                          {selectedLivePreview.title.slice(0, 36)}
+                        </strong>
+                      </div>
+                      <div className="muted tabular-nums" style={{ fontSize: 11 }}>
+                        商品 ID：{selectedLivePreview.productId} · 到手{' '}
+                        {selectedLivePreview.minPriceYuan > 0
+                          ? `¥${selectedLivePreview.minPriceYuan}`
+                          : '-'}{' '}
+                        · 成交 {formatYuanCompact(selectedLivePreview.payOrderGmvYuan)}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setSelectedLivePreview(null);
+                      setNewProd(emptyProductDraft(suggestNextLinkNo(state.products)));
+                    }}
+                  >
+                    清空重选
+                  </button>
+                </div>
+              )}
+
               {renderProductFields(newProd, (patch) =>
                 setNewProd((prev) => ({ ...prev, ...patch })),
               )}
@@ -580,6 +1053,7 @@ export function KnowledgeLibraryEditor({
                     };
                     const nextProducts = [item, ...state.products];
                     onChangeState({ ...state, products: nextProducts });
+                    setSelectedLivePreview(null);
                     setNewProd(emptyProductDraft(suggestNextLinkNo(nextProducts)));
                     onNotify(`已添加到「${activeStoreName}」：${item.linkNo} · ${item.name}`);
                   }}
@@ -591,9 +1065,15 @@ export function KnowledgeLibraryEditor({
 
             {state.products.map((prod) => {
               const missing = getProductMissingRecommendedFields(prod);
+              const matchedLive =
+                (prod.douyinProductId
+                  ? liveMatchMaps.byId.get(prod.douyinProductId.trim())
+                  : undefined) || liveMatchMaps.byLink.get(normalizeLinkMatchKey(prod.linkNo));
+              const displayThumb = prod.thumbnailUrl || matchedLive?.thumbnailUrl;
+
               if (editingProd?.id === prod.id) {
                 return (
-                  <div key={prod.id} className="subbox" style={{ borderLeftColor: '#f59e0b' }}>
+                  <div key={prod.id} id={`kb-prod-${prod.id}`} className="subbox editing">
                     <div className="between" style={{ flexWrap: 'wrap' }}>
                       <strong>
                         正在编辑：[{prod.linkNo}] {prod.name}
@@ -632,7 +1112,7 @@ export function KnowledgeLibraryEditor({
               }
 
               return (
-                <div key={prod.id} className="subbox">
+                <div key={prod.id} id={`kb-prod-${prod.id}`} className="subbox">
                   <div className="between" style={{ flexWrap: 'wrap' }}>
                     <div className="row wrap">
                       <input
@@ -647,9 +1127,24 @@ export function KnowledgeLibraryEditor({
                           })
                         }
                       />
+                      {displayThumb && (
+                        <img
+                          className="war-product-thumb"
+                          style={{ width: 38, height: 38 }}
+                          src={displayThumb}
+                          alt={prod.name}
+                        />
+                      )}
                       <span className="tag q">{prod.linkNo || '未设链接'}</span>
                       <strong>{prod.name}</strong>
                       {prod.productType && <span className="tag">{prod.productType}</span>}
+                      {matchedLive && (
+                        <span className="tag ok tabular-nums">
+                          到手 {matchedLive.minPriceYuan > 0 ? `¥${matchedLive.minPriceYuan}` : '-'} · 成交{' '}
+                          {formatYuanCompact(matchedLive.payOrderGmvYuan)}
+                          {matchedLive.mentionCount > 0 ? ` · 提${matchedLive.mentionCount}次` : ''}
+                        </span>
+                      )}
                       {missing.length === 0 ? (
                         <span className="tag ok">核心字段齐全</span>
                       ) : (
@@ -659,6 +1154,16 @@ export function KnowledgeLibraryEditor({
                       )}
                     </div>
                     <div className="row wrap">
+                      {matchedLive && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => handleQuickImportLiveProduct(matchedLive)}
+                          title="把中控台同步的最新主图、ID 与到手价写回此条目"
+                        >
+                          同步图/价
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn"
@@ -852,7 +1357,7 @@ export function KnowledgeLibraryEditor({
 
             {state.knowledgeDocs.map((doc) =>
               editingDoc?.id === doc.id ? (
-                <div key={doc.id} className="subbox" style={{ borderLeftColor: '#f59e0b' }}>
+                <div key={doc.id} className="subbox editing">
                   <div className="row wrap">
                     <input
                       className="input"
@@ -1065,7 +1570,7 @@ export function KnowledgeLibraryEditor({
 
             {state.faqs.map((faq) =>
               editingFaq?.id === faq.id ? (
-                <div key={faq.id} className="subbox" style={{ borderLeftColor: '#f59e0b' }}>
+                <div key={faq.id} className="subbox editing">
                   <div className="row wrap">
                     <input
                       className="input"
@@ -1240,7 +1745,7 @@ export function KnowledgeLibraryEditor({
 
             {state.warmups.map((w) =>
               editingWarmup?.id === w.id ? (
-                <div key={w.id} className="subbox" style={{ borderLeftColor: '#f59e0b' }}>
+                <div key={w.id} className="subbox editing">
                   <div className="row wrap">
                     <input
                       className="input"

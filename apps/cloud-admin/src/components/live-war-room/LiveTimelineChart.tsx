@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { cloudAdminApi } from '../../api';
+import { readStoredJson, writeStoredJson } from '../../theme';
 
 export type ChartViewMode = 'gmv_conversion' | 'comments_reply' | 'traffic_retention';
 
@@ -122,6 +123,27 @@ function computeFilteredBucketStats(bucket: LiveTimelineBucket, filters: ChartSc
   };
 }
 
+const WAR_CHART_PREFS_KEY = 'douyin_admin_war_chart_prefs_v1';
+
+interface StoredWarChartPrefs {
+  chartView: ChartViewMode;
+  filters: ChartScriptFilters;
+  showValueLabels: boolean;
+}
+
+const DEFAULT_WAR_CHART_PREFS: StoredWarChartPrefs = {
+  chartView: 'comments_reply',
+  filters: {
+    excludeAnchorBroadcast: true,
+    excludeAnchorReplies: false,
+    excludeAdminFills: false,
+    excludeLuckyBag: true,
+    questionsOnly: false,
+    highIntentOnly: false,
+  },
+  showValueLabels: true,
+};
+
 export function LiveTimelineChart({
   analytics,
   storeId,
@@ -130,16 +152,40 @@ export function LiveTimelineChart({
   onSelectBucket,
   onLocateLink,
 }: LiveTimelineChartProps) {
-  const [chartView, setChartView] = useState<ChartViewMode>('comments_reply');
-  const [filters, setFilters] = useState<ChartScriptFilters>({
-    excludeAnchorBroadcast: true,
-    excludeAnchorReplies: false,
-    excludeAdminFills: false,
-    excludeLuckyBag: true,
-    questionsOnly: false,
-    highIntentOnly: false,
+  const [initialPrefs] = useState<StoredWarChartPrefs>(() => {
+    const saved = readStoredJson<Partial<StoredWarChartPrefs>>(
+      WAR_CHART_PREFS_KEY,
+      DEFAULT_WAR_CHART_PREFS,
+    );
+    return {
+      chartView:
+        saved.chartView === 'gmv_conversion' ||
+        saved.chartView === 'comments_reply' ||
+        saved.chartView === 'traffic_retention'
+          ? saved.chartView
+          : DEFAULT_WAR_CHART_PREFS.chartView,
+      filters: {
+        ...DEFAULT_WAR_CHART_PREFS.filters,
+        ...(saved.filters || {}),
+      },
+      showValueLabels:
+        typeof saved.showValueLabels === 'boolean'
+          ? saved.showValueLabels
+          : DEFAULT_WAR_CHART_PREFS.showValueLabels,
+    };
   });
+  const [chartView, setChartView] = useState<ChartViewMode>(initialPrefs.chartView);
+  const [filters, setFilters] = useState<ChartScriptFilters>(initialPrefs.filters);
+  const [showValueLabels, setShowValueLabels] = useState<boolean>(initialPrefs.showValueLabels);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    writeStoredJson<StoredWarChartPrefs>(WAR_CHART_PREFS_KEY, {
+      chartView,
+      filters,
+      showValueLabels,
+    });
+  }, [chartView, filters, showValueLabels]);
 
   // Drilldown panel state
   const [drillTab, setDrillTab] = useState<DrilldownFilterTab>('buyer_questions');
@@ -458,60 +504,70 @@ export function LiveTimelineChart({
         </div>
       ) : (
         <div className="war-chart-shell">
-          <div className="war-chart-legend-row">
-            {chartView === 'comments_reply' && (
-              <>
-                <span>
-                  <i style={{ background: '#6366f1' }} />
-                  {filters.highIntentOnly
-                    ? '高意向买家弹幕(柱)'
-                    : filters.questionsOnly
-                      ? '买家提问数(柱)'
-                      : '正常买家弹幕(柱)'}
-                </span>
-                {!filters.excludeAdminFills && (
+          <div className="war-chart-legend-head">
+            <div className="war-chart-legend-row">
+              {chartView === 'comments_reply' && (
+                <>
                   <span>
-                    <i style={{ background: '#10b981' }} /> 中控已填回(绿柱)
+                    <i style={{ background: '#6366f1' }} />
+                    {filters.highIntentOnly
+                      ? '高意向买家弹幕(柱)'
+                      : filters.questionsOnly
+                        ? '买家提问数(柱)'
+                        : '正常买家弹幕(柱)'}
                   </span>
-                )}
-                {!filters.excludeAnchorReplies && (
+                  {!filters.excludeAdminFills && (
+                    <span>
+                      <i style={{ background: '#10b981' }} /> 中控已填回(绿柱)
+                    </span>
+                  )}
+                  {!filters.excludeAnchorReplies && (
+                    <span>
+                      <i style={{ background: '#0ea5e9' }} /> 主播/管理员 @回复(青柱)
+                    </span>
+                  )}
+                  {!filters.excludeAnchorBroadcast && (
+                    <span>
+                      <i style={{ background: '#a78bfa' }} /> 主播广播刷屏(紫柱)
+                    </span>
+                  )}
                   <span>
-                    <i style={{ background: '#38bdf8' }} /> 主播/管理员 @回复(青柱)
+                    <i style={{ background: '#f59e0b' }} /> 动态回复率%(平滑曲线)
                   </span>
-                )}
-                {!filters.excludeAnchorBroadcast && (
+                </>
+              )}
+              {chartView === 'gmv_conversion' && (
+                <>
                   <span>
-                    <i style={{ background: '#a78bfa' }} /> 主播广播刷屏(紫柱)
+                    <i style={{ background: '#3b82f6' }} /> 时段新增成交(柱)
                   </span>
-                )}
-                <span>
-                  <i style={{ background: '#f59e0b' }} /> 动态回复率%(平滑曲线)
-                </span>
-              </>
-            )}
-            {chartView === 'gmv_conversion' && (
-              <>
-                <span>
-                  <i style={{ background: '#3b82f6' }} /> 时段新增成交(柱)
-                </span>
-                <span>
-                  <i style={{ background: '#10b981' }} /> 观看成交率%(绿线)
-                </span>
-                <span>
-                  <i style={{ background: '#f59e0b' }} /> 平均在线人数(琥珀虚线)
-                </span>
-              </>
-            )}
-            {chartView === 'traffic_retention' && (
-              <>
-                <span>
-                  <i style={{ background: '#0ea5e9' }} /> 平均在线人数(柱)
-                </span>
-                <span>
-                  <i style={{ background: '#34d399' }} /> UV 价值 ¥(曲线)
-                </span>
-              </>
-            )}
+                  <span>
+                    <i style={{ background: '#10b981' }} /> 观看成交率%(绿线)
+                  </span>
+                  <span>
+                    <i style={{ background: '#f59e0b' }} /> 平均在线人数(琥珀虚线)
+                  </span>
+                </>
+              )}
+              {chartView === 'traffic_retention' && (
+                <>
+                  <span>
+                    <i style={{ background: '#0ea5e9' }} /> 平均在线人数(柱)
+                  </span>
+                  <span>
+                    <i style={{ background: '#10b981' }} /> UV 价值 ¥(曲线)
+                  </span>
+                </>
+              )}
+            </div>
+            <button
+              type="button"
+              className={`war-filter-chip ${showValueLabels ? 'active-blue' : ''}`}
+              onClick={() => setShowValueLabels((v) => !v)}
+              title="切换是否在柱顶与曲线节点直接显示数值"
+            >
+              <span>显示数值</span>
+            </button>
           </div>
 
           {/* Axis + Fluid SVG Geometry (text lives in DOM, geometry scales cleanly without font distortion) */}
@@ -535,12 +591,12 @@ export function LiveTimelineChart({
             </div>
 
             <div className="war-svg-viewport">
-              <svg
-                className="war-svg-canvas"
-                viewBox={`0 0 ${geom.plotW} ${geom.plotH}`}
-                preserveAspectRatio="none"
-                onMouseLeave={() => setHoverIdx(null)}
-              >
+              <div className="war-svg-stage-wrap" onMouseLeave={() => setHoverIdx(null)}>
+                <svg
+                  className="war-svg-canvas"
+                  viewBox={`0 0 ${geom.plotW} ${geom.plotH}`}
+                  preserveAspectRatio="none"
+                >
                 <defs>
                   <linearGradient id="warGradBlue" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="0%" stopColor="#60a5fa" stopOpacity="0.95" />
@@ -577,7 +633,7 @@ export function LiveTimelineChart({
                       x2={geom.plotW}
                       y1={y}
                       y2={y}
-                      stroke="rgba(148, 163, 184, 0.12)"
+                      stroke="var(--chart-grid)"
                       strokeDasharray="4 4"
                     />
                   );
@@ -587,7 +643,7 @@ export function LiveTimelineChart({
                   x2={geom.plotW}
                   y1={geom.baseY}
                   y2={geom.baseY}
-                  stroke="rgba(148, 163, 184, 0.22)"
+                  stroke="var(--chart-axis)"
                 />
 
                 {geom.nodes.map((node) => {
@@ -749,13 +805,243 @@ export function LiveTimelineChart({
                     <path
                       d={geom.uvPath}
                       fill="none"
-                      stroke="#34d399"
+                      stroke="#10b981"
                       strokeWidth="2.4"
                       vectorEffect="non-scaling-stroke"
                     />
                   </>
                 )}
               </svg>
+
+              {/* Non-distorting HTML overlay: bar value labels, dot markers & floating hover tooltip */}
+              <div className="chart-overlay-layer tabular-nums" aria-hidden="true">
+                {geom.nodes.map((node) => {
+                  const isFocus =
+                    hoverIdx === node.idx ||
+                    selectedBucketStart === node.bucket.bucketStart;
+                  const primaryNumeric =
+                    chartView === 'comments_reply'
+                      ? node.buyerPrimary
+                      : chartView === 'gmv_conversion'
+                        ? node.bucket.deltaGmvYuan
+                        : node.bucket.avgOnlineUsers;
+                  const primaryTopPct =
+                    ((chartView === 'comments_reply'
+                      ? node.primaryY
+                      : chartView === 'gmv_conversion'
+                        ? node.gmvY
+                        : node.onlineBarY) /
+                      geom.plotH) *
+                    100;
+                  const curveTopPct =
+                    ((chartView === 'comments_reply'
+                      ? node.replyRateY
+                      : chartView === 'gmv_conversion'
+                        ? node.convY
+                        : node.uvY) /
+                      geom.plotH) *
+                    100;
+                  const curveColor =
+                    chartView === 'comments_reply' ? '#f59e0b' : '#10b981';
+                  const curveLabel =
+                    chartView === 'comments_reply'
+                      ? `${node.replyRatePct}%`
+                      : chartView === 'gmv_conversion'
+                        ? `${node.bucket.avgWatchPayRatePct}%`
+                        : `¥${node.bucket.avgUvValueYuan}`;
+                  const barLabel =
+                    chartView === 'comments_reply'
+                      ? `${node.buyerPrimary}`
+                      : chartView === 'gmv_conversion'
+                        ? formatYuan(node.bucket.deltaGmvYuan)
+                        : `${node.bucket.avgOnlineUsers}`;
+
+                  const shouldShowBarLabel =
+                    showValueLabels &&
+                    primaryNumeric > 0 &&
+                    (isFocus || geom.nodes.length <= 18 || node.idx % 2 === 0);
+
+                  return (
+                    <React.Fragment key={`ov_${node.bucket.bucketStart}`}>
+                      {shouldShowBarLabel && (
+                        <span
+                          className="chart-bar-value-label"
+                          style={{
+                            left: `${node.leftPct}%`,
+                            top: `${Math.max(8, primaryTopPct - 1.5)}%`,
+                          }}
+                        >
+                          {barLabel}
+                        </span>
+                      )}
+                      {isFocus && (
+                        <>
+                          <span
+                            className="chart-dot-marker"
+                            style={{
+                              left: `${node.leftPct}%`,
+                              top: `${curveTopPct}%`,
+                              background: curveColor,
+                            }}
+                          />
+                          {showValueLabels && (
+                            <span
+                              className="chart-curve-badge"
+                              style={{
+                                left: `${node.leftPct}%`,
+                                top: `${Math.max(12, curveTopPct)}%`,
+                                background: curveColor,
+                              }}
+                            >
+                              {curveLabel}
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+
+                {hoverIdx !== null && geom.nodes[hoverIdx] && (() => {
+                  const hNode = geom.nodes[hoverIdx];
+                  const flipRight = hNode.leftPct > 56;
+                  return (
+                    <div
+                      className="chart-floating-tooltip"
+                      style={
+                        flipRight
+                          ? { right: `${Math.max(2, 100 - hNode.leftPct + 2)}%` }
+                          : { left: `${Math.min(70, hNode.leftPct + 2)}%` }
+                      }
+                    >
+                      <div className="chart-floating-tooltip-head">
+                        <strong>{hNode.bucket.label}</strong>
+                        <span>点击下钻明细</span>
+                      </div>
+                      {chartView === 'comments_reply' && (
+                        <>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#818cf8' }} />
+                              {filters.highIntentOnly
+                                ? '高意向买家'
+                                : filters.questionsOnly
+                                  ? '买家提问'
+                                  : '正常买家弹幕'}
+                            </span>
+                            <strong>{hNode.buyerPrimary} 条</strong>
+                          </div>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#34d399' }} />
+                              中控填回 / 主播@
+                            </span>
+                            <strong>
+                              {hNode.adminFills} / {hNode.anchorReplies}
+                            </strong>
+                          </div>
+                          {!filters.excludeAnchorBroadcast && (
+                            <div className="chart-floating-tooltip-row">
+                              <span className="chart-floating-tooltip-label">
+                                <i style={{ background: '#a78bfa' }} />
+                                主播广播刷屏
+                              </span>
+                              <strong>{hNode.anchorBroadcast} 条</strong>
+                            </div>
+                          )}
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#f59e0b' }} />
+                              动态回复率
+                            </span>
+                            <strong>{hNode.replyRatePct}%</strong>
+                          </div>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#60a5fa' }} />
+                              时段新增成交
+                            </span>
+                            <strong>
+                              {formatYuan(hNode.bucket.deltaGmvYuan)} (+{hNode.bucket.deltaOrders}单)
+                            </strong>
+                          </div>
+                        </>
+                      )}
+                      {chartView === 'gmv_conversion' && (
+                        <>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#60a5fa' }} />
+                              时段新增成交
+                            </span>
+                            <strong>
+                              {formatYuan(hNode.bucket.deltaGmvYuan)} (+{hNode.bucket.deltaOrders}单)
+                            </strong>
+                          </div>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#34d399' }} />
+                              观看成交率
+                            </span>
+                            <strong>{hNode.bucket.avgWatchPayRatePct}%</strong>
+                          </div>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#f59e0b' }} />
+                              在线均 / 峰
+                            </span>
+                            <strong>
+                              {hNode.bucket.avgOnlineUsers} / {hNode.bucket.maxOnlineUsers} 人
+                            </strong>
+                          </div>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#818cf8' }} />
+                              UV 价值
+                            </span>
+                            <strong>¥{hNode.bucket.avgUvValueYuan}</strong>
+                          </div>
+                        </>
+                      )}
+                      {chartView === 'traffic_retention' && (
+                        <>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#38bdf8' }} />
+                              在线均 / 峰
+                            </span>
+                            <strong>
+                              {hNode.bucket.avgOnlineUsers} / {hNode.bucket.maxOnlineUsers} 人
+                            </strong>
+                          </div>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#34d399' }} />
+                              UV 价值
+                            </span>
+                            <strong>¥{hNode.bucket.avgUvValueYuan}</strong>
+                          </div>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#f59e0b' }} />
+                              观看成交率
+                            </span>
+                            <strong>{hNode.bucket.avgWatchPayRatePct}%</strong>
+                          </div>
+                          <div className="chart-floating-tooltip-row">
+                            <span className="chart-floating-tooltip-label">
+                              <i style={{ background: '#818cf8' }} />
+                              时段新增成交
+                            </span>
+                            <strong>{formatYuan(hNode.bucket.deltaGmvYuan)}</strong>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+              </div>
 
               <div className="war-x-axis tabular-nums">
                 {geom.nodes.map((node) => {

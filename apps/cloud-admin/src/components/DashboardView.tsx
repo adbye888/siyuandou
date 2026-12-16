@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   compareExtensionVersions,
   formatDateKey,
@@ -17,6 +17,11 @@ import {
   type RemoteNoticeDisplayMode,
 } from '@douyin-assistant/shared';
 import { cloudAdminApi, getStoredToken } from '../api';
+import { readStoredJson, writeStoredJson } from '../theme';
+import { HourlyActivityChart } from './HourlyActivityChart';
+
+type OnlineSortMode = 'stable_name' | 'idle_desc' | 'ops_desc';
+const ONLINE_SORT_STORAGE_KEY = 'douyin_admin_online_sort_v1';
 
 interface DashboardViewProps {
   currentUser: CloudUserPublic;
@@ -67,6 +72,13 @@ export function DashboardView({
   const [inspectLoadingKey, setInspectLoadingKey] = useState('');
   const [inspectResult, setInspectResult] = useState<OperatorInspectResult | null>(null);
   const [remindingUpgrade, setRemindingUpgrade] = useState(false);
+  const [onlineSortMode, setOnlineSortMode] = useState<OnlineSortMode>(() =>
+    readStoredJson<OnlineSortMode>(ONLINE_SORT_STORAGE_KEY, 'stable_name'),
+  );
+
+  useEffect(() => {
+    writeStoredJson(ONLINE_SORT_STORAGE_KEY, onlineSortMode);
+  }, [onlineSortMode]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -131,7 +143,30 @@ export function DashboardView({
     }
   };
 
-  const maxHourlyTotal = Math.max(1, ...(summary?.hourlyBreakdown || []).map((h) => h.total));
+  const sortedOnlineOperators = useMemo(() => {
+    const list = [...onlineOperators];
+    if (onlineSortMode === 'idle_desc') {
+      return list.sort(
+        (a, b) =>
+          b.idleSeconds - a.idleSeconds ||
+          a.displayName.localeCompare(b.displayName, 'zh-CN'),
+      );
+    }
+    if (onlineSortMode === 'ops_desc') {
+      return list.sort(
+        (a, b) =>
+          b.sessionOps - a.sessionOps ||
+          a.displayName.localeCompare(b.displayName, 'zh-CN'),
+      );
+    }
+    return list.sort(
+      (a, b) =>
+        a.displayName.localeCompare(b.displayName, 'zh-CN') ||
+        a.username.localeCompare(b.username) ||
+        a.userId.localeCompare(b.userId),
+    );
+  }, [onlineOperators, onlineSortMode]);
+
   const slackingLimitSec = Math.max(120, (targets?.slackingIdleMinutes || 10) * 60);
   const callerPerms = normalizeAdminPermissions(currentUser.adminPermissions, currentUser.isSuperAdmin);
   const effectiveLatestAppVersion = latestExtension?.appVersion || latestExtensionAppVersion || '';
@@ -179,7 +214,7 @@ export function DashboardView({
       {/* Top KPI Cards */}
       <div className="kpi-grid">
         <div className="kpi-card">
-          <div className="kpi-num" style={{ color: '#4ade80' }}>
+          <div className="kpi-num tone-emerald">
             {onlineOperators.length}
           </div>
           <div className="muted">当前在线中控人数</div>
@@ -189,13 +224,13 @@ export function DashboardView({
           <div className="muted">筛选时段总有效操作</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-num" style={{ color: '#fbbf24' }}>
+          <div className="kpi-num tone-amber">
             {summary?.totalWarmups ?? 0}
           </div>
           <div className="muted">暖场发言次数</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-num">{summary?.totalReplies ?? 0}</div>
+          <div className="kpi-num tone-blue">{summary?.totalReplies ?? 0}</div>
           <div className="muted">答疑回复次数</div>
         </div>
         <div className="kpi-card">
@@ -206,8 +241,7 @@ export function DashboardView({
         </div>
         <div className="kpi-card">
           <div
-            className="kpi-num"
-            style={{ color: (summary?.slackingOperators ?? 0) > 0 ? '#f87171' : '#4ade80' }}
+            className={`kpi-num ${(summary?.slackingOperators ?? 0) > 0 ? 'tone-danger' : 'tone-emerald'}`}
           >
             {summary?.slackingOperators ?? 0}
           </div>
@@ -251,12 +285,23 @@ export function DashboardView({
           <div className="row wrap">
             <select
               className="select"
+              style={{ width: 175 }}
+              value={onlineSortMode}
+              onChange={(e) => setOnlineSortMode(e.target.value as OnlineSortMode)}
+              title="默认按姓名固定排序，避免心跳刷新导致人员位置上下跳动"
+            >
+              <option value="stable_name">排序：按姓名固定(不跳动)</option>
+              <option value="idle_desc">排序：按空闲从长到短</option>
+              <option value="ops_desc">排序：按本场操作最多</option>
+            </select>
+            <select
+              className="select"
               style={{ width: 150 }}
               value={noticeTargetId}
               onChange={(e) => setNoticeTargetId(e.target.value)}
             >
               <option value="">发给全部在线中控</option>
-              {onlineOperators.map((o) => (
+              {sortedOnlineOperators.map((o) => (
                 <option key={o.userId} value={o.userId}>
                   只发给：{o.displayName}
                 </option>
@@ -321,7 +366,7 @@ export function DashboardView({
               </tr>
             </thead>
             <tbody>
-              {onlineOperators.map((op) => {
+              {sortedOnlineOperators.map((op) => {
                 const isIdleAlert = op.idleSeconds >= slackingLimitSec;
                 const versionComp = compareExtensionVersions({
                   clientType: op.clientType,
@@ -398,7 +443,7 @@ export function DashboardView({
                       )}
                     </td>
                     <td>
-                      <strong style={{ color: isIdleAlert ? '#f87171' : '#86efac' }}>
+                      <strong className={`tabular-nums ${isIdleAlert ? 'tone-danger' : 'tone-emerald'}`}>
                         {Math.floor(op.idleSeconds / 60)}分{op.idleSeconds % 60}秒
                       </strong>
                     </td>
@@ -584,15 +629,15 @@ export function DashboardView({
                   <td>
                     <strong>{r.totalOps}</strong>
                   </td>
-                  <td style={{ color: '#fbbf24' }}>{r.warmupCount}</td>
-                  <td style={{ color: '#60a5fa' }}>{r.replyCount}</td>
+                  <td className="tone-amber tabular-nums">{r.warmupCount}</td>
+                  <td className="tone-blue tabular-nums">{r.replyCount}</td>
                   <td>{r.aiAssistCount}</td>
                   <td>{r.opsPerHour}/h</td>
                   <td>{r.avgResponseSec ? `${r.avgResponseSec}s` : '-'}</td>
                   <td>
                     {r.maxIdleGapMinutes} 分钟
                     {r.slackingAlertCount > 0 && (
-                      <div className="muted" style={{ color: '#fca5a5' }}>
+                      <div className="muted tone-danger">
                         超时 {r.slackingAlertCount} 次
                       </div>
                     )}
@@ -672,25 +717,7 @@ export function DashboardView({
       {/* Hourly Activity Distribution & Recent Event Stream */}
       <div className="grid-2">
         <div className="card">
-          <strong>24 小时中控互动分布（蓝色=总操作，暖场+答疑节奏一眼看清）</strong>
-          <div className="hourly-chart">
-            {(summary?.hourlyBreakdown || []).map((b, idx) => {
-              const pct = Math.round((b.total / maxHourlyTotal) * 100);
-              return (
-                <div
-                  key={b.hour}
-                  className="hourly-col"
-                  title={`${b.hour}：总计 ${b.total}（暖场 ${b.warmups}，答疑 ${b.replies}）`}
-                >
-                  <div
-                    className="hourly-bar"
-                    style={{ height: `${Math.max(4, pct)}%`, opacity: b.total > 0 ? 1 : 0.18 }}
-                  />
-                  <span className="hourly-lbl">{idx % 3 === 0 ? idx : ''}</span>
-                </div>
-              );
-            })}
-          </div>
+          <HourlyActivityChart hourly={summary?.hourlyBreakdown || []} />
         </div>
 
         <div className="card">
@@ -814,14 +841,7 @@ export function DashboardView({
             {inspectResult.note && <div className="muted">{inspectResult.note}</div>}
 
             {inspectResult.screenshotBlocked && (
-              <div
-                className="subbox"
-                style={{
-                  borderColor: 'rgba(245, 158, 11, 0.45)',
-                  background: 'rgba(245, 158, 11, 0.1)',
-                  color: '#fde68a',
-                }}
-              >
+              <div className="subbox editing">
                 🚫 已自动屏蔽非抖音页面画面：
                 {inspectResult.screenshotError || '非抖音网页禁止查看'}
               </div>

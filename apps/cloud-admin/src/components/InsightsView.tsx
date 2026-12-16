@@ -579,7 +579,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
           <div className="muted">自动识别正常问题</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-num" style={{ color: '#f87171' }}>
+          <div className="kpi-num tone-danger">
             {insights.luckyBagSpamCount}
           </div>
           <div className="muted">福袋 / 刷屏互动</div>
@@ -589,13 +589,13 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
           <div className="muted">正常非提问互动</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-num" style={{ color: '#4ade80' }}>
+          <div className="kpi-num tone-emerald">
             {Math.round(insights.faqHitRate * 100)}%
           </div>
           <div className="muted">FAQ 命中覆盖率</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-num" style={{ color: '#fbbf24' }}>
+          <div className="kpi-num tone-amber">
             {insights.unmatchedQuestionCount}
           </div>
           <div className="muted">未命中 / 待补话术</div>
@@ -746,7 +746,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
       </div>
 
       {faqDraft && (
-        <div className="card" style={{ borderColor: '#f59e0b' }}>
+        <div className="card highlight-amber">
           <div className="between">
             <strong>从高频问题补充 FAQ</strong>
             <button className="btn" onClick={() => setFaqDraft(null)}>
@@ -922,7 +922,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
                     <td>
                       <strong>{q.count}</strong>
                     </td>
-                    <td style={{ color: q.unmatchedCount > 0 ? '#fbbf24' : undefined }}>
+                    <td className={q.unmatchedCount > 0 ? 'tone-amber' : ''}>
                       {q.unmatchedCount}
                     </td>
                     <td className="muted">{q.topics.join(' / ') || '-'}</td>
@@ -1123,7 +1123,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
       </div>
 
       {selectedAnalysis && (
-        <div className="card" style={{ borderColor: '#3b82f6' }}>
+        <div className="card highlight-info">
           <div className="between" style={{ flexWrap: 'wrap' }}>
             <div>
               <strong>AI 分析结果</strong>

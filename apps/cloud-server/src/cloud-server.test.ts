@@ -874,6 +874,30 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       });
       expect(imported.ok).toBe(true);
       expect(imported.addedCount + imported.updatedCount).toBe(1);
+
+      // 6. Query with fallbackLatest=1 on empty date should fall back to latest synced date
+      const emptyDateNoFallback = await jsonRequest<{
+        ok: boolean;
+        date: string;
+        summary: { items: Array<{ productId: string }> };
+      }>(
+        `${base}/api/admin/live-products?date=2099-01-01&storeId=${encodeURIComponent(targetStoreId)}`,
+        { token },
+      );
+      expect(emptyDateNoFallback.ok).toBe(true);
+      expect(emptyDateNoFallback.summary.items).toHaveLength(0);
+
+      const fallbackRes = await jsonRequest<{
+        ok: boolean;
+        date: string;
+        summary: { items: Array<{ productId: string }> };
+      }>(
+        `${base}/api/admin/live-products?date=2099-01-01&storeId=${encodeURIComponent(targetStoreId)}&fallbackLatest=1`,
+        { token },
+      );
+      expect(fallbackRes.ok).toBe(true);
+      expect(fallbackRes.date).toBe(today);
+      expect(fallbackRes.summary.items.some((i) => i.productId === 'prod_998877')).toBe(true);
     } finally {
       await app.close();
     }

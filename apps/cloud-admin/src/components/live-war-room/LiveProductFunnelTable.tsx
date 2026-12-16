@@ -198,7 +198,7 @@ export function LiveProductFunnelTable({
         </div>
         <div className="war-mini-stat">
           <span>商品累计成交</span>
-          <strong style={{ color: '#4ade80' }}>{formatYuan(summary?.totalGmvYuan || 0)}</strong>
+          <strong className="tone-emerald">{formatYuan(summary?.totalGmvYuan || 0)}</strong>
         </div>
         <div className="war-mini-stat">
           <span>支付总单量</span>
@@ -206,7 +206,7 @@ export function LiveProductFunnelTable({
         </div>
         <div className="war-mini-stat">
           <span>真实买家提及</span>
-          <strong style={{ color: '#93c5fd' }}>{summary?.totalMentions || 0} 次</strong>
+          <strong className="tone-blue">{summary?.totalMentions || 0} 次</strong>
         </div>
         <div className="war-mini-stat war-mini-coverage">
           <div className="between" style={{ width: '100%' }}>
@@ -298,7 +298,7 @@ export function LiveProductFunnelTable({
                     )}
                   </td>
                   <td>
-                    <div style={{ fontWeight: 600, color: '#f1f5f9' }}>{item.title}</div>
+                    <div className="war-product-title">{item.title}</div>
                     <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
                       ID: {item.productId}
                       {item.storeName ? ` · ${item.storeName}` : ''}
@@ -341,7 +341,7 @@ export function LiveProductFunnelTable({
                     </div>
                   </td>
                   <td>
-                    <strong style={{ color: item.payOrderGmvYuan > 0 ? '#4ade80' : undefined }}>
+                    <strong className={item.payOrderGmvYuan > 0 ? 'tone-emerald' : ''}>
                       {formatYuan(item.payOrderGmvYuan)}
                     </strong>
                     {item.clickPayRatePct !== undefined && (

@@ -36,7 +36,9 @@ import { InsightsView } from './components/InsightsView';
 import { LiveWarRoomView } from './components/live-war-room/LiveWarRoomView';
 import { LoginView } from './components/LoginView';
 import { RemoteControlView, type RemoteConfigSection } from './components/RemoteControlView';
+import { ThemeSwitcher } from './components/ThemeSwitcher';
 import { UsersView } from './components/UsersView';
+import { applyTheme, getSavedTheme, type AdminThemeId } from './theme';
 
 type TabKey =
   | 'dashboard'
@@ -170,10 +172,25 @@ function isRemoteConfigTab(tab: TabKey): tab is RemoteConfigSection {
   );
 }
 
+const ACTIVE_TAB_STORAGE_KEY = 'douyin_admin_active_tab_v1';
+
+function getInitialTab(): TabKey {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
+    if (raw && NAV_ITEMS.some((item) => item.key === raw)) {
+      return raw as TabKey;
+    }
+  } catch {
+    // ignore
+  }
+  return 'dashboard';
+}
+
 export function App() {
   const [user, setUser] = useState<CloudUserPublic | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [tab, setTab] = useState<TabKey>('dashboard');
+  const [tab, setTab] = useState<TabKey>(getInitialTab);
+  const [theme, setTheme] = useState<AdminThemeId>(getSavedTheme);
   const [users, setUsers] = useState<CloudUserPublic[]>([]);
   const [stores, setStores] = useState<StoreProfile[]>([]);
   const [onlineOperators, setOnlineOperators] = useState<CloudOnlineOperator[]>([]);
@@ -195,7 +212,17 @@ export function App() {
   const selectTab = useCallback((next: TabKey) => {
     if (next !== 'remote_dispatch') setFocusUserId(undefined);
     setTab(next);
+    try {
+      window.localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
     window.requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'smooth' }));
+  }, []);
+
+  const handleThemeChange = useCallback((next: AdminThemeId) => {
+    applyTheme(next);
+    setTheme(next);
   }, []);
 
   useEffect(() => {
@@ -303,6 +330,8 @@ export function App() {
   if (!user) {
     return (
       <LoginView
+        theme={theme}
+        onThemeChange={handleThemeChange}
         onSuccess={(nextUser) => {
           setUser(nextUser);
           if (nextUser.mustChangePassword) setPwdModalOpen(true);
@@ -443,6 +472,7 @@ export function App() {
           </div>
 
           <div className="topbar-actions">
+            <ThemeSwitcher theme={theme} onChange={handleThemeChange} compact />
             {latestExtensionAppVersion && (
               <span
                 className="status-pill"

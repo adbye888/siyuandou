@@ -12,8 +12,12 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { cloudAdminApi, setStoredToken } from '../api';
+import { type AdminThemeId } from '../theme';
+import { ThemeSwitcher } from './ThemeSwitcher';
 
 interface LoginViewProps {
+  theme: AdminThemeId;
+  onThemeChange: (next: AdminThemeId) => void;
   onSuccess: (user: CloudUserPublic) => void;
 }
 
@@ -24,7 +28,7 @@ const FEATURES = [
   { icon: ShieldCheck, label: '团队配置与操作数据统一管理' },
 ];
 
-export function LoginView({ onSuccess }: LoginViewProps) {
+export function LoginView({ theme, onThemeChange, onSuccess }: LoginViewProps) {
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -55,6 +59,9 @@ export function LoginView({ onSuccess }: LoginViewProps) {
 
   return (
     <div className="login-shell">
+      <div className="login-theme-corner">
+        <ThemeSwitcher theme={theme} onChange={onThemeChange} compact />
+      </div>
       <section className="login-hero">
         <span className="login-kicker">
           <Radio size={14} />

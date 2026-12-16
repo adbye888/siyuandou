@@ -325,6 +325,7 @@ export const cloudAdminApi = {
     roomId?: string;
     keyword?: string;
     sortBy?: 'mentions' | 'potential' | 'gmv' | 'index' | 'unmatched';
+    fallbackLatest?: boolean;
   }) => {
     const q = new URLSearchParams();
     if (params.date) q.set('date', params.date);
@@ -332,6 +333,7 @@ export const cloudAdminApi = {
     if (params.roomId) q.set('roomId', params.roomId);
     if (params.keyword) q.set('keyword', params.keyword);
     if (params.sortBy) q.set('sortBy', params.sortBy);
+    if (params.fallbackLatest) q.set('fallbackLatest', '1');
     return apiFetch<{
       ok: boolean;
       date: string;

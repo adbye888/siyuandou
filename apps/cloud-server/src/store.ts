@@ -1104,13 +1104,19 @@ export class CloudDataStore {
   }
 
   queryLiveProducts(
-    options: { date?: string; storeId?: string; roomId?: string } = {},
+    options: { date?: string; storeId?: string; storeName?: string; roomId?: string } = {},
   ): CloudLiveProductRecord[] {
     const date = options.date && isValidDateKey(options.date) ? options.date : formatDateKey();
     const list = readJsonOrNull<CloudLiveProductRecord[]>(this.liveProductsFilePath(date)) || [];
     return list
       .filter((item) => {
-        if (options.storeId && item.storeId !== options.storeId) return false;
+        if (
+          options.storeId &&
+          item.storeId !== options.storeId &&
+          !(options.storeName && item.storeName === options.storeName)
+        ) {
+          return false;
+        }
         if (options.roomId && item.roomId !== options.roomId) return false;
         return true;
       })

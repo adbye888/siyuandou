@@ -377,7 +377,12 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         byUser.set(c.userId, snapshot);
       }
     }
-    return [...byUser.values()].sort((a, b) => b.lastHeartbeatAt - a.lastHeartbeatAt);
+    return [...byUser.values()].sort(
+      (a, b) =>
+        a.displayName.localeCompare(b.displayName, 'zh-CN') ||
+        a.username.localeCompare(b.username) ||
+        a.userId.localeCompare(b.userId),
+    );
   };
 
   const broadcastToAdmins = (msg: CloudWsServerMessage) => {
@@ -1325,18 +1330,45 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       if (pathname === '/api/admin/live-products' && req.method === 'GET') {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
-        const date = reqUrl.searchParams.get('date') || formatDateKey();
+        const requestedDate = reqUrl.searchParams.get('date') || formatDateKey();
+        const fallbackLatest = reqUrl.searchParams.get('fallbackLatest') === '1';
         const storeId = reqUrl.searchParams.get('storeId') || undefined;
         const roomId = reqUrl.searchParams.get('roomId') || undefined;
         const keyword = (reqUrl.searchParams.get('keyword') || '').trim().toLowerCase();
         const sortBy = reqUrl.searchParams.get('sortBy') || 'mentions';
 
-        const liveProducts = store.queryLiveProducts({ date, storeId, roomId });
+        const teamState = store.getTeamRawState().state;
+        const targetStoreName = storeId
+          ? teamState.stores.find((s) => s.id === storeId)?.name
+          : undefined;
+
+        let date = requestedDate;
+        let liveProducts = store.queryLiveProducts({
+          date,
+          storeId,
+          storeName: targetStoreName,
+          roomId,
+        });
+        if (fallbackLatest && liveProducts.length === 0) {
+          for (const candidateDate of store.listLiveProductDates()) {
+            if (candidateDate === date) continue;
+            const candidate = store.queryLiveProducts({
+              date: candidateDate,
+              storeId,
+              storeName: targetStoreName,
+              roomId,
+            });
+            if (candidate.length > 0) {
+              liveProducts = candidate;
+              date = candidateDate;
+              break;
+            }
+          }
+        }
         let topics = inferStoreAnchorRecords(store.queryTopicRecords({ date, storeId }));
         if (roomId) {
           topics = topics.filter((t) => t.roomId === roomId);
         }
-        const teamState = store.getTeamRawState().state;
         const storeProducts = storeId
           ? applyStoreToState(teamState, storeId).products
           : teamState.stores.flatMap((s) => s.products || []);

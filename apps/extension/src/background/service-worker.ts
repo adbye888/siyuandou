@@ -1819,6 +1819,7 @@ async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult>
 function mergeLiveCatalogForDraft(
   storeProducts: ProductItem[],
   commentText: string,
+  extraContextText = '',
 ): ProductItem[] {
   const liveItems = liveProductsCache?.products || [];
   if (liveItems.length === 0) return storeProducts;
@@ -1832,18 +1833,33 @@ function mergeLiveCatalogForDraft(
     if (p.douyinProductId) byProductId.set(p.douyinProductId.trim(), idx);
   });
 
-  const mentionedNums = new Set(extractMentionedLinkNumbers(commentText));
+  const mentionedNums = new Set(
+    extractMentionedLinkNumbers(`${commentText || ''}\n${extraContextText || ''}`),
+  );
   const extraLive: LiveConsoleProductItem[] = [];
+  let explainingIdx: number | undefined;
 
   for (const lp of liveItems) {
     const existingIdx =
       (lp.productId ? byProductId.get(lp.productId.trim()) : undefined) ??
       (lp.linkIndex > 0 ? byLinkKey.get(String(lp.linkIndex)) : undefined);
     if (existingIdx !== undefined) {
-      merged[existingIdx] = convertLiveProductToKnowledgeItem(lp, merged[existingIdx]);
+      const updated = convertLiveProductToKnowledgeItem(lp, merged[existingIdx]);
+      if (lp.isExplaining) {
+        updated.sellingPoints = updated.sellingPoints.includes('正在讲解')
+          ? updated.sellingPoints
+          : `【当前直播间镜头正在讲解此款】${updated.sellingPoints ? ` ${updated.sellingPoints}` : ''}`;
+        explainingIdx = existingIdx;
+      }
+      merged[existingIdx] = updated;
     } else {
       extraLive.push(lp);
     }
+  }
+
+  if (explainingIdx !== undefined && explainingIdx > 0) {
+    const [explainingProd] = merged.splice(explainingIdx, 1);
+    merged.unshift(explainingProd);
   }
 
   // Prioritize mentioned links, currently explaining link, and hot sellers, cap extras at 20
@@ -1858,7 +1874,13 @@ function mergeLiveCatalogForDraft(
   });
 
   for (const lp of extraLive.slice(0, 20)) {
-    merged.push(convertLiveProductToKnowledgeItem(lp));
+    const converted = convertLiveProductToKnowledgeItem(lp);
+    if (lp.isExplaining) {
+      converted.sellingPoints = `【当前直播间镜头正在讲解此款】${converted.sellingPoints ? ` ${converted.sellingPoints}` : ''}`;
+      merged.unshift(converted);
+    } else {
+      merged.push(converted);
+    }
   }
   return merged;
 }
@@ -1868,7 +1890,6 @@ async function handleLlmDraft(
 ): Promise<LlmDraftResult> {
   const comment = 'comment' in input ? input.comment : input;
   const state = await getState();
-  const effectiveProducts = mergeLiveCatalogForDraft(state.products, comment.text);
   const providedCtx = 'comment' in input ? input.userContext : undefined;
   const userContext =
     providedCtx && providedCtx.length > 0
@@ -1878,6 +1899,11 @@ async function handleLlmDraft(
           await getTopics(),
           state.llmConfig.contextWindowSize || 5,
         );
+  const effectiveProducts = mergeLiveCatalogForDraft(
+    state.products,
+    comment.text,
+    userContext.map((u) => u.text).join('\n'),
+  );
 
   if (state.mode === 'bridge') {
     const proxied = await callServerLlm<LlmDraftResult>(state, '/api/llm/draft', {

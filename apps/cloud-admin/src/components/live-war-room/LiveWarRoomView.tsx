@@ -30,8 +30,19 @@ import {
   Zap,
 } from 'lucide-react';
 import { cloudAdminApi } from '../../api';
+import { readStoredJson, writeStoredJson } from '../../theme';
 import { LiveProductFunnelTable } from './LiveProductFunnelTable';
 import { LiveTimelineChart } from './LiveTimelineChart';
+
+const WAR_ROOM_PREFS_KEY = 'douyin_admin_war_room_prefs_v1';
+
+interface StoredWarRoomPrefs {
+  storeId: string;
+  bucketMinutes: 15 | 30 | 60;
+  autoRefresh: boolean;
+  productSort: 'mentions' | 'potential' | 'gmv' | 'index' | 'unmatched';
+  rightTab: 'operators' | 'spikes';
+}
 
 interface LiveWarRoomViewProps {
   stores: StoreProfile[];
@@ -104,24 +115,57 @@ export function LiveWarRoomView({
   onNotify,
   onOpenInsights,
 }: LiveWarRoomViewProps) {
+  const [initialPrefs] = useState<StoredWarRoomPrefs>(() => {
+    const saved = readStoredJson<Partial<StoredWarRoomPrefs>>(WAR_ROOM_PREFS_KEY, {});
+    const validStoreId =
+      saved.storeId && stores.some((s) => s.id === saved.storeId) ? saved.storeId : '';
+    return {
+      storeId: validStoreId,
+      bucketMinutes:
+        saved.bucketMinutes === 15 || saved.bucketMinutes === 30 || saved.bucketMinutes === 60
+          ? saved.bucketMinutes
+          : 30,
+      autoRefresh: typeof saved.autoRefresh === 'boolean' ? saved.autoRefresh : true,
+      productSort:
+        saved.productSort === 'mentions' ||
+        saved.productSort === 'potential' ||
+        saved.productSort === 'gmv' ||
+        saved.productSort === 'index' ||
+        saved.productSort === 'unmatched'
+          ? saved.productSort
+          : 'mentions',
+      rightTab: saved.rightTab === 'spikes' ? 'spikes' : 'operators',
+    };
+  });
+
   const [date, setDate] = useState(formatDateKey);
   const [dates, setDates] = useState<string[]>([formatDateKey()]);
-  const [storeId, setStoreId] = useState('');
+  const [storeId, setStoreId] = useState(initialPrefs.storeId);
   const [roomId, setRoomId] = useState('');
-  const [bucketMinutes, setBucketMinutes] = useState<15 | 30 | 60>(30);
-  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [bucketMinutes, setBucketMinutes] = useState<15 | 30 | 60>(initialPrefs.bucketMinutes);
+  const [autoRefresh, setAutoRefresh] = useState(initialPrefs.autoRefresh);
   const [loading, setLoading] = useState(false);
   const [importing, setImporting] = useState(false);
 
   const [productSort, setProductSort] = useState<
     'mentions' | 'potential' | 'gmv' | 'index' | 'unmatched'
-  >('mentions');
+  >(initialPrefs.productSort);
   const [productKeyword, setProductKeyword] = useState('');
 
   const [analytics, setAnalytics] = useState<CloudLiveTimelineAnalytics | null>(null);
   const [productSummary, setProductSummary] = useState<CloudLiveProductSummary | null>(null);
   const [selectedBucketStart, setSelectedBucketStart] = useState<number | null>(null);
-  const [rightTab, setRightTab] = useState<'operators' | 'spikes'>('operators');
+  const [rightTab, setRightTab] = useState<'operators' | 'spikes'>(initialPrefs.rightTab);
+
+  useEffect(() => {
+    writeStoredJson<StoredWarRoomPrefs>(WAR_ROOM_PREFS_KEY, {
+      storeId,
+      bucketMinutes,
+      autoRefresh,
+      productSort,
+      rightTab,
+    });
+  }, [storeId, bucketMinutes, autoRefresh, productSort, rightTab]);
 
   const loadData = useCallback(
     async (silent = false) => {
@@ -400,7 +444,7 @@ export function LiveWarRoomView({
             <span className="muted">
               商品累计 {productSummary ? `${formatYuan(productSummary.totalGmvYuan)} / ${productSummary.totalOrders}单` : '同步中'}
             </span>
-            {renderMiniSparkline(gmvSpark, '#34d399', 'sparkGmv')}
+            {renderMiniSparkline(gmvSpark, '#10b981', 'sparkGmv')}
           </div>
         </div>
 
@@ -418,7 +462,7 @@ export function LiveWarRoomView({
             <span className="muted">
               日内峰值 {buckets.length > 0 ? Math.max(...buckets.map((b) => b.maxOnlineUsers)) : '-'} 人
             </span>
-            {renderMiniSparkline(onlineSpark, '#60a5fa', 'sparkOnline')}
+            {renderMiniSparkline(onlineSpark, '#3b82f6', 'sparkOnline')}
           </div>
         </div>
 
@@ -435,7 +479,7 @@ export function LiveWarRoomView({
             <span className="muted">
               最佳时段 {analytics?.peakConversionBucket?.avgWatchPayRatePct ? `${analytics.peakConversionBucket.avgWatchPayRatePct}%` : '-'}
             </span>
-            {renderMiniSparkline(convSpark, '#38bdf8', 'sparkConv')}
+            {renderMiniSparkline(convSpark, '#0ea5e9', 'sparkConv')}
           </div>
         </div>
 
@@ -452,7 +496,7 @@ export function LiveWarRoomView({
             <span className="muted">
               峰值 UV {analytics?.peakConversionBucket?.avgUvValueYuan ? `¥${analytics.peakConversionBucket.avgUvValueYuan}` : '-'}
             </span>
-            {renderMiniSparkline(uvSpark, '#fbbf24', 'sparkUv')}
+            {renderMiniSparkline(uvSpark, '#d97706', 'sparkUv')}
           </div>
         </div>
 
@@ -693,7 +737,7 @@ export function LiveWarRoomView({
                       下钻时段
                     </button>
                   </div>
-                  <div style={{ marginTop: 4, color: '#e2e8f0' }}>{alert.text}</div>
+                  <div className="war-recovery-quote">{alert.text}</div>
                   {alert.matchedFaqQuestion && (
                     <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
                       推荐 FAQ：{alert.matchedFaqQuestion}
@@ -772,7 +816,7 @@ export function LiveWarRoomView({
                           </div>
                         </td>
                         <td>
-                          <strong style={{ color: '#4ade80' }}>{op.replyCount}</strong>
+                          <strong className="tone-emerald">{op.replyCount}</strong>
                         </td>
                         <td>
                           {op.warmupCount} / {op.aiCount}
@@ -780,11 +824,7 @@ export function LiveWarRoomView({
                         <td>{op.avgResponseSec > 0 ? `${op.avgResponseSec}s` : '-'}</td>
                         <td>{op.coveredBuyerQuestions} 问</td>
                         <td>
-                          <strong
-                            style={{
-                              color: op.coveredGmvDeltaYuan > 0 ? '#93c5fd' : undefined,
-                            }}
-                          >
+                          <strong className={op.coveredGmvDeltaYuan > 0 ? 'tone-blue' : ''}>
                             {formatYuan(op.coveredGmvDeltaYuan)}
                           </strong>
                         </td>

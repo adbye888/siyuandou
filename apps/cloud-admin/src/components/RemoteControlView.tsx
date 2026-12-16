@@ -4,14 +4,18 @@ import {
   APP_SEMVER,
   applyLlmProfileToConfig,
   applyStoreToState,
+  BUILTIN_STORE_PRESETS,
   CONFIG_BUNDLE_SECTIONS,
   copyStoreLibraryBetweenStores,
   createStoreProfile,
   DEFAULT_KPI_TARGETS,
+  DEFAULT_SYSTEM_PROMPT,
+  DEFAULT_WARMUP_SYSTEM_PROMPT,
   extractProfileFromConfig,
   extractProvidersPayload,
   generateId,
   LLM_PRESETS,
+  normalizeForbiddenPhrases,
   STORE_LIBRARY_SECTIONS,
   type AssistantStateBundle,
   type CloudUserPublic,
@@ -26,6 +30,7 @@ import {
   type WorkspaceRoleMode,
   PROMPT_VARIABLES,
 } from '@douyin-assistant/shared';
+import { CopyCheck, RotateCcw, Sparkles, Store } from 'lucide-react';
 import { cloudAdminApi } from '../api';
 import { ForbiddenPhrasesEditor } from './ForbiddenPhrasesEditor';
 import { KnowledgeLibraryEditor } from './KnowledgeLibraryEditor';
@@ -140,13 +145,48 @@ export function RemoteControlView({
 
   const llm = state.llmConfig;
   const presetMeta = LLM_PRESETS[llm.preset] || LLM_PRESETS['opencode-go'];
+  const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
+  const activeStoreName = activeStore?.name || '默认店铺';
 
-  const updateLlm = (patch: Partial<typeof llm>) => {
+  const updateLlm = (patch: Partial<typeof llm>, sharedProfileUpdate = false) => {
     const nextLlm = { ...llm, ...patch };
     const nextProfiles = (state.llmProfiles || []).map((p) =>
       p.id === state.activeLlmProfileId ? extractProfileFromConfig(nextLlm, p) : p,
     );
-    setState({ ...state, llmConfig: nextLlm, llmProfiles: nextProfiles });
+    const nextStores = (state.stores || []).map((s) => {
+      if (s.id === state.activeStoreId) {
+        return {
+          ...s,
+          llmOverride: {
+            ...s.llmOverride,
+            activeLlmProfileId: state.activeLlmProfileId,
+            systemPrompt: nextLlm.systemPrompt,
+            warmupSystemPrompt: nextLlm.warmupSystemPrompt,
+            userPromptTemplate: nextLlm.userPromptTemplate,
+            warmupUserPromptTemplate: nextLlm.warmupUserPromptTemplate,
+            promptVariables: [...(nextLlm.promptVariables || [])],
+            forbiddenPhrases: normalizeForbiddenPhrases(nextLlm.forbiddenPhrases),
+            maxReplyChars: nextLlm.maxReplyChars,
+            temperature: nextLlm.temperature,
+            autoDraftMode: nextLlm.autoDraftMode,
+            autoDraftUnmatched: nextLlm.autoDraftUnmatched,
+            autoPrefillAiReply: nextLlm.autoPrefillAiReply,
+            contextWindowSize: nextLlm.contextWindowSize,
+            autoDraftCooldownMs: nextLlm.autoDraftCooldownMs,
+          },
+        };
+      }
+      return sharedProfileUpdate
+        ? {
+            ...s,
+            llmOverride: {
+              ...s.llmOverride,
+              activeLlmProfileId: state.activeLlmProfileId,
+            },
+          }
+        : s;
+    });
+    setState({ ...state, llmConfig: nextLlm, llmProfiles: nextProfiles, stores: nextStores });
   };
 
   const switchProfile = (targetId: string) => {
@@ -160,12 +200,79 @@ export function RemoteControlView({
       nextLlm.fallbackEnabled = false;
       nextLlm.fallbackProfileId = '';
     }
+    const nextStores = (state.stores || []).map((s) => ({
+      ...s,
+      llmOverride: {
+        ...s.llmOverride,
+        activeLlmProfileId: target.id,
+      },
+    }));
     setState({
       ...state,
       llmProfiles: synced,
       activeLlmProfileId: target.id,
       llmConfig: nextLlm,
+      stores: nextStores,
     });
+  };
+
+  const switchAiStore = (targetStoreId: string) => {
+    if (!targetStoreId || targetStoreId === state.activeStoreId) return;
+    const currentChannelProfileId = state.activeLlmProfileId;
+    const syncedProfiles = (state.llmProfiles || []).map((p) =>
+      p.id === currentChannelProfileId ? extractProfileFromConfig(llm, p) : p,
+    );
+    const syncedState: AssistantStateBundle = {
+      ...state,
+      llmProfiles: syncedProfiles,
+      stores: state.stores.map((s) => ({
+        ...s,
+        llmOverride: {
+          ...s.llmOverride,
+          activeLlmProfileId: currentChannelProfileId,
+        },
+      })),
+    };
+    const nextState = applyStoreToState(syncedState, targetStoreId);
+    setState(nextState);
+    const targetName = nextState.stores.find((s) => s.id === targetStoreId)?.name || '目标店铺';
+    onNotify(`已切换至「${targetName}」独立提示词与红线设置（模型通道与 API Key 全店共用）`);
+  };
+
+  const resolveBuiltinPromptPresetForActiveStore = () => {
+    const matched = BUILTIN_STORE_PRESETS.find((p) =>
+      activeStoreName.includes(p.storeName.replace(/家具旗舰店|严选家居店|旗舰店/g, '')),
+    );
+    return matched || null;
+  };
+
+  const handleApplyStorePromptsOnly = (warmupOnly = false) => {
+    const preset = resolveBuiltinPromptPresetForActiveStore();
+    const nextSys = preset?.systemPrompt || DEFAULT_SYSTEM_PROMPT;
+    const nextWarm = preset?.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT;
+    if (warmupOnly) {
+      updateLlm({ warmupSystemPrompt: nextWarm });
+      onNotify(`已将「${activeStoreName}」暖场提示词更新为买家视角发问模板，点击右上角保存生效`);
+      return;
+    }
+    updateLlm({ systemPrompt: nextSys, warmupSystemPrompt: nextWarm });
+    onNotify(`已为「${activeStoreName}」套用${preset ? '专属' : '标准'}答疑+暖场提示词模板，点击右上角保存生效`);
+  };
+
+  const handleSyncForbiddenToAllStores = () => {
+    const normalized = normalizeForbiddenPhrases(llm.forbiddenPhrases);
+    setState({
+      ...state,
+      llmConfig: { ...llm, forbiddenPhrases: normalized },
+      stores: state.stores.map((s) => ({
+        ...s,
+        llmOverride: {
+          ...s.llmOverride,
+          forbiddenPhrases: [...normalized],
+        },
+      })),
+    });
+    onNotify(`已将当前 ${normalized.length} 条禁用词红线同步到全部 ${state.stores.length} 个店铺，记得点击右上角保存并下发`);
   };
 
   const runModelBenchmark = async () => {
@@ -381,11 +488,50 @@ export function RemoteControlView({
 
       {section === 'ai_config' && (
         <>
+          <div className="ai-store-switcher-bar">
+            <div className="row wrap" style={{ gap: 8 }}>
+              <Store size={15} className="tone-blue" />
+              <strong>按店铺独立编辑 AI 提示词与红线：</strong>
+              <div className="row wrap" style={{ gap: 6 }}>
+                {state.stores.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`chip ${state.activeStoreId === s.id ? 'active' : ''}`}
+                    onClick={() => switchAiStore(s.id)}
+                  >
+                    {s.name}
+                    {state.activeStoreId === s.id ? ' ✓' : ''}
+                  </button>
+                ))}
+              </div>
+              {state.stores.length > 3 && (
+                <select
+                  className="select"
+                  style={{ width: 200 }}
+                  value={state.activeStoreId}
+                  onChange={(e) => switchAiStore(e.target.value)}
+                >
+                  {state.stores.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      切换店铺：{s.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <span className="muted">
+              左侧大模型通道与 Key 全店共用；右侧答疑 / 暖场提示词、变量与禁用词红线按所选店铺独立保存
+            </span>
+          </div>
 
           <div className="grid-2">
             {/* AI Providers & Interface */}
             <div className="card">
-              <strong>远程 AI 接口与深度思考控制</strong>
+              <div className="between" style={{ flexWrap: 'wrap' }}>
+                <strong>远程 AI 接口与深度思考控制</strong>
+                <span className="tag">全店共用通道</span>
+              </div>
               <span className="muted">默认模型通道（主通道）</span>
               <div className="chip-row">
                 {(state.llmProfiles || []).map((p) => (
@@ -518,19 +664,80 @@ export function RemoteControlView({
 
             {/* Prompts & Variables */}
             <div className="card">
-              <strong>远程提示词模板与变量管理</strong>
-              <span className="muted">管理员 · 答疑 System Prompt</span>
+              <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div className="row wrap" style={{ gap: 6 }}>
+                  <strong>远程提示词模板与变量管理</strong>
+                  <span className="tag ok">当前店铺独立：{activeStoreName}</span>
+                </div>
+                <div className="row wrap" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => handleApplyStorePromptsOnly(false)}
+                    title="只替换当前选中店铺的答疑与暖场 System Prompt，不覆盖商品与 FAQ"
+                  >
+                    <Sparkles size={12} />
+                    <span>套用「{activeStoreName}」模板</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn amber"
+                    onClick={() => handleApplyStorePromptsOnly(true)}
+                    title="一键把当前店铺的暖场提问提示词升级为买家视角"
+                  >
+                    <RotateCcw size={12} />
+                    <span>更新买家视角暖场模板</span>
+                  </button>
+                </div>
+              </div>
+
+              <span className="muted">管理员 · 答疑 System Prompt（{activeStoreName} 专属）</span>
               <textarea
                 className="textarea"
+                style={{ minHeight: 108 }}
                 value={llm.systemPrompt}
                 onChange={(e) => updateLlm({ systemPrompt: e.target.value })}
               />
-              <span className="muted">暖场 · 防冷场提问 System Prompt</span>
+              <span className="muted">暖场 · 买家视角发问 System Prompt（{activeStoreName} 专属）</span>
               <textarea
                 className="textarea"
+                style={{ minHeight: 108 }}
                 value={llm.warmupSystemPrompt}
                 onChange={(e) => updateLlm({ warmupSystemPrompt: e.target.value })}
               />
+              <div className="grid-2">
+                <label className="field-label">
+                  <span>单条回复最大字数（当前店铺）</span>
+                  <input
+                    className="input"
+                    type="number"
+                    min={15}
+                    max={120}
+                    value={llm.maxReplyChars || 45}
+                    onChange={(e) =>
+                      updateLlm({
+                        maxReplyChars: Math.max(15, Math.min(120, Number(e.target.value) || 45)),
+                      })
+                    }
+                  />
+                </label>
+                <label className="field-label">
+                  <span>AI 表达随机度 Temperature（0-1）</span>
+                  <input
+                    className="input"
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.1}
+                    value={llm.temperature}
+                    onChange={(e) =>
+                      updateLlm({
+                        temperature: Math.max(0, Math.min(1, Number(e.target.value) || 0)),
+                      })
+                    }
+                  />
+                </label>
+              </div>
               <span className="muted">变量开关：</span>
               <div className="chip-row">
                 {PROMPT_VARIABLES.map((v) => {
@@ -556,11 +763,26 @@ export function RemoteControlView({
                   );
                 })}
               </div>
-              <div style={{ marginTop: 10 }}>
+              <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="between" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  <span className="muted">
+                    当前正在配置「<strong>{activeStoreName}</strong>」的 AI 禁用词红线
+                  </span>
+                  {state.stores.length > 1 && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={handleSyncForbiddenToAllStores}
+                    >
+                      <CopyCheck size={12} />
+                      <span>同步当前红线到全部店铺</span>
+                    </button>
+                  )}
+                </div>
                 <ForbiddenPhrasesEditor
                   phrases={llm.forbiddenPhrases || []}
                   onChange={(nextPhrases) => updateLlm({ forbiddenPhrases: nextPhrases })}
-                  scopeLabel="保存团队配置并下发时将同步至全团队"
+                  scopeLabel={`当前店铺「${activeStoreName}」（点右上角保存并下发后生效）`}
                 />
               </div>
             </div>
