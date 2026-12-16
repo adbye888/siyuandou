@@ -10,3 +10,6 @@ export * from './insights.js';
 export * from './extension-version.js';
 export * from './knowledge-templates.js';
 export * from './store-presets.js';
+export * from './buyer-tags.js';
+export * from './live-products.js';
+export * from './live-metrics.js';

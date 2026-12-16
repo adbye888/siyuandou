@@ -7,6 +7,8 @@ import type {
   CloudDeployStatus,
   CloudExtensionPackage,
   CloudInspectPolicy,
+  CloudLiveProductSummary,
+  CloudLiveTimelineAnalytics,
   CloudOnlineOperator,
   CloudTopicInsights,
   CloudTopicRecord,
@@ -19,6 +21,7 @@ import type {
   ConfigBundleSectionKey,
   ExtensionLatestInfo,
   KpiTargetsConfig,
+  LiveConsoleProductItem,
   LlmBenchmarkMode,
   LlmBenchmarkResponse,
   OperatorActionEvent,
@@ -310,6 +313,61 @@ export const cloudAdminApi = {
       insights: CloudTopicInsights;
       records: CloudTopicRecord[];
     }>(`/api/admin/topics/insights?${q.toString()}`);
+  },
+
+  getLiveProducts: (params: {
+    date?: string;
+    storeId?: string;
+    roomId?: string;
+    keyword?: string;
+    sortBy?: 'mentions' | 'potential' | 'gmv' | 'index';
+  }) => {
+    const q = new URLSearchParams();
+    if (params.date) q.set('date', params.date);
+    if (params.storeId) q.set('storeId', params.storeId);
+    if (params.roomId) q.set('roomId', params.roomId);
+    if (params.keyword) q.set('keyword', params.keyword);
+    if (params.sortBy) q.set('sortBy', params.sortBy);
+    return apiFetch<{
+      ok: boolean;
+      date: string;
+      dates: string[];
+      summary: CloudLiveProductSummary;
+    }>(`/api/admin/live-products?${q.toString()}`);
+  },
+
+  importLiveProductsToLibrary: (payload: {
+    storeId: string;
+    items: LiveConsoleProductItem[];
+    pushToClients?: boolean;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      addedCount?: number;
+      updatedCount?: number;
+      pushedClients?: number;
+      error?: string;
+    }>('/api/admin/live-products/import-to-library', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getLiveMetrics: (params: {
+    date?: string;
+    storeId?: string;
+    roomId?: string;
+    bucketMinutes?: 15 | 30 | 60;
+  }) => {
+    const q = new URLSearchParams();
+    if (params.date) q.set('date', params.date);
+    if (params.storeId) q.set('storeId', params.storeId);
+    if (params.roomId) q.set('roomId', params.roomId);
+    if (params.bucketMinutes) q.set('bucketMinutes', String(params.bucketMinutes));
+    return apiFetch<{
+      ok: boolean;
+      dates: string[];
+      analytics: CloudLiveTimelineAnalytics;
+    }>(`/api/admin/live-metrics?${q.toString()}`);
   },
 
   getAiAnalyses: () =>

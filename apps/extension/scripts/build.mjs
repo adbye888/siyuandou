@@ -68,6 +68,18 @@ async function main() {
     minify: false,
   });
 
+  // 2b. Bundle Main-World read-only React bridge for Live Control console
+  await esbuild({
+    entryPoints: [resolve(rootDir, 'src/content/live-control-page-bridge.ts')],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: 'chrome120',
+    outfile: resolve(distDir, 'live-control-page-bridge.js'),
+    sourcemap: false,
+    minify: false,
+  });
+
   // 3. Bundle Background Service Worker as ESM
   await esbuild({
     entryPoints: [resolve(rootDir, 'src/background/service-worker.ts')],

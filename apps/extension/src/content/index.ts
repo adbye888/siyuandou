@@ -6,24 +6,37 @@ import {
   type CloudClientStatus,
   type CommentItem,
   type ExtensionUpdateInfo,
+  type FillResult,
+  type LiveConsoleMetricsSnapshot,
+  type LiveConsoleProductItem,
   type LlmConfig,
   type LlmDraftResult,
   type LlmTestResult,
+  type PageMode,
   type TopicRecord,
 } from '@douyin-assistant/shared';
 import { AssistantDrawer } from './drawer.js';
 import { DouyinChatObserver } from './douyin-observer.js';
+import {
+  fillLiveControlChatInput,
+  selectLiveControlCommentElement,
+} from './live-control-filler.js';
+import { LiveControlObserver } from './live-control-observer.js';
 import { fillDouyinChatInput } from './slate-filler.js';
 import { DouyinStreamKeepalive } from './stream-keepalive.js';
-import { isDouyinDomainUrl } from '../domain.js';
+import { detectPageMode, isSupportedExtensionUrl } from '../domain.js';
 
 let currentState: AssistantStateBundle = createDefaultStateBundle();
+let activePageMode: PageMode | null = null;
 let port: chrome.runtime.Port | null = null;
 let drawer: AssistantDrawer | null = null;
-let observer: DouyinChatObserver | null = null;
+let douyinObserver: DouyinChatObserver | null = null;
+let liveControlObserver: LiveControlObserver | null = null;
 let keepalive: DouyinStreamKeepalive | null = null;
 let heartbeatTimer: number | null = null;
 let invalidated = false;
+let bootstrapped = false;
+let spaWatcherStarted = false;
 
 function handleExtensionInvalidated(): void {
   if (invalidated) return;
@@ -32,7 +45,8 @@ function handleExtensionInvalidated(): void {
     window.clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
-  observer?.stop();
+  douyinObserver?.stop();
+  liveControlObserver?.stop();
   keepalive?.stop();
   drawer?.showInvalidatedNotice();
 }
@@ -62,6 +76,85 @@ function sendRuntimeMessage<T>(type: string, payload?: unknown): Promise<T> {
       resolve({ ok: false, error: String(err) } as T);
     }
   });
+}
+
+async function performFillInput(
+  text: string,
+  options?: {
+    onlyIfEmpty?: boolean;
+    commentId?: string;
+    replyToComment?: boolean;
+    commentAuthor?: string;
+    commentText?: string;
+  },
+): Promise<FillResult> {
+  if (activePageMode === 'live_control') {
+    if (options?.replyToComment) {
+      liveControlObserver?.pauseAutoKeepLatestTemporarily(2500);
+    }
+    const targetElement = options?.replyToComment
+      ? liveControlObserver?.getCommentElement(
+          options.commentId,
+          options.commentAuthor,
+          options.commentText,
+        ) || null
+      : null;
+
+    return fillLiveControlChatInput(text, {
+      onlyIfEmpty: options?.onlyIfEmpty,
+      replyToComment: options?.replyToComment,
+      targetElement,
+      targetAuthor: options?.commentAuthor,
+      clearPreviousReply: options?.replyToComment === false,
+    });
+  }
+
+  return fillDouyinChatInput(text, {
+    onlyIfEmpty: options?.onlyIfEmpty,
+    selectors: currentState.selectors,
+  });
+}
+
+async function performSelectComment(comment: {
+  id?: string;
+  author?: string;
+  text?: string;
+}): Promise<{
+  ok: boolean;
+  mentionPrefix?: string;
+  replyBannerText?: string;
+  error?: string;
+}> {
+  if (activePageMode !== 'live_control') {
+    return { ok: false, error: '当前页面不是直播中控台，无法点选回复' };
+  }
+  liveControlObserver?.pauseAutoKeepLatestTemporarily(2800);
+  const el = liveControlObserver?.getCommentElement(comment.id, comment.author, comment.text);
+  if (!el) {
+    return { ok: false, error: '该条评论已滚出实时公屏列表，请直接填入回复' };
+  }
+  const sel = await selectLiveControlCommentElement(el, document);
+  if (!sel.ok) {
+    return { ok: false, error: '未能激活原生回复状态，请尝试直接点击页面评论' };
+  }
+  return {
+    ok: true,
+    mentionPrefix: sel.mentionPrefix,
+    replyBannerText: sel.replyBannerText,
+  };
+}
+
+function getCurrentRoomMetaPayload() {
+  if (liveControlObserver) return liveControlObserver.getRoomMeta();
+  if (douyinObserver) {
+    return { ...douyinObserver.getRoomMeta(), pageMode: 'live_room' as const };
+  }
+  return {
+    roomId: 'unknown',
+    roomTitle: activePageMode === 'live_control' ? '抖音直播中控台' : '抖音直播间',
+    url: location.href,
+    pageMode: activePageMode || ('live_room' as const),
+  };
 }
 
 function connectPort(): void {
@@ -96,15 +189,23 @@ function connectPort(): void {
     }
   }, 20_000);
 
-  if (observer) {
-    port.postMessage({ type: 'ROOM_META', payload: observer.getRoomMeta() });
+  port.postMessage({ type: 'ROOM_META', payload: getCurrentRoomMetaPayload() });
+  if (liveControlObserver) {
+    const products = liveControlObserver.getLatestProducts();
+    if (products.length > 0) {
+      const meta = liveControlObserver.getRoomMeta();
+      port.postMessage({
+        type: 'LIVE_PRODUCTS_SYNC',
+        payload: { roomId: meta.roomId, roomTitle: meta.roomTitle, products },
+      });
+    }
   }
 
   port.onMessage.addListener(async (msg: { type: string; payload?: unknown }) => {
     if (msg.type === 'STATE_CHANGED') {
       currentState = msg.payload as AssistantStateBundle;
       drawer?.setState(currentState);
-      observer?.updateSelectors(currentState.selectors);
+      douyinObserver?.updateSelectors(currentState.selectors);
       keepalive?.updateConfig(currentState.streamKeepaliveConfig);
     } else if (msg.type === 'STREAM_KEEPALIVE_CMD') {
       const cmd = msg.payload as { action?: 'pulse_now' | 'recover_now' };
@@ -132,10 +233,16 @@ function connectPort(): void {
         onlyIfEmpty?: boolean;
         commentId?: string;
         source?: string;
+        replyToComment?: boolean;
+        commentAuthor?: string;
+        commentText?: string;
       };
-      const result = await fillDouyinChatInput(req.text, {
+      const result = await performFillInput(req.text, {
         onlyIfEmpty: req.onlyIfEmpty,
-        selectors: currentState.selectors,
+        commentId: req.commentId,
+        replyToComment: req.replyToComment,
+        commentAuthor: req.commentAuthor,
+        commentText: req.commentText,
       });
       if (result.ok) {
         drawer?.resetInteractionTimer();
@@ -150,6 +257,28 @@ function connectPort(): void {
           source: req.source,
         },
       });
+    } else if (msg.type === 'DOUYIN_SELECT_COMMENT') {
+      const req = msg.payload as {
+        requestId: string;
+        commentId?: string;
+        commentAuthor?: string;
+        commentText?: string;
+      };
+      const selRes = await performSelectComment({
+        id: req.commentId,
+        author: req.commentAuthor,
+        text: req.commentText,
+      });
+      port?.postMessage({
+        type: 'DOUYIN_SELECT_RESULT',
+        payload: { requestId: req.requestId, ...selRes },
+      });
+    } else if (msg.type === 'DOUYIN_REFRESH_CONSOLE_DATA') {
+      await liveControlObserver?.refreshSnapshotNow();
+    } else if (msg.type === 'DOUYIN_SET_AUTO_KEEP_LATEST') {
+      const enabled = Boolean((msg.payload as { enabled?: boolean })?.enabled);
+      liveControlObserver?.setAutoKeepLatest(enabled);
+      drawer?.setAutoKeepLatest(enabled);
     }
   });
 
@@ -170,23 +299,63 @@ function connectPort(): void {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'DOUYIN_FILL_INPUT') {
     (async () => {
-      const req = msg.payload as { text: string; onlyIfEmpty?: boolean };
-      const result = await fillDouyinChatInput(req.text, {
-        onlyIfEmpty: req.onlyIfEmpty,
-        selectors: currentState.selectors,
-      });
+      const req = msg.payload as {
+        text: string;
+        onlyIfEmpty?: boolean;
+        commentId?: string;
+        replyToComment?: boolean;
+        commentAuthor?: string;
+        commentText?: string;
+      };
+      const result = await performFillInput(req.text, req);
       if (result.ok) drawer?.resetInteractionTimer();
       sendResponse(result);
     })();
     return true;
   }
+  if (msg?.type === 'DOUYIN_SELECT_COMMENT') {
+    (async () => {
+      const req = (msg.payload || {}) as {
+        commentId?: string;
+        commentAuthor?: string;
+        commentText?: string;
+      };
+      const res = await performSelectComment({
+        id: req.commentId,
+        author: req.commentAuthor,
+        text: req.commentText,
+      });
+      sendResponse(res);
+    })();
+    return true;
+  }
+  if (msg?.type === 'DOUYIN_REFRESH_CONSOLE_DATA') {
+    (async () => {
+      await liveControlObserver?.refreshSnapshotNow();
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (msg?.type === 'DOUYIN_SET_AUTO_KEEP_LATEST') {
+    const enabled = Boolean((msg.payload as { enabled?: boolean })?.enabled);
+    liveControlObserver?.setAutoKeepLatest(enabled);
+    drawer?.setAutoKeepLatest(enabled);
+    sendResponse({ ok: true });
+    return undefined;
+  }
   return undefined;
 });
 
 async function bootstrap(): Promise<void> {
-  if (!isDouyinDomainUrl(location.href)) {
+  if (bootstrapped) return;
+  const pageMode = detectPageMode(location.href);
+  if (!pageMode || !isSupportedExtensionUrl(location.href)) {
+    watchSpaControlNavigation();
     return;
   }
+  bootstrapped = true;
+  activePageMode = pageMode;
+
   const init = await sendRuntimeMessage<{
     state?: AssistantStateBundle;
     recentComments?: CommentItem[];
@@ -194,6 +363,8 @@ async function bootstrap(): Promise<void> {
     bridgeConnected?: boolean;
     cloudStatus?: CloudClientStatus;
     extensionUpdate?: ExtensionUpdateInfo | null;
+    liveProducts?: LiveConsoleProductItem[];
+    liveMetrics?: LiveConsoleMetricsSnapshot | null;
   }>('GET_INIT_DATA');
 
   if (init?.state) {
@@ -204,18 +375,28 @@ async function bootstrap(): Promise<void> {
     onSaveState: async (next) => {
       currentState = next;
       await sendRuntimeMessage('SAVE_STATE', next);
-      observer?.updateSelectors(next.selectors);
+      douyinObserver?.updateSelectors(next.selectors);
       keepalive?.updateConfig(next.streamKeepaliveConfig);
     },
-    onFill: async (text, commentId, source, onlyIfEmpty) => {
-      const result = await fillDouyinChatInput(text, {
+    onFill: async (text, commentId, source, onlyIfEmpty, options) => {
+      const result = await performFillInput(text, {
         onlyIfEmpty,
-        selectors: currentState.selectors,
+        commentId,
+        replyToComment: options?.replyToComment,
+        commentAuthor: options?.commentAuthor,
+        commentText: options?.commentText,
       });
       if (result.ok) {
         await sendRuntimeMessage('MARK_TOPIC_FILLED', { commentId, text, source });
       }
       return result;
+    },
+    onSelectComment: async (comment) => performSelectComment(comment),
+    onRefreshConsoleData: async () => {
+      await liveControlObserver?.refreshSnapshotNow();
+    },
+    onSetAutoKeepLatest: async (enabled) => {
+      liveControlObserver?.setAutoKeepLatest(enabled);
     },
     onAiDraft: async (comment, userContext) =>
       sendRuntimeMessage<LlmDraftResult>('LLM_DRAFT', { comment, userContext }),
@@ -241,7 +422,7 @@ async function bootstrap(): Promise<void> {
       );
       if (res?.state) {
         currentState = res.state;
-        observer?.updateSelectors(res.state.selectors);
+        douyinObserver?.updateSelectors(res.state.selectors);
         keepalive?.updateConfig(res.state.streamKeepaliveConfig);
       }
       return res;
@@ -286,6 +467,56 @@ async function bootstrap(): Promise<void> {
       ),
   });
 
+  if (pageMode === 'live_control') {
+    liveControlObserver = new LiveControlObserver({
+      onComment: (comment) => {
+        if (port) {
+          try {
+            port.postMessage({ type: 'COMMENT_CAPTURED', payload: comment });
+          } catch {
+            // wait for reconnect
+          }
+        }
+        const matches = matchFaqs(comment.text, currentState.faqs);
+        const record = buildTopicRecordFromComment(comment, matches);
+        drawer?.pushComment(comment, record);
+      },
+      onRoomChange: (meta) => {
+        drawer?.setRoomMeta(meta);
+        try {
+          port?.postMessage({ type: 'ROOM_META', payload: meta });
+        } catch {
+          // ignore
+        }
+      },
+      onProductsChange: (products, meta) => {
+        drawer?.setLiveProducts(products);
+        try {
+          port?.postMessage({
+            type: 'LIVE_PRODUCTS_SYNC',
+            payload: { roomId: meta.roomId, roomTitle: meta.roomTitle, products },
+          });
+        } catch {
+          // ignore
+        }
+      },
+      onMetricsSnapshot: (snapshot, meta) => {
+        drawer?.setLiveMetrics(snapshot);
+        try {
+          port?.postMessage({
+            type: 'LIVE_METRICS_SNAPSHOT',
+            payload: { roomId: meta.roomId, roomTitle: meta.roomTitle, snapshot },
+          });
+        } catch {
+          // ignore
+        }
+      },
+    });
+    drawer.setRoomMeta(liveControlObserver.getRoomMeta());
+    if (init?.liveProducts?.length) drawer.setLiveProducts(init.liveProducts);
+    if (init?.liveMetrics) drawer.setLiveMetrics(init.liveMetrics);
+  }
+
   drawer.setInitialData(
     currentState,
     init?.recentComments || [],
@@ -307,7 +538,13 @@ async function bootstrap(): Promise<void> {
       // Ignore if the extension context reloaded before completion.
     });
 
-  observer = new DouyinChatObserver(currentState.selectors, {
+  if (pageMode === 'live_control') {
+    connectPort();
+    liveControlObserver?.start();
+    return;
+  }
+
+  douyinObserver = new DouyinChatObserver(currentState.selectors, {
     onComment: (comment) => {
       keepalive?.notifyCommentReceived(comment.timestamp);
       if (port) {
@@ -322,8 +559,10 @@ async function bootstrap(): Promise<void> {
       drawer?.pushComment(comment, record);
     },
     onRoomChange: (meta) => {
+      const payload = { ...meta, pageMode: 'live_room' as const };
+      drawer?.setRoomMeta(payload);
       try {
-        port?.postMessage({ type: 'ROOM_META', payload: meta });
+        port?.postMessage({ type: 'ROOM_META', payload });
       } catch {
         // ignore
       }
@@ -332,7 +571,7 @@ async function bootstrap(): Promise<void> {
 
   keepalive = new DouyinStreamKeepalive(currentState.streamKeepaliveConfig, {
     getRoomMeta: () =>
-      observer?.getRoomMeta() ?? { roomId: 'unknown', roomTitle: '抖音直播间', url: location.href },
+      douyinObserver?.getRoomMeta() ?? { roomId: 'unknown', roomTitle: '抖音直播间', url: location.href },
     onStatusChange: (status) => {
       drawer?.setKeepaliveStatus(status);
       try {
@@ -351,8 +590,25 @@ async function bootstrap(): Promise<void> {
   });
 
   connectPort();
-  observer.start();
+  douyinObserver.start();
   keepalive.start();
+}
+
+function watchSpaControlNavigation(): void {
+  if (spaWatcherStarted) return;
+  const host = location.hostname.toLowerCase();
+  if (host !== 'fxg.jinritemai.com' && host !== 'buyin.jinritemai.com') return;
+  spaWatcherStarted = true;
+  const timer = window.setInterval(() => {
+    if (bootstrapped) {
+      window.clearInterval(timer);
+      return;
+    }
+    if (isSupportedExtensionUrl(location.href)) {
+      window.clearInterval(timer);
+      void bootstrap();
+    }
+  }, 1500);
 }
 
 void bootstrap();

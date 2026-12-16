@@ -218,6 +218,7 @@ export function buildTopicRecordFromComment(
     roomTitle: comment.roomTitle,
     author: comment.author,
     authorKey: comment.authorKey,
+    userTags: comment.userTags?.length ? [...comment.userTags] : undefined,
     text: comment.text,
     isQuestion: comment.isQuestion,
     isAnchor: comment.isAnchor,
@@ -543,6 +544,15 @@ export function matchStoreForRoom(
         .filter(Boolean);
       if (patterns.some((p) => urlLower.includes(p))) {
         return { store, matchedBy: 'urlPattern' };
+      }
+    }
+  }
+
+  if (titleLower) {
+    for (const store of stores) {
+      const nameLower = (store.name || '').trim().toLowerCase();
+      if (nameLower.length >= 2 && titleLower.includes(nameLower)) {
+        return { store, matchedBy: 'titleKeyword' };
       }
     }
   }

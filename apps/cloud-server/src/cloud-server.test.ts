@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
-import type { CloudTopicRecord, ConfigBundlePackage } from '@douyin-assistant/shared';
+import { formatDateKey, type CloudTopicRecord, type ConfigBundlePackage } from '@douyin-assistant/shared';
 import { createCloudServer } from './index.js';
 
 const cleanupDirs: string[] = [];
@@ -649,6 +649,197 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       }>(`${base}/api/admin/ai/analyze-jobs`, { token: login.token });
       expect(jobsList.ok).toBe(true);
       expect(jobsList.jobs.some((j) => j.id === started.job.id)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('syncs live control products and cumulative metrics, analyzes hot/potential links, and imports to library', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-live-console-test-'));
+    cleanupDirs.push(tempRoot);
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-888888',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const login = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      const token = login.token;
+
+      const cfgRes = await jsonRequest<{
+        ok: boolean;
+        state: { stores: Array<{ id: string; name: string }> };
+      }>(`${base}/api/admin/config`, { token });
+      const targetStoreId = cfgRes.state.stores[0].id;
+      const targetStoreTitle = cfgRes.state.stores[0].name;
+      const now = Date.now();
+      const today = formatDateKey(now);
+
+      // 1. Sync buyer topic with userTags referencing 2号链接
+      const topicSync = await jsonRequest<{ ok: boolean; acceptedCount: number }>(
+        `${base}/api/client/topics`,
+        {
+          method: 'POST',
+          token,
+          body: JSON.stringify({
+            clientType: 'extension',
+            records: [
+              {
+                id: 'cmt_console_1',
+                date: today,
+                timestamp: now - 30_000,
+                roomId: `live-control:${targetStoreTitle}`,
+                roomTitle: `${targetStoreTitle} · 直播中控台`,
+                author: '买家Alice',
+                userTags: ['待支付', '求讲解'],
+                text: '看看2号链接细节',
+                isQuestion: true,
+                topics: ['看货展示'],
+                filledText: '2号链接马上安排细节演示',
+              },
+            ],
+          }),
+        },
+      );
+      expect(topicSync.ok).toBe(true);
+      expect(topicSync.acceptedCount).toBe(1);
+
+      // 2. Sync live control products
+      const prodSync = await jsonRequest<{ ok: boolean; upsertedCount: number }>(
+        `${base}/api/client/live-products`,
+        {
+          method: 'POST',
+          token,
+          body: JSON.stringify({
+            date: today,
+            roomId: `live-control:${targetStoreTitle}`,
+            roomTitle: `${targetStoreTitle} · 直播中控台`,
+            products: [
+              {
+                linkIndex: 2,
+                linkNo: '2号链接',
+                productId: 'prod_998877',
+                title: '黑金岩板餐边柜2号款',
+                thumbnailUrl: 'https://img.example.com/p2.jpg',
+                minPriceYuan: 1460,
+                payOrderGmvYuan: 0,
+                payOrderNum: 0,
+                clickUcnt: 88,
+                exposureUcnt: 400,
+              },
+            ],
+          }),
+        },
+      );
+      expect(prodSync.ok).toBe(true);
+      expect(prodSync.upsertedCount).toBe(1);
+
+      // 3. Sync cumulative live metrics snapshot
+      const metricSync = await jsonRequest<{ ok: boolean; accepted: boolean }>(
+        `${base}/api/client/live-metrics`,
+        {
+          method: 'POST',
+          token,
+          body: JSON.stringify({
+            date: today,
+            roomId: `live-control:${targetStoreTitle}`,
+            roomTitle: `${targetStoreTitle} · 直播中控台`,
+            snapshot: {
+              timestamp: now,
+              granularity: 'cumulative',
+              liveStatus: '直播中',
+              cumulativeGmvYuan: 29600,
+              onlineUserCount: 42,
+              watchPayRatePct: 0.72,
+              uvValueYuan: 9.29,
+              newFansCount: 52,
+              avgWatchDurationSec: 120,
+              deltaOrders: 1,
+              deltaGmvYuan: 1460,
+              newOrderLinks: [
+                {
+                  linkIndex: 2,
+                  linkNo: '2号链接',
+                  productId: 'prod_998877',
+                  title: '黑金岩板餐边柜2号款',
+                  deltaOrders: 1,
+                  deltaGmvYuan: 1460,
+                  totalOrders: 1,
+                  totalGmvYuan: 1460,
+                },
+              ],
+            },
+          }),
+        },
+      );
+      expect(metricSync.ok).toBe(true);
+      expect(metricSync.accepted).toBe(true);
+
+      // 4. Query admin live-products & live-metrics analytics
+      const prodReport = await jsonRequest<{
+        ok: boolean;
+        summary: {
+          potentialCount: number;
+          items: Array<{ productId: string; mentionCount: number; heatLevel: string }>;
+        };
+      }>(
+        `${base}/api/admin/live-products?date=${today}&storeId=${encodeURIComponent(targetStoreId)}`,
+        { token },
+      );
+      expect(prodReport.ok).toBe(true);
+      expect(prodReport.summary.items[0].productId).toBe('prod_998877');
+      expect(prodReport.summary.items[0].mentionCount).toBe(1);
+      expect(prodReport.summary.items[0].heatLevel).toBe('potential');
+
+      const metricsReport = await jsonRequest<{
+        ok: boolean;
+        analytics: { snapshotCount: number; totalDeltaOrders: number; orderSpikes: unknown[] };
+      }>(
+        `${base}/api/admin/live-metrics?date=${today}&storeId=${encodeURIComponent(targetStoreId)}&bucketMinutes=30`,
+        { token },
+      );
+      expect(metricsReport.ok).toBe(true);
+      expect(metricsReport.analytics.snapshotCount).toBe(1);
+      expect(metricsReport.analytics.totalDeltaOrders).toBe(1);
+      expect(metricsReport.analytics.orderSpikes).toHaveLength(1);
+
+      // 5. Import product into store knowledge library
+      const imported = await jsonRequest<{
+        ok: boolean;
+        addedCount: number;
+        updatedCount: number;
+      }>(`${base}/api/admin/live-products/import-to-library`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          storeId: targetStoreId,
+          pushToClients: false,
+          items: [
+            {
+              linkIndex: 9,
+              linkNo: '9号链接',
+              productId: 'prod_998877',
+              title: '黑金岩板餐边柜9号款',
+              thumbnailUrl: 'https://img.example.com/p9.jpg',
+              minPriceYuan: 1460,
+              payOrderGmvYuan: 1460,
+              payOrderNum: 1,
+              updatedAt: now,
+            },
+          ],
+        }),
+      });
+      expect(imported.ok).toBe(true);
+      expect(imported.addedCount + imported.updatedCount).toBe(1);
     } finally {
       await app.close();
     }

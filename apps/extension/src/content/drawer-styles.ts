@@ -726,4 +726,165 @@ pre.diag {
     transform: translateX(calc(-100vw - 100%));
   }
 }
+
+/* Live Control Console Mode Styles */
+.console-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.14), rgba(16, 19, 28, 0.92));
+}
+
+.console-badges {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.console-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+.console-pill.video {
+  background: rgba(22, 163, 74, 0.22);
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.4);
+}
+
+.console-pill.no-video {
+  background: rgba(99, 102, 241, 0.22);
+  color: #c7d2fe;
+  border-color: rgba(129, 140, 248, 0.4);
+}
+
+.console-metrics-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 10px;
+  color: #cbd5e1;
+}
+
+.console-metrics-strip strong {
+  display: block;
+  font-size: 11px;
+  color: #f8fafc;
+}
+
+.console-subtabs {
+  display: flex;
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.console-subtab {
+  flex: 1;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.console-subtab.active {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #fff;
+}
+
+.tag-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 8px;
+  background: #10131c;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+}
+
+.tag-chip {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.tag-chip.active {
+  background: #2563eb;
+  border-color: #60a5fa;
+  color: #fff;
+  font-weight: 700;
+}
+
+.tag.tone-amber { background: rgba(245, 158, 11, 0.26); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.4); }
+.tag.tone-orange { background: rgba(249, 115, 22, 0.24); color: #fed7aa; border: 1px solid rgba(249, 115, 22, 0.4); }
+.tag.tone-emerald { background: rgba(16, 185, 129, 0.24); color: #a7f3d0; border: 1px solid rgba(16, 185, 129, 0.4); }
+.tag.tone-teal { background: rgba(20, 184, 166, 0.24); color: #99f6e4; border: 1px solid rgba(20, 184, 166, 0.4); }
+.tag.tone-sky { background: rgba(14, 165, 233, 0.24); color: #bae6fd; border: 1px solid rgba(14, 165, 233, 0.4); }
+.tag.tone-purple { background: rgba(168, 85, 247, 0.24); color: #e9d5ff; border: 1px solid rgba(168, 85, 247, 0.4); }
+.tag.tone-indigo { background: rgba(99, 102, 241, 0.24); color: #c7d2fe; border: 1px solid rgba(99, 102, 241, 0.4); }
+.tag.tone-rose { background: rgba(244, 63, 94, 0.26); color: #fecdd3; border: 1px solid rgba(244, 63, 94, 0.4); }
+.tag.tone-blue { background: rgba(59, 130, 246, 0.24); color: #bfdbfe; border: 1px solid rgba(59, 130, 246, 0.4); }
+.tag.tone-slate { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.35); }
+
+.console-product-card {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  background: #161a26;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 9px;
+  padding: 8px;
+}
+
+.console-product-thumb {
+  width: 46px;
+  height: 46px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #0b0e15;
+}
+
+.console-product-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.console-product-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #f1f5f9;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 `;

@@ -3,10 +3,12 @@ import {
   APP_BRAND_NAME,
   APP_FULL_TITLE,
   APP_VERSION_TAG,
+  analyzeLiveProducts,
   applyConfigBundleImport,
   applyStoreToState,
   buildChatCompletionBody,
   buildChatCompletionUrl,
+  buildLiveTimelineAnalytics,
   buildLlmHeaders,
   buildModeratorMessages,
   buildTopicRecordFromComment,
@@ -14,6 +16,8 @@ import {
   classifyFillActionType,
   classifyTopics,
   computeOperatorKpi,
+  computeOrderDeltas,
+  convertLiveProductToKnowledgeItem,
   copyStoreLibraryBetweenStores,
   createDefaultLlmConfig,
   createDefaultStateBundle,
@@ -28,13 +32,19 @@ import {
   exportTopicsToCsv,
   exportTopicsToMarkdown,
   extractCompletionResponse,
+  extractMentionedLinkNumbers,
   extractUserContext,
   formatEmptyCompletionDiagnostic,
   getWarmupGroups,
+  hasQuestionIntentTag,
   hasSimilarWarmup,
+  KNOWN_BUYER_TAG_LABELS,
   matchFaqs,
   matchStoreForRoom,
+  normalizeBuyerTags,
   normalizeStateBundle,
+  parseChineseAmountYuan,
+  parseChineseDurationSec,
   parseConfigBundle,
   parseDraftReplies,
   parseFaqCsv,
@@ -1058,5 +1068,179 @@ describe('LLM headers, presets, and prompt builders', () => {
     const evCsv = exportOperatorEventsToCsv(events);
     expect(evCsv.startsWith('\uFEFF')).toBe(true);
     expect(evCsv).toContain('亲，发大件专运');
+  });
+
+  it('normalizes 10 console buyer tags, injects hints into AI prompt, and analyzes live products & timeline', () => {
+    expect(KNOWN_BUYER_TAG_LABELS).toHaveLength(10);
+    expect(
+      normalizeBuyerTags(['潜在新客', '主播', '自动回复', '待支付', '已购买', '待支付']),
+    ).toEqual(['待支付', '已购买', '潜在新客']);
+    expect(hasQuestionIntentTag(['已加购', '求讲解'])).toBe(true);
+    expect(hasQuestionIntentTag(['已购买'])).toBe(false);
+
+    const state = createDefaultStateBundle();
+    const taggedMsg = buildModeratorMessages(
+      {
+        author: 'smile',
+        text: '3号有现货吗',
+        topics: ['尺寸规格'],
+        userTags: ['待支付', '问询'],
+      },
+      state.faqs,
+      state.products,
+      state.llmConfig,
+    );
+    expect(taggedMsg[1].content).toContain('待支付');
+    expect(taggedMsg[1].content).toContain('问询');
+
+    expect(extractMentionedLinkNumbers('三号链接什么尺寸？不要拍1 2 4号，高度1.78米')).toEqual([
+      3, 1, 2, 4,
+    ]);
+    expect(extractMentionedLinkNumbers('1.4米48小时发顺丰')).toEqual([]);
+
+    const now = new Date('2026-12-16T20:05:00+08:00').getTime();
+    const prevProds = [
+      {
+        linkIndex: 1,
+        linkNo: '1号链接',
+        productId: 'p1',
+        title: '胡桃木衣帽架',
+        thumbnailUrl: 'https://img/1.jpg',
+        minPriceYuan: 980,
+        payOrderGmvYuan: 4900,
+        payOrderNum: 5,
+        updatedAt: now - 60_000,
+      },
+      {
+        linkIndex: 3,
+        linkNo: '3号链接',
+        productId: 'p3',
+        title: '旋转全身镜衣帽架',
+        thumbnailUrl: 'https://img/3.jpg',
+        minPriceYuan: 1625,
+        payOrderGmvYuan: 0,
+        payOrderNum: 0,
+        clickUcnt: 120,
+        exposureUcnt: 600,
+        updatedAt: now - 60_000,
+      },
+    ];
+    const nextProds = [
+      { ...prevProds[0], payOrderNum: 6, payOrderGmvYuan: 5880, updatedAt: now },
+      prevProds[1],
+    ];
+    const delta = computeOrderDeltas(prevProds, nextProds);
+    expect(delta.deltaOrders).toBe(1);
+    expect(delta.deltaGmvYuan).toBe(980);
+    expect(delta.newOrderLinks[0].linkNo).toBe('1号链接');
+
+    const cloudProds = nextProds.map((p) => ({
+      ...p,
+      id: p.productId,
+      date: '2026-12-16',
+      roomId: 'r1',
+      roomTitle: '敬杰家具旗舰店',
+      syncedAt: now,
+    }));
+    const cloudTopics = [
+      {
+        id: 't1',
+        date: '2026-12-16',
+        timestamp: now - 120_000,
+        roomId: 'r1',
+        roomTitle: '敬杰家具旗舰店',
+        author: '买家1',
+        userTags: ['求讲解'],
+        text: '看看3号链接转起来稳不稳',
+        isQuestion: true,
+        topics: ['功能收纳'],
+        filledText: '1号和3号都很稳哦',
+        operatorId: 'u1',
+        operatorName: '小张',
+      },
+      {
+        id: 't2',
+        date: '2026-12-16',
+        timestamp: now - 60_000,
+        roomId: 'r1',
+        roomTitle: '敬杰家具旗舰店',
+        author: '买家2',
+        text: '1号链接发什么快递，3号怎么买',
+        isQuestion: true,
+        topics: ['物流发货'],
+        operatorId: 'u1',
+        operatorName: '小张',
+      },
+    ];
+
+    const summary = analyzeLiveProducts(cloudProds, cloudTopics, []);
+    expect(summary.hotCount).toBe(1);
+    expect(summary.potentialCount).toBe(1);
+    expect(summary.items[1].heatLevel).toBe('potential');
+    expect(summary.items[1].mentionCount).toBe(2);
+    expect(summary.items[1].lookRequestCount).toBe(1);
+
+    const preserved = convertLiveProductToKnowledgeItem(nextProds[0], {
+      id: 'kb1',
+      linkNo: '1号链接',
+      name: '已有自定义名称',
+      material: '北美黑胡桃实木',
+      specs: '1.78米高',
+      priceInfo: '到手980',
+      shippingInfo: '顺丰包邮',
+      sellingPoints: '稳固不晃',
+      enabled: true,
+    });
+    expect(preserved.material).toBe('北美黑胡桃实木');
+    expect(preserved.douyinProductId).toBe('p1');
+    expect(preserved.thumbnailUrl).toBe('https://img/1.jpg');
+
+    expect(parseChineseAmountYuan('¥2.96万')).toBe(29600);
+    expect(parseChineseDurationSec('1分59秒')).toBe(119);
+
+    const timeline = buildLiveTimelineAnalytics(
+      [
+        {
+          id: 'm1',
+          date: '2026-12-16',
+          timestamp: now - 300_000,
+          roomId: 'r1',
+          roomTitle: '敬杰',
+          granularity: 'cumulative',
+          cumulativeGmvYuan: 26900,
+          onlineUserCount: 38,
+          watchPayRatePct: 0.7,
+          uvValueYuan: 8.54,
+          newFansCount: 51,
+          avgWatchDurationSec: 119,
+        },
+        {
+          id: 'm2',
+          date: '2026-12-16',
+          timestamp: now,
+          roomId: 'r1',
+          roomTitle: '敬杰',
+          granularity: 'cumulative',
+          cumulativeGmvYuan: 27880,
+          onlineUserCount: 45,
+          watchPayRatePct: 0.85,
+          uvValueYuan: 9.2,
+          newFansCount: 55,
+          avgWatchDurationSec: 128,
+          deltaOrders: delta.deltaOrders,
+          deltaGmvYuan: delta.deltaGmvYuan,
+          newOrderLinks: delta.newOrderLinks,
+        },
+      ],
+      cloudTopics,
+      { date: '2026-12-16', bucketMinutes: 30 },
+    );
+    expect(timeline.totalDeltaOrders).toBe(1);
+    expect(timeline.totalDeltaGmvYuan).toBe(980);
+    expect(timeline.orderSpikes).toHaveLength(1);
+    expect(timeline.orderSpikes[0].nearbyCommentCount).toBe(2);
+    expect(timeline.orderSpikes[0].nearbyRepliedCount).toBe(1);
+    expect(timeline.peakGmvBucket?.deltaOrders).toBe(1);
+    expect(timeline.peakConversionBucket?.avgWatchPayRatePct).toBeCloseTo(0.77, 2);
   });
 });

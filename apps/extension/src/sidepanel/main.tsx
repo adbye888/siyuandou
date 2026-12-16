@@ -21,8 +21,10 @@ import {
   formatProductAsTemplateText,
   generateId,
   generateSessionId,
+  getBuyerTagMeta,
   getWarmupGroups,
   hasSimilarWarmup,
+  KNOWN_BUYER_TAG_LABELS,
   KNOWLEDGE_DOC_TEMPLATES,
   LLM_PRESETS,
   MAX_IDLE_WARMUP_SECONDS,
@@ -50,6 +52,8 @@ import {
   type ExtensionUpdateInfo,
   type FillResult,
   type KnowledgeDocItem,
+  type LiveConsoleMetricsSnapshot,
+  type LiveConsoleProductItem,
   type LlmDraftResult,
   type LlmLogEntry,
   type LlmTestResult,
@@ -66,7 +70,7 @@ import {
   type WarmupTopicItem,
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
-import { isDouyinDomainUrl } from '../domain.js';
+import { isSupportedExtensionUrl } from '../domain.js';
 import './sidepanel.css';
 
 type PageKey = 'workspace' | 'topics' | 'settings';
@@ -176,6 +180,13 @@ function SidePanelApp() {
   const [initLoaded, setInitLoaded] = useState(false);
   const [extensionUpdate, setExtensionUpdate] = useState<ExtensionUpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [liveProducts, setLiveProducts] = useState<LiveConsoleProductItem[]>([]);
+  const [liveMetrics, setLiveMetrics] = useState<LiveConsoleMetricsSnapshot | null>(null);
+  const [consoleSubTab, setConsoleSubTab] = useState<'comments' | 'products'>('comments');
+  const [replyToCommentEnabled, setReplyToCommentEnabled] = useState(true);
+  const [autoKeepLatestEnabled, setAutoKeepLatestEnabled] = useState(true);
+  const [selectedTagFilter, setSelectedTagFilter] = useState('ALL');
+  const [productSearchQuery, setProductSearchQuery] = useState('');
 
   const notify = (msg: string, err = false) => setToast({ msg, err });
 
@@ -187,7 +198,7 @@ function SidePanelApp() {
     const checkActiveTab = async () => {
       try {
         const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-        setTabAccess(isDouyinDomainUrl(tab?.url) ? 'allowed' : 'blocked');
+        setTabAccess(isSupportedExtensionUrl(tab?.url) ? 'allowed' : 'blocked');
       } catch {
         setTabAccess('blocked');
       }
@@ -235,6 +246,8 @@ function SidePanelApp() {
         keepaliveStatus: StreamKeepaliveStatus | null;
         bridgeConnected: boolean;
         extensionUpdate?: ExtensionUpdateInfo | null;
+        liveProducts?: LiveConsoleProductItem[];
+        liveMetrics?: LiveConsoleMetricsSnapshot | null;
       }>('GET_INIT_DATA');
       if (init?.state) {
         setState(init.state);
@@ -252,7 +265,12 @@ function SidePanelApp() {
       }
       if (init?.cloudStatus) setCloudStatus(init.cloudStatus);
       if (init?.kpiEvents) setKpiEvents(init.kpiEvents);
-      if (init?.roomStatus) setRoomStatus(init.roomStatus);
+      if (init?.roomStatus) {
+        setRoomStatus(init.roomStatus);
+        if (init.roomStatus.pageMode === 'live_control') setModeGateOpen(false);
+      }
+      if (init?.liveProducts) setLiveProducts(init.liveProducts);
+      if (init?.liveMetrics) setLiveMetrics(init.liveMetrics);
       if (init?.keepaliveStatus) setKeepaliveStatus(init.keepaliveStatus);
       if (init?.recentComments) setComments(init.recentComments);
       if (init?.topicRecords) {
@@ -286,7 +304,13 @@ function SidePanelApp() {
         if (msg.type === 'STATE_CHANGED') {
           setState(msg.payload as AssistantStateBundle);
         } else if (msg.type === 'ROOM_STATUS') {
-          setRoomStatus(msg.payload as RoomStatus);
+          const rs = msg.payload as RoomStatus;
+          setRoomStatus(rs);
+          if (rs?.pageMode === 'live_control') setModeGateOpen(false);
+        } else if (msg.type === 'LIVE_PRODUCTS_UPDATED') {
+          setLiveProducts(Array.isArray(msg.payload) ? (msg.payload as LiveConsoleProductItem[]) : []);
+        } else if (msg.type === 'LIVE_METRICS_UPDATED') {
+          setLiveMetrics((msg.payload as LiveConsoleMetricsSnapshot) || null);
         } else if (msg.type === 'STREAM_KEEPALIVE_STATUS') {
           setKeepaliveStatus(msg.payload as StreamKeepaliveStatus);
         } else if (msg.type === 'BRIDGE_STATUS') {
@@ -342,6 +366,7 @@ function SidePanelApp() {
 
   const idleElapsedSec = Math.floor((nowTick - lastInteractionAt) / 1000);
   useEffect(() => {
+    if (roomStatus.pageMode === 'live_control') return;
     const cfg = state.idleWarmupConfig;
     if (!cfg.enabled) return;
     if (idleElapsedSec < cfg.idleSeconds) return;
@@ -480,18 +505,51 @@ function SidePanelApp() {
     }
   };
 
-  const handleFill = async (text: string, commentId?: string, source?: string) => {
+  const handleFill = async (
+    text: string,
+    commentId?: string,
+    source?: string,
+    replyToCommentOverride?: boolean,
+  ) => {
+    const targetComment = commentId ? comments.find((c) => c.id === commentId) : undefined;
+    const isConsole = roomStatus.pageMode === 'live_control';
+    const replyToComment =
+      isConsole && Boolean(commentId)
+        ? replyToCommentOverride ?? replyToCommentEnabled
+        : false;
     const res = await sendMessage<FillResult>('FILL_LIVE_TAB', {
       text,
       commentId,
       source,
+      replyToComment,
+      commentAuthor: targetComment?.author,
+      commentText: targetComment?.text,
     });
     if (res?.ok) {
       setLastInteractionAt(Date.now());
       if (commentId) setFilledReplies((prev) => ({ ...prev, [commentId]: text }));
       notify(res.message);
     } else {
-      notify(res?.message || '填入失败，请先打开抖音直播间标签页', true);
+      notify(res?.message || '填入失败，请先打开抖音直播间或直播中控台标签页', true);
+    }
+  };
+
+  const handleSelectComment = async (comment: CommentItem) => {
+    const res = await sendMessage<{
+      ok: boolean;
+      mentionPrefix?: string;
+      replyBannerText?: string;
+      error?: string;
+    }>('SELECT_LIVE_COMMENT', {
+      commentId: comment.id,
+      commentAuthor: comment.author,
+      commentText: comment.text,
+    });
+    if (res?.ok) {
+      setActiveCommentId(comment.id);
+      notify(`已点选「${comment.author}」触发 @回复，请输入或填入答疑`);
+    } else {
+      notify(res?.error || '未能点选该评论', true);
     }
   };
 
@@ -593,6 +651,23 @@ function SidePanelApp() {
     [kpiEvents, today, state.kpiTargets],
   );
 
+  const isConsoleMode = roomStatus.pageMode === 'live_control';
+
+  const { tagCounts, taggedTotal } = useMemo(() => {
+    const counts: Record<string, number> = {};
+    let tagged = 0;
+    for (const c of comments) {
+      if (c.isSystem || c.isAnchor) continue;
+      if (c.userTags?.length) {
+        tagged += 1;
+        for (const t of c.userTags) {
+          counts[t] = (counts[t] || 0) + 1;
+        }
+      }
+    }
+    return { tagCounts: counts, taggedTotal: tagged };
+  }, [comments]);
+
   const { filteredComments, noiseFilteredCount, verdictsById } = useMemo(() => {
     const f = state.filterConfig;
     const map: Record<string, CommentFilterVerdict> = {};
@@ -601,6 +676,13 @@ function SidePanelApp() {
     for (const c of comments) {
       if (f.hideSystem && c.isSystem) continue;
       if (f.hideAnchor && c.isAnchor) continue;
+      if (isConsoleMode && selectedTagFilter !== 'ALL') {
+        if (selectedTagFilter === '__TAGGED__') {
+          if (!c.userTags?.length) continue;
+        } else if (!c.userTags?.includes(selectedTagFilter)) {
+          continue;
+        }
+      }
       const verdict = evaluateCommentFilter(c, f);
       map[c.id] = verdict;
       if (!verdict.visibleInAdmin) {
@@ -610,7 +692,7 @@ function SidePanelApp() {
       list.push(c);
     }
     return { filteredComments: list, noiseFilteredCount: noiseCount, verdictsById: map };
-  }, [comments, state.filterConfig, showBlocked]);
+  }, [comments, state.filterConfig, showBlocked, isConsoleMode, selectedTagFilter]);
 
   const threshold = Math.max(
     15,
@@ -618,29 +700,46 @@ function SidePanelApp() {
   );
   const idlePct = Math.min(100, Math.round((idleElapsedSec / threshold) * 100));
   const presetMeta = LLM_PRESETS[state.llmConfig.preset] || LLM_PRESETS['opencode-go'];
-  const showAdminPane = state.roleMode === 'admin' || state.roleMode === 'dual';
-  const showWarmupPane = state.roleMode === 'warmup' || state.roleMode === 'dual';
-  const isDualMode = state.roleMode === 'dual';
+  const showAdminPane = isConsoleMode || state.roleMode === 'admin' || state.roleMode === 'dual';
+  const showWarmupPane = !isConsoleMode && (state.roleMode === 'warmup' || state.roleMode === 'dual');
+  const isDualMode = !isConsoleMode && state.roleMode === 'dual';
 
   if (tabAccess !== 'allowed') {
     return (
       <div className="sp-shell sp-guard-shell">
         <div className="sp-guard-card">
-          <span className="sp-guard-badge">仅限抖音域名</span>
-          <strong>{tabAccess === 'checking' ? '正在识别当前页面...' : '请在 douyin.com 页面使用插件'}</strong>
+          <span className="sp-guard-badge">仅限抖音与直播中控台</span>
+          <strong>
+            {tabAccess === 'checking'
+              ? '正在识别当前页面...'
+              : '请在抖音直播间或直播中控台页面使用插件'}
+          </strong>
           <span className="sp-muted">
             {tabAccess === 'checking'
-              ? '确认当前标签页是否为 douyin.com 或其子域名。'
-              : '此插件会在 douyin.com 及所有 *.douyin.com 子域名页面自动启用，其他网站不会展示悬浮工作台或侧边栏功能。'}
+              ? '确认当前标签页是否为 douyin.com 或抖店/百应直播中控台。'
+              : '此插件会在 douyin.com 直播间与 fxg/buyin.jinritemai.com 直播中控台自动启用，其他网站不会展示工作台或侧边栏功能。'}
           </span>
           {tabAccess === 'blocked' && (
-            <button
-              type="button"
-              className="sp-btn primary"
-              onClick={() => void chrome.tabs.create({ url: 'https://live.douyin.com/' })}
-            >
-              打开抖音直播间
-            </button>
+            <div className="sp-row">
+              <button
+                type="button"
+                className="sp-btn primary"
+                onClick={() => void chrome.tabs.create({ url: 'https://live.douyin.com/' })}
+              >
+                打开抖音直播间
+              </button>
+              <button
+                type="button"
+                className="sp-btn"
+                onClick={() =>
+                  void chrome.tabs.create({
+                    url: 'https://fxg.jinritemai.com/ffa/content-tool/live/control',
+                  })
+                }
+              >
+                打开直播中控台
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -659,7 +758,7 @@ function SidePanelApp() {
     );
   }
 
-  if (modeGateOpen) {
+  if (modeGateOpen && !isConsoleMode) {
     const chooseMode = (roleMode: WorkspaceRoleMode) => {
       setModeGateOpen(false);
       handleSwitchRole(roleMode);
@@ -798,33 +897,100 @@ function SidePanelApp() {
 
         {page === 'workspace' ? (
           <>
-            <div className="sp-role-switch">
-              <button
-                className={`sp-role-btn ${state.roleMode === 'admin' ? 'admin' : ''}`}
-                onClick={() => handleSwitchRole('admin')}
-              >
-                管理员 · 答疑
-              </button>
-              <button
-                className={`sp-role-btn ${state.roleMode === 'warmup' ? 'warmup' : ''}`}
-                onClick={() => handleSwitchRole('warmup')}
-              >
-                暖场 · 提问
-              </button>
-              <button
-                className={`sp-role-btn ${state.roleMode === 'dual' ? 'dual' : ''}`}
-                onClick={() => handleSwitchRole('dual')}
-              >
-                双模式
-              </button>
-            </div>
+            {isConsoleMode ? (
+              <div className="sp-console-banner">
+                <div className="sp-between">
+                  <div className="sp-row">
+                    <span className="sp-console-pill">直播中控台 · 管理员模式</span>
+                    <span
+                      className={`sp-console-pill ${
+                        roomStatus.consoleVideoMode === 'video' ? 'video' : 'no-video'
+                      }`}
+                    >
+                      {roomStatus.consoleVideoMode === 'video' ? '有画面模式' : '无画面模式'}
+                    </span>
+                  </div>
+                  <button
+                    className="sp-btn"
+                    onClick={() =>
+                      void sendMessage('REFRESH_CONSOLE_DATA').then(() =>
+                        notify('已触发中控台商品与累计指标刷新'),
+                      )
+                    }
+                  >
+                    刷新数据
+                  </button>
+                </div>
+                {liveMetrics && (
+                  <div className="sp-console-metrics">
+                    <div>
+                      累计成交
+                      <strong>
+                        {liveMetrics.cumulativeGmvYuan >= 10_000
+                          ? `¥${(liveMetrics.cumulativeGmvYuan / 10_000).toFixed(2)}万`
+                          : `¥${liveMetrics.cumulativeGmvYuan.toFixed(0)}`}
+                      </strong>
+                    </div>
+                    <div>
+                      在线人数
+                      <strong>{liveMetrics.onlineUserCount}</strong>
+                    </div>
+                    <div>
+                      观看成交
+                      <strong>{liveMetrics.watchPayRatePct.toFixed(2)}%</strong>
+                    </div>
+                    <div>
+                      UV价值
+                      <strong>¥{liveMetrics.uvValueYuan.toFixed(2)}</strong>
+                    </div>
+                  </div>
+                )}
+                <div className="sp-console-subtabs">
+                  <button
+                    className={`sp-console-subtab ${consoleSubTab === 'comments' ? 'active' : ''}`}
+                    onClick={() => setConsoleSubTab('comments')}
+                  >
+                    公屏答疑
+                  </button>
+                  <button
+                    className={`sp-console-subtab ${consoleSubTab === 'products' ? 'active' : ''}`}
+                    onClick={() => setConsoleSubTab('products')}
+                  >
+                    直播商品 ({liveProducts.length})
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="sp-role-switch">
+                <button
+                  className={`sp-role-btn ${state.roleMode === 'admin' ? 'admin' : ''}`}
+                  onClick={() => handleSwitchRole('admin')}
+                >
+                  管理员 · 答疑
+                </button>
+                <button
+                  className={`sp-role-btn ${state.roleMode === 'warmup' ? 'warmup' : ''}`}
+                  onClick={() => handleSwitchRole('warmup')}
+                >
+                  暖场 · 提问
+                </button>
+                <button
+                  className={`sp-role-btn ${state.roleMode === 'dual' ? 'dual' : ''}`}
+                  onClick={() => handleSwitchRole('dual')}
+                >
+                  双模式
+                </button>
+              </div>
+            )}
             <div className="sp-room">
               <span>{roomStatus.connected ? `🟢 ${roomStatus.roomTitle}` : `⚪ ${roomStatus.roomTitle}`}</span>
               <span>
-                {keepaliveStatus && keepaliveStatus.pausedDurationSec > 0
+                {!isConsoleMode && keepaliveStatus && keepaliveStatus.pausedDurationSec > 0
                   ? `暂停 ${keepaliveStatus.pausedDurationSec}s · `
                   : ''}
-                静默 {idleElapsedSec}s / {threshold}s
+                {isConsoleMode
+                  ? `已采 ${comments.length} 条 · 商品 ${liveProducts.length} 款`
+                  : `静默 ${idleElapsedSec}s / ${threshold}s`}
               </span>
             </div>
           </>
@@ -885,7 +1051,77 @@ function SidePanelApp() {
       )}
 
       <div className="sp-body">
-        {page === 'workspace' && showAdminPane && (
+        {page === 'workspace' && isConsoleMode && consoleSubTab === 'products' && (
+          <>
+            <div className="sp-row">
+              <input
+                className="sp-input"
+                placeholder="搜链接编号 / 商品标题 / 商品ID..."
+                value={productSearchQuery}
+                onChange={(e) => setProductSearchQuery(e.target.value)}
+              />
+              <button
+                className="sp-btn primary"
+                style={{ whiteSpace: 'nowrap' }}
+                onClick={() =>
+                  void sendMessage('REFRESH_CONSOLE_DATA').then(() => notify('已刷新中控台直播商品'))
+                }
+              >
+                刷新
+              </button>
+            </div>
+            {liveProducts
+              .filter((p) => {
+                const q = productSearchQuery.trim().toLowerCase();
+                return (
+                  !q ||
+                  p.title.toLowerCase().includes(q) ||
+                  p.linkNo.toLowerCase().includes(q) ||
+                  p.productId.toLowerCase().includes(q)
+                );
+              })
+              .slice(0, 60)
+              .map((p) => (
+                <div key={`${p.productId}_${p.linkIndex}`} className="sp-console-product">
+                  {p.thumbnailUrl && <img src={p.thumbnailUrl} alt={p.title} />}
+                  <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    <div className="sp-row wrap">
+                      <span className="sp-tag q">{p.linkNo}</span>
+                      {p.isExplaining && <span className="sp-tag ok">讲解中</span>}
+                      {p.payOrderNum > 0 && <span className="sp-tag amber">售{p.payOrderNum}单</span>}
+                    </div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600 }}>{p.title}</div>
+                    <div className="sp-muted">
+                      到手价 {p.minPriceYuan > 0 ? `¥${p.minPriceYuan}` : '-'} · 成交 ¥
+                      {p.payOrderGmvYuan.toFixed(0)} · ID:{p.productId.slice(-6)}
+                    </div>
+                    <div>
+                      <button
+                        className="sp-btn success"
+                        onClick={() =>
+                          void handleFill(
+                            `${p.linkNo}【${p.title.slice(0, 14)}】当前直播间到手价 ¥${p.minPriceYuan}，可点击下方小黄车查看规格细节哦`,
+                            undefined,
+                            'product',
+                            false,
+                          )
+                        }
+                      >
+                        引用到回复框
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            {liveProducts.length === 0 && (
+              <div className="sp-card sp-muted">
+                暂未获取到中控台直播商品，请确认中控台“直播商品”已加载后点击上方刷新。
+              </div>
+            )}
+          </>
+        )}
+
+        {page === 'workspace' && showAdminPane && (!isConsoleMode || consoleSubTab === 'comments') && (
           <>
             {isDualMode && (
               <div className="sp-mode-heading admin">
@@ -938,8 +1174,63 @@ function SidePanelApp() {
                   />
                   只看提问
                 </label>
+                {isConsoleMode && (
+                  <>
+                    <label className="sp-row sp-muted">
+                      <input
+                        type="checkbox"
+                        checked={replyToCommentEnabled}
+                        onChange={(e) => setReplyToCommentEnabled(e.target.checked)}
+                      />
+                      点选@买家
+                    </label>
+                    <label className="sp-row sp-muted">
+                      <input
+                        type="checkbox"
+                        checked={autoKeepLatestEnabled}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setAutoKeepLatestEnabled(next);
+                          void sendMessage('SET_AUTO_KEEP_LATEST', { enabled: next });
+                        }}
+                      />
+                      展开新消息
+                    </label>
+                  </>
+                )}
               </div>
             </div>
+
+            {isConsoleMode && (
+              <div className="sp-chips">
+                <button
+                  type="button"
+                  className={`sp-chip ${selectedTagFilter === 'ALL' ? 'active' : ''}`}
+                  onClick={() => setSelectedTagFilter('ALL')}
+                >
+                  全部
+                </button>
+                <button
+                  type="button"
+                  className={`sp-chip ${selectedTagFilter === '__TAGGED__' ? 'active' : ''}`}
+                  onClick={() =>
+                    setSelectedTagFilter(selectedTagFilter === '__TAGGED__' ? 'ALL' : '__TAGGED__')
+                  }
+                >
+                  有标签({taggedTotal})
+                </button>
+                {KNOWN_BUYER_TAG_LABELS.map((lbl) => (
+                  <button
+                    key={lbl}
+                    type="button"
+                    className={`sp-chip ${selectedTagFilter === lbl ? 'active' : ''}`}
+                    onClick={() => setSelectedTagFilter(selectedTagFilter === lbl ? 'ALL' : lbl)}
+                  >
+                    {tagCounts[lbl] ? `${lbl}(${tagCounts[lbl]})` : lbl}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {llmMetrics.lastTtftMs && (
               <div className="sp-muted">
@@ -967,6 +1258,14 @@ function SidePanelApp() {
                   <div className="sp-between">
                     <div className="sp-row wrap">
                       <strong>{c.author}</strong>
+                      {(c.userTags || []).map((tag) => {
+                        const meta = getBuyerTagMeta(tag);
+                        return (
+                          <span key={tag} className={`sp-tag tone-${meta.tone}`}>
+                            {tag}
+                          </span>
+                        );
+                      })}
                       {c.isQuestion && <span className="sp-tag q">问</span>}
                       {ctx.length > 0 && <span className="sp-tag">上下文×{ctx.length}</span>}
                       {filledReplies[c.id] && <span className="sp-tag ok">已填入</span>}
@@ -1003,8 +1302,16 @@ function SidePanelApp() {
                             className="sp-btn success"
                             onClick={() => void handleFill(aiDrafts[0], c.id, 'ai')}
                           >
-                            填入答疑
+                            {isConsoleMode && replyToCommentEnabled ? '点选并填入' : '填入答疑'}
                           </button>
+                          {isConsoleMode && replyToCommentEnabled && (
+                            <button
+                              className="sp-btn"
+                              onClick={() => void handleFill(aiDrafts[0], c.id, 'ai', false)}
+                            >
+                              直填
+                            </button>
+                          )}
                         </div>
                       </div>
                       <div>{aiDrafts[0]}</div>
@@ -1031,8 +1338,18 @@ function SidePanelApp() {
                             className="sp-btn success"
                             onClick={() => void handleFill(matches[0].faq.answer, c.id, 'faq')}
                           >
-                            填入答疑
+                            {isConsoleMode && replyToCommentEnabled ? '点选并填入' : '填入答疑'}
                           </button>
+                          {isConsoleMode && replyToCommentEnabled && (
+                            <button
+                              className="sp-btn"
+                              onClick={() =>
+                                void handleFill(matches[0].faq.answer, c.id, 'faq', false)
+                              }
+                            >
+                              直填
+                            </button>
+                          )}
                         </div>
                       </div>
                       <div>{matches[0].faq.answer}</div>
@@ -1047,6 +1364,11 @@ function SidePanelApp() {
                     >
                       {loadingCommentId === c.id ? 'AI分析中...' : '✨ AI 起草'}
                     </button>
+                    {isConsoleMode && (
+                      <button className="sp-btn" onClick={() => void handleSelectComment(c)}>
+                        点选提问
+                      </button>
+                    )}
                     <button
                       className="sp-btn amber"
                       onClick={() => void handleAddQuestionToWarmup(c.text, c.topics)}
@@ -2865,7 +3187,7 @@ function SidePanelApp() {
         )}
       </div>
 
-      {page === 'workspace' && showAdminPane && (
+      {page === 'workspace' && showAdminPane && (!isConsoleMode || consoleSubTab === 'comments') && (
         <div className="sp-footer">
           <div className="sp-between">
             <span className="sp-muted">
@@ -2887,8 +3209,20 @@ function SidePanelApp() {
               style={{ flex: 1 }}
               onClick={() => void handleFill(composerText, activeCommentId, 'composer')}
             >
-              填入答疑
+              {isConsoleMode && activeCommentId && replyToCommentEnabled
+                ? '点选并填入'
+                : isConsoleMode
+                  ? '直接填入'
+                  : '填入答疑'}
             </button>
+            {isConsoleMode && activeCommentId && replyToCommentEnabled && (
+              <button
+                className="sp-btn"
+                onClick={() => void handleFill(composerText, activeCommentId, 'composer', false)}
+              >
+                直接填入
+              </button>
+            )}
             <button
               className="sp-btn"
               onClick={() => {

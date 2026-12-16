@@ -1705,3 +1705,120 @@ table.tbl tr:last-child td {
     grid-template-columns: 1fr;
   }
 }
+
+/* Live Control Analytics & Combo Chart */
+.live-metrics-kpi-grid {
+  grid-template-columns: repeat(6, minmax(120px, 1fr));
+  margin-bottom: 10px;
+}
+
+.live-champion-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.live-champion-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.live-chart-panel {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #080d14;
+  padding: 12px;
+}
+
+.live-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.live-chart-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.live-chart-legend i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+}
+
+.live-chart-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.live-combo-svg {
+  width: 100%;
+  height: 220px;
+  display: block;
+}
+
+.live-chart-tooltip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--primary-border);
+  border-radius: 6px;
+  background: rgba(79, 140, 255, 0.08);
+  font-size: 12px;
+}
+
+.live-spike-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.live-spike-item {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.live-product-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1px solid var(--border-strong);
+  background: #060a0f;
+}
+
+.live-product-thumb.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+@media (max-width: 1080px) {
+  .live-metrics-kpi-grid {
+    grid-template-columns: repeat(3, minmax(120px, 1fr));
+  }
+
+  .live-champion-grid {
+    grid-template-columns: 1fr;
+  }
+}

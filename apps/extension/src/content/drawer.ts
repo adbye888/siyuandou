@@ -14,8 +14,10 @@ import {
   formatProductAsTemplateText,
   generateId,
   generateSessionId,
+  getBuyerTagMeta,
   getWarmupGroups,
   hasSimilarWarmup,
+  KNOWN_BUYER_TAG_LABELS,
   KNOWLEDGE_DOC_TEMPLATES,
   LLM_PRESETS,
   MAX_IDLE_WARMUP_SECONDS,
@@ -33,11 +35,15 @@ import {
   type BlockMatchMode,
   type CloudClientStatus,
   type CommentItem,
+  type ConsoleVideoMode,
   type ExtensionUpdateInfo,
   type FillResult,
   type KnowledgeDocItem,
+  type LiveConsoleMetricsSnapshot,
+  type LiveConsoleProductItem,
   type LlmDraftResult,
   type LlmTestResult,
+  type PageMode,
   type PromptVariableKey,
   type RemoteNoticePayload,
   type StreamKeepaliveStatus,
@@ -55,7 +61,20 @@ export interface DrawerCallbacks {
     commentId?: string,
     source?: string,
     onlyIfEmpty?: boolean,
+    options?: {
+      replyToComment?: boolean;
+      commentAuthor?: string;
+      commentText?: string;
+    },
   ) => Promise<FillResult>;
+  onSelectComment?: (comment: CommentItem) => Promise<{
+    ok: boolean;
+    mentionPrefix?: string;
+    replyBannerText?: string;
+    error?: string;
+  }>;
+  onRefreshConsoleData?: () => Promise<void>;
+  onSetAutoKeepLatest?: (enabled: boolean) => Promise<void>;
   onAiDraft: (comment: CommentItem, userContext: UserContextTurn[]) => Promise<LlmDraftResult>;
   onAiWarmup: (recentWarmups: string[], recentViewerTopics: string[]) => Promise<LlmDraftResult>;
   onLlmTest: (config: AssistantStateBundle['llmConfig']) => Promise<LlmTestResult>;
@@ -136,6 +155,15 @@ export class AssistantDrawer {
   private autoDraftedIds = new Set<string>();
   private composerText = '';
   private activeCommentId: string | undefined;
+  private pageMode: PageMode = 'live_room';
+  private consoleVideoMode: ConsoleVideoMode = 'no_video';
+  private consoleSubTab: 'comments' | 'products' = 'comments';
+  private replyToCommentEnabled = true;
+  private autoKeepLatestEnabled = true;
+  private selectedTagFilter = 'ALL';
+  private liveProducts: LiveConsoleProductItem[] = [];
+  private liveMetrics: LiveConsoleMetricsSnapshot | null = null;
+  private productSearchQuery = '';
 
   private lastInteractionAt = Date.now();
   private lastWarmupAlertAt = 0;
@@ -156,6 +184,8 @@ export class AssistantDrawer {
   private pillEl!: HTMLButtonElement;
   private drawerEl!: HTMLDivElement;
   private roleBarEl!: HTMLDivElement;
+  private roleSwitchEl!: HTMLDivElement;
+  private consoleHeaderEl!: HTMLDivElement;
   private storeSelectEl!: HTMLSelectElement;
   private adminRoleBtn!: HTMLButtonElement;
   private warmupRoleBtn!: HTMLButtonElement;
@@ -258,7 +288,57 @@ export class AssistantDrawer {
     if (this.page === 'settings') this.renderPage();
   }
 
+  setRoomMeta(meta: {
+    pageMode?: PageMode;
+    consoleVideoMode?: ConsoleVideoMode;
+    roomId?: string;
+    roomTitle?: string;
+  }): void {
+    const prevPageMode = this.pageMode;
+    const prevVideoMode = this.consoleVideoMode;
+    if (meta.pageMode) this.pageMode = meta.pageMode;
+    if (meta.consoleVideoMode) this.consoleVideoMode = meta.consoleVideoMode;
+    if (this.pageMode === 'live_control') {
+      this.drawerEl.querySelector('.mode-gate-overlay')?.remove();
+    }
+    if (prevPageMode !== this.pageMode || prevVideoMode !== this.consoleVideoMode) {
+      this.renderAll();
+    }
+  }
+
+  setLiveProducts(products: LiveConsoleProductItem[]): void {
+    this.liveProducts = products;
+    this.renderConsoleBar();
+    if (
+      this.page === 'workspace' &&
+      this.pageMode === 'live_control' &&
+      this.consoleSubTab === 'products'
+    ) {
+      this.renderPage();
+    }
+  }
+
+  setLiveMetrics(snapshot: LiveConsoleMetricsSnapshot): void {
+    this.liveMetrics = snapshot;
+    this.renderConsoleBar();
+  }
+
+  setAutoKeepLatest(enabled: boolean): void {
+    this.autoKeepLatestEnabled = Boolean(enabled);
+    if (this.page === 'workspace' && this.pageMode === 'live_control') {
+      this.renderConsoleBar();
+    }
+  }
+
+  private get isConsoleMode(): boolean {
+    return this.pageMode === 'live_control';
+  }
+
   private showModeGate(): void {
+    if (this.isConsoleMode) {
+      this.drawerEl.querySelector('.mode-gate-overlay')?.remove();
+      return;
+    }
     this.drawerEl.querySelector('.mode-gate-overlay')?.remove();
     const overlay = el('div', 'mode-gate-overlay');
     const card = el('div', 'mode-gate-card');
@@ -444,7 +524,9 @@ export class AssistantDrawer {
     if (cloudStatus) this.cloudStatus = cloudStatus;
     this.refreshWarmupPool(false);
     this.renderAll();
-    this.showModeGate();
+    if (!this.isConsoleMode) {
+      this.showModeGate();
+    }
   }
 
   setBridgeConnected(connected: boolean): void {
@@ -472,7 +554,7 @@ export class AssistantDrawer {
       const autoMode = llm.autoDraftMode;
       if (
         !this.isBridgeOwned &&
-        (this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
+        (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
         autoMode !== 'off' &&
         verdict.eligibleForAutoAi &&
         llm.apiKey.trim() &&
@@ -502,8 +584,9 @@ export class AssistantDrawer {
       this.commentFlushTimer = null;
       if (
         this.page === 'workspace' &&
-        (this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
+        (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
       ) {
+        if (this.isConsoleMode && this.consoleSubTab === 'products') return;
         if (this.bodyEl.scrollTop > 40) {
           this.deferredNewCount += 1;
           this.renderDeferredBanner();
@@ -623,6 +706,7 @@ export class AssistantDrawer {
     storeRow.append(this.storeSelectEl, bindBtn);
 
     const roleSwitch = el('div', 'role-switch');
+    this.roleSwitchEl = roleSwitch;
     this.adminRoleBtn = el('button', 'role-btn', '管理员 · 答疑') as HTMLButtonElement;
     this.adminRoleBtn.addEventListener('click', () => void this.switchRoleMode('admin'));
     this.warmupRoleBtn = el('button', 'role-btn', '暖场 · 提问') as HTMLButtonElement;
@@ -630,7 +714,9 @@ export class AssistantDrawer {
     this.dualRoleBtn = el('button', 'role-btn', '双模式') as HTMLButtonElement;
     this.dualRoleBtn.addEventListener('click', () => void this.switchRoleMode('dual'));
     roleSwitch.append(this.adminRoleBtn, this.warmupRoleBtn, this.dualRoleBtn);
-    this.roleBarEl.append(storeRow, roleSwitch);
+
+    this.consoleHeaderEl = el('div', 'console-banner hidden');
+    this.roleBarEl.append(storeRow, roleSwitch, this.consoleHeaderEl);
 
     this.subnavBarEl = el('div', 'subnav-bar hidden');
     this.subnavTitleEl = el('span', 'section-title');
@@ -691,8 +777,85 @@ export class AssistantDrawer {
     this.renderHeader();
     this.renderStoreSelect();
     this.renderRoleSwitch();
+    this.renderConsoleBar();
     this.renderToast();
     this.renderPage();
+  }
+
+  private renderConsoleBar(): void {
+    if (!this.roleSwitchEl || !this.consoleHeaderEl) return;
+    if (!this.isConsoleMode) {
+      this.roleSwitchEl.classList.remove('hidden');
+      this.consoleHeaderEl.classList.add('hidden');
+      return;
+    }
+
+    this.roleSwitchEl.classList.add('hidden');
+    this.consoleHeaderEl.classList.remove('hidden');
+    this.consoleHeaderEl.replaceChildren();
+
+    const badgesRow = el('div', 'console-badges');
+    const leftBadges = el('div', 'row');
+    leftBadges.append(
+      el('span', 'console-pill', '直播中控台 · 管理员模式'),
+      el(
+        'span',
+        `console-pill ${this.consoleVideoMode === 'video' ? 'video' : 'no-video'}`,
+        this.consoleVideoMode === 'video' ? '有画面模式' : '无画面模式',
+      ),
+    );
+    const refreshBtn = el('button', 'btn', '刷新数据') as HTMLButtonElement;
+    refreshBtn.addEventListener('click', async () => {
+      await this.callbacks.onRefreshConsoleData?.();
+      this.showToast('已触发中控台商品与累计经营指标同步');
+    });
+    badgesRow.append(leftBadges, refreshBtn);
+    this.consoleHeaderEl.appendChild(badgesRow);
+
+    if (this.liveMetrics) {
+      const m = this.liveMetrics;
+      const gmvStr =
+        m.cumulativeGmvYuan >= 10_000
+          ? `¥${(m.cumulativeGmvYuan / 10_000).toFixed(2)}万`
+          : `¥${m.cumulativeGmvYuan.toFixed(0)}`;
+      const strip = el('div', 'console-metrics-strip');
+      const cells: Array<[string, string]> = [
+        ['累计成交', gmvStr],
+        ['在线人数', `${m.onlineUserCount}`],
+        ['观看成交', `${m.watchPayRatePct.toFixed(2)}%`],
+        ['UV价值', `¥${m.uvValueYuan.toFixed(2)}`],
+      ];
+      for (const [label, val] of cells) {
+        const cell = el('div');
+        cell.append(document.createTextNode(label), el('strong', '', val));
+        strip.appendChild(cell);
+      }
+      this.consoleHeaderEl.appendChild(strip);
+    }
+
+    const subtabs = el('div', 'console-subtabs');
+    const commentsTab = el(
+      'button',
+      `console-subtab ${this.consoleSubTab === 'comments' ? 'active' : ''}`,
+      '公屏答疑',
+    ) as HTMLButtonElement;
+    commentsTab.addEventListener('click', () => {
+      this.consoleSubTab = 'comments';
+      this.renderConsoleBar();
+      this.renderPage();
+    });
+    const productsTab = el(
+      'button',
+      `console-subtab ${this.consoleSubTab === 'products' ? 'active' : ''}`,
+      `直播商品 (${this.liveProducts.length})`,
+    ) as HTMLButtonElement;
+    productsTab.addEventListener('click', () => {
+      this.consoleSubTab = 'products';
+      this.renderConsoleBar();
+      this.renderPage();
+    });
+    subtabs.append(commentsTab, productsTab);
+    this.consoleHeaderEl.appendChild(subtabs);
   }
 
   private renderPill(): void {
@@ -706,11 +869,13 @@ export class AssistantDrawer {
         'span',
         '',
         `敬杰振林 ${APP_VERSION_TAG} · ${
-          this.state.roleMode === 'admin'
-            ? '答疑中'
-            : this.state.roleMode === 'warmup'
-              ? '暖场中'
-              : '双模式'
+          this.isConsoleMode
+            ? '中控台管理'
+            : this.state.roleMode === 'admin'
+              ? '答疑中'
+              : this.state.roleMode === 'warmup'
+                ? '暖场中'
+                : '双模式'
         }`,
       ),
     );
@@ -760,7 +925,7 @@ export class AssistantDrawer {
   private onTick(): void {
     const now = Date.now();
     const cfg = this.state.idleWarmupConfig;
-    if (cfg.enabled) {
+    if (cfg.enabled && !this.isConsoleMode) {
       const elapsedSec = (now - this.lastInteractionAt) / 1000;
       const sinceAlert = (now - this.lastWarmupAlertAt) / 1000;
       if (elapsedSec >= cfg.idleSeconds && sinceAlert >= cfg.cooldownSeconds) {
@@ -786,6 +951,7 @@ export class AssistantDrawer {
     if (this.collapsed) {
       this.renderPill();
     } else if (
+      !this.isConsoleMode &&
       this.page === 'workspace' &&
       (this.state.roleMode === 'warmup' || this.state.roleMode === 'dual')
     ) {
@@ -824,17 +990,27 @@ export class AssistantDrawer {
     commentId?: string,
     source?: string,
     onlyIfEmpty = false,
+    replyToCommentOverride?: boolean,
   ): Promise<void> {
     const cleaned = text.trim();
     if (!cleaned) return;
-    const res = await this.callbacks.onFill(cleaned, commentId, source, onlyIfEmpty);
+    const targetComment = commentId ? this.comments.find((c) => c.id === commentId) : undefined;
+    const replyToComment =
+      this.isConsoleMode && Boolean(commentId)
+        ? replyToCommentOverride ?? this.replyToCommentEnabled
+        : false;
+    const res = await this.callbacks.onFill(cleaned, commentId, source, onlyIfEmpty, {
+      replyToComment,
+      commentAuthor: targetComment?.author,
+      commentText: targetComment?.text,
+    });
     if (res.ok) {
       this.resetInteractionTimer();
       if (commentId) this.filledReplies.set(commentId, cleaned);
       if (!onlyIfEmpty) this.showToast(res.message);
       if (
         this.page === 'workspace' &&
-        (this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
+        (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
       ) {
         this.renderLiveCommentsOnly();
       }
@@ -858,7 +1034,7 @@ export class AssistantDrawer {
     this.loadingDraftIds.add(comment.id);
     if (
       this.page === 'workspace' &&
-      (this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
+      (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
     ) {
       this.renderLiveCommentsOnly();
     }
@@ -887,7 +1063,7 @@ export class AssistantDrawer {
       if (
         isAuto &&
         !this.isBridgeOwned &&
-        (this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
+        (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
         this.state.llmConfig.autoPrefillAiReply
       ) {
         await this.handleFillAction(res.replies[0], comment.id, 'ai-auto', true);
@@ -898,7 +1074,7 @@ export class AssistantDrawer {
 
     if (
       this.page === 'workspace' &&
-      (this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
+      (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
     ) {
       this.renderLiveCommentsOnly();
     }
@@ -947,6 +1123,15 @@ export class AssistantDrawer {
     if (this.page === 'workspace') {
       this.roleBarEl.classList.remove('hidden');
       this.subnavBarEl.classList.add('hidden');
+      this.renderConsoleBar();
+      if (this.isConsoleMode) {
+        if (this.consoleSubTab === 'products') {
+          this.renderConsoleProductsWorkspace();
+        } else {
+          this.renderAdminWorkspace();
+        }
+        return;
+      }
       if (this.state.roleMode === 'dual') {
         const originalBody = this.bodyEl;
         const originalFooter = this.footerEl;
@@ -1047,7 +1232,66 @@ export class AssistantDrawer {
     blkWrap.append(blkCb, document.createTextNode('显屏蔽'));
 
     ctrlRow.append(autoSel, qOnlyWrap, blkWrap);
+    if (this.isConsoleMode) {
+      const replyModeWrap = el('label', 'check-label');
+      const rmCb = document.createElement('input');
+      rmCb.type = 'checkbox';
+      rmCb.checked = this.replyToCommentEnabled;
+      rmCb.addEventListener('change', () => {
+        this.replyToCommentEnabled = rmCb.checked;
+        this.renderPage();
+      });
+      replyModeWrap.append(rmCb, document.createTextNode('自动点选@买家'));
+
+      const keepLatestWrap = el('label', 'check-label');
+      const klCb = document.createElement('input');
+      klCb.type = 'checkbox';
+      klCb.checked = this.autoKeepLatestEnabled;
+      klCb.addEventListener('change', () => {
+        this.autoKeepLatestEnabled = klCb.checked;
+        void this.callbacks.onSetAutoKeepLatest?.(klCb.checked);
+      });
+      keepLatestWrap.append(klCb, document.createTextNode('自动展开新消息'));
+      ctrlRow.append(replyModeWrap, keepLatestWrap);
+    }
     this.bodyEl.appendChild(ctrlRow);
+
+    if (this.isConsoleMode) {
+      const tagBar = el('div', 'tag-filter-bar');
+      const tagCounts = new Map<string, number>();
+      let taggedTotal = 0;
+      for (const c of this.comments) {
+        if (c.isAnchor || c.isSystem) continue;
+        if (c.userTags?.length) {
+          taggedTotal += 1;
+          for (const t of c.userTags) {
+            tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+          }
+        }
+      }
+      const chips: Array<{ key: string; label: string }> = [
+        { key: 'ALL', label: '全部' },
+        { key: '__TAGGED__', label: `有标签(${taggedTotal})` },
+        ...KNOWN_BUYER_TAG_LABELS.map((lbl) => ({
+          key: lbl,
+          label: tagCounts.get(lbl) ? `${lbl}(${tagCounts.get(lbl)})` : lbl,
+        })),
+      ];
+      for (const item of chips) {
+        const chip = el(
+          'button',
+          `tag-chip ${this.selectedTagFilter === item.key ? 'active' : ''}`,
+          item.label,
+        ) as HTMLButtonElement;
+        chip.addEventListener('click', () => {
+          this.selectedTagFilter =
+            this.selectedTagFilter === item.key && item.key !== 'ALL' ? 'ALL' : item.key;
+          this.renderPage();
+        });
+        tagBar.appendChild(chip);
+      }
+      this.bodyEl.appendChild(tagBar);
+    }
 
     this.deferredBannerEl = el('button', 'btn btn-primary hidden') as HTMLButtonElement;
     this.deferredBannerEl.addEventListener('click', () => {
@@ -1086,17 +1330,108 @@ export class AssistantDrawer {
     this.composerTextareaEl = ta;
 
     const btnRow = el('div', 'row');
-    const fillBtn = el('button', 'btn btn-success', '填入答疑');
+    const primaryLabel =
+      this.isConsoleMode && this.activeCommentId && this.replyToCommentEnabled
+        ? '点选并填入'
+        : this.isConsoleMode
+          ? '直接填入'
+          : '填入答疑';
+    const fillBtn = el('button', 'btn btn-success', primaryLabel);
     fillBtn.style.flex = '1';
     fillBtn.style.padding = '6px 10px';
     fillBtn.addEventListener('click', () =>
       void this.handleFillAction(this.composerText, this.activeCommentId, 'composer'),
     );
+    btnRow.append(fillBtn);
+    if (this.isConsoleMode && this.activeCommentId && this.replyToCommentEnabled) {
+      const directBtn = el('button', 'btn', '直接填入');
+      directBtn.addEventListener('click', () =>
+        void this.handleFillAction(this.composerText, this.activeCommentId, 'composer', false, false),
+      );
+      btnRow.append(directBtn);
+    }
     const clrBtn = el('button', 'btn', '清空');
     clrBtn.addEventListener('click', () => this.setComposerValue('', undefined));
-    btnRow.append(fillBtn, clrBtn);
+    btnRow.append(clrBtn);
 
     this.footerEl.append(footHead, ta, btnRow);
+  }
+
+  private renderConsoleProductsWorkspace(): void {
+    const searchRow = el('div', 'row');
+    const inp = el('input') as HTMLInputElement;
+    inp.placeholder = '搜索链接编号 / 商品标题 / 商品ID...';
+    inp.value = this.productSearchQuery;
+    inp.addEventListener('input', () => {
+      this.productSearchQuery = inp.value;
+      this.renderConsoleProductsWorkspaceList(listWrap);
+    });
+    const refreshBtn = el('button', 'btn btn-primary', '刷新同步') as HTMLButtonElement;
+    refreshBtn.addEventListener('click', async () => {
+      await this.callbacks.onRefreshConsoleData?.();
+      this.showToast('正在刷新中控台直播商品列表...');
+    });
+    searchRow.append(inp, refreshBtn);
+    this.bodyEl.appendChild(searchRow);
+
+    const listWrap = el('div', 'col');
+    listWrap.style.gap = '6px';
+    this.bodyEl.appendChild(listWrap);
+    this.renderConsoleProductsWorkspaceList(listWrap);
+  }
+
+  private renderConsoleProductsWorkspaceList(container: HTMLDivElement): void {
+    container.replaceChildren();
+    const q = this.productSearchQuery.trim().toLowerCase();
+    const filtered = this.liveProducts.filter(
+      (p) =>
+        !q ||
+        p.title.toLowerCase().includes(q) ||
+        p.linkNo.toLowerCase().includes(q) ||
+        p.productId.toLowerCase().includes(q),
+    );
+
+    if (filtered.length === 0) {
+      container.appendChild(
+        el('div', 'card muted', '暂未检测到中控台直播商品，请确认当前页面已展开“直播商品”列表。'),
+      );
+      return;
+    }
+
+    for (const p of filtered.slice(0, 60)) {
+      const card = el('div', 'console-product-card');
+      if (p.thumbnailUrl) {
+        const img = document.createElement('img');
+        img.className = 'console-product-thumb';
+        img.src = p.thumbnailUrl;
+        img.alt = p.title;
+        card.appendChild(img);
+      }
+      const info = el('div', 'console-product-info');
+      const head = el('div', 'row');
+      head.append(el('span', 'tag q', p.linkNo));
+      if (p.isExplaining) head.append(el('span', 'tag ok', '讲解中'));
+      if (p.payOrderNum > 0) head.append(el('span', 'tag amber', `售${p.payOrderNum}单`));
+      info.append(
+        head,
+        el('div', 'console-product-title', p.title),
+        el(
+          'div',
+          'muted',
+          `到手价 ${p.minPriceYuan > 0 ? `¥${p.minPriceYuan}` : '-'} · 成交 ¥${p.payOrderGmvYuan.toFixed(0)} · ID:${p.productId.slice(-6)}`,
+        ),
+      );
+      const actRow = el('div', 'row');
+      const fillSpecBtn = el('button', 'btn btn-success', '引用到回复框');
+      fillSpecBtn.addEventListener('click', () => {
+        const snippet = `${p.linkNo}【${p.title.slice(0, 14)}】当前直播间到手价 ¥${p.minPriceYuan}，可点击下方小黄车查看规格细节哦`;
+        void this.handleFillAction(snippet, undefined, 'product', false, false);
+      });
+      actRow.appendChild(fillSpecBtn);
+      info.appendChild(actRow);
+      card.appendChild(info);
+      container.appendChild(card);
+    }
   }
 
   private renderLiveCommentsOnly(): void {
@@ -1110,6 +1445,13 @@ export class AssistantDrawer {
     for (const c of this.comments) {
       if (f.hideSystem && c.isSystem) continue;
       if (f.hideAnchor && c.isAnchor) continue;
+      if (this.isConsoleMode && this.selectedTagFilter !== 'ALL') {
+        if (this.selectedTagFilter === '__TAGGED__') {
+          if (!c.userTags?.length) continue;
+        } else if (!c.userTags?.includes(this.selectedTagFilter)) {
+          continue;
+        }
+      }
       const verdict = evaluateCommentFilter(c, f);
       if (!verdict.visibleInAdmin) {
         if (verdict.hiddenReason !== '非提问消息') hiddenNoise += 1;
@@ -1144,6 +1486,12 @@ export class AssistantDrawer {
       const head = el('div', 'card-head');
       const leftHead = el('div', 'row');
       leftHead.append(el('span', 'author', c.author));
+      if (c.userTags?.length) {
+        for (const tag of c.userTags) {
+          const meta = getBuyerTagMeta(tag);
+          leftHead.append(el('span', `tag tone-${meta.tone}`, tag));
+        }
+      }
       if (c.isQuestion) leftHead.append(el('span', 'tag q', '问'));
       if (hiddenReason) leftHead.append(el('span', 'tag amber', hiddenReason));
 
@@ -1183,9 +1531,21 @@ export class AssistantDrawer {
         const btns = el('div', 'row');
         const editBtn = el('button', 'btn', '微调');
         editBtn.addEventListener('click', () => this.setComposerValue(reply, c.id));
-        const fillBtn = el('button', 'btn btn-success', '填入答疑');
+        const fillBtn = el(
+          'button',
+          'btn btn-success',
+          this.isConsoleMode && this.replyToCommentEnabled ? '点选并填入' : '填入答疑',
+        );
         fillBtn.addEventListener('click', () => void this.handleFillAction(reply, c.id, 'ai'));
         btns.append(editBtn, fillBtn);
+        if (this.isConsoleMode && this.replyToCommentEnabled) {
+          const directBtn = el('button', 'btn', '直填');
+          directBtn.addEventListener(
+            'click',
+            () => void this.handleFillAction(reply, c.id, 'ai', false, false),
+          );
+          btns.append(directBtn);
+        }
         rHead.appendChild(btns);
         box.append(rHead, el('div', '', reply));
         card.appendChild(box);
@@ -1201,11 +1561,23 @@ export class AssistantDrawer {
         const btns = el('div', 'row');
         const editBtn = el('button', 'btn', '微调');
         editBtn.addEventListener('click', () => this.setComposerValue(m.faq.answer, c.id));
-        const fillBtn = el('button', 'btn btn-success', '填入答疑');
+        const fillBtn = el(
+          'button',
+          'btn btn-success',
+          this.isConsoleMode && this.replyToCommentEnabled ? '点选并填入' : '填入答疑',
+        );
         fillBtn.addEventListener('click', () =>
           void this.handleFillAction(m.faq.answer, c.id, 'faq'),
         );
         btns.append(editBtn, fillBtn);
+        if (this.isConsoleMode && this.replyToCommentEnabled) {
+          const directBtn = el('button', 'btn', '直填');
+          directBtn.addEventListener(
+            'click',
+            () => void this.handleFillAction(m.faq.answer, c.id, 'faq', false, false),
+          );
+          btns.append(directBtn);
+        }
         rHead.appendChild(btns);
         box.append(rHead, el('div', '', m.faq.answer));
         card.appendChild(box);
@@ -1218,7 +1590,21 @@ export class AssistantDrawer {
       aiBtn.addEventListener('click', () => void this.triggerAiDraft(c, false));
       const addWBtn = el('button', 'btn btn-amber', '+加暖场');
       addWBtn.addEventListener('click', () => void this.addQuestionToWarmup(c.text, c.topics));
-      actRow.append(aiBtn, addWBtn);
+      actRow.append(aiBtn);
+      if (this.isConsoleMode && this.callbacks.onSelectComment) {
+        const pickBtn = el('button', 'btn', '点选提问');
+        pickBtn.addEventListener('click', async () => {
+          const sel = await this.callbacks.onSelectComment!(c);
+          if (sel.ok) {
+            this.activeCommentId = c.id;
+            this.showToast(`已点选「${c.author}」触发 @回复，请输入或填入答疑`);
+          } else {
+            this.showToast(sel.error || '未能点选该评论', true);
+          }
+        });
+        actRow.append(pickBtn);
+      }
+      actRow.append(addWBtn);
       card.appendChild(actRow);
 
       this.liveCommentsWrap.appendChild(card);

@@ -3,6 +3,7 @@ import {
   applyStoreToState,
   formatDateKey,
   generateId,
+  getBuyerTagMeta,
   type AiAnalysisScope,
   type AiFaqSuggestion,
   type AiReplySuggestion,
@@ -16,6 +17,7 @@ import {
   type TopicMessageKind,
 } from '@douyin-assistant/shared';
 import { cloudAdminApi, getStoredToken } from '../api';
+import { LiveAnalyticsPanel } from './LiveAnalyticsPanel';
 
 interface InsightsViewProps {
   users: CloudUserPublic[];
@@ -761,7 +763,25 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
                     </td>
                     <td className="col-content">
                       <div>{record.text}</div>
-                      <div className="muted">{record.author || '匿名观众'}</div>
+                      <div className="row wrap" style={{ gap: 4, marginTop: 2 }}>
+                        <span className="muted">{record.author || '匿名观众'}</span>
+                        {(record.userTags || []).map((tag) => {
+                          const meta = getBuyerTagMeta(tag);
+                          const tagCls =
+                            meta.tone === 'emerald' || meta.tone === 'teal'
+                              ? 'ok'
+                              : meta.tone === 'amber' || meta.tone === 'orange'
+                                ? 'amber'
+                                : meta.tone === 'rose'
+                                  ? 'danger'
+                                  : 'q';
+                          return (
+                            <span key={tag} className={`tag ${tagCls}`}>
+                              {tag}
+                            </span>
+                          );
+                        })}
+                      </div>
                     </td>
                     <td className="muted col-faq">
                       {record.matchedFaqQuestion || '未命中 FAQ'}
@@ -888,6 +908,13 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
           </div>
         </div>
       </div>
+
+      <LiveAnalyticsPanel
+        date={startDate || date}
+        storeId={storeId}
+        stores={stores}
+        onNotify={onNotify}
+      />
 
       <div className="card">
         <div className="between" style={{ flexWrap: 'wrap' }}>

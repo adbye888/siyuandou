@@ -25,6 +25,8 @@ import {
   type CloudAiAnalysisResult,
   type CloudExtensionPackage,
   type CloudInspectPolicy,
+  type CloudLiveMetricsRecord,
+  type CloudLiveProductRecord,
   type CloudTopicRecord,
   type CloudTeamConfig,
   type CloudUserOverride,
@@ -104,6 +106,8 @@ export class CloudDataStore {
   readonly dataDir: string;
   readonly eventsDir: string;
   readonly topicsDir: string;
+  readonly liveProductsDir: string;
+  readonly liveMetricsDir: string;
   readonly jwtSecret: string;
 
   private users: CloudUserRecord[] = [];
@@ -123,9 +127,13 @@ export class CloudDataStore {
     this.dataDir = resolve(dataDir);
     this.eventsDir = resolve(this.dataDir, 'events');
     this.topicsDir = resolve(this.dataDir, 'topics');
+    this.liveProductsDir = resolve(this.dataDir, 'live-products');
+    this.liveMetricsDir = resolve(this.dataDir, 'live-metrics');
     mkdirSync(this.dataDir, { recursive: true });
     mkdirSync(this.eventsDir, { recursive: true });
     mkdirSync(this.topicsDir, { recursive: true });
+    mkdirSync(this.liveProductsDir, { recursive: true });
+    mkdirSync(this.liveMetricsDir, { recursive: true });
 
     this.jwtSecret = this.loadOrInitSecret(options?.jwtSecret || process.env.CLOUD_SECRET);
     this.loadOrInitUsers(options?.adminPassword || process.env.ADMIN_PASSWORD);
@@ -205,6 +213,16 @@ export class CloudDataStore {
   private topicFilePath(date: string): string {
     const safe = isValidDateKey(date) ? date : formatDateKey();
     return resolve(this.topicsDir, `topics-${safe}.jsonl`);
+  }
+
+  private liveProductsFilePath(date: string): string {
+    const safe = isValidDateKey(date) ? date : formatDateKey();
+    return resolve(this.liveProductsDir, `live-products-${safe}.json`);
+  }
+
+  private liveMetricsFilePath(date: string): string {
+    const safe = isValidDateKey(date) ? date : formatDateKey();
+    return resolve(this.liveMetricsDir, `live-metrics-${safe}.json`);
   }
 
   private loadOrInitSecret(envSecret?: string): string {
@@ -1036,5 +1054,147 @@ export class CloudDataStore {
     }
 
     return events.sort((a, b) => b.timestamp - a.timestamp);
+  }
+
+  // --- Live Control Products Storage ---
+  upsertLiveProducts(records: CloudLiveProductRecord[]): {
+    upsertedCount: number;
+    totalForDate: number;
+  } {
+    if (records.length === 0) return { upsertedCount: 0, totalForDate: 0 };
+    const grouped = new Map<string, CloudLiveProductRecord[]>();
+    for (const r of records) {
+      const date = isValidDateKey(r.date) ? r.date : formatDateKey(r.syncedAt || Date.now());
+      const bucket = grouped.get(date) || [];
+      bucket.push({ ...r, date });
+      grouped.set(date, bucket);
+    }
+
+    let upsertedCount = 0;
+    let totalForDate = 0;
+    for (const [date, items] of grouped.entries()) {
+      const fp = this.liveProductsFilePath(date);
+      const existing = readJsonOrNull<CloudLiveProductRecord[]>(fp) || [];
+      const byKey = new Map<string, CloudLiveProductRecord>();
+      for (const cur of existing) {
+        if (!cur?.productId) continue;
+        byKey.set(`${cur.storeId || cur.roomId}::${cur.productId}`, cur);
+      }
+      for (const item of items) {
+        const key = `${item.storeId || item.roomId}::${item.productId}`;
+        byKey.set(key, item);
+        upsertedCount += 1;
+      }
+      const next = [...byKey.values()].sort(
+        (a, b) => a.linkIndex - b.linkIndex || b.syncedAt - a.syncedAt,
+      );
+      totalForDate = next.length;
+      writeJsonAtomic(fp, next);
+    }
+    return { upsertedCount, totalForDate };
+  }
+
+  listLiveProductDates(): string[] {
+    const dates = new Set<string>([formatDateKey()]);
+    for (const name of readdirSync(this.liveProductsDir)) {
+      const m = name.match(/^live-products-(\d{4}-\d{2}-\d{2})\.json$/);
+      if (m) dates.add(m[1]);
+    }
+    return [...dates].sort((a, b) => b.localeCompare(a));
+  }
+
+  queryLiveProducts(
+    options: { date?: string; storeId?: string; roomId?: string } = {},
+  ): CloudLiveProductRecord[] {
+    const date = options.date && isValidDateKey(options.date) ? options.date : formatDateKey();
+    const list = readJsonOrNull<CloudLiveProductRecord[]>(this.liveProductsFilePath(date)) || [];
+    return list
+      .filter((item) => {
+        if (options.storeId && item.storeId !== options.storeId) return false;
+        if (options.roomId && item.roomId !== options.roomId) return false;
+        return true;
+      })
+      .sort((a, b) => a.linkIndex - b.linkIndex);
+  }
+
+  // --- Live Control Cumulative Metrics Timeline Storage ---
+  appendLiveMetricsSnapshot(record: CloudLiveMetricsRecord): {
+    accepted: boolean;
+    record: CloudLiveMetricsRecord;
+  } {
+    const date = isValidDateKey(record.date)
+      ? record.date
+      : formatDateKey(record.timestamp || Date.now());
+    const fp = this.liveMetricsFilePath(date);
+    const list = readJsonOrNull<CloudLiveMetricsRecord[]>(fp) || [];
+    const scopeKey = (item: CloudLiveMetricsRecord) =>
+      `${item.storeId || ''}::${item.roomId || ''}`;
+    const targetScope = scopeKey(record);
+
+    let lastIdx = -1;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (scopeKey(list[i]) === targetScope) {
+        lastIdx = i;
+        break;
+      }
+    }
+
+    const prev = lastIdx >= 0 ? list[lastIdx] : undefined;
+    let clean: CloudLiveMetricsRecord = { ...record, date };
+
+    // Infer delta if board GMV increased since prev cumulative snapshot and no explicit product delta was attached
+    if (
+      prev &&
+      !clean.deltaOrders &&
+      !clean.deltaGmvYuan &&
+      clean.granularity === 'cumulative' &&
+      prev.granularity === 'cumulative' &&
+      clean.cumulativeGmvYuan > prev.cumulativeGmvYuan + 1
+    ) {
+      clean = {
+        ...clean,
+        deltaGmvYuan: Number((clean.cumulativeGmvYuan - prev.cumulativeGmvYuan).toFixed(2)),
+      };
+    }
+
+    const hasOrderChange = Boolean((clean.deltaOrders || 0) > 0 || (clean.deltaGmvYuan || 0) > 0.01);
+    if (prev && !hasOrderChange && clean.timestamp - prev.timestamp < 40_000) {
+      list[lastIdx] = {
+        ...clean,
+        id: prev.id,
+      };
+      writeJsonAtomic(fp, list);
+      return { accepted: false, record: list[lastIdx] };
+    }
+
+    list.push(clean);
+    if (list.length > 4000) {
+      list.splice(0, list.length - 4000);
+    }
+    writeJsonAtomic(fp, list);
+    return { accepted: true, record: clean };
+  }
+
+  listLiveMetricsDates(): string[] {
+    const dates = new Set<string>([formatDateKey()]);
+    for (const name of readdirSync(this.liveMetricsDir)) {
+      const m = name.match(/^live-metrics-(\d{4}-\d{2}-\d{2})\.json$/);
+      if (m) dates.add(m[1]);
+    }
+    return [...dates].sort((a, b) => b.localeCompare(a));
+  }
+
+  queryLiveMetrics(
+    options: { date?: string; storeId?: string; roomId?: string } = {},
+  ): CloudLiveMetricsRecord[] {
+    const date = options.date && isValidDateKey(options.date) ? options.date : formatDateKey();
+    const list = readJsonOrNull<CloudLiveMetricsRecord[]>(this.liveMetricsFilePath(date)) || [];
+    return list
+      .filter((item) => {
+        if (options.storeId && item.storeId !== options.storeId) return false;
+        if (options.roomId && item.roomId !== options.roomId) return false;
+        return true;
+      })
+      .sort((a, b) => a.timestamp - b.timestamp);
   }
 }

@@ -28,6 +28,11 @@ export function isAnchorBadgeLabel(raw: string): boolean {
     compact === '店铺主播' ||
     compact === '官方主播' ||
     compact === '主播账号' ||
+    compact === '自动回复' ||
+    compact === '自动发评' ||
+    compact === '智能回复' ||
+    compact === '智能客服' ||
+    compact === '客服' ||
     compact === '房管' ||
     compact === '管理员' ||
     compact === '场控' ||

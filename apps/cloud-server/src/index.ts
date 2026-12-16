@@ -8,9 +8,12 @@ import {
   APP_FULL_TITLE,
   APP_SEMVER,
   aggregateTopicInsights,
+  analyzeLiveProducts,
   applyStoreToState,
+  buildLiveTimelineAnalytics,
   classifyTopicMessage,
   computeOperatorKpi,
+  convertLiveProductToKnowledgeItem,
   exportConfigBundle,
   exportCloudTopicsToCsv,
   exportOperatorEventsToCsv,
@@ -23,12 +26,15 @@ import {
   isDouyinInspectUrl,
   matchStoreForRoom,
   normalizeAdminPermissions,
+  normalizeBuyerTags,
   parseConfigBundle,
   type AdminPermissions,
   type AiAnalysisScope,
   type AssistantStateBundle,
   type CloudAiAnalysisJob,
   type CloudExtensionPackage,
+  type CloudLiveMetricsRecord,
+  type CloudLiveProductRecord,
   type CloudOnlineOperator,
   type CloudTopicRecord,
   type CloudUserOverride,
@@ -42,6 +48,9 @@ import {
   type ExtensionPreconfig,
   type ExtensionUpdateInfo,
   type KpiTargetsConfig,
+  type LiveConsoleMetricsSnapshot,
+  type LiveConsoleProductItem,
+  type LiveMetricsGranularity,
   type LlmBenchmarkMode,
   type OperatorActionEvent,
   type OperatorInspectMode,
@@ -798,8 +807,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
               roomTitle: String(raw.roomTitle || ''),
               url: '',
             });
+            const titleLower = String(raw.roomTitle || '').trim().toLowerCase();
+            const matchedByName = titleLower
+              ? effectiveStores.find((s) => s.name && titleLower.includes(s.name.toLowerCase()))
+              : undefined;
             const resolvedStore =
               matched?.store ||
+              matchedByName ||
               effectiveStores.find((s) => s.id === fallbackStoreId) ||
               undefined;
             const timestamp = Number(raw.timestamp) || Date.now();
@@ -817,6 +831,10 @@ export function createCloudServer(options: CloudServerOptions = {}) {
               authorKey:
                 typeof raw.authorKey === 'string' && raw.authorKey.trim()
                   ? raw.authorKey.trim().slice(0, 160)
+                  : undefined,
+              userTags:
+                Array.isArray(raw.userTags) && raw.userTags.length > 0
+                  ? normalizeBuyerTags(raw.userTags.map(String)).slice(0, 8)
                   : undefined,
               text,
               isQuestion,
@@ -851,6 +869,163 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           });
         const result = store.appendTopicRecords(records);
         sendJson(res, 200, { ok: true, acceptedCount: result.acceptedCount });
+        return;
+      }
+
+      if (pathname === '/api/client/live-products' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const user = store.findUserById(auth.claims.sub);
+        if (!user) {
+          sendJson(res, 401, { ok: false, error: '用户不存在' });
+          return;
+        }
+        const body = await readJsonBody<{
+          date?: string;
+          roomId?: string;
+          roomTitle?: string;
+          products?: Partial<LiveConsoleProductItem>[];
+        }>(req);
+        const rawList = Array.isArray(body.products) ? body.products.slice(0, 250) : [];
+        const effectiveStores =
+          store.buildEffectiveBundleForUser(user.id, {
+            sections: ['stores'],
+            includeApiKeys: false,
+          }).bundle.data.stores || [];
+        const roomId = String(body.roomId || 'live-control').slice(0, 120);
+        const roomTitle = String(body.roomTitle || '直播中控台').slice(0, 120);
+        const matched = matchStoreForRoom(effectiveStores, { roomId, roomTitle, url: '' });
+        const matchedByName = effectiveStores.find(
+          (s) => s.name && roomTitle.toLowerCase().includes(s.name.toLowerCase()),
+        );
+        const resolvedStore =
+          matched?.store ||
+          matchedByName ||
+          effectiveStores.find((s) => s.id === user.boundStoreId) ||
+          undefined;
+        const now = Date.now();
+        const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+          ? body.date
+          : formatDateKey(now);
+
+        const records: CloudLiveProductRecord[] = rawList
+          .filter((p) => p && (p.title || p.productId))
+          .map((p, idx) => ({
+            id: `${resolvedStore?.id || roomId}_${String(p.productId || p.linkIndex || idx + 1)}`,
+            date,
+            roomId,
+            roomTitle,
+            storeId: resolvedStore?.id,
+            storeName: resolvedStore?.name || '未绑定店铺',
+            operatorId: user.id,
+            operatorName: user.displayName,
+            syncedAt: now,
+            linkIndex: Number(p.linkIndex) > 0 ? Math.round(Number(p.linkIndex)) : idx + 1,
+            linkNo:
+              String(p.linkNo || '').trim() ||
+              `${Number(p.linkIndex) > 0 ? Math.round(Number(p.linkIndex)) : idx + 1}号链接`,
+            productId: String(p.productId || p.promotionId || `item_${idx + 1}`).slice(0, 80),
+            promotionId: p.promotionId ? String(p.promotionId).slice(0, 80) : undefined,
+            title: String(p.title || '未命名商品').slice(0, 200),
+            thumbnailUrl: String(p.thumbnailUrl || '').slice(0, 500),
+            minPriceYuan: Number(p.minPriceYuan) || 0,
+            maxPriceYuan: p.maxPriceYuan !== undefined ? Number(p.maxPriceYuan) : undefined,
+            priceText: p.priceText ? String(p.priceText).slice(0, 30) : '到手价',
+            payOrderGmvYuan: Number(p.payOrderGmvYuan) || 0,
+            payOrderNum: Math.max(0, Math.round(Number(p.payOrderNum) || 0)),
+            stockNum: p.stockNum !== undefined ? Math.max(0, Math.round(Number(p.stockNum))) : undefined,
+            exposureUcnt: p.exposureUcnt !== undefined ? Number(p.exposureUcnt) : undefined,
+            clickUcnt: p.clickUcnt !== undefined ? Number(p.clickUcnt) : undefined,
+            createUcnt: p.createUcnt !== undefined ? Number(p.createUcnt) : undefined,
+            payUcnt: p.payUcnt !== undefined ? Number(p.payUcnt) : undefined,
+            conversionRatePct: p.conversionRatePct !== undefined ? Number(p.conversionRatePct) : undefined,
+            isExplaining: Boolean(p.isExplaining),
+            sellingPointNote: p.sellingPointNote ? String(p.sellingPointNote).slice(0, 200) : undefined,
+            updatedAt: Number(p.updatedAt) || now,
+          }));
+
+        const saved = store.upsertLiveProducts(records);
+        sendJson(res, 200, { ok: true, ...saved });
+        return;
+      }
+
+      if (pathname === '/api/client/live-metrics' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const user = store.findUserById(auth.claims.sub);
+        if (!user) {
+          sendJson(res, 401, { ok: false, error: '用户不存在' });
+          return;
+        }
+        const body = await readJsonBody<{
+          date?: string;
+          roomId?: string;
+          roomTitle?: string;
+          snapshot?: Partial<LiveConsoleMetricsSnapshot>;
+        }>(req);
+        const snap = body.snapshot;
+        if (!snap) {
+          sendJson(res, 400, { ok: false, error: '缺少 snapshot 参数' });
+          return;
+        }
+        const effectiveStores =
+          store.buildEffectiveBundleForUser(user.id, {
+            sections: ['stores'],
+            includeApiKeys: false,
+          }).bundle.data.stores || [];
+        const roomId = String(body.roomId || 'live-control').slice(0, 120);
+        const roomTitle = String(body.roomTitle || '直播中控台').slice(0, 120);
+        const matched = matchStoreForRoom(effectiveStores, { roomId, roomTitle, url: '' });
+        const matchedByName = effectiveStores.find(
+          (s) => s.name && roomTitle.toLowerCase().includes(s.name.toLowerCase()),
+        );
+        const resolvedStore =
+          matched?.store ||
+          matchedByName ||
+          effectiveStores.find((s) => s.id === user.boundStoreId) ||
+          undefined;
+        const ts = Number(snap.timestamp) || Date.now();
+        const date =
+          typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+            ? body.date
+            : formatDateKey(ts);
+        const gran: LiveMetricsGranularity =
+          snap.granularity === 'cumulative' ||
+          snap.granularity === '1m' ||
+          snap.granularity === '5m'
+            ? snap.granularity
+            : 'unknown';
+
+        const record: CloudLiveMetricsRecord = {
+          id: generateId('lmet'),
+          date,
+          timestamp: ts,
+          roomId,
+          roomTitle,
+          storeId: resolvedStore?.id,
+          storeName: resolvedStore?.name || '未绑定店铺',
+          operatorId: user.id,
+          operatorName: user.displayName,
+          granularity: gran,
+          liveStatus: snap.liveStatus ? String(snap.liveStatus).slice(0, 20) : undefined,
+          sourceUpdateTime: snap.sourceUpdateTime ? String(snap.sourceUpdateTime).slice(0, 20) : undefined,
+          cumulativeGmvYuan: Number(snap.cumulativeGmvYuan) || 0,
+          onlineUserCount: Math.max(0, Math.round(Number(snap.onlineUserCount) || 0)),
+          watchPayRatePct: Number(snap.watchPayRatePct) || 0,
+          uvValueYuan: Number(snap.uvValueYuan) || 0,
+          newFansCount: Math.max(0, Math.round(Number(snap.newFansCount) || 0)),
+          avgWatchDurationSec: Math.max(0, Math.round(Number(snap.avgWatchDurationSec) || 0)),
+          productTotalGmvYuan:
+            snap.productTotalGmvYuan !== undefined ? Number(snap.productTotalGmvYuan) : undefined,
+          productTotalOrders:
+            snap.productTotalOrders !== undefined ? Number(snap.productTotalOrders) : undefined,
+          deltaOrders: snap.deltaOrders !== undefined ? Math.max(0, Math.round(Number(snap.deltaOrders))) : undefined,
+          deltaGmvYuan: snap.deltaGmvYuan !== undefined ? Number(snap.deltaGmvYuan) : undefined,
+          newOrderLinks: Array.isArray(snap.newOrderLinks) ? snap.newOrderLinks.slice(0, 30) : undefined,
+        };
+
+        const appended = store.appendLiveMetricsSnapshot(record);
+        sendJson(res, 200, { ok: true, accepted: appended.accepted, record: appended.record });
         return;
       }
 
@@ -1136,6 +1311,171 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           'Content-Disposition': `attachment; filename="${filename}"`,
         });
         res.end(csv);
+        return;
+      }
+
+      if (pathname === '/api/admin/live-products' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const date = reqUrl.searchParams.get('date') || formatDateKey();
+        const storeId = reqUrl.searchParams.get('storeId') || undefined;
+        const roomId = reqUrl.searchParams.get('roomId') || undefined;
+        const keyword = (reqUrl.searchParams.get('keyword') || '').trim().toLowerCase();
+        const sortBy = reqUrl.searchParams.get('sortBy') || 'mentions';
+
+        const liveProducts = store.queryLiveProducts({ date, storeId, roomId });
+        let topics = inferStoreAnchorRecords(store.queryTopicRecords({ date, storeId }));
+        if (roomId) {
+          topics = topics.filter((t) => t.roomId === roomId);
+        }
+        const teamState = store.getTeamRawState().state;
+        const storeProducts = storeId
+          ? applyStoreToState(teamState, storeId).products
+          : teamState.stores.flatMap((s) => s.products || []);
+
+        const summary = analyzeLiveProducts(liveProducts, topics, storeProducts);
+        if (keyword) {
+          summary.items = summary.items.filter(
+            (item) =>
+              item.title.toLowerCase().includes(keyword) ||
+              item.productId.toLowerCase().includes(keyword) ||
+              item.linkNo.toLowerCase().includes(keyword),
+          );
+        }
+        summary.items.sort((a, b) => {
+          if (sortBy === 'potential') {
+            return b.potentialScore - a.potentialScore || b.mentionCount - a.mentionCount || a.linkIndex - b.linkIndex;
+          }
+          if (sortBy === 'gmv') {
+            return b.payOrderGmvYuan - a.payOrderGmvYuan || b.payOrderNum - a.payOrderNum || a.linkIndex - b.linkIndex;
+          }
+          if (sortBy === 'index') {
+            return a.linkIndex - b.linkIndex;
+          }
+          return (
+            b.mentionCount - a.mentionCount ||
+            b.potentialScore - a.potentialScore ||
+            b.payOrderGmvYuan - a.payOrderGmvYuan ||
+            a.linkIndex - b.linkIndex
+          );
+        });
+
+        sendJson(res, 200, {
+          ok: true,
+          date,
+          dates: [...new Set([...store.listLiveProductDates(), ...store.listTopicDates()])].sort((a, b) =>
+            b.localeCompare(a),
+          ),
+          summary,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/live-products/import-to-library' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          storeId?: string;
+          items?: LiveConsoleProductItem[];
+          pushToClients?: boolean;
+        }>(req);
+        const storeId = String(body.storeId || '').trim();
+        const items = Array.isArray(body.items) ? body.items : [];
+        if (!storeId || items.length === 0) {
+          sendJson(res, 400, { ok: false, error: '请选择目标店铺并至少选择 1 个商品' });
+          return;
+        }
+        const teamState = store.getTeamRawState().state;
+        if (!teamState.stores.some((s) => s.id === storeId)) {
+          sendJson(res, 404, { ok: false, error: '目标店铺不存在' });
+          return;
+        }
+        const originalActiveStoreId = teamState.activeStoreId;
+        let working =
+          originalActiveStoreId !== storeId
+            ? applyStoreToState(teamState, storeId)
+            : (JSON.parse(JSON.stringify(teamState)) as AssistantStateBundle);
+
+        let addedCount = 0;
+        let updatedCount = 0;
+        const nextProducts = [...working.products];
+        for (const item of items) {
+          const linkNumMatch = String(item.linkNo || item.linkIndex).match(/(\d+)/);
+          const normLink = linkNumMatch ? `${Number(linkNumMatch[1])}号` : '';
+          const existingIdx = nextProducts.findIndex((p) => {
+            if (item.productId && p.douyinProductId && p.douyinProductId === item.productId) {
+              return true;
+            }
+            const pMatch = String(p.linkNo || '').match(/(\d+)/);
+            return Boolean(normLink && pMatch && `${Number(pMatch[1])}号` === normLink);
+          });
+          if (existingIdx >= 0) {
+            nextProducts[existingIdx] = convertLiveProductToKnowledgeItem(
+              item,
+              nextProducts[existingIdx],
+            );
+            updatedCount += 1;
+          } else {
+            nextProducts.push(convertLiveProductToKnowledgeItem(item));
+            addedCount += 1;
+          }
+        }
+        nextProducts.sort((a, b) => {
+          const na = Number(a.linkNo.match(/(\d+)/)?.[1] || 999);
+          const nb = Number(b.linkNo.match(/(\d+)/)?.[1] || 999);
+          return na - nb;
+        });
+        working = { ...working, products: nextProducts };
+        if (originalActiveStoreId && working.activeStoreId !== originalActiveStoreId) {
+          working = applyStoreToState(working, originalActiveStoreId);
+        }
+        const saved = store.updateTeamRawState({ state: working }, auth.claims.displayName);
+        let pushedClients = 0;
+        if (body.pushToClients !== false) {
+          pushedClients = pushConfigToConnectedUsers({
+            sections: ['stores', 'products'],
+            mode: 'overwrite',
+            pushedBy: auth.claims.displayName,
+            notice: `管理员从直播中控同步导入了 ${addedCount + updatedCount} 个商品到知识库`,
+          });
+        }
+        sendJson(res, 200, {
+          ok: true,
+          addedCount,
+          updatedCount,
+          pushedClients,
+          configVersion: saved.configVersion,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/live-metrics' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const date = reqUrl.searchParams.get('date') || formatDateKey();
+        const storeId = reqUrl.searchParams.get('storeId') || undefined;
+        const roomId = reqUrl.searchParams.get('roomId') || undefined;
+        const bucketMinutesRaw = Number(reqUrl.searchParams.get('bucketMinutes') || 30);
+        const bucketMinutes = [15, 30, 60].includes(bucketMinutesRaw) ? bucketMinutesRaw : 30;
+
+        const snapshots = store.queryLiveMetrics({ date, storeId, roomId });
+        let topics = inferStoreAnchorRecords(store.queryTopicRecords({ date, storeId }));
+        if (roomId) {
+          topics = topics.filter((t) => t.roomId === roomId);
+        }
+        const analytics = buildLiveTimelineAnalytics(snapshots, topics, {
+          date,
+          bucketMinutes,
+        });
+        const dates = [
+          ...new Set([
+            ...store.listLiveMetricsDates(),
+            ...store.listLiveProductDates(),
+            ...store.listTopicDates(),
+          ]),
+        ].sort((a, b) => b.localeCompare(a));
+
+        sendJson(res, 200, { ok: true, dates, analytics });
         return;
       }
 

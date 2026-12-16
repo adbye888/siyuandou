@@ -1,3 +1,4 @@
+import { formatBuyerTagsForPrompt } from './buyer-tags.js';
 import { matchFaqs } from './matcher.js';
 import {
   applyLlmProfileToConfig,
@@ -403,7 +404,7 @@ export function renderPromptTemplate(
 }
 
 export function buildModeratorMessages(
-  comment: Pick<CommentItem, 'author' | 'text' | 'topics'>,
+  comment: Pick<CommentItem, 'author' | 'text' | 'topics' | 'userTags'>,
   faqs: FaqItem[],
   products: ProductItem[],
   config: LlmConfig,
@@ -425,11 +426,16 @@ export function buildModeratorMessages(
           .join('\n')
       : '暂无历史追问';
 
+  const buyerTagSummary = formatBuyerTagsForPrompt(comment.userTags);
+  const audienceName = buyerTagSummary
+    ? `${comment.author || '匿名观众'}（买家标签：${buyerTagSummary}）`
+    : comment.author || '匿名观众';
+
   const template = (config.userPromptTemplate || '').trim() || DEFAULT_USER_PROMPT_TEMPLATE;
   const user = renderPromptTemplate(
     template,
     {
-      audience_name: comment.author || '匿名观众',
+      audience_name: audienceName,
       audience_message: comment.text,
       detected_topics: comment.topics.join('、') || '常规咨询',
       user_context: contextText,

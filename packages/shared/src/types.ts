@@ -1,9 +1,34 @@
+export type PageMode = 'live_room' | 'live_control';
+
+export type ConsoleVideoMode = 'video' | 'no_video';
+
+export type BuyerTagCategory = 'conversion' | 'customer' | 'intent' | 'other';
+
+export interface BuyerTagMeta {
+  label: string;
+  category: BuyerTagCategory;
+  tone:
+    | 'amber'
+    | 'orange'
+    | 'emerald'
+    | 'teal'
+    | 'sky'
+    | 'purple'
+    | 'indigo'
+    | 'rose'
+    | 'blue'
+    | 'slate';
+  priority: number;
+  aiHint: string;
+}
+
 export interface CommentItem {
   id: string;
   roomId: string;
   roomTitle: string;
   author: string;
   authorKey?: string;
+  userTags?: string[];
   text: string;
   isAnchor: boolean;
   isSystem: boolean;
@@ -31,6 +56,8 @@ export interface ProductItem {
   id: string;
   linkNo: string;
   name: string;
+  douyinProductId?: string;
+  thumbnailUrl?: string;
   productType?: string;
   material?: string;
   dimensions?: string;
@@ -1001,6 +1028,7 @@ export interface TopicRecord {
   roomTitle: string;
   author: string;
   authorKey?: string;
+  userTags?: string[];
   text: string;
   isQuestion: boolean;
   isAnchor?: boolean;
@@ -1133,11 +1161,14 @@ export interface FillResult {
     | 'paste'
     | 'execCommand'
     | 'beforeinput'
+    | 'textarea-react'
     | 'clipboard-fallback'
     | 'skipped-not-empty'
     | 'failed';
   message: string;
   textLength: number;
+  targetClicked?: boolean;
+  repliedToAuthor?: string;
 }
 
 export interface RoomStatus {
@@ -1146,12 +1177,26 @@ export interface RoomStatus {
   roomTitle: string;
   url: string;
   lastUpdated: number;
+  pageMode?: PageMode;
+  consoleVideoMode?: ConsoleVideoMode;
 }
 
 export type BridgeWsMessage =
   | { type: 'ROOM_STATUS'; payload: RoomStatus }
   | { type: 'COMMENT_NEW'; payload: { comment: CommentItem; record: TopicRecord; matches: FaqMatchResult[] } }
-  | { type: 'FILL_INPUT'; payload: { requestId: string; text: string; onlyIfEmpty?: boolean; commentId?: string; source?: string } }
+  | {
+      type: 'FILL_INPUT';
+      payload: {
+        requestId: string;
+        text: string;
+        onlyIfEmpty?: boolean;
+        commentId?: string;
+        source?: string;
+        replyToComment?: boolean;
+        commentAuthor?: string;
+        commentText?: string;
+      };
+    }
   | { type: 'FILL_RESULT'; payload: { requestId: string; result: FillResult; text: string; commentId?: string; source?: string } }
   | { type: 'STATE_UPDATED'; payload: AssistantStateBundle }
   | { type: 'TOPIC_RECORD_UPDATED'; payload: TopicRecord }
@@ -1164,3 +1209,164 @@ export type BridgeWsMessage =
   | { type: 'OPERATOR_KPI_EVENT'; payload: OperatorActionEvent }
   | { type: 'PING'; payload?: number }
   | { type: 'PONG'; payload?: number };
+
+export interface LiveConsoleProductItem {
+  linkIndex: number;
+  linkNo: string;
+  productId: string;
+  promotionId?: string;
+  title: string;
+  thumbnailUrl: string;
+  minPriceYuan: number;
+  maxPriceYuan?: number;
+  priceText?: string;
+  payOrderGmvYuan: number;
+  payOrderNum: number;
+  stockNum?: number;
+  exposureUcnt?: number;
+  clickUcnt?: number;
+  createUcnt?: number;
+  payUcnt?: number;
+  conversionRatePct?: number;
+  isExplaining?: boolean;
+  sellingPointNote?: string;
+  updatedAt: number;
+}
+
+export interface CloudLiveProductRecord extends LiveConsoleProductItem {
+  id: string;
+  date: string;
+  roomId: string;
+  roomTitle: string;
+  storeId?: string;
+  storeName?: string;
+  operatorId?: string;
+  operatorName?: string;
+  syncedAt: number;
+}
+
+export type LiveProductHeatLevel = 'hot' | 'potential' | 'rising' | 'normal';
+
+export interface LiveProductAnalyticsItem extends CloudLiveProductRecord {
+  mentionCount: number;
+  questionCount: number;
+  lookRequestCount: number;
+  potentialScore: number;
+  heatLevel: LiveProductHeatLevel;
+  heatLabel: string;
+  heatReason: string;
+  sampleQuestions: string[];
+  inKnowledgeBase: boolean;
+  matchedKnowledgeProductId?: string;
+}
+
+export interface CloudLiveProductSummary {
+  date: string;
+  totalProducts: number;
+  totalGmvYuan: number;
+  totalOrders: number;
+  totalMentions: number;
+  hotCount: number;
+  potentialCount: number;
+  inLibraryCount: number;
+  items: LiveProductAnalyticsItem[];
+  lastSyncedAt?: number;
+}
+
+export type LiveMetricsGranularity = 'cumulative' | '1m' | '5m' | 'unknown';
+
+export interface LiveOrderDeltaItem {
+  linkIndex: number;
+  linkNo: string;
+  productId: string;
+  title: string;
+  deltaOrders: number;
+  deltaGmvYuan: number;
+  totalOrders: number;
+  totalGmvYuan: number;
+}
+
+export interface LiveConsoleMetricsSnapshot {
+  timestamp: number;
+  granularity: LiveMetricsGranularity;
+  liveStatus?: string;
+  sourceUpdateTime?: string;
+  cumulativeGmvYuan: number;
+  onlineUserCount: number;
+  watchPayRatePct: number;
+  uvValueYuan: number;
+  newFansCount: number;
+  avgWatchDurationSec: number;
+  productTotalGmvYuan?: number;
+  productTotalOrders?: number;
+  deltaOrders?: number;
+  deltaGmvYuan?: number;
+  newOrderLinks?: LiveOrderDeltaItem[];
+}
+
+export interface CloudLiveMetricsRecord extends LiveConsoleMetricsSnapshot {
+  id: string;
+  date: string;
+  roomId: string;
+  roomTitle: string;
+  storeId?: string;
+  storeName?: string;
+  operatorId?: string;
+  operatorName?: string;
+}
+
+export interface LiveTimelineBucket {
+  bucketStart: number;
+  bucketEnd: number;
+  label: string;
+  snapshotCount: number;
+  cumulativeGmvYuan: number;
+  deltaGmvYuan: number;
+  deltaOrders: number;
+  avgOnlineUsers: number;
+  maxOnlineUsers: number;
+  avgWatchPayRatePct: number;
+  avgUvValueYuan: number;
+  newFansDelta: number;
+  avgWatchDurationSec: number;
+  buyerCommentCount: number;
+  buyerQuestionCount: number;
+  repliedCount: number;
+  replyRatePct: number;
+  orderedLinks: Array<{ linkNo: string; title: string; orders: number; gmvYuan: number }>;
+}
+
+export interface LiveOrderSpikeEvent {
+  timestamp: number;
+  timeLabel: string;
+  deltaOrders: number;
+  deltaGmvYuan: number;
+  links: LiveOrderDeltaItem[];
+  nearbyCommentCount: number;
+  nearbyRepliedCount: number;
+  nearbySampleQuestions: string[];
+}
+
+export interface CloudLiveTimelineAnalytics {
+  date: string;
+  bucketMinutes: number;
+  snapshotCount: number;
+  latestSnapshot?: CloudLiveMetricsRecord;
+  totalDeltaOrders: number;
+  totalDeltaGmvYuan: number;
+  peakGmvBucket?: { label: string; deltaGmvYuan: number; deltaOrders: number };
+  peakCommentBucket?: {
+    label: string;
+    buyerCommentCount: number;
+    buyerQuestionCount: number;
+    replyRatePct: number;
+  };
+  peakConversionBucket?: {
+    label: string;
+    avgWatchPayRatePct: number;
+    avgUvValueYuan: number;
+    avgOnlineUsers: number;
+  };
+  buckets: LiveTimelineBucket[];
+  orderSpikes: LiveOrderSpikeEvent[];
+}

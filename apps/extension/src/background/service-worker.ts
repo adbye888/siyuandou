@@ -12,7 +12,9 @@ import {
   buildWarmupMessages,
   classifyFillActionType,
   computeOperatorKpi,
+  convertLiveProductToKnowledgeItem,
   exportConfigBundle,
+  extractMentionedLinkNumbers,
   extractUserContext,
   formatDateKey,
   formatEmptyCompletionDiagnostic,
@@ -34,11 +36,14 @@ import {
   type CommentItem,
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
+  type ConsoleVideoMode,
   type ExtensionBuildInfo,
   type ExtensionPreconfig,
   type ExtensionUpdateInfo,
   type FillResult,
   type KpiTargetsConfig,
+  type LiveConsoleMetricsSnapshot,
+  type LiveConsoleProductItem,
   type LlmConfig,
   type LlmDraftResult,
   type LlmLogEntry,
@@ -47,6 +52,8 @@ import {
   type OperatorActionType,
   type OperatorInspectMode,
   type OperatorInspectResult,
+  type PageMode,
+  type ProductItem,
   type RemoteNoticePayload,
   type RoomStatus,
   type StreamKeepaliveStatus,
@@ -55,7 +62,7 @@ import {
   type UserContextTurn,
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
-import { isDouyinDomainUrl } from '../domain.js';
+import { isSupportedExtensionUrl } from '../domain.js';
 import { sanitizeInspectUrl, summarizeInspectTabs } from '../inspect.js';
 
 const STORAGE_KEYS = {
@@ -72,7 +79,7 @@ const STORAGE_KEYS = {
 const DNR_RULE_ID = 9001;
 
 async function syncTabExtensionAvailability(tabId: number, url?: string): Promise<void> {
-  const allowed = isDouyinDomainUrl(url);
+  const allowed = isSupportedExtensionUrl(url);
   try {
     if (allowed) {
       await chrome.action.enable(tabId);
@@ -127,7 +134,18 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 chrome.tabs.onActivated.addListener(({ tabId }) => {
   void chrome.tabs
     .get(tabId)
-    .then((tab) => syncTabExtensionAvailability(tabId, tab.url))
+    .then(async (tab) => {
+      await syncTabExtensionAvailability(tabId, tab.url);
+      if (liveTabPorts.has(tabId)) {
+        activeLiveTabPort = liveTabPorts.get(tabId)!;
+        activeLiveTabId = tabId;
+        const meta = liveTabMeta.get(tabId);
+        if (meta) {
+          await setRoomStatus(meta);
+          await ensureActiveStoreMatchesRoom(meta);
+        }
+      }
+    })
     .catch(() => undefined);
 });
 
@@ -141,10 +159,35 @@ chrome.runtime.onStartup.addListener(() => {
 
 let activeLiveTabPort: chrome.runtime.Port | null = null;
 let activeLiveTabId: number | null = null;
+const liveTabPorts = new Map<number, chrome.runtime.Port>();
+const liveTabMeta = new Map<number, RoomStatus>();
+let liveProductsCache: {
+  roomId: string;
+  roomTitle: string;
+  products: LiveConsoleProductItem[];
+  updatedAt: number;
+} | null = null;
+let liveMetricsCache: {
+  roomId: string;
+  roomTitle: string;
+  snapshot: LiveConsoleMetricsSnapshot;
+  updatedAt: number;
+} | null = null;
+let lastCloudProductsSyncKey = '';
+let lastCloudProductsSyncAt = 0;
 let latestKeepaliveStatus: StreamKeepaliveStatus | null = null;
 let lastCommentAt = Date.now();
 const swSessionId = generateId('ext_sess');
 const sidepanelPorts = new Set<chrome.runtime.Port>();
+const pendingSelectRequests = new Map<
+  string,
+  (res: {
+    ok: boolean;
+    mentionPrefix?: string;
+    replyBannerText?: string;
+    error?: string;
+  }) => void
+>();
 
 interface ExtCloudAuth {
   token: string;
@@ -473,6 +516,83 @@ async function queueCloudTopic(record: TopicRecord): Promise<void> {
   ].slice(0, 500);
   await saveCloudAuth(auth);
   scheduleCloudTopicFlush(1800);
+}
+
+async function uploadLiveProductsToCloud(payload: {
+  roomId: string;
+  roomTitle: string;
+  products: LiveConsoleProductItem[];
+}): Promise<void> {
+  if (!payload.products.length) return;
+  const st = await getState();
+  if (st.mode !== 'standalone' || !st.cloudConfig?.enabled) return;
+  const auth = await getCloudAuth();
+  if (!auth.token) return;
+  const base = (st.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return;
+
+  const sig = `${payload.roomId}::${payload.products
+    .map((p) => `${p.linkIndex}:${p.productId}:${p.payOrderNum}:${p.payOrderGmvYuan}:${p.minPriceYuan}`)
+    .join(',')}`;
+  const now = Date.now();
+  if (sig === lastCloudProductsSyncKey && now - lastCloudProductsSyncAt < 30_000) {
+    return;
+  }
+
+  try {
+    const resp = await fetch(`${base}/api/client/live-products`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.token}`,
+      },
+      body: JSON.stringify({
+        date: formatDateKey(),
+        roomId: payload.roomId,
+        roomTitle: payload.roomTitle,
+        products: payload.products.slice(0, 200),
+        clientType: 'extension',
+      }),
+    });
+    if (resp.ok) {
+      lastCloudProductsSyncKey = sig;
+      lastCloudProductsSyncAt = now;
+    }
+  } catch {
+    // Retry on next product sync
+  }
+}
+
+async function uploadLiveMetricsToCloud(payload: {
+  roomId: string;
+  roomTitle: string;
+  snapshot: LiveConsoleMetricsSnapshot;
+}): Promise<void> {
+  const st = await getState();
+  if (st.mode !== 'standalone' || !st.cloudConfig?.enabled) return;
+  const auth = await getCloudAuth();
+  if (!auth.token) return;
+  const base = (st.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return;
+
+  try {
+    await fetch(`${base}/api/client/live-metrics`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.token}`,
+      },
+      body: JSON.stringify({
+        date: formatDateKey(payload.snapshot.timestamp),
+        roomId: payload.roomId,
+        roomTitle: payload.roomTitle,
+        snapshot: payload.snapshot,
+        clientType: 'extension',
+      }),
+    });
+  } catch {
+    // Ignore transient network errors
+  }
 }
 
 async function syncFromCloud(forceApply = false): Promise<{ ok: boolean; error?: string; state?: AssistantStateBundle }> {
@@ -1694,11 +1814,59 @@ async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult>
   };
 }
 
+function mergeLiveCatalogForDraft(
+  storeProducts: ProductItem[],
+  commentText: string,
+): ProductItem[] {
+  const liveItems = liveProductsCache?.products || [];
+  if (liveItems.length === 0) return storeProducts;
+
+  const merged = storeProducts.map((sp) => ({ ...sp }));
+  const byLinkKey = new Map<string, number>();
+  const byProductId = new Map<string, number>();
+  merged.forEach((p, idx) => {
+    const m = p.linkNo.match(/(\d+)/);
+    if (m) byLinkKey.set(m[1], idx);
+    if (p.douyinProductId) byProductId.set(p.douyinProductId.trim(), idx);
+  });
+
+  const mentionedNums = new Set(extractMentionedLinkNumbers(commentText));
+  const extraLive: LiveConsoleProductItem[] = [];
+
+  for (const lp of liveItems) {
+    const existingIdx =
+      (lp.productId ? byProductId.get(lp.productId.trim()) : undefined) ??
+      (lp.linkIndex > 0 ? byLinkKey.get(String(lp.linkIndex)) : undefined);
+    if (existingIdx !== undefined) {
+      merged[existingIdx] = convertLiveProductToKnowledgeItem(lp, merged[existingIdx]);
+    } else {
+      extraLive.push(lp);
+    }
+  }
+
+  // Prioritize mentioned links, currently explaining link, and hot sellers, cap extras at 20
+  extraLive.sort((a, b) => {
+    const aMention = mentionedNums.has(a.linkIndex) ? 1 : 0;
+    const bMention = mentionedNums.has(b.linkIndex) ? 1 : 0;
+    if (aMention !== bMention) return bMention - aMention;
+    const aExp = a.isExplaining ? 1 : 0;
+    const bExp = b.isExplaining ? 1 : 0;
+    if (aExp !== bExp) return bExp - aExp;
+    return b.payOrderNum - a.payOrderNum || a.linkIndex - b.linkIndex;
+  });
+
+  for (const lp of extraLive.slice(0, 20)) {
+    merged.push(convertLiveProductToKnowledgeItem(lp));
+  }
+  return merged;
+}
+
 async function handleLlmDraft(
   input: CommentItem | { comment: CommentItem; userContext?: UserContextTurn[] },
 ): Promise<LlmDraftResult> {
   const comment = 'comment' in input ? input.comment : input;
   const state = await getState();
+  const effectiveProducts = mergeLiveCatalogForDraft(state.products, comment.text);
   const providedCtx = 'comment' in input ? input.userContext : undefined;
   const userContext =
     providedCtx && providedCtx.length > 0
@@ -1713,7 +1881,7 @@ async function handleLlmDraft(
     const proxied = await callServerLlm<LlmDraftResult>(state, '/api/llm/draft', {
       comment,
       faqs: state.faqs,
-      products: state.products,
+      products: effectiveProducts,
       knowledgeDocs: state.knowledgeDocs,
       llmConfig: state.llmConfig,
       llmProfiles: state.llmProfiles,
@@ -1731,7 +1899,7 @@ async function handleLlmDraft(
   const messages = buildModeratorMessages(
     comment,
     state.faqs,
-    state.products,
+    effectiveProducts,
     state.llmConfig,
     userContext,
     state.knowledgeDocs,
@@ -1846,28 +2014,78 @@ async function handleLlmWarmup(payload: {
   };
 }
 
+async function resolvePreferredLiveTarget(): Promise<{
+  port: chrome.runtime.Port | null;
+  tabId: number | null;
+}> {
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (activeTab?.id !== undefined) {
+      const matchedPort = liveTabPorts.get(activeTab.id);
+      if (matchedPort) {
+        return { port: matchedPort, tabId: activeTab.id };
+      }
+      if (isSupportedExtensionUrl(activeTab.url)) {
+        return { port: null, tabId: activeTab.id };
+      }
+    }
+  } catch {
+    // Ignore tab query failure
+  }
+
+  if (activeLiveTabPort) {
+    return { port: activeLiveTabPort, tabId: activeLiveTabId };
+  }
+
+  const firstEntry = [...liveTabPorts.entries()][0];
+  if (firstEntry) {
+    return { tabId: firstEntry[0], port: firstEntry[1] };
+  }
+
+  try {
+    const tabs = await chrome.tabs.query({
+      url: [
+        'https://fxg.jinritemai.com/*',
+        'https://buyin.jinritemai.com/*',
+        'https://douyin.com/*',
+        'https://*.douyin.com/*',
+      ],
+    });
+    const matched = tabs.find((t) => isSupportedExtensionUrl(t.url) && t.id !== undefined);
+    if (matched?.id !== undefined) {
+      return { port: null, tabId: matched.id };
+    }
+  } catch {
+    // Ignore
+  }
+
+  return { port: null, tabId: activeLiveTabId };
+}
+
 async function dispatchFillToLiveTab(
   text: string,
   onlyIfEmpty = false,
   commentId?: string,
   source?: string,
+  extra?: {
+    replyToComment?: boolean;
+    commentAuthor?: string;
+    commentText?: string;
+  },
 ): Promise<FillResult> {
-  if (!activeLiveTabPort && activeLiveTabId === null) {
-    const tabs = await chrome.tabs.query({
-      url: ['https://douyin.com/*', 'https://*.douyin.com/*'],
-    });
-    if (tabs[0]?.id) activeLiveTabId = tabs[0].id;
-  }
+  const target = await resolvePreferredLiveTarget();
+  const targetPort = target.port;
+  const targetTabId = target.tabId;
 
   const requestId = generateId('fill');
-  if (activeLiveTabPort) {
+  if (targetPort) {
     return new Promise<FillResult>((resolve) => {
       const timeout = setTimeout(() => {
         pendingBridgeFills.delete(requestId);
         resolve({
           ok: false,
           method: 'failed',
-          message: '等待直播间页面响应超时，请刷新直播间页面重试',
+          message: '等待直播间/中控台页面响应超时，请刷新页面重试',
           textLength: text.length,
         });
       }, 4000);
@@ -1883,9 +2101,18 @@ async function dispatchFillToLiveTab(
       });
 
       try {
-        activeLiveTabPort!.postMessage({
+        targetPort.postMessage({
           type: 'DOUYIN_FILL_INPUT',
-          payload: { requestId, text, onlyIfEmpty, commentId, source },
+          payload: {
+            requestId,
+            text,
+            onlyIfEmpty,
+            commentId,
+            source,
+            replyToComment: extra?.replyToComment,
+            commentAuthor: extra?.commentAuthor,
+            commentText: extra?.commentText,
+          },
         });
       } catch {
         clearTimeout(timeout);
@@ -1893,18 +2120,27 @@ async function dispatchFillToLiveTab(
         resolve({
           ok: false,
           method: 'failed',
-          message: '直播间连接已断开，请刷新直播间标签页',
+          message: '页面连接已断开，请刷新直播间或中控台标签页',
           textLength: text.length,
         });
       }
     });
   }
 
-  if (activeLiveTabId !== null) {
+  if (targetTabId !== null) {
     try {
-      const res = (await chrome.tabs.sendMessage(activeLiveTabId, {
+      const res = (await chrome.tabs.sendMessage(targetTabId, {
         type: 'DOUYIN_FILL_INPUT',
-        payload: { requestId, text, onlyIfEmpty, commentId, source },
+        payload: {
+          requestId,
+          text,
+          onlyIfEmpty,
+          commentId,
+          source,
+          replyToComment: extra?.replyToComment,
+          commentAuthor: extra?.commentAuthor,
+          commentText: extra?.commentText,
+        },
       })) as FillResult | undefined;
       if (res?.ok && commentId) {
         await updateTopicRecord(commentId, { filledText: text, filledAt: Date.now() });
@@ -1913,7 +2149,7 @@ async function dispatchFillToLiveTab(
         res || {
           ok: false,
           method: 'failed',
-          message: '未能连接直播间脚本',
+          message: '未能连接页面脚本',
           textLength: text.length,
         }
       );
@@ -1925,15 +2161,64 @@ async function dispatchFillToLiveTab(
   return {
     ok: false,
     method: 'failed',
-    message: '未检测到已打开的抖音直播间标签页',
+    message: '未检测到已打开的抖音直播间或直播中控台标签页',
     textLength: text.length,
   };
 }
 
+async function dispatchSelectCommentToLiveTab(payload: {
+  commentId?: string;
+  commentAuthor?: string;
+  commentText?: string;
+}): Promise<{ ok: boolean; mentionPrefix?: string; replyBannerText?: string; error?: string }> {
+  const target = await resolvePreferredLiveTarget();
+  const requestId = generateId('sel');
+
+  if (target.port) {
+    return new Promise((resolve) => {
+      const timeout = setTimeout(() => {
+        pendingSelectRequests.delete(requestId);
+        resolve({ ok: false, error: '点选评论响应超时' });
+      }, 3000);
+      pendingSelectRequests.set(requestId, (res) => {
+        clearTimeout(timeout);
+        resolve(res);
+      });
+      try {
+        target.port!.postMessage({
+          type: 'DOUYIN_SELECT_COMMENT',
+          payload: { requestId, ...payload },
+        });
+      } catch {
+        clearTimeout(timeout);
+        pendingSelectRequests.delete(requestId);
+        resolve({ ok: false, error: '中控台连接已断开，请刷新页面' });
+      }
+    });
+  }
+
+  if (target.tabId !== null) {
+    try {
+      return (await chrome.tabs.sendMessage(target.tabId, {
+        type: 'DOUYIN_SELECT_COMMENT',
+        payload: { requestId, ...payload },
+      })) as { ok: boolean; mentionPrefix?: string; replyBannerText?: string; error?: string };
+    } catch {
+      // fall through
+    }
+  }
+
+  return { ok: false, error: '未检测到已连接的直播中控台标签页' };
+}
+
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name === 'douyin-live-tab') {
+    const senderTabId = port.sender?.tab?.id;
     activeLiveTabPort = port;
-    if (port.sender?.tab?.id) activeLiveTabId = port.sender.tab.id;
+    if (typeof senderTabId === 'number') {
+      activeLiveTabId = senderTabId;
+      liveTabPorts.set(senderTabId, port);
+    }
     void checkExtensionUpdate(false).then((info) => {
       if (info?.updateAvailable && activeLiveTabPort) {
         try {
@@ -1951,16 +2236,83 @@ chrome.runtime.onConnect.addListener((port) => {
         void ensureBridgeSocket();
         void ensureCloudConnection();
       } else if (msg.type === 'ROOM_META') {
-        const meta = msg.payload as { roomId: string; roomTitle: string; url: string };
+        const meta = msg.payload as {
+          roomId: string;
+          roomTitle: string;
+          url: string;
+          pageMode?: PageMode;
+          consoleVideoMode?: ConsoleVideoMode;
+        };
         const roomStatusPayload: RoomStatus = {
           connected: true,
           roomId: meta.roomId,
           roomTitle: meta.roomTitle,
           url: meta.url,
           lastUpdated: Date.now(),
+          pageMode: meta.pageMode,
+          consoleVideoMode: meta.consoleVideoMode,
         };
+        if (typeof senderTabId === 'number') {
+          liveTabMeta.set(senderTabId, roomStatusPayload);
+        }
         await setRoomStatus(roomStatusPayload);
         await ensureActiveStoreMatchesRoom(roomStatusPayload);
+      } else if (msg.type === 'LIVE_PRODUCTS_SYNC') {
+        const syncPayload = msg.payload as {
+          roomId: string;
+          roomTitle: string;
+          products: LiveConsoleProductItem[];
+        };
+        if (Array.isArray(syncPayload?.products)) {
+          liveProductsCache = {
+            roomId: syncPayload.roomId,
+            roomTitle: syncPayload.roomTitle,
+            products: syncPayload.products,
+            updatedAt: Date.now(),
+          };
+          broadcastToUi({
+            type: 'LIVE_PRODUCTS_UPDATED',
+            payload: liveProductsCache.products,
+          });
+          void uploadLiveProductsToCloud(syncPayload);
+        }
+      } else if (msg.type === 'LIVE_METRICS_SNAPSHOT') {
+        const snapPayload = msg.payload as {
+          roomId: string;
+          roomTitle: string;
+          snapshot: LiveConsoleMetricsSnapshot;
+        };
+        if (snapPayload?.snapshot) {
+          liveMetricsCache = {
+            roomId: snapPayload.roomId,
+            roomTitle: snapPayload.roomTitle,
+            snapshot: snapPayload.snapshot,
+            updatedAt: Date.now(),
+          };
+          broadcastToUi({
+            type: 'LIVE_METRICS_UPDATED',
+            payload: liveMetricsCache.snapshot,
+          });
+          void uploadLiveMetricsToCloud(snapPayload);
+        }
+      } else if (msg.type === 'DOUYIN_SELECT_RESULT') {
+        const resPayload = msg.payload as {
+          requestId: string;
+          ok: boolean;
+          mentionPrefix?: string;
+          replyBannerText?: string;
+          error?: string;
+        };
+        const cb = pendingSelectRequests.get(resPayload.requestId);
+        if (cb) {
+          pendingSelectRequests.delete(resPayload.requestId);
+          cb({
+            ok: resPayload.ok,
+            mentionPrefix: resPayload.mentionPrefix,
+            replyBannerText: resPayload.replyBannerText,
+            error: resPayload.error,
+          });
+        }
       } else if (msg.type === 'COMMENT_CAPTURED') {
         const comment = msg.payload as CommentItem;
         if (!comment.isSystem && !comment.isAnchor) lastCommentAt = Date.now();
@@ -2012,13 +2364,29 @@ chrome.runtime.onConnect.addListener((port) => {
     });
 
     port.onDisconnect.addListener(async () => {
+      if (typeof senderTabId === 'number' && liveTabPorts.get(senderTabId) === port) {
+        liveTabPorts.delete(senderTabId);
+        liveTabMeta.delete(senderTabId);
+      }
       if (activeLiveTabPort === port) {
+        const nextEntry = [...liveTabPorts.entries()][0];
+        if (nextEntry) {
+          activeLiveTabId = nextEntry[0];
+          activeLiveTabPort = nextEntry[1];
+          const nextMeta = liveTabMeta.get(nextEntry[0]);
+          if (nextMeta) {
+            await setRoomStatus(nextMeta);
+            await ensureActiveStoreMatchesRoom(nextMeta);
+          }
+          return;
+        }
         activeLiveTabPort = null;
+        activeLiveTabId = null;
         latestKeepaliveStatus = null;
         await setRoomStatus({
           connected: false,
           roomId: '',
-          roomTitle: '直播间已关闭或刷新',
+          roomTitle: '直播间/中控台已关闭或刷新',
           url: '',
           lastUpdated: Date.now(),
         });
@@ -2075,6 +2443,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         bridgeConnected: wsConnected,
         todayDate: formatDateKey(),
         extensionUpdate: extensionUpdateInfo,
+        liveProducts: liveProductsCache?.products || [],
+        liveMetrics: liveMetricsCache?.snapshot || null,
       });
       return;
     }
@@ -2450,13 +2820,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'FILL_LIVE_TAB') {
-      const { text, onlyIfEmpty, commentId, source } = (payload || {}) as {
-        text: string;
-        onlyIfEmpty?: boolean;
-        commentId?: string;
-        source?: string;
-      };
-      const result = await dispatchFillToLiveTab(text, Boolean(onlyIfEmpty), commentId, source);
+      const { text, onlyIfEmpty, commentId, source, replyToComment, commentAuthor, commentText } =
+        (payload || {}) as {
+          text: string;
+          onlyIfEmpty?: boolean;
+          commentId?: string;
+          source?: string;
+          replyToComment?: boolean;
+          commentAuthor?: string;
+          commentText?: string;
+        };
+      const result = await dispatchFillToLiveTab(text, Boolean(onlyIfEmpty), commentId, source, {
+        replyToComment,
+        commentAuthor,
+        commentText,
+      });
       if (result.ok) {
         let rec: TopicRecord | null = null;
         if (commentId) {
@@ -2475,6 +2853,76 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         });
       }
       sendResponse(result);
+      return;
+    }
+
+    if (type === 'SELECT_LIVE_COMMENT') {
+      const { commentId, commentAuthor, commentText } = (payload || {}) as {
+        commentId?: string;
+        commentAuthor?: string;
+        commentText?: string;
+      };
+      const res = await dispatchSelectCommentToLiveTab({
+        commentId,
+        commentAuthor,
+        commentText,
+      });
+      sendResponse(res);
+      return;
+    }
+
+    if (type === 'REFRESH_CONSOLE_DATA') {
+      const target = await resolvePreferredLiveTarget();
+      if (target.port) {
+        try {
+          target.port.postMessage({ type: 'DOUYIN_REFRESH_CONSOLE_DATA' });
+          sendResponse({ ok: true });
+          return;
+        } catch {
+          // ignore
+        }
+      }
+      if (target.tabId !== null) {
+        try {
+          await chrome.tabs.sendMessage(target.tabId, { type: 'DOUYIN_REFRESH_CONSOLE_DATA' });
+          sendResponse({ ok: true });
+          return;
+        } catch {
+          // ignore
+        }
+      }
+      sendResponse({ ok: false, error: '未连接到直播中控台页面' });
+      return;
+    }
+
+    if (type === 'SET_AUTO_KEEP_LATEST') {
+      const enabled = Boolean((payload as { enabled?: boolean } | undefined)?.enabled);
+      const target = await resolvePreferredLiveTarget();
+      if (target.port) {
+        try {
+          target.port.postMessage({
+            type: 'DOUYIN_SET_AUTO_KEEP_LATEST',
+            payload: { enabled },
+          });
+          sendResponse({ ok: true });
+          return;
+        } catch {
+          // ignore
+        }
+      }
+      if (target.tabId !== null) {
+        try {
+          await chrome.tabs.sendMessage(target.tabId, {
+            type: 'DOUYIN_SET_AUTO_KEEP_LATEST',
+            payload: { enabled },
+          });
+          sendResponse({ ok: true });
+          return;
+        } catch {
+          // ignore
+        }
+      }
+      sendResponse({ ok: false, error: '未连接到直播中控台页面' });
       return;
     }
 
