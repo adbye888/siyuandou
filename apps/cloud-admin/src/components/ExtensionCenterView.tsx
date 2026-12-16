@@ -238,6 +238,13 @@ export function ExtensionCenterView({
             <b>4</b>
             <span>无需填写账号密码或 API Key；后台更新提示词、FAQ、暖场和模型后会自动重连下发。</span>
           </div>
+          <div className="help-step">
+            <b>5</b>
+            <span>
+              插件会自动向服务器检查新版构建。发现更新后点击“下载更新包”，解压覆盖原目录，再在浏览器扩展页点击“重新加载”。Chrome
+              不允许开发者模式插件直接改写自身文件，因此下载覆盖和重载这一步必须由本机完成。
+            </span>
+          </div>
         </div>
         <div className="card">
           <strong>安全说明</strong>

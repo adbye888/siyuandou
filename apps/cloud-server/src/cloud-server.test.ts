@@ -108,6 +108,7 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(zipBuffer.subarray(0, 2).toString('utf8')).toBe('PK');
       expect(zipBuffer.includes(Buffer.from('preconfig.json'))).toBe(true);
       expect(zipBuffer.includes(Buffer.from('manifest.json'))).toBe(true);
+      expect(zipBuffer.includes(Buffer.from('build-info.json'))).toBe(true);
 
       const activated = await jsonRequest<{
         ok: boolean;
@@ -121,6 +122,39 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(activated.ok).toBe(true);
       expect(activated.user.id).toBe(createdUser.user.id);
       expect(activated.bundle.bundleFormat).toBe('jjzl-douyin-assistant-bundle');
+
+      const updateCheck = await jsonRequest<{
+        ok: boolean;
+        update: {
+          updateAvailable: boolean;
+          latestBuildId: string;
+          downloadPath?: string;
+        };
+      }>(
+        `${base}/api/client/extension-update?currentBuildId=old-build&packageId=${encodeURIComponent(createdPkg.package.id)}`,
+        { token: activated.token },
+      );
+      expect(updateCheck.ok).toBe(true);
+      expect(updateCheck.update.updateAvailable).toBe(true);
+      expect(updateCheck.update.downloadPath).toContain(
+        `/api/client/extension-packages/${createdPkg.package.id}/download`,
+      );
+      const selfUpdateDownload = await fetch(`${base}${updateCheck.update.downloadPath}`);
+      expect(selfUpdateDownload.status).toBe(200);
+      expect(selfUpdateDownload.headers.get('content-type')).toContain('application/zip');
+      const updateZip = Buffer.from(await selfUpdateDownload.arrayBuffer());
+      expect(updateZip.subarray(0, 2).toString('utf8')).toBe('PK');
+      expect(updateZip.includes(Buffer.from('build-info.json'))).toBe(true);
+
+      const latestCheck = await jsonRequest<{
+        ok: boolean;
+        update: { updateAvailable: boolean };
+      }>(
+        `${base}/api/client/extension-update?currentBuildId=${encodeURIComponent(updateCheck.update.latestBuildId)}&packageId=${encodeURIComponent(createdPkg.package.id)}`,
+        { token: activated.token },
+      );
+      expect(latestCheck.ok).toBe(true);
+      expect(latestCheck.update.updateAvailable).toBe(false);
 
       const topic: Partial<CloudTopicRecord> = {
         id: 'ext_topic_1',

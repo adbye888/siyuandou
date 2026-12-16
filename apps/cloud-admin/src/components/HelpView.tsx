@@ -127,6 +127,12 @@ export function HelpView() {
             <b>6</b>
             <span>插件会自动把观众提问同步给后台用于话术优化，不需要中控手动导出。</span>
           </div>
+          <div className="help-step">
+            <b>7</b>
+            <span>
+              服务器发布新版插件后，插件会自动检测并提示；点击“下载更新包”，解压覆盖原插件文件夹，再到扩展页点击“重新加载”。
+            </span>
+          </div>
         </div>
       </div>
 

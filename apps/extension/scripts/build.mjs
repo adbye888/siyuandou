@@ -1,5 +1,13 @@
-import { cpSync, existsSync, mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build as viteBuild } from 'vite';
 import { build as esbuild } from 'esbuild';
@@ -8,6 +16,39 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, '..');
 const distDir = resolve(rootDir, 'dist');
 const publicDir = resolve(rootDir, 'public');
+
+function collectFiles(root, current = root) {
+  const files = [];
+  for (const entry of readdirSync(current, { withFileTypes: true })) {
+    if (entry.name === '.DS_Store') continue;
+    const fullPath = join(current, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectFiles(root, fullPath));
+    } else if (entry.isFile()) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
+function computeBuildId(directory) {
+  const excluded = new Set(['build-info.json', 'preconfig.json', 'USAGE.txt']);
+  const files = collectFiles(directory)
+    .map((filePath) => ({
+      filePath,
+      rel: relative(directory, filePath).replace(/\\/g, '/'),
+    }))
+    .filter((entry) => !excluded.has(entry.rel))
+    .sort((a, b) => a.rel.localeCompare(b.rel));
+  const hash = createHash('sha256');
+  for (const entry of files) {
+    hash.update(entry.rel);
+    hash.update('\0');
+    hash.update(readFileSync(entry.filePath));
+    hash.update('\0');
+  }
+  return hash.digest('hex').slice(0, 20);
+}
 
 async function main() {
   // 1. Build Side Panel React page with Vite (cleans dist)
@@ -45,7 +86,17 @@ async function main() {
     cpSync(publicDir, distDir, { recursive: true });
   }
 
+  const packageJson = JSON.parse(readFileSync(resolve(rootDir, 'package.json'), 'utf8'));
+  const buildInfo = {
+    format: 'jjzl-extension-build',
+    buildId: computeBuildId(distDir),
+    appVersion: String(packageJson.version || '0.0.0'),
+    builtAt: Date.now(),
+  };
+  writeFileSync(resolve(distDir, 'build-info.json'), `${JSON.stringify(buildInfo, null, 2)}\n`);
+
   console.log('Extension build complete:', distDir);
+  console.log('Extension build ID:', buildInfo.buildId);
 }
 
 main().catch((err) => {

@@ -33,7 +33,9 @@ import {
   type CommentItem,
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
+  type ExtensionBuildInfo,
   type ExtensionPreconfig,
+  type ExtensionUpdateInfo,
   type FillResult,
   type KpiTargetsConfig,
   type LlmConfig,
@@ -162,6 +164,11 @@ let extLastActionAt: number | undefined;
 let extLastActionText: string | undefined;
 let cloudBootChecked = false;
 let preconfigChecked = false;
+let localPreconfigPromise: Promise<ExtensionPreconfig | null> | null = null;
+let localBuildInfoPromise: Promise<ExtensionBuildInfo | null> | null = null;
+let extensionUpdateInfo: ExtensionUpdateInfo | null = null;
+let extensionUpdateCheckedAt = 0;
+let extensionUpdatePromise: Promise<ExtensionUpdateInfo | null> | null = null;
 
 let wsClient: WebSocket | null = null;
 let wsConnected = false;
@@ -509,23 +516,113 @@ async function syncFromCloud(forceApply = false): Promise<{ ok: boolean; error?:
   }
 }
 
+async function readLocalPreconfig(): Promise<ExtensionPreconfig | null> {
+  if (!localPreconfigPromise) {
+    localPreconfigPromise = (async () => {
+      try {
+        const resp = await fetch(chrome.runtime.getURL('preconfig.json'), { cache: 'no-store' });
+        if (!resp.ok) return null;
+        const raw = (await resp.json()) as Partial<ExtensionPreconfig>;
+        if (
+          raw.format !== 'jjzl-extension-preconfig' ||
+          raw.version !== 1 ||
+          !raw.serverUrl ||
+          !raw.activationKey ||
+          !raw.packageId
+        ) {
+          return null;
+        }
+        return raw as ExtensionPreconfig;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return localPreconfigPromise;
+}
+
+async function getLocalExtensionBuildInfo(): Promise<ExtensionBuildInfo | null> {
+  if (!localBuildInfoPromise) {
+    localBuildInfoPromise = (async () => {
+      try {
+        const resp = await fetch(chrome.runtime.getURL('build-info.json'), { cache: 'no-store' });
+        if (!resp.ok) return null;
+        const raw = (await resp.json()) as Partial<ExtensionBuildInfo>;
+        if (raw.format !== 'jjzl-extension-build' || !raw.buildId) return null;
+        return raw as ExtensionBuildInfo;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return localBuildInfoPromise;
+}
+
+function broadcastExtensionUpdate(info: ExtensionUpdateInfo): void {
+  broadcastToUi({ type: 'EXTENSION_UPDATE_AVAILABLE', payload: info });
+  if (activeLiveTabPort) {
+    try {
+      activeLiveTabPort.postMessage({ type: 'EXTENSION_UPDATE_AVAILABLE', payload: info });
+    } catch {
+      // The live page port may have closed.
+    }
+  }
+}
+
+async function checkExtensionUpdate(force = false): Promise<ExtensionUpdateInfo | null> {
+  if (!force && extensionUpdateInfo && Date.now() - extensionUpdateCheckedAt < 15 * 60_000) {
+    return extensionUpdateInfo;
+  }
+  if (extensionUpdatePromise) return extensionUpdatePromise;
+
+  extensionUpdatePromise = (async () => {
+    const [st, auth, preconfig, buildInfo] = await Promise.all([
+      getState(),
+      getCloudAuth(),
+      readLocalPreconfig(),
+      getLocalExtensionBuildInfo(),
+    ]);
+    const base = (st.cloudConfig?.serverUrl || preconfig?.serverUrl || '')
+      .trim()
+      .replace(/\/+$/, '');
+    if (!base || !auth.token) return extensionUpdateInfo;
+
+    const q = new URLSearchParams({
+      currentBuildId: buildInfo?.buildId || 'dev',
+    });
+    if (preconfig?.packageId) q.set('packageId', preconfig.packageId);
+    try {
+      const resp = await fetch(`${base}/api/client/extension-update?${q.toString()}`, {
+        headers: { Authorization: `Bearer ${auth.token}` },
+      });
+      const data = (await resp.json()) as { ok?: boolean; update?: ExtensionUpdateInfo };
+      if (!resp.ok || !data.ok || !data.update) return extensionUpdateInfo;
+      const previous = extensionUpdateInfo;
+      extensionUpdateInfo = { ...data.update, checkedAt: Date.now() };
+      extensionUpdateCheckedAt = Date.now();
+      if (
+        extensionUpdateInfo.updateAvailable &&
+        (!previous || previous.latestBuildId !== extensionUpdateInfo.latestBuildId)
+      ) {
+        broadcastExtensionUpdate(extensionUpdateInfo);
+      }
+      return extensionUpdateInfo;
+    } catch {
+      return extensionUpdateInfo;
+    }
+  })().finally(() => {
+    extensionUpdatePromise = null;
+  });
+
+  return extensionUpdatePromise;
+}
+
 async function bootstrapPreconfiguredExtension(): Promise<void> {
   if (preconfigChecked) return;
   preconfigChecked = true;
   try {
-    const resp = await fetch(chrome.runtime.getURL('preconfig.json'), { cache: 'no-store' });
-    if (!resp.ok) return;
-    const raw = (await resp.json()) as Partial<ExtensionPreconfig>;
-    if (
-      raw.format !== 'jjzl-extension-preconfig' ||
-      raw.version !== 1 ||
-      !raw.serverUrl ||
-      !raw.activationKey ||
-      !raw.packageId
-    ) {
-      return;
-    }
-    const preconfig = raw as ExtensionPreconfig;
+    const preconfig = await readLocalPreconfig();
+    if (!preconfig) return;
     const storedMarker = await chrome.storage.local.get(STORAGE_KEYS.preconfigApplied);
     const marker = storedMarker[STORAGE_KEYS.preconfigApplied] as
       | { packageId?: string; activationKey?: string }
@@ -610,6 +707,7 @@ async function bootstrapPreconfiguredExtension(): Promise<void> {
     });
     broadcastCloudStatus(await computeExtCloudStatus(saved));
     void ensureCloudConnection(saved);
+    void checkExtensionUpdate(true);
   } catch {
     // A regular unpacked build does not include preconfig.json; retry on next service-worker wake.
     preconfigChecked = false;
@@ -702,12 +800,14 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
     void sendExtHeartbeat();
     void flushCloudPendingEvents();
     void flushCloudPendingTopics();
+    void checkExtensionUpdate(true);
     broadcastCloudStatus(await computeExtCloudStatus());
     if (cloudHeartbeatTimer) clearInterval(cloudHeartbeatTimer);
     cloudHeartbeatTimer = setInterval(() => {
       void sendExtHeartbeat();
       void flushCloudPendingEvents();
       void flushCloudPendingTopics();
+      void checkExtensionUpdate(false);
     }, 45_000);
   });
 
@@ -1690,6 +1790,15 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name === 'douyin-live-tab') {
     activeLiveTabPort = port;
     if (port.sender?.tab?.id) activeLiveTabId = port.sender.tab.id;
+    void checkExtensionUpdate(false).then((info) => {
+      if (info?.updateAvailable && activeLiveTabPort) {
+        try {
+          activeLiveTabPort.postMessage({ type: 'EXTENSION_UPDATE_AVAILABLE', payload: info });
+        } catch {
+          // port may have closed
+        }
+      }
+    });
 
     void ensureBridgeSocket();
 
@@ -1814,6 +1923,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       ]);
       void syncDnrRules(state);
       void bootstrapPreconfiguredExtension();
+      void checkExtensionUpdate(false);
       if (state.mode === 'bridge') {
         void ensureBridgeSocket(state);
       } else if (state.cloudConfig?.enabled && state.cloudConfig.autoLogin) {
@@ -1831,7 +1941,51 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         keepaliveStatus: latestKeepaliveStatus,
         bridgeConnected: wsConnected,
         todayDate: formatDateKey(),
+        extensionUpdate: extensionUpdateInfo,
       });
+      return;
+    }
+
+    if (type === 'CHECK_EXTENSION_UPDATE') {
+      const force = Boolean((payload as { force?: boolean } | undefined)?.force);
+      const info = await checkExtensionUpdate(force);
+      sendResponse({ ok: true, info });
+      return;
+    }
+
+    if (type === 'DOWNLOAD_EXTENSION_UPDATE') {
+      const info = await checkExtensionUpdate(true);
+      if (!info?.updateAvailable) {
+        sendResponse({ ok: false, error: '当前插件已经是最新版本', info });
+        return;
+      }
+      if (!info.downloadPath) {
+        sendResponse({
+          ok: false,
+          error: '当前登录方式没有可用插件包，请到后台“预配置插件包”重新下载',
+          info,
+        });
+        return;
+      }
+      const st = await getState();
+      const base = (st.cloudConfig?.serverUrl || '').trim().replace(/\/+$/, '');
+      if (!base) {
+        sendResponse({ ok: false, error: '尚未配置云端服务器地址', info });
+        return;
+      }
+      try {
+        const url = /^https?:\/\//i.test(info.downloadPath)
+          ? info.downloadPath
+          : `${base}${info.downloadPath}`;
+        await chrome.tabs.create({ url, active: true });
+        sendResponse({ ok: true, info, url });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : '下载更新包失败',
+          info,
+        });
+      }
       return;
     }
 

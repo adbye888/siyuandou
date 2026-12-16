@@ -29,6 +29,7 @@ import {
   type BlockMatchMode,
   type CloudClientStatus,
   type CommentItem,
+  type ExtensionUpdateInfo,
   type FillResult,
   type KnowledgeDocItem,
   type LlmDraftResult,
@@ -78,6 +79,7 @@ export interface DrawerCallbacks {
     state?: AssistantStateBundle;
     error?: string;
   }>;
+  onDownloadUpdate?: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 type DrawerPage = 'workspace' | 'knowledge' | 'settings';
@@ -155,6 +157,7 @@ export class AssistantDrawer {
   private subnavBarEl!: HTMLDivElement;
   private subnavTitleEl!: HTMLSpanElement;
   private toastSlot!: HTMLDivElement;
+  private updateNoticeSlot!: HTMLDivElement;
   private bodyEl!: HTMLDivElement;
   private footerEl!: HTMLDivElement;
   private bridgeDotEl!: HTMLSpanElement;
@@ -380,6 +383,34 @@ export class AssistantDrawer {
     }
   }
 
+  showUpdateAvailable(info: ExtensionUpdateInfo): void {
+    if (!info.updateAvailable) return;
+    this.updateNoticeSlot.classList.remove('hidden');
+    this.updateNoticeSlot.replaceChildren();
+    const card = el('div', 'update-banner');
+    const content = el('div', 'update-banner-copy');
+    content.append(
+      el('strong', '', `发现新版插件 v${info.appVersion}`),
+      el('span', '', info.releaseNotes || '下载最新预配置包并解压覆盖后重新加载。'),
+    );
+    const button = el('button', 'btn btn-primary', '下载更新包') as HTMLButtonElement;
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      button.textContent = '正在下载...';
+      const res = await this.callbacks.onDownloadUpdate?.();
+      if (res?.ok) {
+        button.textContent = '已开始下载';
+        this.showToast('请解压覆盖当前插件目录，并在扩展页点击“重新加载”');
+      } else {
+        button.disabled = false;
+        button.textContent = '重试下载';
+        this.showToast(res?.error || '下载更新包失败', true);
+      }
+    });
+    card.append(content, button);
+    this.updateNoticeSlot.appendChild(card);
+  }
+
   setInitialData(
     state: AssistantStateBundle,
     comments: CommentItem[],
@@ -596,11 +627,13 @@ export class AssistantDrawer {
     this.subnavBarEl.append(this.subnavTitleEl, backBtn);
 
     this.toastSlot = el('div');
+    this.updateNoticeSlot = el('div', 'update-notice-slot hidden');
     this.bodyEl = el('div', 'body');
     this.footerEl = el('div', 'dock-footer hidden');
 
     this.drawerEl.append(
       header,
+      this.updateNoticeSlot,
       this.roleBarEl,
       this.subnavBarEl,
       this.toastSlot,

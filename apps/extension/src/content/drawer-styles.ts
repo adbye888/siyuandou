@@ -320,6 +320,46 @@ export const DRAWER_CSS = `
   color: #fecaca;
 }
 
+.update-notice-slot {
+  padding: 7px 10px;
+  background: #10131c;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.update-banner {
+  padding: 8px 9px;
+  border: 1px solid rgba(79, 140, 255, 0.38);
+  border-left: 3px solid #4f8cff;
+  border-radius: 7px;
+  background: rgba(37, 99, 235, 0.11);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-banner-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.update-banner-copy strong {
+  color: #dbeafe;
+  font-size: 11.5px;
+}
+
+.update-banner-copy span {
+  color: #8b95a8;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.update-banner .btn {
+  flex: 0 0 auto;
+}
+
 .body {
   flex: 1;
   overflow-y: auto;

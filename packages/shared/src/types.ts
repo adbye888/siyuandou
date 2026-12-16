@@ -630,6 +630,25 @@ export interface ExtensionPreconfig {
   createdAt: number;
 }
 
+export interface ExtensionBuildInfo {
+  format: 'jjzl-extension-build';
+  buildId: string;
+  appVersion: string;
+  builtAt: number;
+}
+
+export interface ExtensionUpdateInfo {
+  updateAvailable: boolean;
+  appVersion: string;
+  latestBuildId: string;
+  currentBuildId: string;
+  packageId?: string;
+  packageName?: string;
+  downloadPath?: string;
+  releaseNotes?: string;
+  checkedAt: number;
+}
+
 export interface CloudExtensionPackage {
   id: string;
   name: string;

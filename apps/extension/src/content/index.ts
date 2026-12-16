@@ -5,6 +5,7 @@ import {
   type AssistantStateBundle,
   type CloudClientStatus,
   type CommentItem,
+  type ExtensionUpdateInfo,
   type LlmConfig,
   type LlmDraftResult,
   type LlmTestResult,
@@ -117,6 +118,8 @@ function connectPort(): void {
       drawer?.setBridgeConnected(p.connected);
     } else if (msg.type === 'CLOUD_STATUS') {
       drawer?.setCloudStatus(msg.payload as CloudClientStatus);
+    } else if (msg.type === 'EXTENSION_UPDATE_AVAILABLE') {
+      drawer?.showUpdateAvailable(msg.payload as ExtensionUpdateInfo);
     } else if (msg.type === 'CLOUD_NOTICE') {
       const n = msg.payload as Parameters<AssistantDrawer['showRemoteNotice']>[0];
       drawer?.showRemoteNotice(n);
@@ -190,6 +193,7 @@ async function bootstrap(): Promise<void> {
     topicRecords?: TopicRecord[];
     bridgeConnected?: boolean;
     cloudStatus?: CloudClientStatus;
+    extensionUpdate?: ExtensionUpdateInfo | null;
   }>('GET_INIT_DATA');
 
   if (init?.state) {
@@ -273,6 +277,8 @@ async function bootstrap(): Promise<void> {
         state?: AssistantStateBundle;
         error?: string;
       }>('CLOUD_SYNC_NOW'),
+    onDownloadUpdate: async () =>
+      sendRuntimeMessage<{ ok: boolean; error?: string }>('DOWNLOAD_EXTENSION_UPDATE'),
   });
 
   drawer.setInitialData(
@@ -282,6 +288,9 @@ async function bootstrap(): Promise<void> {
     Boolean(init?.bridgeConnected),
     init?.cloudStatus,
   );
+  if (init?.extensionUpdate?.updateAvailable) {
+    drawer.showUpdateAvailable(init.extensionUpdate);
+  }
 
   observer = new DouyinChatObserver(currentState.selectors, {
     onComment: (comment) => {

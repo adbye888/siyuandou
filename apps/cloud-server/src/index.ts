@@ -30,6 +30,7 @@ import {
   type ConfigBundlePackage,
   type ConfigBundleSectionKey,
   type ExtensionPreconfig,
+  type ExtensionUpdateInfo,
   type KpiTargetsConfig,
   type LlmBenchmarkMode,
   type OperatorActionEvent,
@@ -42,7 +43,10 @@ import {
   triggerWebhookDeploy,
   verifyDeployWebhookSecret,
 } from './deploy.js';
-import { buildPreconfiguredExtensionZip } from './extension-package.js';
+import {
+  buildPreconfiguredExtensionZip,
+  computeExtensionBuildId,
+} from './extension-package.js';
 import { benchmarkLlmChannels } from './llm-benchmark.js';
 import { CloudDataStore, SUPER_ADMIN_ID, toPublicUser } from './store.js';
 
@@ -156,6 +160,45 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     const hostRaw = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost;
     const requestHost = hostRaw || req.headers.host || `127.0.0.1:${port}`;
     return `${proto}://${requestHost}`.replace(/\/+$/, '');
+  };
+
+  const sendExtensionPackageZip = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    pkg: NonNullable<ReturnType<CloudDataStore['findExtensionPackageById']>>,
+  ): void => {
+    const serverUrl = resolvePublicServerUrl(req);
+    const preconfig: ExtensionPreconfig = {
+      format: 'jjzl-extension-preconfig',
+      version: 1,
+      packageId: pkg.id,
+      packageName: pkg.name,
+      serverUrl,
+      activationKey: pkg.activationKey,
+      userId: pkg.userId,
+      storeId: pkg.storeId,
+      configVersion: pkg.configVersion,
+      createdAt: pkg.createdAt,
+    };
+    const zip = buildPreconfiguredExtensionZip({
+      extensionDistDir,
+      serverUrl,
+      preconfig,
+      packageName: pkg.name,
+      expiresAt: pkg.expiresAt,
+    });
+    store.markExtensionPackageDownloaded(pkg.id);
+    const safeFileName = `${pkg.displayName || pkg.username}-预登录插件-v${APP_SEMVER}.zip`.replace(
+      /[\\/:*?"<>|]/g,
+      '_',
+    );
+    res.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Length': String(zip.length),
+      'Content-Disposition': `attachment; filename="extension-package.zip"; filename*=UTF-8''${encodeURIComponent(safeFileName)}`,
+      'Cache-Control': 'no-store',
+    });
+    res.end(zip);
   };
 
   const operatorClients = new Map<WebSocket, ConnectedOperatorClient>();
@@ -491,6 +534,78 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           assignedStoreId: pkg.storeId || effective.assignedStoreId,
           kpiTargets: effective.kpiTargets,
         });
+        return;
+      }
+
+      if (pathname === '/api/client/extension-update' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        if (!existsSync(resolve(extensionDistDir, 'manifest.json'))) {
+          sendJson(res, 503, {
+            ok: false,
+            error: '服务器尚未构建最新插件产物，请联系管理员执行 pnpm build:ext',
+          });
+          return;
+        }
+        const currentBuildId = (reqUrl.searchParams.get('currentBuildId') || 'dev').trim();
+        const packageId = (reqUrl.searchParams.get('packageId') || '').trim();
+        const pkg = packageId ? store.findExtensionPackageById(packageId) : undefined;
+        if (packageId) {
+          if (!pkg || pkg.userId !== auth.claims.sub) {
+            sendJson(res, 403, { ok: false, error: '插件包与当前登录账号不匹配' });
+            return;
+          }
+        }
+        const latestBuildId = computeExtensionBuildId(extensionDistDir);
+        const token = extractBearerToken(req, reqUrl.searchParams.get('token'));
+        const downloadable = Boolean(
+          pkg &&
+            pkg.enabled &&
+            (!pkg.expiresAt || pkg.expiresAt >= Date.now()) &&
+            token,
+        );
+        const info: ExtensionUpdateInfo = {
+          updateAvailable: currentBuildId !== latestBuildId,
+          appVersion: APP_SEMVER,
+          latestBuildId,
+          currentBuildId,
+          packageId: pkg?.id,
+          packageName: pkg?.name,
+          downloadPath: downloadable
+            ? `/api/client/extension-packages/${encodeURIComponent(pkg!.id)}/download?token=${encodeURIComponent(token)}`
+            : undefined,
+          releaseNotes:
+            process.env.EXTENSION_UPDATE_NOTES ||
+            '检测到新版插件。下载最新预配置包并解压覆盖原目录后，在浏览器扩展页点击“重新加载”。',
+          checkedAt: Date.now(),
+        };
+        sendJson(res, 200, { ok: true, update: info });
+        return;
+      }
+
+      const clientExtensionDownloadMatch = pathname.match(
+        /^\/api\/client\/extension-packages\/([^/]+)\/download$/,
+      );
+      if (clientExtensionDownloadMatch && req.method === 'GET') {
+        const urlToken = reqUrl.searchParams.get('token');
+        const auth = authenticateRequest(req, res, false, urlToken);
+        if (!auth) return;
+        const pkg = store.findExtensionPackageById(
+          decodeURIComponent(clientExtensionDownloadMatch[1]),
+        );
+        if (!pkg || pkg.userId !== auth.claims.sub) {
+          sendJson(res, 404, { ok: false, error: '插件包不存在或不属于当前账号' });
+          return;
+        }
+        if (!pkg.enabled) {
+          sendJson(res, 410, { ok: false, error: '插件包已停用，请联系管理员重新生成' });
+          return;
+        }
+        if (pkg.expiresAt && pkg.expiresAt < Date.now()) {
+          sendJson(res, 410, { ok: false, error: '插件包已过期，请联系管理员重新生成' });
+          return;
+        }
+        sendExtensionPackageZip(req, res, pkg);
         return;
       }
 
@@ -954,38 +1069,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           sendJson(res, 410, { ok: false, error: '插件包已过期，请重新生成' });
           return;
         }
-        const serverUrl = resolvePublicServerUrl(req);
-        const preconfig: ExtensionPreconfig = {
-          format: 'jjzl-extension-preconfig',
-          version: 1,
-          packageId: pkg.id,
-          packageName: pkg.name,
-          serverUrl,
-          activationKey: pkg.activationKey,
-          userId: pkg.userId,
-          storeId: pkg.storeId,
-          configVersion: pkg.configVersion,
-          createdAt: pkg.createdAt,
-        };
-        const zip = buildPreconfiguredExtensionZip({
-          extensionDistDir,
-          serverUrl,
-          preconfig,
-          packageName: pkg.name,
-          expiresAt: pkg.expiresAt,
-        });
-        store.markExtensionPackageDownloaded(pkg.id);
-        const safeFileName = `${pkg.displayName || pkg.username}-预登录插件-v${APP_SEMVER}.zip`.replace(
-          /[\\/:*?"<>|]/g,
-          '_',
-        );
-        res.writeHead(200, {
-          'Content-Type': 'application/zip',
-          'Content-Length': String(zip.length),
-          'Content-Disposition': `attachment; filename="extension-package.zip"; filename*=UTF-8''${encodeURIComponent(safeFileName)}`,
-          'Cache-Control': 'no-store',
-        });
-        res.end(zip);
+        sendExtensionPackageZip(req, res, pkg);
         return;
       }
 

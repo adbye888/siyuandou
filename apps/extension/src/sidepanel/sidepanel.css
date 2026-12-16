@@ -370,6 +370,41 @@ body {
   word-break: break-word;
 }
 
+.sp-update-bar {
+  margin: 8px 10px 0;
+  padding: 9px 10px;
+  border: 1px solid rgba(79, 140, 255, 0.38);
+  border-left: 3px solid var(--primary);
+  border-radius: 8px;
+  background: rgba(37, 99, 235, 0.11);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sp-update-bar > div {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sp-update-bar strong {
+  color: #dbeafe;
+  font-size: 12px;
+}
+
+.sp-update-bar span {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.sp-update-bar .sp-btn {
+  flex: 0 0 auto;
+}
+
 .sp-guard-shell {
   min-height: 100vh;
   align-items: center;

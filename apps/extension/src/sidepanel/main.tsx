@@ -38,6 +38,7 @@ import {
   type CommentItem,
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
+  type ExtensionUpdateInfo,
   type FillResult,
   type KnowledgeDocItem,
   type LlmDraftResult,
@@ -157,6 +158,7 @@ function SidePanelApp() {
   const [tabAccess, setTabAccess] = useState<'checking' | 'allowed' | 'blocked'>('checking');
   const [modeGateOpen, setModeGateOpen] = useState(true);
   const [initLoaded, setInitLoaded] = useState(false);
+  const [extensionUpdate, setExtensionUpdate] = useState<ExtensionUpdateInfo | null>(null);
 
   const notify = (msg: string, err = false) => setToast({ msg, err });
 
@@ -215,6 +217,7 @@ function SidePanelApp() {
         cloudStatus?: CloudClientStatus;
         keepaliveStatus: StreamKeepaliveStatus | null;
         bridgeConnected: boolean;
+        extensionUpdate?: ExtensionUpdateInfo | null;
       }>('GET_INIT_DATA');
       if (init?.state) {
         setState(init.state);
@@ -248,7 +251,14 @@ function SidePanelApp() {
       }
       if (init?.llmLogs) setLlmLogs(init.llmLogs);
       setBridgeConnected(Boolean(init?.bridgeConnected));
+      if (init?.extensionUpdate) setExtensionUpdate(init.extensionUpdate);
       setInitLoaded(true);
+      void sendMessage<{ ok: boolean; info?: ExtensionUpdateInfo | null }>(
+        'CHECK_EXTENSION_UPDATE',
+        { force: true },
+      ).then((res) => {
+        if (res?.info) setExtensionUpdate(res.info);
+      });
     };
 
     void loadInit();
@@ -266,6 +276,8 @@ function SidePanelApp() {
           setBridgeConnected(Boolean((msg.payload as { connected: boolean }).connected));
         } else if (msg.type === 'CLOUD_STATUS') {
           setCloudStatus(msg.payload as CloudClientStatus);
+        } else if (msg.type === 'EXTENSION_UPDATE_AVAILABLE') {
+          setExtensionUpdate(msg.payload as ExtensionUpdateInfo);
         } else if (msg.type === 'CLOUD_NOTICE') {
           const n = msg.payload as RemoteNoticePayload;
           if (n.displayMode === 'modal' || n.displayMode === 'fullscreen_danmaku') {
@@ -794,6 +806,32 @@ function SidePanelApp() {
           </div>
           <div className="sp-remote-alert-msg">{remoteAlert.message}</div>
           <div className="sp-muted">来自：{remoteAlert.from}</div>
+        </div>
+      )}
+      {extensionUpdate?.updateAvailable && (
+        <div className="sp-update-bar">
+          <div>
+            <strong>
+              发现新版插件 v{extensionUpdate.appVersion}
+            </strong>
+            <span>{extensionUpdate.releaseNotes}</span>
+          </div>
+          <button
+            type="button"
+            className="sp-btn primary"
+            onClick={async () => {
+              const res = await sendMessage<{ ok: boolean; error?: string }>(
+                'DOWNLOAD_EXTENSION_UPDATE',
+              );
+              if (res?.ok) {
+                notify('已开始下载最新插件包，解压覆盖后在扩展页点击“重新加载”');
+              } else {
+                notify(res?.error || '下载更新包失败', true);
+              }
+            }}
+          >
+            下载更新包
+          </button>
         </div>
       )}
 
