@@ -1,6 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   compareExtensionVersions,
+  normalizeAdminPermissions,
+  type AdminPermissions,
+  type CloudInspectPolicy,
   type CloudOnlineOperator,
   type CloudUserPublic,
   type CloudUserRole,
@@ -10,6 +13,7 @@ import {
 import { cloudAdminApi } from '../api';
 
 interface UsersViewProps {
+  currentUser: CloudUserPublic;
   users: CloudUserPublic[];
   stores: StoreProfile[];
   onlineOperators?: CloudOnlineOperator[];
@@ -19,7 +23,14 @@ interface UsersViewProps {
   onNotify: (msg: string, err?: boolean) => void;
 }
 
+const DEFAULT_CREATE_ADMIN_PERMS: AdminPermissions = {
+  canInspectScreen: false,
+  canInspectTabs: false,
+  inspectDouyinOnly: true,
+};
+
 export function UsersView({
+  currentUser,
   users,
   stores,
   onlineOperators = [],
@@ -32,18 +43,52 @@ export function UsersView({
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<CloudUserRole>('operator');
+  const [createPerms, setCreatePerms] = useState<AdminPermissions>(DEFAULT_CREATE_ADMIN_PERMS);
   const [boundStoreId, setBoundStoreId] = useState('');
   const [notes, setNotes] = useState('');
+  const [inspectPolicy, setInspectPolicy] = useState<CloudInspectPolicy>({
+    douyinOnly: true,
+    updatedAt: 0,
+    updatedBy: 'system',
+  });
+  const [savingPolicy, setSavingPolicy] = useState(false);
 
   const [editing, setEditing] = useState<{
     id: string;
     displayName: string;
     role: CloudUserRole;
+    adminPermissions: AdminPermissions;
     enabled: boolean;
     boundStoreId: string;
     notes: string;
     newPassword: string;
   } | null>(null);
+
+  useEffect(() => {
+    void cloudAdminApi.getInspectPolicy().then((res) => {
+      if (res.ok && res.policy) setInspectPolicy(res.policy);
+    });
+  }, []);
+
+  const handleToggleGlobalDouyinOnly = async (nextDouyinOnly: boolean) => {
+    if (!currentUser.isSuperAdmin) return;
+    setSavingPolicy(true);
+    try {
+      const res = await cloudAdminApi.updateInspectPolicy({ douyinOnly: nextDouyinOnly });
+      if (res.ok && res.policy) {
+        setInspectPolicy(res.policy);
+        onNotify(
+          res.policy.douyinOnly
+            ? '已开启全局隐私保护：巡检时仅允许查看抖音页面，其他网页自动屏蔽禁止查看'
+            : '已关闭全局仅抖音限制（若子管理员仍勾选“仅限抖音页面”则继续受限）',
+        );
+      } else {
+        onNotify(res.error || '更新隐私策略失败', true);
+      }
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,11 +96,13 @@ export function UsersView({
       onNotify('请填写账号和初始密码', true);
       return;
     }
+    const effectiveRole: CloudUserRole = currentUser.isSuperAdmin ? role : 'operator';
     const res = await cloudAdminApi.createUser({
       username: username.trim(),
       displayName: displayName.trim() || username.trim(),
       password: password.trim(),
-      role,
+      role: effectiveRole,
+      ...(effectiveRole === 'admin' ? { adminPermissions: createPerms } : {}),
       boundStoreId: boundStoreId || undefined,
       notes: notes.trim() || undefined,
     });
@@ -63,6 +110,8 @@ export function UsersView({
       setUsername('');
       setDisplayName('');
       setPassword('');
+      setRole('operator');
+      setCreatePerms(DEFAULT_CREATE_ADMIN_PERMS);
       setNotes('');
       await onRefresh();
       onNotify(`已添加账号「${res.user?.displayName}」，员工可在插件或工作台直接登录`);
@@ -73,8 +122,42 @@ export function UsersView({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div className="card">
+        <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <strong>超级管理员权限与浏览器巡检隐私策略</strong>
+            <div className="muted">
+              只有超级管理员可以创建/编辑管理员账号与浏览器巡检权限；开启“仅看抖音页面”后，员工打开的非抖音网页由插件端自动屏蔽画面与标签，禁止查看。
+            </div>
+          </div>
+          <span className={`tag ${currentUser.isSuperAdmin ? 'ok' : 'amber'}`}>
+            当前登录：{currentUser.isSuperAdmin ? '超级管理员（可配置管理员权限）' : '普通管理员（仅超管可修改权限）'}
+          </span>
+        </div>
+        <div className="subbox">
+          <div className="between" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <label className="row" style={{ gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={inspectPolicy.douyinOnly}
+                disabled={!currentUser.isSuperAdmin || savingPolicy}
+                onChange={(e) => void handleToggleGlobalDouyinOnly(e.target.checked)}
+              />
+              <strong>全局仅允许查看抖音页面（非抖音网页插件自动屏蔽，禁止查看）</strong>
+            </label>
+            <span className={`tag ${inspectPolicy.douyinOnly ? 'ok' : 'amber'}`}>
+              {inspectPolicy.douyinOnly ? '已启用仅看抖音保护' : '未启用全局仅抖音限制'}
+            </span>
+          </div>
+        </div>
+      </div>
+
       <form className="card" onSubmit={(e) => void handleCreate(e)}>
-        <strong>新增中控员工 / 管理员账号（绑定员工真实姓名与负责店铺）</strong>
+        <strong>
+          {currentUser.isSuperAdmin
+            ? '新增中控员工 / 管理员账号（管理员创建与权限由超级管理员控制）'
+            : '新增中控员工账号（普通管理员仅可创建中控员工）'}
+        </strong>
         <div className="row wrap">
           <input
             className="input"
@@ -102,12 +185,13 @@ export function UsersView({
           />
           <select
             className="select"
-            style={{ width: 140 }}
-            value={role}
+            style={{ width: 155 }}
+            value={currentUser.isSuperAdmin ? role : 'operator'}
+            disabled={!currentUser.isSuperAdmin}
             onChange={(e) => setRole(e.target.value as CloudUserRole)}
           >
             <option value="operator">中控员工</option>
-            <option value="admin">管理员 (老板/运营)</option>
+            {currentUser.isSuperAdmin && <option value="admin">管理员 (老板/运营)</option>}
           </select>
           <select
             className="select"
@@ -133,6 +217,45 @@ export function UsersView({
             + 添加账号
           </button>
         </div>
+        {currentUser.isSuperAdmin && role === 'admin' && (
+          <div className="subbox" style={{ marginTop: 8 }}>
+            <div className="muted" style={{ marginBottom: 6 }}>
+              为该管理员授权浏览员工浏览器权限（建议仅授权给核心主管，并默认勾选“仅限抖音页面”）：
+            </div>
+            <div className="row wrap" style={{ gap: 14 }}>
+              <label className="row" style={{ gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={createPerms.canInspectScreen}
+                  onChange={(e) =>
+                    setCreatePerms({ ...createPerms, canInspectScreen: e.target.checked })
+                  }
+                />
+                <span>允许查看员工浏览器画面</span>
+              </label>
+              <label className="row" style={{ gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={createPerms.canInspectTabs}
+                  onChange={(e) =>
+                    setCreatePerms({ ...createPerms, canInspectTabs: e.target.checked })
+                  }
+                />
+                <span>允许查看员工网页标签</span>
+              </label>
+              <label className="row" style={{ gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={createPerms.inspectDouyinOnly}
+                  onChange={(e) =>
+                    setCreatePerms({ ...createPerms, inspectDouyinOnly: e.target.checked })
+                  }
+                />
+                <span>仅限查看抖音页面（屏蔽其他网页）</span>
+              </label>
+            </div>
+          </div>
+        )}
       </form>
 
       <div className="card">
@@ -160,7 +283,7 @@ export function UsersView({
             {users.map((u) => {
               const storeName =
                 stores.find((s) => s.id === u.boundStoreId)?.name || '跟随团队';
-              if (editing?.id === u.id && !u.isSuperAdmin) {
+              if (editing?.id === u.id && !u.isSuperAdmin && currentUser.isSuperAdmin) {
                 return (
                   <tr key={u.id}>
                     <td colSpan={8}>
@@ -189,12 +312,13 @@ export function UsersView({
                             className="select"
                             style={{ width: 130 }}
                             value={editing.role}
+                            disabled={!currentUser.isSuperAdmin}
                             onChange={(e) =>
                               setEditing({ ...editing, role: e.target.value as CloudUserRole })
                             }
                           >
                             <option value="operator">中控员工</option>
-                            <option value="admin">管理员</option>
+                            {currentUser.isSuperAdmin && <option value="admin">管理员</option>}
                           </select>
                           <select
                             className="select"
@@ -233,6 +357,9 @@ export function UsersView({
                               const res = await cloudAdminApi.updateUser(u.id, {
                                 displayName: editing.displayName,
                                 role: editing.role,
+                                ...(editing.role === 'admin'
+                                  ? { adminPermissions: editing.adminPermissions }
+                                  : {}),
                                 enabled: editing.enabled,
                                 boundStoreId: editing.boundStoreId || undefined,
                                 notes: editing.notes,
@@ -243,7 +370,7 @@ export function UsersView({
                               if (res.ok) {
                                 setEditing(null);
                                 await onRefresh();
-                                onNotify('员工信息已更新');
+                                onNotify('员工与权限信息已更新');
                               } else {
                                 onNotify(res.error || '更新失败', true);
                               }
@@ -255,11 +382,70 @@ export function UsersView({
                             取消
                           </button>
                         </div>
+                        {currentUser.isSuperAdmin && editing.role === 'admin' && (
+                          <div className="row wrap" style={{ marginTop: 8, gap: 14 }}>
+                            <span className="muted">管理员巡检权限：</span>
+                            <label className="row" style={{ gap: 6 }}>
+                              <input
+                                type="checkbox"
+                                checked={editing.adminPermissions.canInspectScreen}
+                                onChange={(e) =>
+                                  setEditing({
+                                    ...editing,
+                                    adminPermissions: {
+                                      ...editing.adminPermissions,
+                                      canInspectScreen: e.target.checked,
+                                    },
+                                  })
+                                }
+                              />
+                              <span>允许查看员工浏览器画面</span>
+                            </label>
+                            <label className="row" style={{ gap: 6 }}>
+                              <input
+                                type="checkbox"
+                                checked={editing.adminPermissions.canInspectTabs}
+                                onChange={(e) =>
+                                  setEditing({
+                                    ...editing,
+                                    adminPermissions: {
+                                      ...editing.adminPermissions,
+                                      canInspectTabs: e.target.checked,
+                                    },
+                                  })
+                                }
+                              />
+                              <span>允许查看员工网页标签</span>
+                            </label>
+                            <label className="row" style={{ gap: 6 }}>
+                              <input
+                                type="checkbox"
+                                checked={editing.adminPermissions.inspectDouyinOnly}
+                                onChange={(e) =>
+                                  setEditing({
+                                    ...editing,
+                                    adminPermissions: {
+                                      ...editing.adminPermissions,
+                                      inspectDouyinOnly: e.target.checked,
+                                    },
+                                  })
+                                }
+                              />
+                              <span>仅限查看抖音页面（屏蔽非抖音网页）</span>
+                            </label>
+                          </div>
+                        )}
                       </div>
                     </td>
                   </tr>
                 );
               }
+              const userPerms =
+                u.role === 'admin'
+                  ? normalizeAdminPermissions(u.adminPermissions, u.isSuperAdmin)
+                  : null;
+              const canEditRow =
+                !u.isSuperAdmin && (currentUser.isSuperAdmin || u.role !== 'admin');
               return (
                 <tr key={u.id}>
                   <td>
@@ -289,9 +475,32 @@ export function UsersView({
                   </td>
                   <td>{u.username}</td>
                   <td>
-                    <span className={`tag ${u.role === 'admin' ? 'amber' : 'q'}`}>
-                      {u.isSuperAdmin ? '超级管理员' : u.role === 'admin' ? '管理员' : '中控员工'}
-                    </span>
+                    <div className="row wrap" style={{ gap: 4 }}>
+                      <span className={`tag ${u.role === 'admin' ? 'amber' : 'q'}`}>
+                        {u.isSuperAdmin ? '超级管理员' : u.role === 'admin' ? '管理员' : '中控员工'}
+                      </span>
+                      {u.isSuperAdmin && (
+                        <>
+                          <span className="tag ok">全部权限</span>
+                          <span className={`tag ${inspectPolicy.douyinOnly ? 'ok' : 'amber'}`}>
+                            {inspectPolicy.douyinOnly ? '全局仅看抖音' : '允许全部网页'}
+                          </span>
+                        </>
+                      )}
+                      {!u.isSuperAdmin && userPerms && (
+                        <>
+                          <span className={`tag ${userPerms.canInspectScreen ? 'ok' : ''}`}>
+                            {userPerms.canInspectScreen ? '可看画面' : '禁看画面'}
+                          </span>
+                          <span className={`tag ${userPerms.canInspectTabs ? 'ok' : ''}`}>
+                            {userPerms.canInspectTabs ? '可看标签' : '禁看标签'}
+                          </span>
+                          {userPerms.inspectDouyinOnly && (
+                            <span className="tag q">仅限抖音页</span>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </td>
                   <td>{storeName}</td>
                   <td className="muted">
@@ -306,6 +515,8 @@ export function UsersView({
                           不可编辑、停用、重置密码或删除；本人可在右上角“修改密码”。
                         </span>
                       </div>
+                    ) : !canEditRow ? (
+                      <span className="muted">仅超级管理员可编辑管理员权限</span>
                     ) : (
                       <div className="row wrap">
                         <button
@@ -315,6 +526,7 @@ export function UsersView({
                               id: u.id,
                               displayName: u.displayName,
                               role: u.role,
+                              adminPermissions: normalizeAdminPermissions(u.adminPermissions, false),
                               enabled: u.enabled,
                               boundStoreId: u.boundStoreId || '',
                               notes: u.notes || '',
@@ -322,7 +534,7 @@ export function UsersView({
                             })
                           }
                         >
-                          编辑/改密
+                          {u.role === 'admin' ? '编辑/设权限' : '编辑/改密'}
                         </button>
                         <button
                           className="btn primary"

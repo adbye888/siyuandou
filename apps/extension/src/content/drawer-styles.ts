@@ -50,6 +50,15 @@ export const DRAWER_CSS = `
   color: #fde68a;
 }
 
+.pill-update {
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #ef4444;
+  color: #fff;
+}
+
 .drawer {
   position: fixed;
   top: 56px;

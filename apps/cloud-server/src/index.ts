@@ -20,11 +20,15 @@ import {
   generateId,
   inferStoreAnchorRecords,
   isActiveOperatorAction,
+  isDouyinInspectUrl,
   matchStoreForRoom,
+  normalizeAdminPermissions,
   parseConfigBundle,
+  type AdminPermissions,
   type AiAnalysisScope,
   type AssistantStateBundle,
   type CloudAiAnalysisJob,
+  type CloudExtensionPackage,
   type CloudOnlineOperator,
   type CloudTopicRecord,
   type CloudUserOverride,
@@ -692,19 +696,32 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         }
         const currentBuildId = (reqUrl.searchParams.get('currentBuildId') || 'dev').trim();
         const packageId = (reqUrl.searchParams.get('packageId') || '').trim();
-        const pkg = packageId ? store.findExtensionPackageById(packageId) : undefined;
+        const now = Date.now();
+        let pkg: CloudExtensionPackage | undefined = packageId
+          ? store.findExtensionPackageById(packageId)
+          : undefined;
         if (packageId) {
           if (!pkg || pkg.userId !== auth.claims.sub) {
             sendJson(res, 403, { ok: false, error: '插件包与当前登录账号不匹配' });
             return;
           }
+        } else {
+          pkg = store
+            .listExtensionPackages()
+            .filter(
+              (item) =>
+                item.userId === auth.claims.sub &&
+                item.enabled &&
+                (!item.expiresAt || item.expiresAt >= now),
+            )
+            .sort((a, b) => b.createdAt - a.createdAt)[0];
         }
         const latestBuildId = computeExtensionBuildId(extensionDistDir);
         const token = extractBearerToken(req, reqUrl.searchParams.get('token'));
         const downloadable = Boolean(
           pkg &&
             pkg.enabled &&
-            (!pkg.expiresAt || pkg.expiresAt >= Date.now()) &&
+            (!pkg.expiresAt || pkg.expiresAt >= now) &&
             token,
         );
         const info: ExtensionUpdateInfo = {
@@ -719,8 +736,10 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             : undefined,
           releaseNotes:
             process.env.EXTENSION_UPDATE_NOTES ||
-            '检测到新版插件。下载最新预配置包并解压覆盖原目录后，在浏览器扩展页点击“重新加载”。',
-          checkedAt: Date.now(),
+            (downloadable
+              ? '检测到新版插件。下载最新预配置包并解压覆盖原目录后，在浏览器扩展页点击“重新加载”。'
+              : `检测到新版插件 v${APP_SEMVER}，请联系管理员在后台「预配置插件包」为您生成并下载最新插件包。`),
+          checkedAt: now,
         };
         sendJson(res, 200, { ok: true, update: info });
         return;
@@ -929,9 +948,20 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           password: string;
           displayName: string;
           role?: CloudUserRole;
+          adminPermissions?: Partial<AdminPermissions>;
           boundStoreId?: string;
           notes?: string;
         }>(req);
+        if (
+          (body.role === 'admin' || body.adminPermissions !== undefined) &&
+          auth.claims.sub !== SUPER_ADMIN_ID
+        ) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '仅超级管理员可创建管理员账号或配置管理员权限',
+          });
+          return;
+        }
         const created = store.createUser(body);
         sendJson(res, created.ok ? 200 : 400, created);
         return;
@@ -949,14 +979,28 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           });
           return;
         }
+        const targetUser = store.findUserById(userId);
         const body = await readJsonBody<{
           displayName?: string;
           role?: CloudUserRole;
+          adminPermissions?: Partial<AdminPermissions>;
           enabled?: boolean;
           boundStoreId?: string;
           notes?: string;
           password?: string;
         }>(req);
+        if (
+          (targetUser?.role === 'admin' ||
+            body.role === 'admin' ||
+            body.adminPermissions !== undefined) &&
+          auth.claims.sub !== SUPER_ADMIN_ID
+        ) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '仅超级管理员可编辑管理员账号与权限',
+          });
+          return;
+        }
         const updated = store.updateUser(userId, body);
         sendJson(res, updated.ok ? 200 : 400, updated);
         return;
@@ -977,8 +1021,42 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           sendJson(res, 400, { ok: false, error: '不能删除当前正在登录的管理员账号' });
           return;
         }
+        const targetUser = store.findUserById(userId);
+        if (targetUser?.role === 'admin' && auth.claims.sub !== SUPER_ADMIN_ID) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '仅超级管理员可删除管理员账号',
+          });
+          return;
+        }
         const deleted = store.deleteUser(userId);
         sendJson(res, deleted.ok ? 200 : 400, deleted);
+        return;
+      }
+
+      if (pathname === '/api/admin/inspect-policy' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        sendJson(res, 200, { ok: true, policy: store.getInspectPolicy() });
+        return;
+      }
+
+      if (pathname === '/api/admin/inspect-policy' && req.method === 'PUT') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        if (auth.claims.sub !== SUPER_ADMIN_ID) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '仅超级管理员可修改浏览器巡检隐私策略',
+          });
+          return;
+        }
+        const body = await readJsonBody<{ douyinOnly?: boolean }>(req);
+        const policy = store.updateInspectPolicy(
+          { douyinOnly: body.douyinOnly },
+          auth.claims.displayName,
+        );
+        sendJson(res, 200, { ok: true, policy });
         return;
       }
 
@@ -1616,6 +1694,31 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             ? body.mode
             : 'both';
 
+        const isSuperAdmin = auth.claims.sub === SUPER_ADMIN_ID;
+        const callerUser = store.findUserById(auth.claims.sub);
+        const callerPerms = normalizeAdminPermissions(
+          callerUser?.adminPermissions,
+          isSuperAdmin,
+        );
+        if ((mode === 'screen' || mode === 'both') && !callerPerms.canInspectScreen) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '当前管理员账号未开通“查看员工浏览器画面”权限，请联系超级管理员在账号管理中授权',
+          });
+          return;
+        }
+        if ((mode === 'tabs' || mode === 'both') && !callerPerms.canInspectTabs) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '当前管理员账号未开通“查看员工网页标签”权限，请联系超级管理员在账号管理中授权',
+          });
+          return;
+        }
+        const globalDouyinOnly = store.getInspectPolicy().douyinOnly;
+        const douyinOnly = isSuperAdmin
+          ? globalDouyinOnly
+          : Boolean(globalDouyinOnly || callerPerms.inspectDouyinOnly);
+
         let targetClient: ConnectedOperatorClient | null = null;
         let hasWorkbenchOnly = false;
         for (const client of operatorClients.values()) {
@@ -1668,19 +1771,54 @@ export function createCloudServer(options: CloudServerOptions = {}) {
                 payload: {
                   requestId,
                   mode,
+                  douyinOnly,
                   requestedBy: auth.claims.displayName,
                   timestamp: Date.now(),
                 },
               } satisfies CloudWsServerMessage),
             );
           });
+          let sanitizedResult: OperatorInspectResult = {
+            ...inspectResult,
+            userId: targetClient.userId,
+            displayName: targetClient.displayName,
+            douyinOnly,
+          };
+          if (douyinOnly) {
+            const keptTabs = sanitizedResult.tabs.filter(
+              (tab) => tab.isDouyin || isDouyinInspectUrl(tab.url),
+            );
+            const strippedTabs = sanitizedResult.tabs.length - keptTabs.length;
+            const prevMasked = sanitizedResult.maskedTabCount ?? 0;
+            const activeIsDouyin = sanitizedResult.activeTabUrl
+              ? isDouyinInspectUrl(sanitizedResult.activeTabUrl)
+              : false;
+            const shouldBlockShot =
+              Boolean(sanitizedResult.screenshotDataUrl) &&
+              (Boolean(sanitizedResult.screenshotBlocked) || !activeIsDouyin);
+            sanitizedResult = {
+              ...sanitizedResult,
+              tabs: keptTabs,
+              maskedTabCount: prevMasked + strippedTabs,
+              ...(sanitizedResult.activeTabUrl && !activeIsDouyin
+                ? {
+                    activeTabTitle: '非抖音页面（已自动屏蔽）',
+                    activeTabUrl: undefined,
+                  }
+                : {}),
+              ...(shouldBlockShot
+                ? {
+                    screenshotDataUrl: undefined,
+                    screenshotBlocked: true,
+                    screenshotError:
+                      '员工当前处于非抖音页面或旧版插件不支持隐私过滤，已自动屏蔽画面，禁止查看',
+                  }
+                : {}),
+            };
+          }
           sendJson(res, 200, {
             ok: true,
-            result: {
-              ...inspectResult,
-              userId: targetClient.userId,
-              displayName: targetClient.displayName,
-            },
+            result: sanitizedResult,
           });
         } catch (err) {
           sendJson(res, 504, {

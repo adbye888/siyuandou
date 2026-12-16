@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import {
   ALL_BUNDLE_SECTION_KEYS,
   APP_FULL_TITLE,
+  APP_VERSION_TAG,
   applyLlmProfileToConfig,
   buildBlankProductLinkTemplate,
   copyStoreLibraryBetweenStores,
@@ -174,6 +175,7 @@ function SidePanelApp() {
   const [modeGateOpen, setModeGateOpen] = useState(true);
   const [initLoaded, setInitLoaded] = useState(false);
   const [extensionUpdate, setExtensionUpdate] = useState<ExtensionUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   const notify = (msg: string, err = false) => setToast({ msg, err });
 
@@ -2228,6 +2230,71 @@ function SidePanelApp() {
                     </button>
                   </>
                 )}
+              </div>
+              <div className="sp-between wrap" style={{ marginTop: 6, gap: 8 }}>
+                <div className="sp-row wrap">
+                  <span className="sp-tag">{`当前版本 ${APP_VERSION_TAG}`}</span>
+                  <span className="sp-muted">
+                    {extensionUpdate?.updateAvailable
+                      ? `可升级至 v${extensionUpdate.appVersion}`
+                      : extensionUpdate
+                        ? '已是最新版'
+                        : '登录后自动检查更新'}
+                  </span>
+                </div>
+                <div className="sp-row wrap">
+                  <button
+                    type="button"
+                    className="sp-btn"
+                    disabled={checkingUpdate}
+                    onClick={async () => {
+                      setCheckingUpdate(true);
+                      try {
+                        const res = await sendMessage<{
+                          ok: boolean;
+                          info?: ExtensionUpdateInfo | null;
+                        }>('CHECK_EXTENSION_UPDATE', { force: true });
+                        if (res?.info) {
+                          setExtensionUpdate(res.info);
+                          notify(
+                            res.info.updateAvailable
+                              ? `发现新版插件 v${res.info.appVersion}，可点击下载更新包`
+                              : '当前插件已是最新版本',
+                          );
+                        } else {
+                          notify(
+                            cloudStatus?.loggedIn
+                              ? '暂未获取到更新信息，请稍后重试'
+                              : '请先登录云端账号后再检查更新',
+                            true,
+                          );
+                        }
+                      } finally {
+                        setCheckingUpdate(false);
+                      }
+                    }}
+                  >
+                    {checkingUpdate ? '检查中...' : '检查插件更新'}
+                  </button>
+                  {extensionUpdate?.updateAvailable && (
+                    <button
+                      type="button"
+                      className="sp-btn primary"
+                      onClick={async () => {
+                        const res = await sendMessage<{ ok: boolean; error?: string }>(
+                          'DOWNLOAD_EXTENSION_UPDATE',
+                        );
+                        if (res?.ok) {
+                          notify('已开始下载最新插件包，解压覆盖后在扩展页点击“重新加载”');
+                        } else {
+                          notify(res?.error || '下载更新包失败', true);
+                        }
+                      }}
+                    >
+                      下载更新包
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
             <div className="sp-card">

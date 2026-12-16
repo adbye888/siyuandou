@@ -48,5 +48,38 @@ describe('sanitizeInspectUrl and summarizeInspectTabs', () => {
     expect(summary.nonWorkTabCount).toBe(1);
     expect(summary.activeTabTitle).toBe('振林家具旗舰店的抖音直播间');
     expect(summary.tabs[0].active).toBe(true);
+    expect(summary.maskedTabCount).toBe(0);
+    expect(summary.activeTabIsDouyin).toBe(true);
+  });
+
+  it('masks non-Douyin tabs and non-Douyin active tab details when douyinOnly is enabled', () => {
+    const summary = summarizeInspectTabs(
+      [
+        {
+          id: 1,
+          title: '个人微信/私人购物页',
+          url: 'https://www.taobao.com/secret?token=abc',
+          active: true,
+          audible: false,
+        },
+        {
+          id: 2,
+          title: '敬杰家具旗舰店的抖音直播间',
+          url: 'https://live.douyin.com/942848568655',
+          active: false,
+          audible: true,
+        },
+      ],
+      ['http://42.194.206.191:3900'],
+      { douyinOnly: true },
+    );
+    expect(summary.totalTabCount).toBe(2);
+    expect(summary.douyinTabCount).toBe(1);
+    expect(summary.maskedTabCount).toBe(1);
+    expect(summary.tabs).toHaveLength(1);
+    expect(summary.tabs[0].domain).toBe('live.douyin.com');
+    expect(summary.activeTabIsDouyin).toBe(false);
+    expect(summary.activeTabUrl).toBeUndefined();
+    expect(summary.activeTabTitle).toContain('非抖音页面');
   });
 });

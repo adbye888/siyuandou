@@ -498,6 +498,7 @@ export function App() {
         <main className="main-wrap">
           {tab === 'dashboard' && (
             <DashboardView
+              currentUser={user}
               users={users}
               onlineOperators={onlineOperators}
               latestExtensionAppVersion={latestExtensionAppVersion}
@@ -514,6 +515,7 @@ export function App() {
 
           {tab === 'users' && (
             <UsersView
+              currentUser={user}
               users={users}
               stores={stores}
               onlineOperators={onlineOperators}

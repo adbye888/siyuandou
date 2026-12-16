@@ -544,12 +544,28 @@ export interface OperatorKpiSummary {
   }>;
 }
 
+export interface AdminPermissions {
+  /** 允许查看在线员工的浏览器画面（截图） */
+  canInspectScreen: boolean;
+  /** 允许查看在线员工的浏览器打开标签页 */
+  canInspectTabs: boolean;
+  /** 仅限查看抖音页面（开启时非抖音页面由插件自动屏蔽，禁止查看） */
+  inspectDouyinOnly: boolean;
+}
+
+export interface CloudInspectPolicy {
+  douyinOnly: boolean;
+  updatedAt: number;
+  updatedBy: string;
+}
+
 export interface CloudUserPublic {
   id: string;
   username: string;
   displayName: string;
   role: CloudUserRole;
   isSuperAdmin: boolean;
+  adminPermissions?: AdminPermissions;
   enabled: boolean;
   boundStoreId?: string;
   notes?: string;
@@ -880,6 +896,9 @@ export interface OperatorInspectResult {
   displayName?: string;
   mode: OperatorInspectMode;
   capturedAt: number;
+  douyinOnly?: boolean;
+  screenshotBlocked?: boolean;
+  maskedTabCount?: number;
   activeTabTitle?: string;
   activeTabUrl?: string;
   tabs: OperatorInspectTabItem[];
@@ -914,6 +933,7 @@ export type CloudWsServerMessage =
       payload: {
         requestId: string;
         mode: OperatorInspectMode;
+        douyinOnly?: boolean;
         requestedBy: string;
         timestamp: number;
       };

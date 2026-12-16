@@ -3,6 +3,7 @@ import {
   compareExtensionVersions,
   formatDateKey,
   formatStatusLabel,
+  normalizeAdminPermissions,
   type CloudOnlineOperator,
   type CloudUserPublic,
   type ExtensionLatestInfo,
@@ -18,6 +19,7 @@ import {
 import { cloudAdminApi, getStoredToken } from '../api';
 
 interface DashboardViewProps {
+  currentUser: CloudUserPublic;
   users: CloudUserPublic[];
   onlineOperators: CloudOnlineOperator[];
   latestExtensionAppVersion?: string;
@@ -40,6 +42,7 @@ function formatClock(ts: number): string {
 }
 
 export function DashboardView({
+  currentUser,
   users,
   onlineOperators,
   latestExtensionAppVersion,
@@ -63,6 +66,7 @@ export function DashboardView({
   const [loading, setLoading] = useState(false);
   const [inspectLoadingKey, setInspectLoadingKey] = useState('');
   const [inspectResult, setInspectResult] = useState<OperatorInspectResult | null>(null);
+  const [remindingUpgrade, setRemindingUpgrade] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -129,12 +133,13 @@ export function DashboardView({
 
   const maxHourlyTotal = Math.max(1, ...(summary?.hourlyBreakdown || []).map((h) => h.total));
   const slackingLimitSec = Math.max(120, (targets?.slackingIdleMinutes || 10) * 60);
+  const callerPerms = normalizeAdminPermissions(currentUser.adminPermissions, currentUser.isSuperAdmin);
   const effectiveLatestAppVersion = latestExtension?.appVersion || latestExtensionAppVersion || '';
   const effectiveLatestBuildId = latestExtension?.buildId || latestExtensionBuildId || '';
   const extensionOperators = onlineOperators.filter((op) => op.clientType !== 'workbench');
-  const extensionUpToDateCount = extensionOperators.filter(
+  const outdatedExtensionOperators = extensionOperators.filter(
     (op) =>
-      !compareExtensionVersions({
+      compareExtensionVersions({
         clientType: op.clientType,
         clientAppVersion: op.appVersion,
         clientBuildId: op.buildId,
@@ -142,8 +147,32 @@ export function DashboardView({
         latestAppVersion: effectiveLatestAppVersion,
         latestBuildId: effectiveLatestBuildId,
       }).isOutdated,
-  ).length;
-  const extensionOutdatedCount = extensionOperators.length - extensionUpToDateCount;
+  );
+  const extensionOutdatedCount = outdatedExtensionOperators.length;
+  const extensionUpToDateCount = extensionOperators.length - extensionOutdatedCount;
+
+  const handleRemindUpgrade = async (targets: CloudOnlineOperator[]) => {
+    const targetUserIds = [...new Set(targets.map((item) => item.userId).filter(Boolean))];
+    if (targetUserIds.length === 0) return;
+    setRemindingUpgrade(true);
+    try {
+      const versionLabel = effectiveLatestAppVersion ? `v${effectiveLatestAppVersion}` : '最新版';
+      const revLabel = latestExtension ? ` #${latestExtension.revision}` : '';
+      const res = await cloudAdminApi.sendNotice({
+        targetUserIds,
+        level: 'warning',
+        displayMode: 'modal',
+        message: `检测到您的中控插件不是最新版（服务器最新 ${versionLabel}${revLabel}），请向管理员领取最新预配置插件 ZIP，解压覆盖原目录并在 chrome://extensions 点击“重新加载”。`,
+      });
+      if (res.ok) {
+        onNotify(`已向 ${res.sentCount} 个在线客户端发送升级弹窗提醒`);
+      } else {
+        onNotify(res.error || '发送升级提醒失败', true);
+      }
+    } finally {
+      setRemindingUpgrade(false);
+    }
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -205,6 +234,18 @@ export function DashboardView({
               <span className={`tag ${extensionOutdatedCount > 0 ? 'amber' : 'ok'}`}>
                 在线插件：最新 {extensionUpToDateCount} 人 / 待更新 {extensionOutdatedCount} 人
               </span>
+            )}
+            {outdatedExtensionOperators.length > 0 && (
+              <button
+                type="button"
+                className="btn amber"
+                disabled={remindingUpgrade}
+                onClick={() => void handleRemindUpgrade(outdatedExtensionOperators)}
+              >
+                {remindingUpgrade
+                  ? '发送中...'
+                  : `一键弹窗提醒待更新员工升级 (${outdatedExtensionOperators.length}人)`}
+              </button>
             )}
           </div>
           <div className="row wrap">
@@ -370,26 +411,51 @@ export function DashboardView({
                       <div className="row wrap">
                         {op.clientType === 'extension' && (
                           <>
-                            <button
-                              type="button"
-                              className="btn amber"
-                              disabled={Boolean(inspectLoadingKey)}
-                              onClick={() => void handleInspectOperator(op, 'both')}
-                              title="获取员工浏览器当前激活标签页截图与全部打开的网页标签"
-                            >
-                              {inspectLoadingKey === `${op.userId}:both`
-                                ? '抓屏中...'
-                                : '看画面/标签'}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn"
-                              disabled={Boolean(inspectLoadingKey)}
-                              onClick={() => void handleInspectOperator(op, 'tabs')}
-                              title="仅读取员工浏览器全部打开的网页标签"
-                            >
-                              {inspectLoadingKey === `${op.userId}:tabs` ? '获取中...' : '仅看标签'}
-                            </button>
+                            {callerPerms.canInspectScreen && callerPerms.canInspectTabs && (
+                              <button
+                                type="button"
+                                className="btn amber"
+                                disabled={Boolean(inspectLoadingKey)}
+                                onClick={() => void handleInspectOperator(op, 'both')}
+                                title="获取员工浏览器抖音页面截图与抖音标签页"
+                              >
+                                {inspectLoadingKey === `${op.userId}:both`
+                                  ? '抓屏中...'
+                                  : '看画面/标签'}
+                              </button>
+                            )}
+                            {callerPerms.canInspectScreen && !callerPerms.canInspectTabs && (
+                              <button
+                                type="button"
+                                className="btn amber"
+                                disabled={Boolean(inspectLoadingKey)}
+                                onClick={() => void handleInspectOperator(op, 'screen')}
+                                title="仅获取员工抖音页面当前可见画面"
+                              >
+                                {inspectLoadingKey === `${op.userId}:screen`
+                                  ? '抓屏中...'
+                                  : '看抖音画面'}
+                              </button>
+                            )}
+                            {callerPerms.canInspectTabs && (
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={Boolean(inspectLoadingKey)}
+                                onClick={() => void handleInspectOperator(op, 'tabs')}
+                                title="仅读取员工浏览器打开的抖音网页标签"
+                              >
+                                {inspectLoadingKey === `${op.userId}:tabs` ? '获取中...' : '仅看标签'}
+                              </button>
+                            )}
+                            {!callerPerms.canInspectScreen && !callerPerms.canInspectTabs && (
+                              <span
+                                className="muted"
+                                title="请联系超级管理员在“员工账号管理”中开通巡检权限"
+                              >
+                                未授权巡检
+                              </span>
+                            )}
                           </>
                         )}
                         <button
@@ -398,6 +464,16 @@ export function DashboardView({
                         >
                           远程调配置
                         </button>
+                        {versionComp.isOutdated && (
+                          <button
+                            type="button"
+                            className="btn amber"
+                            disabled={remindingUpgrade}
+                            onClick={() => void handleRemindUpgrade([op])}
+                          >
+                            提醒升级
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -672,40 +748,47 @@ export function DashboardView({
                 </div>
               </div>
               <div className="row wrap">
-                <button
-                  type="button"
-                  className="btn amber"
-                  disabled={Boolean(inspectLoadingKey)}
-                  onClick={() =>
-                    void handleInspectOperator(
-                      {
-                        userId: inspectResult.userId,
-                        displayName: inspectResult.displayName || inspectResult.userId,
-                      },
-                      'both',
-                    )
-                  }
-                >
-                  {inspectLoadingKey === `${inspectResult.userId}:both`
-                    ? '刷新中...'
-                    : '刷新画面与标签'}
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={Boolean(inspectLoadingKey)}
-                  onClick={() =>
-                    void handleInspectOperator(
-                      {
-                        userId: inspectResult.userId,
-                        displayName: inspectResult.displayName || inspectResult.userId,
-                      },
-                      'tabs',
-                    )
-                  }
-                >
-                  仅刷新标签
-                </button>
+                {callerPerms.canInspectScreen && (
+                  <button
+                    type="button"
+                    className="btn amber"
+                    disabled={Boolean(inspectLoadingKey)}
+                    onClick={() =>
+                      void handleInspectOperator(
+                        {
+                          userId: inspectResult.userId,
+                          displayName: inspectResult.displayName || inspectResult.userId,
+                        },
+                        callerPerms.canInspectTabs ? 'both' : 'screen',
+                      )
+                    }
+                  >
+                    {inspectLoadingKey === `${inspectResult.userId}:both` ||
+                    inspectLoadingKey === `${inspectResult.userId}:screen`
+                      ? '刷新中...'
+                      : callerPerms.canInspectTabs
+                        ? '刷新画面与标签'
+                        : '刷新抖音画面'}
+                  </button>
+                )}
+                {callerPerms.canInspectTabs && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={Boolean(inspectLoadingKey)}
+                    onClick={() =>
+                      void handleInspectOperator(
+                        {
+                          userId: inspectResult.userId,
+                          displayName: inspectResult.displayName || inspectResult.userId,
+                        },
+                        'tabs',
+                      )
+                    }
+                  >
+                    {inspectLoadingKey === `${inspectResult.userId}:tabs` ? '获取中...' : '仅刷新标签'}
+                  </button>
+                )}
                 <button type="button" className="btn" onClick={() => setInspectResult(null)}>
                   关闭
                 </button>
@@ -718,12 +801,31 @@ export function DashboardView({
               <span className={`tag ${inspectResult.nonWorkTabCount > 0 ? 'amber' : 'ok'}`}>
                 非工作网页 {inspectResult.nonWorkTabCount} 个
               </span>
+              {inspectResult.douyinOnly && (
+                <span className="tag ok">
+                  🔒 仅限抖音页面（已自动屏蔽 {inspectResult.maskedTabCount ?? 0} 个非抖音标签）
+                </span>
+              )}
               {inspectResult.activeTabTitle && (
                 <span className="tag">当前窗口激活：{inspectResult.activeTabTitle}</span>
               )}
             </div>
 
             {inspectResult.note && <div className="muted">{inspectResult.note}</div>}
+
+            {inspectResult.screenshotBlocked && (
+              <div
+                className="subbox"
+                style={{
+                  borderColor: 'rgba(245, 158, 11, 0.45)',
+                  background: 'rgba(245, 158, 11, 0.1)',
+                  color: '#fde68a',
+                }}
+              >
+                🚫 已自动屏蔽非抖音页面画面：
+                {inspectResult.screenshotError || '非抖音网页禁止查看'}
+              </div>
+            )}
 
             {inspectResult.screenshotDataUrl && (
               <div className="inspect-screenshot-wrap">
@@ -745,7 +847,7 @@ export function DashboardView({
               </div>
             )}
 
-            {inspectResult.screenshotError && (
+            {!inspectResult.screenshotBlocked && inspectResult.screenshotError && (
               <div className="banner-toast err" style={{ margin: 0 }}>
                 <span>{inspectResult.screenshotError}</span>
               </div>

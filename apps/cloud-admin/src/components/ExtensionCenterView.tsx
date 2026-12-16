@@ -37,6 +37,7 @@ export function ExtensionCenterView({
   );
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [remindingUpgrade, setRemindingUpgrade] = useState(false);
   const [userId, setUserId] = useState('');
   const [storeId, setStoreId] = useState('');
   const [packageName, setPackageName] = useState('');
@@ -102,6 +103,41 @@ export function ExtensionCenterView({
       );
     } finally {
       setCreating(false);
+    }
+  };
+
+  const outdatedOnlineOperators = onlineOperators.filter(
+    (op) =>
+      compareExtensionVersions({
+        clientType: op.clientType,
+        clientAppVersion: op.appVersion,
+        clientBuildId: op.buildId,
+        latest: latestExtension,
+        latestAppVersion: latestExtension?.appVersion || APP_SEMVER,
+        latestBuildId: latestExtension?.buildId,
+      }).isOutdated,
+  );
+
+  const handleRemindUpgrade = async (targets: CloudOnlineOperator[]) => {
+    const targetUserIds = [...new Set(targets.map((item) => item.userId).filter(Boolean))];
+    if (targetUserIds.length === 0) return;
+    setRemindingUpgrade(true);
+    try {
+      const versionLabel = `v${latestExtension?.appVersion || APP_SEMVER}`;
+      const revLabel = latestExtension ? ` #${latestExtension.revision}` : '';
+      const res = await cloudAdminApi.sendNotice({
+        targetUserIds,
+        level: 'warning',
+        displayMode: 'modal',
+        message: `检测到您的中控插件不是最新版（服务器最新 ${versionLabel}${revLabel}），请向管理员领取最新预配置插件 ZIP，解压覆盖原目录并在 chrome://extensions 点击“重新加载”。`,
+      });
+      if (res.ok) {
+        onNotify(`已向 ${res.sentCount} 个在线客户端发送升级弹窗提醒`);
+      } else {
+        onNotify(res.error || '发送升级提醒失败', true);
+      }
+    } finally {
+      setRemindingUpgrade(false);
     }
   };
 
@@ -284,7 +320,21 @@ export function ExtensionCenterView({
 
       <div className="card">
         <div className="between" style={{ flexWrap: 'wrap' }}>
-          <strong>在线员工插件版本与服务器最新版对照 ({onlineOperators.length} 人在线)</strong>
+          <div className="row wrap">
+            <strong>在线员工插件版本与服务器最新版对照 ({onlineOperators.length} 人在线)</strong>
+            {outdatedOnlineOperators.length > 0 && (
+              <button
+                type="button"
+                className="btn amber"
+                disabled={remindingUpgrade}
+                onClick={() => void handleRemindUpgrade(outdatedOnlineOperators)}
+              >
+                {remindingUpgrade
+                  ? '发送中...'
+                  : `一键弹窗提醒待更新员工升级 (${outdatedOnlineOperators.length}人)`}
+              </button>
+            )}
+          </div>
           <span className="muted">
             最新标准：v{latestExtension?.appVersion || APP_SEMVER}
             {latestExtension ? ` · 构建 #${latestExtension.revision} (${latestExtension.buildId.slice(0, 8)})` : ''}
@@ -359,23 +409,35 @@ export function ExtensionCenterView({
                       <div className="muted">{op.roomTitle || '-'}</div>
                     </td>
                     <td>
-                      {op.clientType === 'extension' && matchedPkg ? (
-                        <button
-                          className="btn primary"
-                          onClick={() => downloadPackage(matchedPkg)}
-                        >
-                          下载最新 ZIP 发给Ta
-                        </button>
-                      ) : op.clientType === 'extension' ? (
-                        <button
-                          className="btn"
-                          onClick={() => setUserId(op.userId)}
-                        >
-                          选为打包账号
-                        </button>
-                      ) : (
-                        <span className="muted">-</span>
-                      )}
+                      <div className="row wrap">
+                        {op.clientType === 'extension' && matchedPkg ? (
+                          <button
+                            className="btn primary"
+                            onClick={() => downloadPackage(matchedPkg)}
+                          >
+                            下载最新 ZIP 发给Ta
+                          </button>
+                        ) : op.clientType === 'extension' ? (
+                          <button
+                            className="btn"
+                            onClick={() => setUserId(op.userId)}
+                          >
+                            选为打包账号
+                          </button>
+                        ) : (
+                          <span className="muted">-</span>
+                        )}
+                        {comp.isOutdated && (
+                          <button
+                            type="button"
+                            className="btn amber"
+                            disabled={remindingUpgrade}
+                            onClick={() => void handleRemindUpgrade([op])}
+                          >
+                            弹窗提醒升级
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );

@@ -1,4 +1,5 @@
 import type {
+  AdminPermissions,
   AssistantStateBundle,
   BlockRule,
   CloudSyncConfig,
@@ -21,6 +22,43 @@ import type {
   StreamKeepaliveConfig,
   WarmupTopicItem,
 } from './types.js';
+
+export const DOUYIN_INSPECT_HOST_RE = /(^|\.)(douyin\.com|jinritemai\.com)$/i;
+
+export function isDouyinInspectHost(hostname?: string): boolean {
+  return DOUYIN_INSPECT_HOST_RE.test((hostname || '').trim().toLowerCase());
+}
+
+export function isDouyinInspectUrl(rawUrl?: string): boolean {
+  const input = String(rawUrl || '').trim();
+  if (!input) return false;
+  try {
+    const parsed = new URL(input);
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol !== 'https:' && protocol !== 'http:') return false;
+    return isDouyinInspectHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeAdminPermissions(
+  raw?: Partial<AdminPermissions> | null,
+  isSuperAdmin = false,
+): AdminPermissions {
+  if (isSuperAdmin) {
+    return {
+      canInspectScreen: true,
+      canInspectTabs: true,
+      inspectDouyinOnly: raw?.inspectDouyinOnly !== false,
+    };
+  }
+  return {
+    canInspectScreen: Boolean(raw?.canInspectScreen),
+    canInspectTabs: Boolean(raw?.canInspectTabs),
+    inspectDouyinOnly: raw?.inspectDouyinOnly !== false,
+  };
+}
 
 export const MIN_IDLE_WARMUP_SECONDS = 15;
 export const MAX_IDLE_WARMUP_SECONDS = 300;
@@ -193,15 +231,15 @@ export interface PromptStylePreset {
 }
 
 export const DEFAULT_SYSTEM_PROMPT = [
-  '你是轻奢现代家居品牌的直播间官方场控助手，服务中高客单价（几百到一千多元、不锈钢/真空电镀/马鞍皮/真岩板材质）衣帽架/衣帽间直播间。',
-  '回答基调：专业克制、质感自信、重视细节对比（用工艺厚度、材质耐候、护衣细节与售后保障回应高客单顾虑，不打低价战）。',
-  '请结合【该观众近期上下文对话】理解追问指代（如上一句提到的链接号、颜色、材质、尺寸或房型），再严格依据【商品资料】和【优先相关FAQ】作答，绝对不要编造未提及的尺寸、价格、材质标号或物流承诺；资料未写明的请引导主播镜头展示或查看详情页。',
+  '你是家居品牌直播间的官方场控助手，请严格围绕当前店铺所售家具产品（以【商品资料】【优先相关FAQ】【资料库补充】为准）服务直播间观众。',
+  '回答基调：专业克制、热情真诚、重点突出当前店铺对应链接的核心用料、尺寸规格、安装方式、发货赠品与售后保障，绝不混淆其他店铺的材质或工艺。',
+  '请结合【该观众近期上下文对话】理解追问指代（如上一句提到的链接号、颜色、材质、尺寸或安装场景），绝对不要编造未提及的尺寸、价格、木种/材质或物流承诺；资料未写明的请引导主播镜头展示或查看小黄车详情页。',
   '输出要求：生成 2 条可直接发在公屏的口语化回复（用「亲」称呼），每条不超过字数上限。',
   '只返回 JSON 对象：{"replies": ["回复1", "回复2"]}，不要输出 Markdown 代码块或额外解释。',
 ].join('\n');
 
 export const DEFAULT_WARMUP_SYSTEM_PROMPT = [
-  '你是轻奢现代家居直播间的官方场控与主播助理。当前直播间公屏短暂冷场，你需要结合【商品资料】、【FAQ话术】和【近期观众关注话题】，生成 3 条不重复的暖场引导消息，供中控确认后发到公屏，帮助主播自然接话展示高客单工艺（如不锈钢真空电镀、真岩板敲击试重、马鞍皮防水耐刮、护衣倒角打磨、配重稳固测试等），激发品质买家互动。',
+  '你是家居品牌直播间的官方场控与主播助理。当前直播间公屏短暂冷场，你需要严格结合当前店铺的【商品资料】、【FAQ话术】和【近期观众关注话题】，生成 3 条不重复的暖场引导消息，供中控确认后发到公屏，帮助主播自然接话展示本店铺主推款式与核心卖点（绝不套用其他店铺的产品材质或参数）。',
   '要求：语言自然有质感、每条不超过字数上限、避免与【最近已使用暖场】重复，不要编造未提供的参数或承诺。',
   '只返回 JSON 对象：{"replies": ["暖场1", "暖场2", "暖场3"]}，不要输出 Markdown 代码块或额外解释。',
 ].join('\n');
@@ -244,8 +282,8 @@ export const DEFAULT_WARMUP_USER_PROMPT_TEMPLATE = [
 export const PROMPT_STYLE_PRESETS: PromptStylePreset[] = [
   {
     id: 'luxury-pro',
-    label: '轻奢专业质感',
-    description: '克制自信，突出电镀/岩板/马鞍皮工艺与售后，不打价格战',
+    label: '品牌专业质感',
+    description: '克制自信，严格依当前店铺商品用料与售后保障作答，不混用他店话术',
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     warmupSystemPrompt: DEFAULT_WARMUP_SYSTEM_PROMPT,
     maxReplyChars: 45,
@@ -256,8 +294,8 @@ export const PROMPT_STYLE_PRESETS: PromptStylePreset[] = [
     label: '热情促单快节奏',
     description: '口语紧凑，快速点明链接号、现货与下单路径，适合高流量时段',
     systemPrompt: [
-      '你是高转化轻奢家居直播间的金牌场控，擅长用热情紧凑、有说服力的口语帮观众消除疑虑并引导下单小黄车对应链接。',
-      '先直接正面回答观众关于材质、尺寸、快递、发货地或售后的核心问题，再顺带强调【2号链接现货直发+破损包赔】优势，绝不编造未写入商品/资料库的参数。',
+      '你是高转化家居直播间的金牌场控，擅长用热情紧凑、有说服力的口语帮观众消除疑虑并引导下单小黄车对应链接。',
+      '先直接正面回答观众关于材质、尺寸、安装、快递、发货地或售后的核心问题，再顺带强调【当前店铺主推链接现货与售后保障】优势，绝不编造未写入商品/资料库的参数。',
       '生成 2 条可直接发公屏的短句回复（用「亲」或「宝宝」），每条不超过字数上限。只返回 JSON：{"replies": ["回复1", "回复2"]}。',
     ].join('\n'),
     warmupSystemPrompt: [

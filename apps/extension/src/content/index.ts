@@ -279,6 +279,11 @@ async function bootstrap(): Promise<void> {
       }>('CLOUD_SYNC_NOW'),
     onDownloadUpdate: async () =>
       sendRuntimeMessage<{ ok: boolean; error?: string }>('DOWNLOAD_EXTENSION_UPDATE'),
+    onCheckUpdate: async () =>
+      sendRuntimeMessage<{ ok: boolean; info?: ExtensionUpdateInfo | null }>(
+        'CHECK_EXTENSION_UPDATE',
+        { force: true },
+      ),
   });
 
   drawer.setInitialData(
@@ -291,6 +296,16 @@ async function bootstrap(): Promise<void> {
   if (init?.extensionUpdate?.updateAvailable) {
     drawer.showUpdateAvailable(init.extensionUpdate);
   }
+  void sendRuntimeMessage<{ ok: boolean; info?: ExtensionUpdateInfo | null }>(
+    'CHECK_EXTENSION_UPDATE',
+    { force: true },
+  )
+    .then((res) => {
+      if (res?.info) drawer?.showUpdateAvailable(res.info);
+    })
+    .catch(() => {
+      // Ignore if the extension context reloaded before completion.
+    });
 
   observer = new DouyinChatObserver(currentState.selectors, {
     onComment: (comment) => {

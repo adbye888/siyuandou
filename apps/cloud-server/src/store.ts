@@ -18,10 +18,13 @@ import {
   exportConfigBundle,
   formatDateKey,
   generateId,
+  normalizeAdminPermissions,
   normalizeStateBundle,
+  type AdminPermissions,
   type AssistantStateBundle,
   type CloudAiAnalysisResult,
   type CloudExtensionPackage,
+  type CloudInspectPolicy,
   type CloudTopicRecord,
   type CloudTeamConfig,
   type CloudUserOverride,
@@ -78,12 +81,16 @@ function isValidDateKey(date: string): boolean {
 }
 
 export function toPublicUser(u: CloudUserRecord): CloudUserPublic {
+  const isSuperAdmin = u.id === SUPER_ADMIN_ID;
   return {
     id: u.id,
     username: u.username,
     displayName: u.displayName,
     role: u.role,
-    isSuperAdmin: u.id === SUPER_ADMIN_ID,
+    isSuperAdmin,
+    ...(u.role === 'admin'
+      ? { adminPermissions: normalizeAdminPermissions(u.adminPermissions, isSuperAdmin) }
+      : {}),
     enabled: u.enabled,
     boundStoreId: u.boundStoreId,
     notes: u.notes,
@@ -106,6 +113,11 @@ export class CloudDataStore {
   private extensionPackages: StoredExtensionPackage[] = [];
   private extensionBuilds: ExtensionBuildRecord[] = [];
   private aiAnalyses: CloudAiAnalysisResult[] = [];
+  private inspectPolicy: CloudInspectPolicy = {
+    douyinOnly: true,
+    updatedAt: Date.now(),
+    updatedBy: 'system',
+  };
 
   constructor(dataDir: string, options?: { jwtSecret?: string; adminPassword?: string }) {
     this.dataDir = resolve(dataDir);
@@ -122,6 +134,7 @@ export class CloudDataStore {
     this.loadExtensionPackages();
     this.loadExtensionBuilds();
     this.loadAiAnalyses();
+    this.loadOrInitInspectPolicy();
   }
 
   private get secretPath() {
@@ -144,6 +157,44 @@ export class CloudDataStore {
   }
   private get aiAnalysesPath() {
     return resolve(this.dataDir, 'ai-analyses.json');
+  }
+  private get inspectPolicyPath() {
+    return resolve(this.dataDir, 'inspect-policy.json');
+  }
+
+  private loadOrInitInspectPolicy(): void {
+    const loaded = readJsonOrNull<Partial<CloudInspectPolicy>>(this.inspectPolicyPath);
+    if (loaded && typeof loaded.douyinOnly === 'boolean') {
+      this.inspectPolicy = {
+        douyinOnly: loaded.douyinOnly,
+        updatedAt: typeof loaded.updatedAt === 'number' ? loaded.updatedAt : Date.now(),
+        updatedBy: typeof loaded.updatedBy === 'string' && loaded.updatedBy ? loaded.updatedBy : 'system',
+      };
+      return;
+    }
+    this.inspectPolicy = {
+      douyinOnly: true,
+      updatedAt: Date.now(),
+      updatedBy: 'system',
+    };
+    writeJsonAtomic(this.inspectPolicyPath, this.inspectPolicy);
+  }
+
+  getInspectPolicy(): CloudInspectPolicy {
+    return { ...this.inspectPolicy };
+  }
+
+  updateInspectPolicy(
+    patch: { douyinOnly?: boolean },
+    updatedBy: string,
+  ): CloudInspectPolicy {
+    this.inspectPolicy = {
+      douyinOnly: patch.douyinOnly !== undefined ? Boolean(patch.douyinOnly) : this.inspectPolicy.douyinOnly,
+      updatedAt: Date.now(),
+      updatedBy: updatedBy || 'super_admin',
+    };
+    writeJsonAtomic(this.inspectPolicyPath, this.inspectPolicy);
+    return { ...this.inspectPolicy };
   }
 
   private eventFilePath(date: string): string {
@@ -302,6 +353,7 @@ export class CloudDataStore {
     password: string;
     displayName: string;
     role?: CloudUserRole;
+    adminPermissions?: Partial<AdminPermissions>;
     boundStoreId?: string;
     notes?: string;
     enabled?: boolean;
@@ -318,12 +370,16 @@ export class CloudDataStore {
       return { ok: false, error: `账号「${username}」已存在` };
     }
 
+    const normalizedRole: CloudUserRole = input.role === 'admin' ? 'admin' : 'operator';
     const record: CloudUserRecord = {
       id: generateId('emp'),
       username,
       displayName,
-      role: input.role === 'admin' ? 'admin' : 'operator',
+      role: normalizedRole,
       isSuperAdmin: false,
+      ...(normalizedRole === 'admin'
+        ? { adminPermissions: normalizeAdminPermissions(input.adminPermissions, false) }
+        : {}),
       enabled: input.enabled ?? true,
       boundStoreId: input.boundStoreId,
       notes: input.notes?.trim() || '',
@@ -341,6 +397,7 @@ export class CloudDataStore {
     patch: {
       displayName?: string;
       role?: CloudUserRole;
+      adminPermissions?: Partial<AdminPermissions>;
       enabled?: boolean;
       boundStoreId?: string;
       notes?: string;
@@ -353,10 +410,22 @@ export class CloudDataStore {
       return { ok: false, error: '用户不存在' };
     }
     const current = this.users[idx];
+    const nextRole: CloudUserRole = patch.role !== undefined ? patch.role : current.role;
+    const isSuper = current.id === SUPER_ADMIN_ID;
+    const nextAdminPerms =
+      nextRole === 'admin'
+        ? normalizeAdminPermissions(
+            patch.adminPermissions !== undefined
+              ? { ...(current.adminPermissions || {}), ...patch.adminPermissions }
+              : current.adminPermissions,
+            isSuper,
+          )
+        : undefined;
     const next: CloudUserRecord = {
       ...current,
       ...(patch.displayName !== undefined ? { displayName: patch.displayName.trim() || current.displayName } : {}),
-      ...(patch.role !== undefined ? { role: patch.role } : {}),
+      role: nextRole,
+      adminPermissions: nextAdminPerms,
       ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
       ...(patch.boundStoreId !== undefined ? { boundStoreId: patch.boundStoreId } : {}),
       ...(patch.notes !== undefined ? { notes: patch.notes } : {}),

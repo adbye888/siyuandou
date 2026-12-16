@@ -1,10 +1,12 @@
 import type {
+  AdminPermissions,
   AiAnalysisScope,
   AssistantStateBundle,
   CloudAiAnalysisJob,
   CloudAiAnalysisResult,
   CloudDeployStatus,
   CloudExtensionPackage,
+  CloudInspectPolicy,
   CloudOnlineOperator,
   CloudTopicInsights,
   CloudTopicRecord,
@@ -130,6 +132,7 @@ export const cloudAdminApi = {
     password: string;
     displayName: string;
     role: CloudUserRole;
+    adminPermissions?: Partial<AdminPermissions>;
     boundStoreId?: string;
     notes?: string;
   }) =>
@@ -143,6 +146,7 @@ export const cloudAdminApi = {
     payload: {
       displayName?: string;
       role?: CloudUserRole;
+      adminPermissions?: Partial<AdminPermissions>;
       enabled?: boolean;
       boundStoreId?: string;
       notes?: string;
@@ -425,4 +429,18 @@ export const cloudAdminApi = {
       branch: string;
       status: CloudDeployStatus;
     }>('/api/admin/deploy/status'),
+
+  getInspectPolicy: () =>
+    apiFetch<{ ok: boolean; policy: CloudInspectPolicy; error?: string }>(
+      '/api/admin/inspect-policy',
+    ),
+
+  updateInspectPolicy: (payload: { douyinOnly: boolean }) =>
+    apiFetch<{ ok: boolean; policy?: CloudInspectPolicy; error?: string }>(
+      '/api/admin/inspect-policy',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
 };

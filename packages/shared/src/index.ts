@@ -9,3 +9,4 @@ export * from './kpi.js';
 export * from './insights.js';
 export * from './extension-version.js';
 export * from './knowledge-templates.js';
+export * from './store-presets.js';

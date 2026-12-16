@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
 import {
+  applyBuiltinStorePresetToState,
   applyStoreToState,
   buildBlankProductLinkTemplate,
+  BUILTIN_STORE_PRESETS,
   COURIER_OPTIONS,
   duplicateProductForNextLink,
   FAQ_CATEGORY_OPTIONS,
@@ -19,6 +21,7 @@ import {
   suggestNextLinkNo,
   WARMUP_CATEGORY_OPTIONS,
   type AssistantStateBundle,
+  type BuiltinStorePresetKey,
   type FaqItem,
   type KnowledgeDocItem,
   type ProductItem,
@@ -125,6 +128,14 @@ export function KnowledgeLibraryEditor({
 
   const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
   const activeStoreName = activeStore?.name || '默认店铺';
+  const suggestPresetForStore = (name: string): BuiltinStorePresetKey => {
+    if (name.includes('敬杰')) return 'jingjie_solid_wood_rack';
+    if (name.includes('蕉舍')) return 'jiaoshe_luxury_metal_rack';
+    return 'zhenlin_sideboard';
+  };
+  const [selectedPresetKey, setSelectedPresetKey] = useState<BuiltinStorePresetKey>(() =>
+    suggestPresetForStore(activeStoreName),
+  );
 
   const handleStoreChange = (targetStoreId: string) => {
     if (!targetStoreId || targetStoreId === state.activeStoreId) return;
@@ -136,7 +147,25 @@ export function KnowledgeLibraryEditor({
     setNewProd(emptyProductDraft(suggestNextLinkNo(nextState.products)));
     onChangeState(nextState);
     const targetName = nextState.stores.find((s) => s.id === targetStoreId)?.name || '目标店铺';
+    setSelectedPresetKey(suggestPresetForStore(targetName));
     onNotify(`已切换到店铺「${targetName}」，下方展示该店独立知识库与问答`);
+  };
+
+  const handleApplyStorePreset = () => {
+    const preset = BUILTIN_STORE_PRESETS.find((item) => item.key === selectedPresetKey);
+    if (!preset) return;
+    const confirmed = window.confirm(
+      `确认将预设话术库「${preset.label}」一键套用到当前店铺「${activeStoreName}」？这会替换当前店铺的商品链接参数、知识库、FAQ、暖场与该店 AI 提示词（不影响其他店铺）。`,
+    );
+    if (!confirmed) return;
+    const nextState = applyBuiltinStorePresetToState(state, selectedPresetKey);
+    setEditingProd(null);
+    setEditingDoc(null);
+    setEditingFaq(null);
+    setEditingWarmup(null);
+    setNewProd(emptyProductDraft(suggestNextLinkNo(nextState.products)));
+    onChangeState(nextState);
+    onNotify(`已将「${preset.label}」套用到当前店铺「${activeStoreName}」，请点击右上角「保存并立即远程下发给员工」`);
   };
 
   const handleCopyText = async (text: string, label: string) => {
@@ -358,7 +387,30 @@ export function KnowledgeLibraryEditor({
             {state.faqs.length} · 暖场 {state.warmups.length}
           </span>
         </div>
-        <span className="muted">切换店铺即切换下方全部内容，编辑完请点右上角「保存并立即远程下发给员工」</span>
+        <div className="row wrap" style={{ gap: 8 }}>
+          <select
+            className="select"
+            style={{ width: 280 }}
+            value={selectedPresetKey}
+            onChange={(e) => setSelectedPresetKey(e.target.value as BuiltinStorePresetKey)}
+            title="选择行业预设话术库快速填充当前店铺"
+          >
+            {BUILTIN_STORE_PRESETS.map((preset) => (
+              <option key={preset.key} value={preset.key}>
+                {preset.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn amber"
+            onClick={handleApplyStorePreset}
+            title="用所选店铺专属预设覆盖当前店铺的知识库、商品参数、FAQ、暖场和提示词"
+          >
+            一键套用专属话术库
+          </button>
+          <span className="muted">切换店铺即切换下方全部内容，编辑完请点右上角「保存并立即远程下发给员工」</span>
+        </div>
       </div>
 
       {/* Step 2: Library Section Switcher */}

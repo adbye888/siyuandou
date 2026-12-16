@@ -156,6 +156,29 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(latestCheck.ok).toBe(true);
       expect(latestCheck.update.updateAvailable).toBe(false);
 
+      // Omitting packageId should fall back to the user's latest enabled package.
+      const fallbackUpdateCheck = await jsonRequest<{
+        ok: boolean;
+        update: {
+          updateAvailable: boolean;
+          packageId?: string;
+          downloadPath?: string;
+        };
+      }>(`${base}/api/client/extension-update?currentBuildId=old-build`, {
+        token: activated.token,
+      });
+      expect(fallbackUpdateCheck.ok).toBe(true);
+      expect(fallbackUpdateCheck.update.updateAvailable).toBe(true);
+      expect(fallbackUpdateCheck.update.packageId).toBe(createdPkg.package.id);
+      expect(fallbackUpdateCheck.update.downloadPath).toContain(
+        `/api/client/extension-packages/${createdPkg.package.id}/download`,
+      );
+      const fallbackDownload = await fetch(`${base}${fallbackUpdateCheck.update.downloadPath}`);
+      expect(fallbackDownload.status).toBe(200);
+      const fallbackZip = Buffer.from(await fallbackDownload.arrayBuffer());
+      expect(fallbackZip.subarray(0, 2).toString('utf8')).toBe('PK');
+      expect(fallbackZip.includes(Buffer.from('build-info.json'))).toBe(true);
+
       const topic: Partial<CloudTopicRecord> = {
         id: 'ext_topic_1',
         date: '2026-12-16',
@@ -464,6 +487,108 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       const packageData = (await packageResp.json()) as { ok: boolean; error?: string };
       expect(packageData.ok).toBe(false);
       expect(packageData.error).toContain('超级管理员');
+
+      // Ordinary admin cannot create/edit/delete other admins, alter inspect policy, or inspect without grants
+      const createAdminDenied = await fetch(`${base}/api/admin/users`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${opsLogin.token}`,
+        },
+        body: JSON.stringify({
+          username: 'third_admin',
+          password: 'pass-1234',
+          displayName: '三号管理员',
+          role: 'admin',
+        }),
+      });
+      expect(createAdminDenied.status).toBe(403);
+
+      const editSelfAdminDenied = await fetch(`${base}/api/admin/users/${secondAdmin.user.id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${opsLogin.token}`,
+        },
+        body: JSON.stringify({
+          adminPermissions: { canInspectScreen: true, canInspectTabs: true, inspectDouyinOnly: false },
+        }),
+      });
+      expect(editSelfAdminDenied.status).toBe(403);
+
+      const policyDefault = await jsonRequest<{ ok: boolean; policy: { douyinOnly: boolean } }>(
+        `${base}/api/admin/inspect-policy`,
+        { token: opsLogin.token },
+      );
+      expect(policyDefault.ok).toBe(true);
+      expect(policyDefault.policy.douyinOnly).toBe(true);
+
+      const policyDenied = await fetch(`${base}/api/admin/inspect-policy`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${opsLogin.token}`,
+        },
+        body: JSON.stringify({ douyinOnly: false }),
+      });
+      expect(policyDenied.status).toBe(403);
+
+      const inspectDenied = await fetch(`${base}/api/admin/online/offline_emp/inspect`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${opsLogin.token}`,
+        },
+        body: JSON.stringify({ mode: 'both' }),
+      });
+      expect(inspectDenied.status).toBe(403);
+
+      // Super admin grants screen-only inspect to ordinary admin
+      const grantScreen = await jsonRequest<{
+        ok: boolean;
+        user: { adminPermissions?: { canInspectScreen: boolean; canInspectTabs: boolean; inspectDouyinOnly: boolean } };
+      }>(`${base}/api/admin/users/${secondAdmin.user.id}`, {
+        method: 'PUT',
+        token: superLogin.token,
+        body: JSON.stringify({
+          adminPermissions: { canInspectScreen: true, canInspectTabs: false, inspectDouyinOnly: true },
+        }),
+      });
+      expect(grantScreen.ok).toBe(true);
+      expect(grantScreen.user.adminPermissions?.canInspectScreen).toBe(true);
+      expect(grantScreen.user.adminPermissions?.canInspectTabs).toBe(false);
+
+      const inspectScreenAllowed = await fetch(`${base}/api/admin/online/offline_emp/inspect`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${opsLogin.token}`,
+        },
+        body: JSON.stringify({ mode: 'screen' }),
+      });
+      expect(inspectScreenAllowed.status).toBe(404);
+
+      const inspectTabsStillDenied = await fetch(`${base}/api/admin/online/offline_emp/inspect`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${opsLogin.token}`,
+        },
+        body: JSON.stringify({ mode: 'tabs' }),
+      });
+      expect(inspectTabsStillDenied.status).toBe(403);
+
+      // Super admin can toggle global inspect policy
+      const updatedPolicy = await jsonRequest<{ ok: boolean; policy: { douyinOnly: boolean } }>(
+        `${base}/api/admin/inspect-policy`,
+        {
+          method: 'PUT',
+          token: superLogin.token,
+          body: JSON.stringify({ douyinOnly: false }),
+        },
+      );
+      expect(updatedPolicy.ok).toBe(true);
+      expect(updatedPolicy.policy.douyinOnly).toBe(false);
     } finally {
       await app.close();
     }

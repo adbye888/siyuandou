@@ -1,9 +1,7 @@
-import type { OperatorInspectTabItem } from '@douyin-assistant/shared';
+import { isDouyinInspectHost, type OperatorInspectTabItem } from '@douyin-assistant/shared';
 
 const SENSITIVE_QUERY_KEY_RE =
   /(token|password|passwd|pwd|secret|key|code|auth|cookie|session|ticket|sign|signature|access_token)/i;
-
-const DOUYIN_HOST_RE = /(^|\.)(douyin\.com|jinritemai\.com|douyincdn\.com)$/i;
 
 export interface RawInspectTabInput {
   id?: number;
@@ -52,7 +50,7 @@ export function sanitizeInspectUrl(
     }
 
     const hostname = parsed.hostname.toLowerCase();
-    const isDouyin = DOUYIN_HOST_RE.test(hostname);
+    const isDouyin = isDouyinInspectHost(hostname);
     const origin = parsed.origin.toLowerCase();
     const normalizedWorkOrigins = new Set(
       workOrigins
@@ -88,15 +86,19 @@ export function sanitizeInspectUrl(
 export function summarizeInspectTabs(
   rawTabs: RawInspectTabInput[],
   workOrigins: string[] = [],
+  options?: { douyinOnly?: boolean },
 ): {
   tabs: OperatorInspectTabItem[];
   totalTabCount: number;
   douyinTabCount: number;
   nonWorkTabCount: number;
+  maskedTabCount: number;
   activeTabTitle?: string;
   activeTabUrl?: string;
+  activeTabIsDouyin: boolean;
 } {
-  const tabs: OperatorInspectTabItem[] = rawTabs.map((tab) => {
+  const douyinOnly = Boolean(options?.douyinOnly);
+  const allTabs: OperatorInspectTabItem[] = rawTabs.map((tab) => {
     const sanitized = sanitizeInspectUrl(tab.url || '', workOrigins);
     return {
       id: tab.id,
@@ -111,23 +113,34 @@ export function summarizeInspectTabs(
     };
   });
 
-  tabs.sort((a, b) => {
+  allTabs.sort((a, b) => {
     if (a.active !== b.active) return Number(b.active) - Number(a.active);
     if (a.isWorkRelated !== b.isWorkRelated) return Number(a.isWorkRelated) - Number(b.isWorkRelated);
     if (Boolean(a.audible) !== Boolean(b.audible)) return Number(Boolean(b.audible)) - Number(Boolean(a.audible));
     return a.domain.localeCompare(b.domain);
   });
 
-  const activeTab = tabs.find((t) => t.active);
-  const douyinTabCount = tabs.filter((t) => t.isDouyin).length;
-  const nonWorkTabCount = tabs.filter((t) => !t.isWorkRelated).length;
+  const activeTab = allTabs.find((t) => t.active);
+  const douyinTabCount = allTabs.filter((t) => t.isDouyin).length;
+  const nonWorkTabCount = allTabs.filter((t) => !t.isWorkRelated).length;
+  const visibleTabs = douyinOnly ? allTabs.filter((t) => t.isDouyin) : allTabs;
+  const maskedTabCount = allTabs.length - visibleTabs.length;
+  const activeTabIsDouyin = Boolean(activeTab?.isDouyin);
 
   return {
-    tabs,
-    totalTabCount: tabs.length,
+    tabs: visibleTabs,
+    totalTabCount: allTabs.length,
     douyinTabCount,
     nonWorkTabCount,
-    activeTabTitle: activeTab?.title,
-    activeTabUrl: activeTab?.url,
+    maskedTabCount,
+    activeTabTitle: douyinOnly
+      ? activeTab
+        ? activeTab.isDouyin
+          ? activeTab.title
+          : '非抖音页面（插件已自动屏蔽）'
+        : undefined
+      : activeTab?.title,
+    activeTabUrl: douyinOnly ? (activeTab?.isDouyin ? activeTab.url : undefined) : activeTab?.url,
+    activeTabIsDouyin,
   };
 }

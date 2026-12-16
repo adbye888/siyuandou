@@ -56,7 +56,7 @@ import {
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
 import { isDouyinDomainUrl } from '../domain.js';
-import { summarizeInspectTabs } from '../inspect.js';
+import { sanitizeInspectUrl, summarizeInspectTabs } from '../inspect.js';
 
 const STORAGE_KEYS = {
   state: 'assistantState',
@@ -564,6 +564,19 @@ async function getLocalExtensionBuildInfo(): Promise<ExtensionBuildInfo | null> 
   return localBuildInfoPromise;
 }
 
+function syncExtensionUpdateBadge(info: ExtensionUpdateInfo | null): void {
+  try {
+    if (info?.updateAvailable) {
+      void chrome.action?.setBadgeBackgroundColor?.({ color: '#ef4444' });
+      void chrome.action?.setBadgeText?.({ text: 'NEW' });
+    } else {
+      void chrome.action?.setBadgeText?.({ text: '' });
+    }
+  } catch {
+    // Ignore badge updates in restricted test/browser contexts.
+  }
+}
+
 function broadcastExtensionUpdate(info: ExtensionUpdateInfo): void {
   broadcastToUi({ type: 'EXTENSION_UPDATE_AVAILABLE', payload: info });
   if (activeLiveTabPort) {
@@ -606,9 +619,14 @@ async function checkExtensionUpdate(force = false): Promise<ExtensionUpdateInfo 
       const previous = extensionUpdateInfo;
       extensionUpdateInfo = { ...data.update, checkedAt: Date.now() };
       extensionUpdateCheckedAt = Date.now();
+      syncExtensionUpdateBadge(extensionUpdateInfo);
       if (
-        extensionUpdateInfo.updateAvailable &&
-        (!previous || previous.latestBuildId !== extensionUpdateInfo.latestBuildId)
+        (extensionUpdateInfo.updateAvailable &&
+          (force ||
+            !previous ||
+            !previous.updateAvailable ||
+            previous.latestBuildId !== extensionUpdateInfo.latestBuildId)) ||
+        (previous?.updateAvailable && !extensionUpdateInfo.updateAvailable)
       ) {
         broadcastExtensionUpdate(extensionUpdateInfo);
       }
@@ -723,9 +741,11 @@ async function bootstrapPreconfiguredExtension(): Promise<void> {
 async function handleRemoteInspectRequest(payload: {
   requestId: string;
   mode: OperatorInspectMode;
+  douyinOnly?: boolean;
   requestedBy: string;
   timestamp: number;
 }): Promise<void> {
+  const douyinOnly = payload.douyinOnly !== false;
   const [st, auth] = await Promise.all([getState(), getCloudAuth()]);
   const workOrigins = st.cloudConfig?.serverUrl ? [st.cloudConfig.serverUrl] : [];
   const rawTabs = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
@@ -739,17 +759,29 @@ async function handleRemoteInspectRequest(payload: {
       audible: t.audible,
     })),
     workOrigins,
+    { douyinOnly },
   );
 
   let screenshotDataUrl: string | undefined;
   let screenshotError: string | undefined;
+  let screenshotBlocked = false;
 
   if (payload.mode === 'screen' || payload.mode === 'both') {
     try {
       const focusedWindow = await chrome.windows.getLastFocused().catch(() => null);
-      const activeTab = rawTabs.find((t) => t.active && typeof t.windowId === 'number');
+      const focusedActiveTab =
+        typeof focusedWindow?.id === 'number'
+          ? rawTabs.find((t) => t.windowId === focusedWindow.id && t.active)
+          : undefined;
+      const activeTab =
+        focusedActiveTab || rawTabs.find((t) => t.active && typeof t.windowId === 'number');
       const targetWindowId = focusedWindow?.id ?? activeTab?.windowId;
-      if (typeof targetWindowId === 'number') {
+      const activeTabSanitized = sanitizeInspectUrl(activeTab?.url || '', workOrigins);
+
+      if (douyinOnly && !activeTabSanitized.isDouyin) {
+        screenshotBlocked = true;
+        screenshotError = '员工当前激活窗口为非抖音页面，插件已自动屏蔽画面，禁止查看';
+      } else if (typeof targetWindowId === 'number') {
         screenshotDataUrl = await chrome.tabs.captureVisibleTab(targetWindowId, {
           format: 'jpeg',
           quality: 60,
@@ -767,7 +799,9 @@ async function handleRemoteInspectRequest(payload: {
 
   broadcastCloudNotice({
     id: generateId('inspect_notice'),
-    message: `管理员 ${payload.requestedBy} 已发起值班标签与画面巡检`,
+    message: douyinOnly
+      ? `管理员 ${payload.requestedBy} 已发起抖音页面巡检（非抖音网页已自动屏蔽）`
+      : `管理员 ${payload.requestedBy} 已发起值班标签与画面巡检`,
     level: 'info',
     from: payload.requestedBy,
     timestamp: Date.now(),
@@ -781,6 +815,9 @@ async function handleRemoteInspectRequest(payload: {
     displayName: auth.user?.displayName,
     mode: payload.mode,
     capturedAt: Date.now(),
+    douyinOnly,
+    screenshotBlocked,
+    maskedTabCount: summary.maskedTabCount,
     activeTabTitle: summary.activeTabTitle,
     activeTabUrl: summary.activeTabUrl,
     tabs: summary.tabs,
@@ -789,7 +826,9 @@ async function handleRemoteInspectRequest(payload: {
     nonWorkTabCount: summary.nonWorkTabCount,
     ...(screenshotDataUrl ? { screenshotDataUrl } : {}),
     ...(screenshotError ? { screenshotError } : {}),
-    note: 'Chrome 插件可读取当前浏览器全部打开标签与可见网页截图；受浏览器安全机制限制，无法读取浏览器外部的其他桌面软件窗口。',
+    note: douyinOnly
+      ? '已启用隐私保护：仅允许查看抖音页面画面与抖音标签，其他非抖音网页已由插件端自动屏蔽、禁止查看。'
+      : 'Chrome 插件可读取当前浏览器全部打开标签与可见网页截图；受浏览器安全机制限制，无法读取浏览器外部的其他桌面软件窗口。',
   };
 
   sendCloudWs({
@@ -1988,6 +2027,13 @@ chrome.runtime.onConnect.addListener((port) => {
   } else if (port.name === 'sidepanel') {
     sidepanelPorts.add(port);
     void ensureBridgeSocket();
+    if (extensionUpdateInfo?.updateAvailable) {
+      try {
+        port.postMessage({ type: 'EXTENSION_UPDATE_AVAILABLE', payload: extensionUpdateInfo });
+      } catch {
+        // port may have closed
+      }
+    }
     port.onDisconnect.addListener(() => {
       sidepanelPorts.delete(port);
     });
@@ -2155,6 +2201,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           await syncFromCloud(false);
         }
         await ensureCloudConnection(updated);
+        void checkExtensionUpdate(true);
         const cloudStatus = await computeExtCloudStatus(updated);
         broadcastCloudStatus(cloudStatus);
         sendResponse({ ok: true, status: cloudStatus, state: await getState() });
@@ -2179,6 +2226,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       closeCloudSocket();
+      extensionUpdateInfo = null;
+      extensionUpdateCheckedAt = 0;
+      syncExtensionUpdateBadge(null);
       const prevAuth = await getCloudAuth();
       await saveCloudAuth({
         token: '',

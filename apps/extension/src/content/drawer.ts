@@ -84,6 +84,7 @@ export interface DrawerCallbacks {
     error?: string;
   }>;
   onDownloadUpdate?: () => Promise<{ ok: boolean; error?: string }>;
+  onCheckUpdate?: () => Promise<{ ok: boolean; info?: ExtensionUpdateInfo | null }>;
 }
 
 type DrawerPage = 'workspace' | 'knowledge' | 'settings';
@@ -122,6 +123,7 @@ export class AssistantDrawer {
   private bridgeConnected = false;
   private cloudStatus: CloudClientStatus | null = null;
   private keepaliveStatus: StreamKeepaliveStatus | null = null;
+  private extensionUpdate: ExtensionUpdateInfo | null = null;
 
   private collapsed = false;
   private page: DrawerPage = 'workspace';
@@ -388,7 +390,14 @@ export class AssistantDrawer {
   }
 
   showUpdateAvailable(info: ExtensionUpdateInfo): void {
-    if (!info.updateAvailable) return;
+    this.extensionUpdate = info;
+    if (!info.updateAvailable) {
+      this.updateNoticeSlot.classList.add('hidden');
+      this.updateNoticeSlot.replaceChildren();
+      this.renderPill();
+      if (this.page === 'settings') this.renderPage();
+      return;
+    }
     this.updateNoticeSlot.classList.remove('hidden');
     this.updateNoticeSlot.replaceChildren();
     const card = el('div', 'update-banner');
@@ -413,6 +422,8 @@ export class AssistantDrawer {
     });
     card.append(content, button);
     this.updateNoticeSlot.appendChild(card);
+    this.renderPill();
+    if (this.page === 'settings') this.renderPage();
   }
 
   setInitialData(
@@ -710,6 +721,9 @@ export class AssistantDrawer {
       this.pillEl.append(el('span', 'pill-idle', `停${this.keepaliveStatus.pausedDurationSec}s`));
     } else if (this.state.idleWarmupConfig.enabled && idleSec >= this.state.idleWarmupConfig.idleSeconds) {
       this.pillEl.append(el('span', 'pill-idle', `静默${idleSec}s`));
+    }
+    if (this.extensionUpdate?.updateAvailable) {
+      this.pillEl.append(el('span', 'pill-update', '有新版'));
     }
   }
 
@@ -1859,7 +1873,70 @@ export class AssistantDrawer {
         });
         cBtns.append(cSyncBtn, cOutBtn);
       }
-      cloudCard.append(cHead, cUrl, cRow, cBtns);
+      const cVerRow = el('div', 'row');
+      cVerRow.style.justifyContent = 'space-between';
+      cVerRow.style.alignItems = 'center';
+      cVerRow.style.flexWrap = 'wrap';
+      cVerRow.style.gap = '6px';
+      const cVerLabel = el(
+        'span',
+        'muted',
+        `当前插件 ${APP_VERSION_TAG} · ${
+          this.extensionUpdate?.updateAvailable
+            ? `发现新版 v${this.extensionUpdate.appVersion}`
+            : this.extensionUpdate
+              ? '已是最新'
+              : '未检查更新'
+        }`,
+      );
+      const cVerActions = el('div', 'row');
+      cVerActions.style.gap = '6px';
+      if (this.callbacks.onCheckUpdate) {
+        const checkBtn = el('button', 'btn', '检查更新') as HTMLButtonElement;
+        checkBtn.addEventListener('click', async () => {
+          checkBtn.disabled = true;
+          checkBtn.textContent = '检查中...';
+          try {
+            const res = await this.callbacks.onCheckUpdate!();
+            if (res?.info) {
+              this.showUpdateAvailable(res.info);
+              this.showToast(
+                res.info.updateAvailable
+                  ? `发现新版插件 v${res.info.appVersion}，可点击下载更新包`
+                  : '当前插件已是最新版本',
+              );
+            } else {
+              this.showToast(
+                this.cloudStatus?.loggedIn ? '暂未获取到版本信息，请稍后再试' : '请先登录云端账号后再检查更新',
+                true,
+              );
+            }
+          } finally {
+            checkBtn.disabled = false;
+            checkBtn.textContent = '检查更新';
+          }
+        });
+        cVerActions.appendChild(checkBtn);
+      }
+      if (this.extensionUpdate?.updateAvailable && this.callbacks.onDownloadUpdate) {
+        const dlBtn = el('button', 'btn btn-primary', '下载更新包') as HTMLButtonElement;
+        dlBtn.addEventListener('click', async () => {
+          dlBtn.disabled = true;
+          dlBtn.textContent = '下载中...';
+          const res = await this.callbacks.onDownloadUpdate!();
+          if (res?.ok) {
+            dlBtn.textContent = '已开始下载';
+            this.showToast('请解压覆盖当前插件目录，并在扩展页点击“重新加载”');
+          } else {
+            dlBtn.disabled = false;
+            dlBtn.textContent = '下载更新包';
+            this.showToast(res?.error || '下载更新包失败', true);
+          }
+        });
+        cVerActions.appendChild(dlBtn);
+      }
+      cVerRow.append(cVerLabel, cVerActions);
+      cloudCard.append(cHead, cUrl, cRow, cBtns, cVerRow);
       this.bodyEl.appendChild(cloudCard);
     }
 
