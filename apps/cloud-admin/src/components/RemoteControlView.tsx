@@ -27,6 +27,7 @@ import {
   PROMPT_VARIABLES,
 } from '@douyin-assistant/shared';
 import { cloudAdminApi } from '../api';
+import { ForbiddenPhrasesEditor } from './ForbiddenPhrasesEditor';
 import { KnowledgeLibraryEditor } from './KnowledgeLibraryEditor';
 
 export type RemoteConfigSection = 'knowledge' | 'stores' | 'ai_config' | 'remote_dispatch';
@@ -554,6 +555,13 @@ export function RemoteControlView({
                     </label>
                   );
                 })}
+              </div>
+              <div style={{ marginTop: 10 }}>
+                <ForbiddenPhrasesEditor
+                  phrases={llm.forbiddenPhrases || []}
+                  onChange={(nextPhrases) => updateLlm({ forbiddenPhrases: nextPhrases })}
+                  scopeLabel="保存团队配置并下发时将同步至全团队"
+                />
               </div>
             </div>
           </div>

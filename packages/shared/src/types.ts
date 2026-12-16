@@ -199,6 +199,7 @@ export interface LlmConfig {
   userPromptTemplate: string;
   warmupUserPromptTemplate: string;
   promptVariables: PromptVariableKey[];
+  forbiddenPhrases?: string[];
   maxReplyChars: number;
   temperature: number;
   thinkingEnabled: boolean;
@@ -264,6 +265,7 @@ export interface StoreLlmOverride {
   userPromptTemplate: string;
   warmupUserPromptTemplate: string;
   promptVariables: PromptVariableKey[];
+  forbiddenPhrases?: string[];
   maxReplyChars: number;
   temperature: number;
   autoDraftMode: AutoDraftMode;
@@ -380,6 +382,7 @@ export interface ConfigBundleLlmPromptsPayload {
   userPromptTemplate: string;
   warmupUserPromptTemplate: string;
   promptVariables: PromptVariableKey[];
+  forbiddenPhrases?: string[];
   maxReplyChars: number;
   temperature: number;
   autoDraftMode: AutoDraftMode;
@@ -1247,14 +1250,29 @@ export interface CloudLiveProductRecord extends LiveConsoleProductItem {
 
 export type LiveProductHeatLevel = 'hot' | 'potential' | 'rising' | 'normal';
 
+export type LiveProductFunnelDiagnosis =
+  | 'star'
+  | 'potential'
+  | 'low_ctr'
+  | 'low_cvr'
+  | 'checkout_drop'
+  | 'normal';
+
 export interface LiveProductAnalyticsItem extends CloudLiveProductRecord {
   mentionCount: number;
   questionCount: number;
   lookRequestCount: number;
+  highIntentMentionCount: number;
+  unmatchedQuestionCount: number;
+  exposeClickRatePct?: number;
+  clickPayRatePct?: number;
+  createToPayRatePct?: number;
   potentialScore: number;
   heatLevel: LiveProductHeatLevel;
   heatLabel: string;
   heatReason: string;
+  funnelDiagnosis: LiveProductFunnelDiagnosis;
+  funnelDiagnosisLabel: string;
   sampleQuestions: string[];
   inKnowledgeBase: boolean;
   matchedKnowledgeProductId?: string;
@@ -1302,6 +1320,9 @@ export interface LiveConsoleMetricsSnapshot {
   deltaOrders?: number;
   deltaGmvYuan?: number;
   newOrderLinks?: LiveOrderDeltaItem[];
+  explainingLinkNo?: string;
+  explainingProductId?: string;
+  explainingTitle?: string;
 }
 
 export interface CloudLiveMetricsRecord extends LiveConsoleMetricsSnapshot {
@@ -1313,6 +1334,88 @@ export interface CloudLiveMetricsRecord extends LiveConsoleMetricsSnapshot {
   storeName?: string;
   operatorId?: string;
   operatorName?: string;
+}
+
+export interface LiveRoomOption {
+  roomId: string;
+  roomTitle: string;
+  storeId?: string;
+  storeName?: string;
+  snapshotCount: number;
+  latestGmvYuan: number;
+  latestOnlineUsers: number;
+}
+
+export interface LiveMessageBreakdown {
+  totalRaw: number;
+  dedupedTotal: number;
+  buyerNormalCount: number;
+  buyerQuestionCount: number;
+  luckyBagSpamCount: number;
+  anchorBroadcastCount: number;
+  anchorTargetedReplyCount: number;
+  systemCount: number;
+  adminFilledCount: number;
+  adminEventReplyCount: number;
+  faqHitCount: number;
+  unmatchedQuestionCount: number;
+  highIntentBuyerCount: number;
+}
+
+export interface LiveBuyerTagSummaryItem {
+  tag: string;
+  category: BuyerTagCategory;
+  totalCount: number;
+  questionCount: number;
+  repliedCount: number;
+  unmatchedCount: number;
+  sampleQuestions: Array<{
+    id: string;
+    timestamp: number;
+    timeLabel: string;
+    author: string;
+    text: string;
+    linkNos: string[];
+    replied: boolean;
+    matchedFaqQuestion?: string;
+    storeName?: string;
+  }>;
+}
+
+export interface LiveUnrepliedHighIntentAlert {
+  id: string;
+  timestamp: number;
+  timeLabel: string;
+  author: string;
+  text: string;
+  userTags: string[];
+  linkNos: string[];
+  matchedFaqQuestion?: string;
+  storeName?: string;
+  roomId: string;
+}
+
+export interface LiveOperatorCorrelation {
+  operatorId: string;
+  operatorName: string;
+  replyCount: number;
+  warmupCount: number;
+  aiCount: number;
+  totalOps: number;
+  avgResponseSec: number;
+  activeBucketLabels: string[];
+  coveredBuyerQuestions: number;
+  coveredGmvDeltaYuan: number;
+}
+
+export interface LiveDiagnosticInsight {
+  id: string;
+  level: 'opportunity' | 'warning' | 'good';
+  title: string;
+  detail: string;
+  metric?: string;
+  targetBucketStart?: number;
+  targetLinkNo?: string;
 }
 
 export interface LiveTimelineBucket {
@@ -1333,6 +1436,26 @@ export interface LiveTimelineBucket {
   buyerQuestionCount: number;
   repliedCount: number;
   replyRatePct: number;
+  buyerNormalCommentCount: number;
+  luckyBagSpamCount: number;
+  highIntentBuyerCount: number;
+  anchorBroadcastCount: number;
+  anchorTargetedReplyCount: number;
+  adminEventReplyCount: number;
+  adminWarmupCount: number;
+  adminAiDraftCount: number;
+  faqHitCount: number;
+  unmatchedQuestionCount: number;
+  mentionedLinks: Array<{ linkNo: string; count: number; lookCount: number }>;
+  explainingLinks: string[];
+  activeOperators: Array<{
+    operatorId: string;
+    operatorName: string;
+    replyCount: number;
+    warmupCount: number;
+    aiCount: number;
+  }>;
+  buyerTagCounts: Record<string, number>;
   orderedLinks: Array<{ linkNo: string; title: string; orders: number; gmvYuan: number }>;
 }
 
@@ -1354,19 +1477,27 @@ export interface CloudLiveTimelineAnalytics {
   latestSnapshot?: CloudLiveMetricsRecord;
   totalDeltaOrders: number;
   totalDeltaGmvYuan: number;
-  peakGmvBucket?: { label: string; deltaGmvYuan: number; deltaOrders: number };
+  peakGmvBucket?: { label: string; bucketStart?: number; deltaGmvYuan: number; deltaOrders: number };
   peakCommentBucket?: {
     label: string;
+    bucketStart?: number;
     buyerCommentCount: number;
     buyerQuestionCount: number;
     replyRatePct: number;
   };
   peakConversionBucket?: {
     label: string;
+    bucketStart?: number;
     avgWatchPayRatePct: number;
     avgUvValueYuan: number;
     avgOnlineUsers: number;
   };
+  rooms: LiveRoomOption[];
+  messageBreakdown: LiveMessageBreakdown;
+  buyerTagSummary: LiveBuyerTagSummaryItem[];
+  unrepliedHighIntentAlerts: LiveUnrepliedHighIntentAlert[];
+  operatorCorrelations: LiveOperatorCorrelation[];
+  diagnostics: LiveDiagnosticInsight[];
   buckets: LiveTimelineBucket[];
   orderSpikes: LiveOrderSpikeEvent[];
 }

@@ -13,6 +13,7 @@ import {
   buildModeratorMessages,
   buildTopicRecordFromComment,
   buildWarmupMessages,
+  classifyAnchorMessageRole,
   classifyFillActionType,
   classifyTopics,
   computeOperatorKpi,
@@ -23,6 +24,7 @@ import {
   createDefaultStateBundle,
   createStoreProfile,
   createWarmupFromQuestion,
+  dedupeTopicRecords,
   detectQuestion,
   evaluateCommentFilter,
   exportConfigBundle,
@@ -34,14 +36,19 @@ import {
   extractCompletionResponse,
   extractMentionedLinkNumbers,
   extractUserContext,
+  filterRepliesByForbiddenPhrases,
+  findForbiddenPhraseHits,
   formatEmptyCompletionDiagnostic,
   getWarmupGroups,
   hasQuestionIntentTag,
   hasSimilarWarmup,
+  inferStoreAnchorRecords,
+  isStaffOrAutoReplyRecord,
   KNOWN_BUYER_TAG_LABELS,
   matchFaqs,
   matchStoreForRoom,
   normalizeBuyerTags,
+  normalizeForbiddenPhrases,
   normalizeStateBundle,
   parseChineseAmountYuan,
   parseChineseDurationSec,
@@ -1242,5 +1249,204 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(timeline.orderSpikes[0].nearbyRepliedCount).toBe(1);
     expect(timeline.peakGmvBucket?.deltaOrders).toBe(1);
     expect(timeline.peakConversionBucket?.avgWatchPayRatePct).toBeCloseTo(0.77, 2);
+  });
+
+  it('strictly filters staff/auto-reply mentions from live product mentions, dedupes cross-operator comments, correlates events, and enforces AI forbidden phrases', () => {
+    const now = new Date('2026-12-16T21:10:00+08:00').getTime();
+
+    expect(classifyAnchorMessageRole({ isAnchor: true, text: '@小王 亲看5号细节' })).toBe('targeted_reply');
+    expect(classifyAnchorMessageRole({ isAnchor: true, text: '不要拍3号原价！拍1 2 4号' })).toBe('broadcast');
+    expect(
+      isStaffOrAutoReplyRecord({
+        author: '我',
+        text: '@买家A 亲，5号链接今天有补贴哦',
+        isAnchor: false,
+      }),
+    ).toBe(true);
+    expect(
+      isStaffOrAutoReplyRecord({
+        author: '自动回复我',
+        text: '5号链接现货发出',
+        isAnchor: false,
+      }),
+    ).toBe(true);
+    expect(
+      isStaffOrAutoReplyRecord({
+        author: '小王',
+        userTags: ['主播'],
+        text: '看看3号',
+        isAnchor: false,
+      }),
+    ).toBe(true);
+
+    const dup1 = {
+      id: 'd1',
+      date: '2026-12-16',
+      timestamp: now - 5000,
+      roomId: 'room_dup',
+      roomTitle: '敬杰家具旗舰店',
+      storeName: '敬杰家具旗舰店',
+      author: '实*****',
+      userTags: ['待支付'],
+      text: '3号实木吗',
+      isQuestion: true,
+      topics: ['材质工艺'],
+      operatorId: 'emp1',
+      operatorName: '张强',
+    };
+    const dup2 = {
+      id: 'd2',
+      date: '2026-12-16',
+      timestamp: now - 3500,
+      roomId: 'room_dup',
+      roomTitle: '敬杰家具旗舰店',
+      storeName: '敬杰家具旗舰店',
+      author: '实木家具工厂',
+      userTags: ['问询'],
+      text: '3号实木吗',
+      isQuestion: true,
+      topics: ['材质工艺'],
+      filledText: '亲，3号全实木哦',
+      operatorId: 'emp2',
+      operatorName: '廖鑫荣',
+    };
+    const anchorBroadcast = {
+      id: 'ab1',
+      date: '2026-12-16',
+      timestamp: now - 2000,
+      roomId: 'room_dup',
+      roomTitle: '敬杰家具旗舰店',
+      storeName: '敬杰家具旗舰店',
+      author: '我',
+      userTags: ['主播'],
+      text: '主播我：今天拍3号免费升级！',
+      isAnchor: false,
+      isQuestion: false,
+      topics: ['价格优惠'],
+      operatorId: 'emp1',
+      operatorName: '张强',
+    };
+    const autoReplyMention = {
+      id: 'ar1',
+      date: '2026-12-16',
+      timestamp: now - 1000,
+      roomId: 'room_dup',
+      roomTitle: '敬杰家具旗舰店',
+      storeName: '敬杰家具旗舰店',
+      author: '自动回复我',
+      text: '@实*** 亲，3号是北美白蜡木实木材质，今天下单有优惠',
+      isAnchor: false,
+      isQuestion: false,
+      topics: ['材质工艺'],
+      operatorId: 'emp1',
+      operatorName: '张强',
+    };
+
+    const deduped = dedupeTopicRecords([dup1, dup2]);
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0].author).toBe('实木家具工厂');
+    expect(deduped[0].filledText).toBe('亲，3号全实木哦');
+    expect(deduped[0].userTags).toEqual(['待支付', '问询']);
+
+    const productSummary = analyzeLiveProducts(
+      [
+        {
+          id: 'p3',
+          date: '2026-12-16',
+          roomId: 'room_dup',
+          roomTitle: '敬杰家具旗舰店',
+          syncedAt: now,
+          linkIndex: 3,
+          linkNo: '3号链接',
+          productId: 'p3',
+          title: '旋转衣帽架3号',
+          thumbnailUrl: '',
+          minPriceYuan: 1625,
+          payOrderGmvYuan: 0,
+          payOrderNum: 0,
+          exposureUcnt: 300,
+          clickUcnt: 30,
+          createUcnt: 5,
+          payUcnt: 1,
+          updatedAt: now,
+        },
+      ],
+      [dup1, dup2, anchorBroadcast, autoReplyMention],
+      [],
+    );
+    // Deduped 1 buyer mention; anchorBroadcast and autoReplyMention must NOT count
+    expect(productSummary.items[0].mentionCount).toBe(1);
+    expect(productSummary.items[0].exposeClickRatePct).toBe(10);
+    expect(productSummary.items[0].createToPayRatePct).toBe(20);
+    expect(productSummary.items[0].funnelDiagnosis).toBe('checkout_drop');
+
+    const analytics = buildLiveTimelineAnalytics(
+      [
+        {
+          id: 'snap1',
+          date: '2026-12-16',
+          timestamp: now,
+          roomId: 'room_dup',
+          roomTitle: '敬杰家具旗舰店',
+          granularity: 'cumulative',
+          cumulativeGmvYuan: 5000,
+          onlineUserCount: 30,
+          watchPayRatePct: 0.9,
+          uvValueYuan: 11.2,
+          newFansCount: 20,
+          avgWatchDurationSec: 110,
+          explainingLinkNo: '3号链接',
+          explainingProductId: 'p3',
+        },
+      ],
+      [dup1, dup2, anchorBroadcast, autoReplyMention],
+      {
+        date: '2026-12-16',
+        bucketMinutes: 30,
+        events: [
+          {
+            id: 'ev1',
+            timestamp: now - 2500,
+            date: '2026-12-16',
+            sessionId: 's1',
+            operatorId: 'emp2',
+            operatorName: '廖鑫荣',
+            roomId: 'room_dup',
+            roomTitle: '敬杰家具旗舰店',
+            roleMode: 'admin',
+            actionType: 'reply_fill',
+            responseLatencyMs: 6000,
+          },
+        ],
+      },
+    );
+    expect(analytics.rooms).toHaveLength(1);
+    expect(analytics.messageBreakdown.anchorBroadcastCount).toBe(1);
+    expect(analytics.messageBreakdown.anchorTargetedReplyCount).toBe(1);
+    expect(analytics.messageBreakdown.buyerNormalCount).toBe(1);
+    expect(analytics.buckets[0].explainingLinks).toEqual(['3号链接']);
+    expect(analytics.operatorCorrelations[0].replyCount).toBe(1);
+
+    // AI forbidden phrases tests
+    const phrases = normalizeForbiddenPhrases('全网最低价\n包终身质保；全网最低价');
+    expect(phrases).toEqual(['全网最低价', '包终身质保']);
+    expect(findForbiddenPhraseHits('这款绝对全网最低价，放心买！', phrases)).toEqual(['全网最低价']);
+    const guard = filterRepliesByForbiddenPhrases(
+      ['亲，这款全网最低价哦', '亲，具体以小黄车到手价为准哦'],
+      phrases,
+    );
+    expect(guard.safe).toEqual(['亲，具体以小黄车到手价为准哦']);
+    expect(guard.blocked).toHaveLength(1);
+
+    const cfg = createDefaultLlmConfig('opencode-go');
+    cfg.forbiddenPhrases = phrases;
+    const msgs = buildModeratorMessages(
+      { author: '买家', text: '最低多少钱', topics: ['价格优惠'] },
+      [],
+      [],
+      cfg,
+    );
+    expect(msgs[0].content).toContain('全网最低价');
+    expect(msgs[0].content).toContain('包终身质保');
   });
 });

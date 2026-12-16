@@ -148,6 +148,7 @@ export function extractPromptsPayload(llmConfig: LlmConfig): ConfigBundleLlmProm
     userPromptTemplate: llmConfig.userPromptTemplate,
     warmupUserPromptTemplate: llmConfig.warmupUserPromptTemplate,
     promptVariables: [...(llmConfig.promptVariables || DEFAULT_PROMPT_VARIABLES)],
+    forbiddenPhrases: [...(llmConfig.forbiddenPhrases || [])],
     maxReplyChars: llmConfig.maxReplyChars,
     temperature: llmConfig.temperature,
     autoDraftMode: llmConfig.autoDraftMode,

@@ -25,6 +25,77 @@ export function isValidLiveControlTextareaMeta(meta: LiveControlTextareaMeta): b
   return placeholder.includes('回复观众') || placeholder.includes('直接发评');
 }
 
+export const LIVE_CONTROL_MAX_CHARS = 50;
+
+export interface FittedLiveControlReply {
+  text: string;
+  truncated: boolean;
+  originalTotalLength: number;
+}
+
+/**
+ * 抖音中控台评论输入框受 React 受控逻辑 50 字上限约束（超过会整次拒绝并回弹回 `@昵称*** `）。
+ * 在保留原生 `@昵称*** ` 前缀的同时安全裁剪正文，确保不触发回弹且不截断双字节表情。
+ */
+export function fitLiveControlReplyText(
+  existingValue: string,
+  replyText: string,
+  maxTotalChars = LIVE_CONTROL_MAX_CHARS,
+): FittedLiveControlReply {
+  const cleanedReply = String(replyText || '').replace(/\r?\n/g, ' ').trim();
+  if (!cleanedReply) {
+    return { text: '', truncated: false, originalTotalLength: 0 };
+  }
+
+  const mentionMatch = cleanedReply.startsWith('@')
+    ? null
+    : String(existingValue || '').match(/^(@[^\s@]+[\s\u00a0]+)/);
+  const prefix = mentionMatch?.[1] || '';
+  const body = cleanedReply;
+  const originalTotalLength = prefix.length + body.length;
+
+  if (originalTotalLength <= maxTotalChars) {
+    return {
+      text: `${prefix}${body}`,
+      truncated: false,
+      originalTotalLength,
+    };
+  }
+
+  const avail = Math.max(1, maxTotalChars - prefix.length);
+  let slice = body.slice(0, avail);
+  if (slice.length > 0) {
+    const tailCode = slice.charCodeAt(slice.length - 1);
+    if (tailCode >= 0xd800 && tailCode <= 0xdbff) {
+      slice = slice.slice(0, -1);
+    }
+  }
+
+  const minCut = Math.floor(slice.length * 0.68);
+  for (let i = slice.length - 1; i >= minCut; i -= 1) {
+    const ch = slice[i];
+    if (ch === '。' || ch === '！' || ch === '？' || ch === '~') {
+      slice = slice.slice(0, i + 1);
+      break;
+    }
+    if (ch === '，' || ch === '；' || ch === '、') {
+      slice = slice.slice(0, i);
+      break;
+    }
+  }
+
+  slice = slice.replace(/[，、；,\s]+$/, '').trim();
+  if (!slice) {
+    slice = body.slice(0, Math.min(avail, body.length));
+  }
+
+  return {
+    text: `${prefix}${slice}`,
+    truncated: true,
+    originalTotalLength,
+  };
+}
+
 /**
  * 当中控台处于点选回复状态时，抖店会自动在 textarea 中填入 `@昵称*** ` 前缀。
  * 若待填话术本身未携带 `@`，保留原生 `@... ` 前缀再拼接话术。
@@ -65,11 +136,18 @@ export function findLiveControlTextarea(doc: Document = document): HTMLTextAreaE
 }
 
 function setReactTextareaValue(ta: HTMLTextAreaElement, nextValue: string): boolean {
+  const prevVal = ta.value;
   const descriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
   if (descriptor?.set) {
     descriptor.set.call(ta, nextValue);
   } else {
     ta.value = nextValue;
+  }
+  const tracker = (
+    ta as HTMLTextAreaElement & { _valueTracker?: { setValue: (v: string) => void } }
+  )._valueTracker;
+  if (tracker && typeof tracker.setValue === 'function') {
+    tracker.setValue(prevVal === nextValue ? '' : prevVal);
   }
   try {
     ta.dispatchEvent(
@@ -114,6 +192,29 @@ export function clearLiveControlReplyMode(doc: Document = document): boolean {
   if (!closeBtn) return false;
   closeBtn.click();
   return true;
+}
+
+/**
+ * 同步中控台输入框底部“发布后置顶”复选框状态（仅同步勾选状态，绝不点击发送）。
+ */
+export function setLiveControlPinAfterPublish(pin: boolean, doc: Document = document): boolean {
+  const block = doc.querySelector('#input-comment-block-id');
+  if (!block) return false;
+  const checkboxes = [...block.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+  const pinInput = checkboxes.find((cb) => {
+    const labelText = (
+      cb.closest('label')?.textContent ||
+      cb.parentElement?.textContent ||
+      ''
+    ).trim();
+    return labelText.includes('置顶');
+  });
+  if (!pinInput) return false;
+  if (Boolean(pinInput.checked) !== Boolean(pin)) {
+    const clickTarget = pinInput.closest('label') || pinInput;
+    clickTarget.click();
+  }
+  return Boolean(pinInput.checked) === Boolean(pin);
 }
 
 export async function selectLiveControlCommentElement(
@@ -193,6 +294,7 @@ export async function fillLiveControlChatInput(
     targetElement?: HTMLElement | null;
     targetAuthor?: string;
     clearPreviousReply?: boolean;
+    pinAfterPublish?: boolean;
   },
 ): Promise<FillResult> {
   const cleanedReply = rawText.replace(/\r?\n/g, ' ').trim();
@@ -235,34 +337,51 @@ export async function fillLiveControlChatInput(
   }
 
   const finalTa = findLiveControlTextarea(document) || ta;
-  const finalValue = options?.replyToComment
-    ? mergeReplyPrefixWithText(finalTa.value, cleanedReply)
-    : cleanedReply;
+  const baseValueForPrefix = options?.replyToComment ? finalTa.value : '';
 
+  let chosen = fitLiveControlReplyText(baseValueForPrefix, cleanedReply, LIVE_CONTROL_MAX_CHARS);
   finalTa.focus();
-  const ok = setReactTextareaValue(finalTa, finalValue);
-  if (!ok) {
+  let ok = setReactTextareaValue(finalTa, chosen.text);
+
+  if ((!ok || stripLeadingMentionPrefix(finalTa.value).length === 0) && chosen.text.length > 40) {
+    for (const limit of [46, 42]) {
+      chosen = fitLiveControlReplyText(baseValueForPrefix, cleanedReply, limit);
+      ok = setReactTextareaValue(finalTa, chosen.text);
+      if (ok && stripLeadingMentionPrefix(finalTa.value).length > 0) {
+        break;
+      }
+    }
+  }
+
+  if (!ok || stripLeadingMentionPrefix(finalTa.value).length === 0) {
     return {
       ok: false,
       method: 'failed',
-      message: '中控台输入框状态写入失败，请手动粘贴',
-      textLength: finalValue.length,
+      message: '中控台输入框写入被页面拦截（可能超过字数上限），请精简后重试',
+      textLength: chosen.text.length,
       targetClicked,
     };
+  }
+
+  if (options?.pinAfterPublish !== undefined) {
+    setLiveControlPinAfterPublish(options.pinAfterPublish, document);
   }
 
   const caretPos = finalTa.value.length;
   finalTa.setSelectionRange(caretPos, caretPos);
   flashConsoleInputHighlight(finalTa);
 
-  let message = '已填入中控台输入框，请手动确认点击发送';
+  const trimNote = chosen.truncated
+    ? `（已按抖音50字上限精简 ${chosen.originalTotalLength}→${chosen.text.length}字）`
+    : '';
+  let message = `已填入中控台输入框${trimNote}，请手动确认点击发送`;
   if (options?.replyToComment) {
     if (targetClicked) {
       message = options.targetAuthor
-        ? `已点选回复「${options.targetAuthor}」并填入输入框，请手动确认发送`
-        : '已点选该条评论并填入回复框，请手动确认发送';
+        ? `已点选回复「${options.targetAuthor}」并填入输入框${trimNote}，请手动确认发送`
+        : `已点选该条评论并填入回复框${trimNote}，请手动确认发送`;
     } else {
-      message = '原评论已滚出实时列表，已直接填入中控台输入框，请手动确认发送';
+      message = `原评论已滚出实时列表，已直接填入中控台输入框${trimNote}，请手动确认发送`;
     }
   }
 
@@ -270,7 +389,7 @@ export async function fillLiveControlChatInput(
     ok: true,
     method: 'textarea-react',
     message,
-    textLength: finalValue.length,
+    textLength: chosen.text.length,
     targetClicked,
     repliedToAuthor: repliedToAuthor || undefined,
   };

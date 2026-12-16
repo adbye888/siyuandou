@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  fitLiveControlReplyText,
   isValidLiveControlTextareaMeta,
+  LIVE_CONTROL_MAX_CHARS,
   mergeReplyPrefixWithText,
   stripLeadingMentionPrefix,
 } from './content/live-control-filler.js';
@@ -114,6 +116,22 @@ describe('live control observer & filler helpers', () => {
     expect(mergeReplyPrefixWithText('@J*** ', '@J*** 请看详情')).toBe('@J*** 请看详情');
     expect(stripLeadingMentionPrefix('@J*** ')).toBe('');
     expect(stripLeadingMentionPrefix('@J*** 我自己打的字')).toBe('我自己打的字');
+
+    // Verify 50-char live-control cap handles 46-char FAQ + @🦄*** mention prefix without React revert
+    const longFaq =
+      '亲，热点颜色库存紧张早拍早加急发；家里还在装修的现在拍下锁定优惠价，联系客服备注延迟发货就行~';
+    const fitted = fitLiveControlReplyText('@🦄*** ', longFaq);
+    expect(fitted.truncated).toBe(true);
+    expect(fitted.text.startsWith('@🦄*** ')).toBe(true);
+    expect(fitted.text.length).toBeLessThanOrEqual(LIVE_CONTROL_MAX_CHARS);
+    expect(stripLeadingMentionPrefix(fitted.text).length).toBeGreaterThan(20);
+
+    // Surrogate emoji safety at truncation boundary
+    const emojiReply = 'a'.repeat(42) + '✨🔥';
+    const fittedEmoji = fitLiveControlReplyText('@X*** ', emojiReply);
+    expect(fittedEmoji.text.length).toBeLessThanOrEqual(LIVE_CONTROL_MAX_CHARS);
+    const lastCode = fittedEmoji.text.charCodeAt(fittedEmoji.text.length - 1);
+    expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
   });
 
   it('normalizes live control products from React fiber and DOM fallback, and parses cumulative metrics', () => {

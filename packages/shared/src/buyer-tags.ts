@@ -106,6 +106,24 @@ const EXCLUDED_STAFF_TAG_SET = new Set([
 
 const QUESTION_INTENT_TAGS = new Set(['求补货', '求讲解', '问询']);
 
+export const HIGH_INTENT_BUYER_TAGS: readonly string[] = [
+  '待支付',
+  '已加购',
+  '求补货',
+  '求讲解',
+  '问询',
+  '近期购买',
+  '资深老客',
+  '回流老客',
+];
+
+const HIGH_INTENT_TAG_SET = new Set(HIGH_INTENT_BUYER_TAGS);
+
+export function hasHighIntentTag(tags?: string[]): boolean {
+  if (!tags?.length) return false;
+  return tags.some((tag) => HIGH_INTENT_TAG_SET.has(cleanTagLabel(tag)));
+}
+
 function cleanTagLabel(raw: string): string {
   return String(raw || '')
     .replace(/[\u200B-\u200D\uFEFF]/g, '')

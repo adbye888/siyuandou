@@ -86,6 +86,7 @@ async function performFillInput(
     replyToComment?: boolean;
     commentAuthor?: string;
     commentText?: string;
+    pinAfterPublish?: boolean;
   },
 ): Promise<FillResult> {
   if (activePageMode === 'live_control') {
@@ -106,6 +107,7 @@ async function performFillInput(
       targetElement,
       targetAuthor: options?.commentAuthor,
       clearPreviousReply: options?.replyToComment === false,
+      pinAfterPublish: options?.pinAfterPublish,
     });
   }
 
@@ -385,6 +387,7 @@ async function bootstrap(): Promise<void> {
         replyToComment: options?.replyToComment,
         commentAuthor: options?.commentAuthor,
         commentText: options?.commentText,
+        pinAfterPublish: options?.pinAfterPublish,
       });
       if (result.ok) {
         await sendRuntimeMessage('MARK_TOPIC_FILLED', { commentId, text, source });
@@ -398,6 +401,8 @@ async function bootstrap(): Promise<void> {
     onSetAutoKeepLatest: async (enabled) => {
       liveControlObserver?.setAutoKeepLatest(enabled);
     },
+    onLocateProduct: (linkIndex, productId, title) =>
+      liveControlObserver?.scrollToProductRow(linkIndex, productId, title) ?? false,
     onAiDraft: async (comment, userContext) =>
       sendRuntimeMessage<LlmDraftResult>('LLM_DRAFT', { comment, userContext }),
     onAiWarmup: async (recentWarmups, recentViewerTopics) =>

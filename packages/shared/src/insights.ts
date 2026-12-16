@@ -83,9 +83,106 @@ function authorMatchesStorePrefix(
 }
 
 const STORE_ANCHOR_BROADCAST_RE =
-  /(不要拍\d*号?原价|免费升级|点关注有福利|店铺大额补贴|爆款榜第|我们不是市面上|我们直播\d+年|个人店铺.{0,12}关店|黑标保障|黑标旗舰|直播间这款|升级名额有限|价值\d+.*赠品|错过等一年|卖了[\d.一二三四五六七八九十万]+套)/;
+  /(不要拍\d*号?原价|免费升级|点关注有福利|店铺大额补贴|爆款榜第|我们不是市面上|我们直播\d+年|个人店铺.{0,12}关店|黑标保障|黑标旗舰|直播间这款|升级名额有限|价值\d+.*赠品|错过等一年|卖了[\d.一二三四五六七八九十万]+套|七天无理由|大件运费险|开箱验货|假一赔三|母婴级环保|检测报告|备注双倍赠品|优先发货|库存不多|以小黄车.*为准|主播马上拉近)/;
 const STORE_ANCHOR_MENTION_RE =
-  /(免费升级|店铺.*补贴|直播间这款|拍下|黑金岩板|滑轨|官方|旗舰)/;
+  /(免费升级|店铺.*补贴|直播间这款|拍下|黑金岩板|滑轨|官方|旗舰|亲，|咱家|我们家|我们厂家|主播马上|小黄车|七天无理由|大件运费险|开箱验货|假一赔三|备注双倍赠品|优先发货|库存不多|检测报告|以小黄车.*为准|感谢关注|安排赠送|高清防爆|加宽加厚|下单备注|包安装|包邮|全实木|质保|退换)/;
+
+const STAFF_AUTHOR_EXACT_SET = new Set([
+  '我',
+  '主播',
+  '主播我',
+  '本店主播',
+  '店铺主播',
+  '官方主播',
+  '自动回复',
+  '自动回复我',
+  '自动发评',
+  '智能回复',
+  '智能客服',
+  '管理员',
+  '房管',
+  '场控',
+  '主播助理',
+  '官方',
+  '客服',
+]);
+
+const STAFF_AUTHOR_PREFIX_RE =
+  /^(?:主播我?|自动回复我?|自动发评|智能回复|智能客服|管理员|房管|场控|本店主播|店铺主播|官方客服)/;
+
+const STAFF_TAG_SET = new Set([
+  '主播',
+  '本店主播',
+  '店铺主播',
+  '官方主播',
+  '主播账号',
+  '自动回复',
+  '自动发评',
+  '智能回复',
+  '智能客服',
+  '客服',
+  '房管',
+  '管理员',
+  '场控',
+  '主播助理',
+  '官方',
+  '本店',
+  '商家',
+  '店铺',
+]);
+
+/**
+ * 识别主播 / 管理员 / 自动回复 / “我” 账号发言（用于后台分析、评论提及与求看统计严格过滤）。
+ */
+export function isStaffOrAutoReplyRecord(
+  rec: Pick<CloudTopicRecord, 'text'> &
+    Partial<Pick<CloudTopicRecord, 'author' | 'isAnchor' | 'userTags' | 'storeName' | 'roomTitle'>>,
+): boolean {
+  if (rec.isAnchor) return true;
+
+  const cleanAuthor = String(rec.author || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[：:]\s*$/, '')
+    .replace(/\s+/g, '')
+    .trim();
+
+  if (cleanAuthor) {
+    if (STAFF_AUTHOR_EXACT_SET.has(cleanAuthor) || STAFF_AUTHOR_PREFIX_RE.test(cleanAuthor)) {
+      return true;
+    }
+    const store = String(rec.storeName || '').trim();
+    if (
+      store &&
+      store !== '未绑定店铺' &&
+      store !== '默认店铺' &&
+      (cleanAuthor === store || (cleanAuthor.length >= 4 && store.includes(cleanAuthor)))
+    ) {
+      return true;
+    }
+  }
+
+  if (Array.isArray(rec.userTags)) {
+    for (const rawTag of rec.userTags) {
+      const cleanTag = String(rawTag || '')
+        .replace(/[\u200B-\u200D\uFEFF\s]+/g, '')
+        .trim();
+      if (cleanTag && STAFF_TAG_SET.has(cleanTag)) {
+        return true;
+      }
+    }
+  }
+
+  const text = String(rec.text || '').trim();
+  if (!text) return false;
+  if (/^(?:主播我|自动回复我|自动回复|主播)\s*[：:]/.test(text)) {
+    return true;
+  }
+  if (/^@\S+\s+/.test(text) && !/[?？]$/.test(text) && STORE_ANCHOR_MENTION_RE.test(text)) {
+    return true;
+  }
+
+  return false;
+}
 
 export function inferStoreAnchorRecords(records: CloudTopicRecord[]): CloudTopicRecord[] {
   const anchorKeys = new Map<string, number[]>();
@@ -95,7 +192,7 @@ export function inferStoreAnchorRecords(records: CloudTopicRecord[]): CloudTopic
     const norm = normalizeText(rec.text) || String(rec.text || '').trim();
     if (!norm) continue;
     const key = `${rec.roomId || ''}::${(rec.author || '').trim()}::${norm}`;
-    if (rec.isAnchor) {
+    if (rec.isAnchor || isStaffOrAutoReplyRecord(rec)) {
       const list = anchorKeys.get(key) || [];
       list.push(rec.timestamp || 0);
       anchorKeys.set(key, list);
@@ -118,7 +215,7 @@ export function inferStoreAnchorRecords(records: CloudTopicRecord[]): CloudTopic
         messageKind: classifyTopicMessage(rec),
       };
     }
-    if (rec.isAnchor) {
+    if (isStaffOrAutoReplyRecord(rec)) {
       const next: CloudTopicRecord = {
         ...rec,
         isAnchor: true,
@@ -528,4 +625,115 @@ export function extractAnchorReplySamples(
         b.text.length - a.text.length,
     )
     .slice(0, limit);
+}
+
+/**
+ * 区分主播/管理员话术角色：以 @ 开头视为公屏定向回复，否则视为循环/自动广播话术。
+ */
+export function classifyAnchorMessageRole(
+  record: Pick<CloudTopicRecord, 'text' | 'isAnchor'>,
+): 'targeted_reply' | 'broadcast' | 'none' {
+  if (!record.isAnchor) return 'none';
+  return /^@\S+/.test(String(record.text || '').trim()) ? 'targeted_reply' : 'broadcast';
+}
+
+function authorsMatchForDedupe(a?: string, b?: string): boolean {
+  const ca = String(a || '').trim().toLowerCase();
+  const cb = String(b || '').trim().toLowerCase();
+  if (ca === cb) return true;
+  const maskedRe = /^([\u4e00-\u9fa5a-z0-9])\*{2,}$/;
+  const ma = ca.match(maskedRe);
+  const mb = cb.match(maskedRe);
+  if (ma && cb && cb.startsWith(ma[1])) return true;
+  if (mb && ca && ca.startsWith(mb[1])) return true;
+  return false;
+}
+
+/**
+ * 合并同一房间在 15 秒窗口内由多名在线中控同时采集的重复弹幕记录，保留填充状态、FAQ 命中及标签并集。
+ */
+export function dedupeTopicRecords(
+  records: CloudTopicRecord[],
+  windowMs = 15_000,
+): CloudTopicRecord[] {
+  if (records.length <= 1) return records;
+  const sorted = [...records].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+  const result: CloudTopicRecord[] = [];
+  const bucketsByText = new Map<string, number[]>();
+
+  for (const rec of sorted) {
+    const norm = normalizeText(rec.text || '') || String(rec.text || '').trim();
+    const key = `${rec.roomId || ''}::${norm}`;
+    const indices = bucketsByText.get(key) || [];
+    let matchedIdx = -1;
+
+    for (let i = indices.length - 1; i >= 0; i -= 1) {
+      const candidateIdx = indices[i];
+      const prev = result[candidateIdx];
+      if (Math.abs((rec.timestamp || 0) - (prev.timestamp || 0)) > windowMs) {
+        break;
+      }
+      const sameAuthor =
+        (Boolean(rec.isAnchor) && Boolean(prev.isAnchor)) ||
+        authorsMatchForDedupe(rec.author, prev.author);
+      if (sameAuthor) {
+        matchedIdx = candidateIdx;
+        break;
+      }
+    }
+
+    if (matchedIdx < 0) {
+      const nextIdx = result.length;
+      result.push({
+        ...rec,
+        userTags: rec.userTags ? [...new Set(rec.userTags)] : undefined,
+        topics: rec.topics ? [...new Set(rec.topics)] : [],
+      });
+      indices.push(nextIdx);
+      bucketsByText.set(key, indices);
+      continue;
+    }
+
+    const prev = result[matchedIdx];
+    const mergedTags = [
+      ...new Set([...(prev.userTags || []), ...(rec.userTags || [])]),
+    ];
+    const mergedTopics = [...new Set([...(prev.topics || []), ...(rec.topics || [])])];
+    const prevAuthor = String(prev.author || '').trim();
+    const curAuthor = String(rec.author || '').trim();
+    const preferredAuthor =
+      (!prevAuthor || /\*{2,}$/.test(prevAuthor) || prevAuthor === '我') &&
+      curAuthor &&
+      !/\*{2,}$/.test(curAuthor) &&
+      curAuthor !== '我'
+        ? curAuthor
+        : prevAuthor || curAuthor;
+
+    const isAnchor = Boolean(prev.isAnchor || rec.isAnchor);
+    const isSystem = !isAnchor && Boolean(prev.isSystem || rec.isSystem);
+    const isQuestion = !isAnchor && !isSystem && Boolean(prev.isQuestion || rec.isQuestion);
+
+    result[matchedIdx] = {
+      ...prev,
+      author: preferredAuthor,
+      userTags: mergedTags.length > 0 ? mergedTags : undefined,
+      topics: mergedTopics,
+      isAnchor,
+      isSystem,
+      isQuestion,
+      messageKind: prev.messageKind || rec.messageKind,
+      matchedFaqId: prev.matchedFaqId || rec.matchedFaqId,
+      matchedFaqQuestion: prev.matchedFaqQuestion || rec.matchedFaqQuestion,
+      filledText: prev.filledText || rec.filledText,
+      filledAt: prev.filledAt || rec.filledAt,
+      storeId:
+        prev.storeId || rec.storeId,
+      storeName:
+        prev.storeName && prev.storeName !== '未绑定店铺'
+          ? prev.storeName
+          : rec.storeName || prev.storeName,
+    };
+  }
+
+  return result;
 }

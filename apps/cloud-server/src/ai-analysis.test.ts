@@ -136,6 +136,78 @@ describe('parseAnalysisJson', () => {
     expect(built.messages[1].content).toContain('全实木');
     expect(built.messages[1].content).not.toContain('马鞍皮');
   });
+
+  it('injects forbidden phrases into analysis prompt and filters violating suggestions out', async () => {
+    const state = createDefaultStateBundle();
+    state.llmConfig.baseUrl = 'https://mock.example.com/v1';
+    state.llmConfig.model = 'mock-model';
+    state.llmConfig.apiKey = 'sk-test-123456';
+    state.llmConfig.forbiddenPhrases = ['包终身质保', '全网最低价'];
+
+    const promptBuilt = buildScriptAnalysisPrompt({ records: [], state, scope: 'both' });
+    expect(promptBuilt.messages[0].content).toContain('包终身质保');
+    expect(promptBuilt.messages[1].content).toContain('全网最低价');
+
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: '分析完成',
+                  buyerPainPoints: [],
+                  suggestedFaqs: [
+                    {
+                      category: '售后',
+                      question: '质保多久',
+                      keywords: ['质保'],
+                      answer: '亲，咱家包终身质保，放心下单！',
+                      reason: '违规示例',
+                    },
+                    {
+                      category: '售后',
+                      question: '物流',
+                      keywords: ['快递'],
+                      answer: '亲，全国大部包邮并享运费险，详情见小黄车',
+                      reason: '合规示例',
+                    },
+                  ],
+                  suggestedWarmups: [
+                    { category: '暖场', text: '全网最低价抢购中，扣1看看', reason: '违规' },
+                    { category: '暖场', text: '想看哪个颜色细节扣在公屏~', reason: '合规' },
+                  ],
+                  improvedReplies: [
+                    {
+                      question: '优惠价',
+                      improvedAnswer: '今天全网最低价，拍下立减',
+                      reason: '违规',
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const result = await analyzeScriptsWithLlm({
+      records: [],
+      state,
+      scope: 'both',
+      createdBy: 'admin',
+    });
+
+    expect(result.suggestedFaqs).toHaveLength(1);
+    expect(result.suggestedFaqs[0].answer).toContain('运费险');
+    expect(result.suggestedWarmups).toHaveLength(1);
+    expect(result.suggestedWarmups[0].text).toContain('想看哪个颜色细节');
+    expect(result.improvedReplies).toHaveLength(0);
+    expect(result.summary).toContain('自动拦截 3 条违规建议');
+  });
 });
 
 describe('analyzeScriptsWithLlm failover and retry capping', () => {

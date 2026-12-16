@@ -4,10 +4,12 @@ import {
   formatDateKey,
   generateId,
   getBuyerTagMeta,
+  normalizeForbiddenPhrases,
   type AiAnalysisScope,
   type AiFaqSuggestion,
   type AiReplySuggestion,
   type AiWarmupSuggestion,
+  type AssistantStateBundle,
   type CloudAiAnalysisJob,
   type CloudAiAnalysisResult,
   type CloudTopicInsights,
@@ -16,13 +18,15 @@ import {
   type StoreProfile,
   type TopicMessageKind,
 } from '@douyin-assistant/shared';
+import { Ban } from 'lucide-react';
 import { cloudAdminApi, getStoredToken } from '../api';
-import { LiveAnalyticsPanel } from './LiveAnalyticsPanel';
+import { ForbiddenPhrasesEditor } from './ForbiddenPhrasesEditor';
 
 interface InsightsViewProps {
   users: CloudUserPublic[];
   stores: StoreProfile[];
   onNotify: (msg: string, err?: boolean) => void;
+  onOpenLiveScreen?: () => void;
 }
 
 interface FaqDraft {
@@ -83,7 +87,7 @@ const MESSAGE_KIND_META: Record<TopicMessageKind, { label: string; className: st
   system: { label: '系统消息', className: '' },
 };
 
-export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
+export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: InsightsViewProps) {
   const [date, setDate] = useState(formatDateKey);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -108,6 +112,10 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
   const [analysisElapsed, setAnalysisElapsed] = useState(0);
   const [applying, setApplying] = useState(false);
   const [faqDraft, setFaqDraft] = useState<FaqDraft | null>(null);
+  const [teamStateCache, setTeamStateCache] = useState<AssistantStateBundle | null>(null);
+  const [forbiddenPhrases, setForbiddenPhrases] = useState<string[]>([]);
+  const [showForbiddenEditor, setShowForbiddenEditor] = useState(false);
+  const [savingForbidden, setSavingForbidden] = useState(false);
 
   const rangeParams = useMemo(
     () => {
@@ -156,6 +164,92 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
       appliedKeyword,
     ],
   );
+
+  const loadTeamForbiddenConfig = useCallback(async () => {
+    const res = await cloudAdminApi.getTeamConfig();
+    if (res.ok && res.state) {
+      setTeamStateCache(res.state);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTeamForbiddenConfig();
+  }, [loadTeamForbiddenConfig]);
+
+  useEffect(() => {
+    if (!teamStateCache) return;
+    const effective = storeId
+      ? applyStoreToState(teamStateCache, storeId).llmConfig.forbiddenPhrases
+      : teamStateCache.llmConfig.forbiddenPhrases;
+    setForbiddenPhrases(normalizeForbiddenPhrases(effective));
+  }, [teamStateCache, storeId]);
+
+  const handleSaveForbiddenPhrases = async (syncAllStores: boolean) => {
+    setSavingForbidden(true);
+    try {
+      const cfgRes = await cloudAdminApi.getTeamConfig();
+      if (!cfgRes.ok || !cfgRes.state) {
+        onNotify('读取云端团队配置失败，请重试', true);
+        return;
+      }
+      const cleaned = normalizeForbiddenPhrases(forbiddenPhrases);
+      const raw = cfgRes.state;
+      let nextState: AssistantStateBundle;
+      if (syncAllStores || !storeId) {
+        nextState = {
+          ...raw,
+          llmConfig: {
+            ...raw.llmConfig,
+            forbiddenPhrases: cleaned,
+          },
+          stores: syncAllStores
+            ? raw.stores.map((s) => ({
+                ...s,
+                llmOverride: {
+                  ...s.llmOverride,
+                  forbiddenPhrases: [...cleaned],
+                },
+              }))
+            : raw.stores,
+        };
+      } else {
+        const originalActiveStoreId = raw.activeStoreId;
+        let working =
+          originalActiveStoreId !== storeId
+            ? applyStoreToState(raw, storeId)
+            : (JSON.parse(JSON.stringify(raw)) as AssistantStateBundle);
+        working = {
+          ...working,
+          llmConfig: {
+            ...working.llmConfig,
+            forbiddenPhrases: cleaned,
+          },
+        };
+        if (originalActiveStoreId && working.activeStoreId !== originalActiveStoreId) {
+          working = applyStoreToState(working, originalActiveStoreId);
+        }
+        nextState = working;
+      }
+
+      const saved = await cloudAdminApi.saveTeamConfig({
+        state: nextState,
+        pushImmediately: true,
+        pushSections: ['llmPrompts', 'stores'],
+        notice: '管理员更新了 AI 禁用词语与禁承诺红线，请重启或继续使用新规则',
+      });
+      if (saved.ok && saved.state) {
+        setTeamStateCache(saved.state);
+        setForbiddenPhrases(cleaned);
+        onNotify(
+          `已保存 ${cleaned.length} 条 AI 禁用词/句红线（同时作用于上下文分析与 ${saved.pushedClients} 台在线中控）`,
+        );
+      } else {
+        onNotify(saved.error || '保存禁用红线失败', true);
+      }
+    } finally {
+      setSavingForbidden(false);
+    }
+  };
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -909,12 +1003,21 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
         </div>
       </div>
 
-      <LiveAnalyticsPanel
-        date={startDate || date}
-        storeId={storeId}
-        stores={stores}
-        onNotify={onNotify}
-      />
+      {onOpenLiveScreen && (
+        <div className="card">
+          <div className="between" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <strong>直播中控运营大屏（实时成交 · 话术过滤 · 商品转化漏斗）</strong>
+              <div className="muted">
+                已升级为左侧独立一级菜单，支持点击过滤主播广播/管理员回复、时段下钻明细、10 类买家意图标签与商品 4 步转化诊断。
+              </div>
+            </div>
+            <button type="button" className="btn primary" onClick={onOpenLiveScreen}>
+              打开直播中控运营大屏
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="card">
         <div className="between" style={{ flexWrap: 'wrap' }}>
@@ -936,6 +1039,15 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
             </div>
           </div>
           <div className="row wrap">
+            <button
+              type="button"
+              className={`btn ${forbiddenPhrases.length > 0 ? 'amber' : ''}`}
+              onClick={() => setShowForbiddenEditor((v) => !v)}
+              title="管理 AI 禁用词语和禁承诺句子，防止 AI 上下文分析及实时回复乱承诺"
+            >
+              <Ban size={13} />
+              <span>禁用词/禁承诺红线 ({forbiddenPhrases.length})</span>
+            </button>
             <select
               className="select"
               style={{ width: 190 }}
@@ -957,6 +1069,21 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
             </button>
           </div>
         </div>
+        {showForbiddenEditor && (
+          <div style={{ marginTop: 12 }}>
+            <ForbiddenPhrasesEditor
+              phrases={forbiddenPhrases}
+              onChange={setForbiddenPhrases}
+              scopeLabel={
+                storeId
+                  ? `当前店铺：${stores.find((s) => s.id === storeId)?.name || storeId}`
+                  : '全局默认团队红线'
+              }
+              saving={savingForbidden}
+              onSave={handleSaveForbiddenPhrases}
+            />
+          </div>
+        )}
         {(analyzing || analysisJob) && (
           <div
             className={`analysis-progress ${

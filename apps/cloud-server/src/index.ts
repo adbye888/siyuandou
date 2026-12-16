@@ -14,6 +14,7 @@ import {
   classifyTopicMessage,
   computeOperatorKpi,
   convertLiveProductToKnowledgeItem,
+  dedupeTopicRecords,
   exportConfigBundle,
   exportCloudTopicsToCsv,
   exportOperatorEventsToCsv,
@@ -254,6 +255,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     const endTime = Number.isFinite(endTimeRaw) && endTimeRaw > 0 ? endTimeRaw : undefined;
     const operatorId = params.get('operatorId') || undefined;
     const storeId = params.get('storeId') || undefined;
+    const roomId = params.get('roomId') || undefined;
+    const dedupe = params.get('dedupe') === '1';
     const senderType = params.get('senderType') || 'all';
     const messageKind = params.get('messageKind') || 'all';
     const keyword = (params.get('keyword') || '').trim().toLowerCase();
@@ -271,8 +274,10 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         storeId,
       }),
     );
+    if (roomId) records = records.filter((record) => record.roomId === roomId);
     if (startTime) records = records.filter((record) => record.timestamp >= startTime);
     if (endTime) records = records.filter((record) => record.timestamp <= endTime);
+    if (dedupe) records = dedupeTopicRecords(records);
     records = filterTopicRecordsBySender(records, senderType);
     if (messageKind !== 'all') {
       records = records.filter((record) => record.messageKind === messageKind);
@@ -1022,6 +1027,9 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           deltaOrders: snap.deltaOrders !== undefined ? Math.max(0, Math.round(Number(snap.deltaOrders))) : undefined,
           deltaGmvYuan: snap.deltaGmvYuan !== undefined ? Number(snap.deltaGmvYuan) : undefined,
           newOrderLinks: Array.isArray(snap.newOrderLinks) ? snap.newOrderLinks.slice(0, 30) : undefined,
+          explainingLinkNo: snap.explainingLinkNo ? String(snap.explainingLinkNo).slice(0, 24) : undefined,
+          explainingProductId: snap.explainingProductId ? String(snap.explainingProductId).slice(0, 80) : undefined,
+          explainingTitle: snap.explainingTitle ? String(snap.explainingTitle).slice(0, 120) : undefined,
         };
 
         const appended = store.appendLiveMetricsSnapshot(record);
@@ -1343,6 +1351,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           );
         }
         summary.items.sort((a, b) => {
+          if (sortBy === 'unmatched') {
+            return (
+              b.unmatchedQuestionCount - a.unmatchedQuestionCount ||
+              b.mentionCount - a.mentionCount ||
+              a.linkIndex - b.linkIndex
+            );
+          }
           if (sortBy === 'potential') {
             return b.potentialScore - a.potentialScore || b.mentionCount - a.mentionCount || a.linkIndex - b.linkIndex;
           }
@@ -1463,9 +1478,33 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         if (roomId) {
           topics = topics.filter((t) => t.roomId === roomId);
         }
+        const teamState = store.getTeamRawState().state;
+        const targetStoreName = storeId
+          ? teamState.stores.find((s) => s.id === storeId)?.name
+          : undefined;
+        let events = store.queryEvents({ date });
+        if (storeId) {
+          events = events.filter(
+            (e) =>
+              e.storeId === storeId ||
+              (targetStoreName && e.storeName === targetStoreName) ||
+              (roomId && e.roomId === roomId),
+          );
+        }
+        if (roomId) {
+          events = events.filter((e) => e.roomId === roomId);
+        }
+        const liveProducts = store.queryLiveProducts({ date, storeId, roomId });
+        const storeProducts = storeId
+          ? applyStoreToState(teamState, storeId).products
+          : teamState.stores.flatMap((s) => s.products || []);
+
         const analytics = buildLiveTimelineAnalytics(snapshots, topics, {
           date,
           bucketMinutes,
+          events,
+          products: liveProducts,
+          storeProducts,
         });
         const dates = [
           ...new Set([

@@ -291,6 +291,8 @@ export const cloudAdminApi = {
     endTime?: number;
     operatorId?: string;
     storeId?: string;
+    roomId?: string;
+    dedupe?: boolean;
     senderType?: string;
     messageKind?: string;
     keyword?: string;
@@ -303,6 +305,8 @@ export const cloudAdminApi = {
     if (params.endTime) q.set('endTime', String(params.endTime));
     if (params.operatorId) q.set('operatorId', params.operatorId);
     if (params.storeId) q.set('storeId', params.storeId);
+    if (params.roomId) q.set('roomId', params.roomId);
+    if (params.dedupe) q.set('dedupe', '1');
     if (params.senderType) q.set('senderType', params.senderType);
     if (params.messageKind) q.set('messageKind', params.messageKind);
     if (params.keyword) q.set('keyword', params.keyword);
@@ -320,7 +324,7 @@ export const cloudAdminApi = {
     storeId?: string;
     roomId?: string;
     keyword?: string;
-    sortBy?: 'mentions' | 'potential' | 'gmv' | 'index';
+    sortBy?: 'mentions' | 'potential' | 'gmv' | 'index' | 'unmatched';
   }) => {
     const q = new URLSearchParams();
     if (params.date) q.set('date', params.date);

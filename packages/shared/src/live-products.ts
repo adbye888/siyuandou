@@ -1,4 +1,10 @@
-import { formatBuyerTagsForPrompt } from './buyer-tags.js';
+import { formatBuyerTagsForPrompt, hasHighIntentTag } from './buyer-tags.js';
+import {
+  classifyTopicMessage,
+  dedupeTopicRecords,
+  inferStoreAnchorRecords,
+  isStaffOrAutoReplyRecord,
+} from './insights.js';
 import { formatDateKey, generateId } from './presets.js';
 import type {
   CloudLiveProductRecord,
@@ -6,6 +12,7 @@ import type {
   CloudTopicRecord,
   LiveConsoleProductItem,
   LiveProductAnalyticsItem,
+  LiveProductFunnelDiagnosis,
   LiveProductHeatLevel,
   ProductItem,
 } from './types.js';
@@ -117,21 +124,33 @@ export function analyzeLiveProducts(
   topics: CloudTopicRecord[],
   storeProducts: ProductItem[] = [],
 ): CloudLiveProductSummary {
+  const dedupedTopics = dedupeTopicRecords(inferStoreAnchorRecords(topics));
   const byLinkIndex = new Map<
     number,
     {
       mentionCount: number;
       questionCount: number;
       lookRequestCount: number;
+      highIntentMentionCount: number;
+      unmatchedQuestionCount: number;
       sampleQuestions: string[];
     }
   >();
 
-  for (const t of topics) {
-    if (t.isSystem || t.isAnchor) continue;
+  for (const t of dedupedTopics) {
+    if (
+      t.isSystem ||
+      t.isAnchor ||
+      isStaffOrAutoReplyRecord(t) ||
+      classifyTopicMessage(t) === 'lucky_bag_spam'
+    ) {
+      continue;
+    }
     const mentioned = extractMentionedLinkNumbers(t.text);
     if (mentioned.length === 0) continue;
     const isLook = isLookOrDetailRequest(t.text, t.userTags);
+    const isHighIntent = hasHighIntentTag(t.userTags);
+    const isUnmatched = Boolean(t.isQuestion && !t.matchedFaqId);
     const sampleLine = t.userTags?.length
       ? `[${formatBuyerTagsForPrompt(t.userTags).split('（')[0]}] ${t.text}`
       : t.text;
@@ -141,11 +160,15 @@ export function analyzeLiveProducts(
         mentionCount: 0,
         questionCount: 0,
         lookRequestCount: 0,
+        highIntentMentionCount: 0,
+        unmatchedQuestionCount: 0,
         sampleQuestions: [],
       };
       prev.mentionCount += 1;
       if (t.isQuestion) prev.questionCount += 1;
       if (isLook) prev.lookRequestCount += 1;
+      if (isHighIntent) prev.highIntentMentionCount += 1;
+      if (isUnmatched) prev.unmatchedQuestionCount += 1;
       if (
         sampleLine.trim() &&
         !prev.sampleQuestions.includes(sampleLine) &&
@@ -170,18 +193,33 @@ export function analyzeLiveProducts(
       mentionCount: 0,
       questionCount: 0,
       lookRequestCount: 0,
+      highIntentMentionCount: 0,
+      unmatchedQuestionCount: 0,
       sampleQuestions: [],
     };
     const gmv = Number(p.payOrderGmvYuan) || 0;
     const orders = Number(p.payOrderNum) || 0;
     const clicks = Number(p.clickUcnt) || 0;
     const exposure = Number(p.exposureUcnt) || 0;
+    const createCount = Number(p.createUcnt) || 0;
+    const payCount = p.payUcnt !== undefined ? Number(p.payUcnt) || 0 : orders;
+
+    const exposeClickRatePct =
+      exposure > 0 && p.clickUcnt !== undefined
+        ? Number(((clicks / exposure) * 100).toFixed(2))
+        : undefined;
+    const clickPayRatePct =
+      clicks > 0 ? Number(((orders / clicks) * 100).toFixed(2)) : undefined;
+    const createToPayRatePct =
+      createCount > 0 ? Number(((payCount / createCount) * 100).toFixed(2)) : undefined;
 
     const clickScore = Math.min(25, Math.round(clicks / 12));
-    const lowOrderBonus = orders <= 2 && (stat.mentionCount >= 2 || stat.lookRequestCount >= 1 || clicks >= 40) ? 18 : 0;
+    const lowOrderBonus =
+      orders <= 2 && (stat.mentionCount >= 2 || stat.lookRequestCount >= 1 || clicks >= 40) ? 18 : 0;
     const potentialScore = Math.round(
       stat.mentionCount * 22 +
         stat.lookRequestCount * 26 +
+        stat.highIntentMentionCount * 15 +
         stat.questionCount * 10 +
         clickScore +
         lowOrderBonus +
@@ -218,6 +256,25 @@ export function analyzeLiveProducts(
           : `评论开始提及（${stat.mentionCount} 次），可补充链接话术`;
     }
 
+    let funnelDiagnosis: LiveProductFunnelDiagnosis = 'normal';
+    let funnelDiagnosisLabel = '常规平稳';
+    if (heatLevel === 'hot') {
+      funnelDiagnosis = 'star';
+      funnelDiagnosisLabel = '爆款主推';
+    } else if (createCount >= 3 && createToPayRatePct !== undefined && createToPayRatePct < 55) {
+      funnelDiagnosis = 'checkout_drop';
+      funnelDiagnosisLabel = `下单未付流失 (${createCount}单->${payCount}付)`;
+    } else if (heatLevel === 'potential') {
+      funnelDiagnosis = 'potential';
+      funnelDiagnosisLabel = '高潜待推';
+    } else if (clicks >= 40 && orders <= 1) {
+      funnelDiagnosis = 'low_cvr';
+      funnelDiagnosisLabel = '高点低转 · 待补答疑';
+    } else if (exposure >= 200 && exposeClickRatePct !== undefined && exposeClickRatePct < 6) {
+      funnelDiagnosis = 'low_ctr';
+      funnelDiagnosisLabel = '高曝低点 · 优化主图/定价';
+    }
+
     const kbMatch =
       (p.productId ? kbByDouyinId.get(p.productId.trim()) : undefined) ||
       kbByLinkKey.get(normalizeLinkNoKey(p.linkNo || `${p.linkIndex}号链接`));
@@ -227,10 +284,17 @@ export function analyzeLiveProducts(
       mentionCount: stat.mentionCount,
       questionCount: stat.questionCount,
       lookRequestCount: stat.lookRequestCount,
+      highIntentMentionCount: stat.highIntentMentionCount,
+      unmatchedQuestionCount: stat.unmatchedQuestionCount,
+      exposeClickRatePct,
+      clickPayRatePct,
+      createToPayRatePct,
       potentialScore,
       heatLevel,
       heatLabel,
       heatReason,
+      funnelDiagnosis,
+      funnelDiagnosisLabel,
       sampleQuestions: stat.sampleQuestions,
       inKnowledgeBase: Boolean(kbMatch),
       matchedKnowledgeProductId: kbMatch?.id,

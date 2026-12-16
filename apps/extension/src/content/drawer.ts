@@ -8,6 +8,7 @@ import {
   exportFaqsToCsv,
   exportTopicsToCsv,
   exportTopicsToMarkdown,
+  extractMentionedLinkNumbers,
   extractProfileFromConfig,
   extractUserContext,
   formatDateKey,
@@ -65,6 +66,7 @@ export interface DrawerCallbacks {
       replyToComment?: boolean;
       commentAuthor?: string;
       commentText?: string;
+      pinAfterPublish?: boolean;
     },
   ) => Promise<FillResult>;
   onSelectComment?: (comment: CommentItem) => Promise<{
@@ -75,6 +77,7 @@ export interface DrawerCallbacks {
   }>;
   onRefreshConsoleData?: () => Promise<void>;
   onSetAutoKeepLatest?: (enabled: boolean) => Promise<void>;
+  onLocateProduct?: (linkIndex: number, productId?: string, title?: string) => Promise<boolean> | boolean;
   onAiDraft: (comment: CommentItem, userContext: UserContextTurn[]) => Promise<LlmDraftResult>;
   onAiWarmup: (recentWarmups: string[], recentViewerTopics: string[]) => Promise<LlmDraftResult>;
   onLlmTest: (config: AssistantStateBundle['llmConfig']) => Promise<LlmTestResult>;
@@ -164,6 +167,12 @@ export class AssistantDrawer {
   private liveProducts: LiveConsoleProductItem[] = [];
   private liveMetrics: LiveConsoleMetricsSnapshot | null = null;
   private productSearchQuery = '';
+  private consoleDockPush = true;
+  private consoleCompactWidth = false;
+  private pinAfterPublish = false;
+  private publicRepliedMap = new Map<string, string>();
+  private prevHtmlPaddingRight: string | null = null;
+  private prevHtmlBoxSizing: string | null = null;
 
   private lastInteractionAt = Date.now();
   private lastWarmupAlertAt = 0;
@@ -214,6 +223,12 @@ export class AssistantDrawer {
   constructor(initialState: AssistantStateBundle, callbacks: DrawerCallbacks) {
     this.state = initialState;
     this.callbacks = callbacks;
+    try {
+      this.consoleDockPush = window.localStorage.getItem('jjzl_console_dock_push') !== '0';
+      this.consoleCompactWidth = window.localStorage.getItem('jjzl_console_compact') === '1';
+    } catch {
+      // ignore storage access issues
+    }
 
     const existing = document.getElementById('douyin-live-assistant-host');
     if (existing) existing.remove();
@@ -244,7 +259,37 @@ export class AssistantDrawer {
       window.clearTimeout(this.commentFlushTimer);
       this.commentFlushTimer = null;
     }
+    this.restorePageDockOffset();
     this.host.remove();
+  }
+
+  private restorePageDockOffset(): void {
+    if (this.prevHtmlPaddingRight !== null) {
+      document.documentElement.style.paddingRight = this.prevHtmlPaddingRight;
+      this.prevHtmlPaddingRight = null;
+    }
+    if (this.prevHtmlBoxSizing !== null) {
+      document.documentElement.style.boxSizing = this.prevHtmlBoxSizing;
+      this.prevHtmlBoxSizing = null;
+    }
+  }
+
+  private syncPageDockOffset(): void {
+    this.drawerEl?.classList.toggle('compact', this.consoleCompactWidth);
+    const shouldPush = this.isConsoleMode && !this.collapsed && this.consoleDockPush;
+    if (!shouldPush) {
+      this.restorePageDockOffset();
+      return;
+    }
+    if (this.prevHtmlPaddingRight === null) {
+      this.prevHtmlPaddingRight = document.documentElement.style.paddingRight || '';
+    }
+    if (this.prevHtmlBoxSizing === null) {
+      this.prevHtmlBoxSizing = document.documentElement.style.boxSizing || '';
+    }
+    const offsetPx = this.consoleCompactWidth ? 334 : 376;
+    document.documentElement.style.boxSizing = 'border-box';
+    document.documentElement.style.paddingRight = `${offsetPx}px`;
   }
 
   private get isBridgeOwned(): boolean {
@@ -542,6 +587,27 @@ export class AssistantDrawer {
     const maxLen = Math.max(30, this.state.filterConfig.maxDisplayComments || 200);
     if (this.comments.length > maxLen) this.comments.length = maxLen;
 
+    if (comment.isAnchor) {
+      const mentionMatch = String(comment.text || '').trim().match(/^@([^\s@*]+)/);
+      if (mentionMatch?.[1]) {
+        const prefix = mentionMatch[1].toLowerCase();
+        const cutoff = (comment.timestamp || Date.now()) - 8 * 60_000;
+        const matchedBuyer = this.comments.find(
+          (item) =>
+            !item.isAnchor &&
+            !item.isSystem &&
+            item.timestamp >= cutoff &&
+            item.author.toLowerCase().startsWith(prefix),
+        );
+        if (matchedBuyer) {
+          this.publicRepliedMap.set(
+            matchedBuyer.id,
+            comment.text.replace(/^@\S+\s*/, '').slice(0, 80),
+          );
+        }
+      }
+    }
+
     if (!comment.isSystem && !comment.isAnchor) {
       this.lastInteractionAt = Date.now();
       this.warmupBannerVisible = false;
@@ -773,6 +839,7 @@ export class AssistantDrawer {
   }
 
   private renderAll(): void {
+    this.syncPageDockOffset();
     this.renderPill();
     this.renderHeader();
     this.renderStoreSelect();
@@ -797,20 +864,85 @@ export class AssistantDrawer {
     const badgesRow = el('div', 'console-badges');
     const leftBadges = el('div', 'row');
     leftBadges.append(
-      el('span', 'console-pill', '直播中控台 · 管理员模式'),
+      el('span', 'console-pill', '直播中控台 · 管理员'),
       el(
         'span',
         `console-pill ${this.consoleVideoMode === 'video' ? 'video' : 'no-video'}`,
-        this.consoleVideoMode === 'video' ? '有画面模式' : '无画面模式',
+        this.consoleVideoMode === 'video' ? '有画面' : '无画面',
       ),
     );
-    const refreshBtn = el('button', 'btn', '刷新数据') as HTMLButtonElement;
+    const rightControls = el('div', 'row');
+    rightControls.style.gap = '4px';
+
+    const pushBtn = el(
+      'button',
+      `btn ${this.consoleDockPush ? 'console-toggle-active' : ''}`,
+      '让位',
+    ) as HTMLButtonElement;
+    pushBtn.title = '自动将页面右侧商品列表向左让位，避免遮挡「讲解/弹卡」按钮';
+    pushBtn.addEventListener('click', () => {
+      this.consoleDockPush = !this.consoleDockPush;
+      try {
+        window.localStorage.setItem('jjzl_console_dock_push', this.consoleDockPush ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      this.syncPageDockOffset();
+      this.renderConsoleBar();
+      this.showToast(this.consoleDockPush ? '已开启右侧让位，不再遮挡讲解按钮' : '已切换为悬浮覆盖模式');
+    });
+
+    const widthBtn = el(
+      'button',
+      `btn ${this.consoleCompactWidth ? 'console-toggle-active' : ''}`,
+      this.consoleCompactWidth ? '标准宽' : '窄栏',
+    ) as HTMLButtonElement;
+    widthBtn.title = '切换浮窗宽度（316px 窄栏 / 358px 标准）';
+    widthBtn.addEventListener('click', () => {
+      this.consoleCompactWidth = !this.consoleCompactWidth;
+      try {
+        window.localStorage.setItem('jjzl_console_compact', this.consoleCompactWidth ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      this.syncPageDockOffset();
+      this.renderConsoleBar();
+    });
+
+    const refreshBtn = el('button', 'btn', '刷新') as HTMLButtonElement;
+    refreshBtn.title = '立即同步中控台商品与累计经营指标';
     refreshBtn.addEventListener('click', async () => {
       await this.callbacks.onRefreshConsoleData?.();
       this.showToast('已触发中控台商品与累计经营指标同步');
     });
-    badgesRow.append(leftBadges, refreshBtn);
+    rightControls.append(pushBtn, widthBtn, refreshBtn);
+    badgesRow.append(leftBadges, rightControls);
     this.consoleHeaderEl.appendChild(badgesRow);
+
+    const explainingProd = this.liveProducts.find((p) => p.isExplaining);
+    if (explainingProd) {
+      const expBtn = el('button', 'console-explaining-bar') as HTMLButtonElement;
+      expBtn.type = 'button';
+      const leftTxt = el(
+        'span',
+        '',
+        `讲解中 · ${explainingProd.linkNo} · ¥${explainingProd.minPriceYuan} · 售${explainingProd.payOrderNum}单`,
+      );
+      const rightTxt = el('span', '', '定位行');
+      expBtn.append(leftTxt, rightTxt);
+      expBtn.addEventListener('click', async () => {
+        const located = await this.callbacks.onLocateProduct?.(
+          explainingProd.linkIndex,
+          explainingProd.productId,
+          explainingProd.title,
+        );
+        this.showToast(
+          located ? `已在页面定位并高亮 ${explainingProd.linkNo}` : `未在当前列表找到 ${explainingProd.linkNo}`,
+          !located,
+        );
+      });
+      this.consoleHeaderEl.appendChild(expBtn);
+    }
 
     if (this.liveMetrics) {
       const m = this.liveMetrics;
@@ -1003,6 +1135,7 @@ export class AssistantDrawer {
       replyToComment,
       commentAuthor: targetComment?.author,
       commentText: targetComment?.text,
+      pinAfterPublish: this.isConsoleMode ? this.pinAfterPublish : undefined,
     });
     if (res.ok) {
       this.resetInteractionTimer();
@@ -1354,7 +1487,19 @@ export class AssistantDrawer {
     clrBtn.addEventListener('click', () => this.setComposerValue('', undefined));
     btnRow.append(clrBtn);
 
-    this.footerEl.append(footHead, ta, btnRow);
+    this.footerEl.append(footHead, ta);
+    if (this.isConsoleMode) {
+      const pinWrap = el('label', 'check-label');
+      const pinCb = document.createElement('input');
+      pinCb.type = 'checkbox';
+      pinCb.checked = this.pinAfterPublish;
+      pinCb.addEventListener('change', () => {
+        this.pinAfterPublish = pinCb.checked;
+      });
+      pinWrap.append(pinCb, document.createTextNode('填入时自动勾选「发布后置顶」（仍需手动点发布）'));
+      this.footerEl.appendChild(pinWrap);
+    }
+    this.footerEl.appendChild(btnRow);
   }
 
   private renderConsoleProductsWorkspace(): void {
@@ -1506,12 +1651,51 @@ export class AssistantDrawer {
       if (this.filledReplies.has(c.id)) {
         leftHead.append(el('span', 'tag ok', '已填入'));
       }
+      const pubReply = this.publicRepliedMap.get(c.id);
+      if (pubReply) {
+        const prTag = el('span', 'tag tone-emerald', '公屏已回');
+        prTag.title = `主播/管理员已公屏回复：${pubReply}`;
+        leftHead.append(prTag);
+      }
 
       const d = new Date(c.timestamp);
       const timeStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
       head.append(leftHead, el('span', '', timeStr));
 
       card.append(head, el('div', 'comment-text', c.text));
+
+      if (this.isConsoleMode && !c.isSystem && !c.isAnchor && this.liveProducts.length > 0) {
+        const mentionedNums = extractMentionedLinkNumbers(c.text);
+        const matchedProds = mentionedNums
+          .map((n) => this.liveProducts.find((p) => p.linkIndex === n))
+          .filter((p): p is LiveConsoleProductItem => Boolean(p))
+          .slice(0, 3);
+        if (matchedProds.length > 0) {
+          const refRow = el('div', 'chip-row');
+          for (const mp of matchedProds) {
+            const chipBtn = el(
+              'button',
+              'link-ref-chip',
+              `定位 ${mp.linkNo} · ¥${mp.minPriceYuan} · 存${mp.stockNum ?? '-'}`,
+            ) as HTMLButtonElement;
+            chipBtn.type = 'button';
+            chipBtn.title = mp.title;
+            chipBtn.addEventListener('click', async () => {
+              const ok = await this.callbacks.onLocateProduct?.(
+                mp.linkIndex,
+                mp.productId,
+                mp.title,
+              );
+              this.showToast(
+                ok ? `已在页面定位 ${mp.linkNo}（${mp.title.slice(0, 14)}）` : `未找到 ${mp.linkNo} 商品行`,
+                !ok,
+              );
+            });
+            refRow.appendChild(chipBtn);
+          }
+          card.appendChild(refRow);
+        }
+      }
 
       if (ctx.length > 0) {
         const lastTurn = ctx[ctx.length - 1];

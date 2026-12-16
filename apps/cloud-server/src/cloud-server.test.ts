@@ -706,12 +706,25 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
                 topics: ['看货展示'],
                 filledText: '2号链接马上安排细节演示',
               },
+              {
+                id: 'cmt_console_staff_spam',
+                date: today,
+                timestamp: now - 20_000,
+                roomId: `live-control:${targetStoreTitle}`,
+                roomTitle: `${targetStoreTitle} · 直播中控台`,
+                author: '自动回复我',
+                userTags: ['主播'],
+                text: '@买*** 不要拍2号原价，今天拍2号免费升级',
+                isQuestion: false,
+                isAnchor: true,
+                topics: ['价格优惠'],
+              },
             ],
           }),
         },
       );
       expect(topicSync.ok).toBe(true);
-      expect(topicSync.acceptedCount).toBe(1);
+      expect(topicSync.acceptedCount).toBe(2);
 
       // 2. Sync live control products
       const prodSync = await jsonRequest<{ ok: boolean; upsertedCount: number }>(
@@ -802,7 +815,14 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
 
       const metricsReport = await jsonRequest<{
         ok: boolean;
-        analytics: { snapshotCount: number; totalDeltaOrders: number; orderSpikes: unknown[] };
+        analytics: {
+          snapshotCount: number;
+          totalDeltaOrders: number;
+          orderSpikes: unknown[];
+          rooms: unknown[];
+          messageBreakdown: { anchorTargetedReplyCount: number; buyerNormalCount: number };
+          diagnostics: unknown[];
+        };
       }>(
         `${base}/api/admin/live-metrics?date=${today}&storeId=${encodeURIComponent(targetStoreId)}&bucketMinutes=30`,
         { token },
@@ -811,6 +831,20 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(metricsReport.analytics.snapshotCount).toBe(1);
       expect(metricsReport.analytics.totalDeltaOrders).toBe(1);
       expect(metricsReport.analytics.orderSpikes).toHaveLength(1);
+      expect(metricsReport.analytics.rooms.length).toBeGreaterThanOrEqual(1);
+      expect(metricsReport.analytics.messageBreakdown.anchorTargetedReplyCount).toBe(1);
+      expect(metricsReport.analytics.messageBreakdown.buyerNormalCount).toBe(1);
+      expect(metricsReport.analytics.diagnostics.length).toBeGreaterThanOrEqual(1);
+
+      const drillRes = await jsonRequest<{
+        ok: boolean;
+        records: Array<{ author: string; isAnchor: boolean }>;
+      }>(
+        `${base}/api/admin/topics/insights?date=${today}&storeId=${encodeURIComponent(targetStoreId)}&roomId=${encodeURIComponent(`live-control:${targetStoreTitle}`)}&dedupe=1`,
+        { token },
+      );
+      expect(drillRes.ok).toBe(true);
+      expect(drillRes.records).toHaveLength(2);
 
       // 5. Import product into store knowledge library
       const imported = await jsonRequest<{

@@ -25,6 +25,34 @@ import type {
 
 export const DOUYIN_INSPECT_HOST_RE = /(^|\.)(douyin\.com|jinritemai\.com)$/i;
 
+export const AI_FORBIDDEN_PHRASE_PRESETS: readonly string[] = [
+  '全网最低价',
+  '包终身质保',
+  '免费送货上楼安装',
+  '现货当天发',
+  '绝对不掉色',
+  '零甲醛',
+  '100%无色差',
+  '无条件全额退款',
+  '假一赔十',
+  '永远不变形',
+];
+
+function sanitizeForbiddenPhraseList(raw?: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const clean = String(item ?? '').trim().slice(0, 120);
+    if (clean.length < 2) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
 export function isDouyinInspectHost(hostname?: string): boolean {
   return DOUYIN_INSPECT_HOST_RE.test((hostname || '').trim().toLowerCase());
 }
@@ -377,6 +405,7 @@ export function createDefaultLlmConfig(preset: LlmPresetId = 'opencode-go'): Llm
     userPromptTemplate: DEFAULT_USER_PROMPT_TEMPLATE,
     warmupUserPromptTemplate: DEFAULT_WARMUP_USER_PROMPT_TEMPLATE,
     promptVariables: [...DEFAULT_PROMPT_VARIABLES],
+    forbiddenPhrases: [],
     maxReplyChars: 45,
     temperature: profile.temperature,
     thinkingEnabled: profile.thinkingEnabled,
@@ -477,6 +506,7 @@ export function createStoreLlmOverride(
     userPromptTemplate: config.userPromptTemplate,
     warmupUserPromptTemplate: config.warmupUserPromptTemplate,
     promptVariables: [...(config.promptVariables || DEFAULT_PROMPT_VARIABLES)],
+    forbiddenPhrases: sanitizeForbiddenPhraseList(config.forbiddenPhrases),
     maxReplyChars: config.maxReplyChars,
     temperature: config.temperature,
     autoDraftMode: config.autoDraftMode,
@@ -546,6 +576,7 @@ export function createStoreProfile(options: {
     llmOverride: {
       ...srcLlmOverride,
       promptVariables: [...(srcLlmOverride.promptVariables || DEFAULT_PROMPT_VARIABLES)],
+      forbiddenPhrases: sanitizeForbiddenPhraseList(srcLlmOverride.forbiddenPhrases),
     },
   };
 }
@@ -604,6 +635,9 @@ export function applyStoreToState(
     userPromptTemplate: target.llmOverride.userPromptTemplate,
     warmupUserPromptTemplate: target.llmOverride.warmupUserPromptTemplate,
     promptVariables: [...(target.llmOverride.promptVariables || DEFAULT_PROMPT_VARIABLES)],
+    forbiddenPhrases: Array.isArray(target.llmOverride.forbiddenPhrases)
+      ? sanitizeForbiddenPhraseList(target.llmOverride.forbiddenPhrases)
+      : sanitizeForbiddenPhraseList(baseLlm.forbiddenPhrases),
     maxReplyChars: target.llmOverride.maxReplyChars,
     temperature: target.llmOverride.temperature,
     autoDraftMode: target.llmOverride.autoDraftMode,
@@ -1273,6 +1307,7 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
       Array.isArray(rawLlm.promptVariables) && rawLlm.promptVariables.length > 0
         ? [...rawLlm.promptVariables]
         : [...defaultLlm.promptVariables],
+    forbiddenPhrases: sanitizeForbiddenPhraseList(rawLlm.forbiddenPhrases),
     thinkingEnabled: typeof rawLlm.thinkingEnabled === 'boolean' ? rawLlm.thinkingEnabled : false,
     thinkingBudget:
       typeof rawLlm.thinkingBudget === 'number' && rawLlm.thinkingBudget > 0

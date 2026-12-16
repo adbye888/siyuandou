@@ -403,6 +403,83 @@ export function renderPromptTemplate(
   return rendered.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+export function normalizeForbiddenPhrases(raw?: string[] | string): string[] {
+  const items = Array.isArray(raw)
+    ? raw
+    : String(raw || '').split(/[\r\n;；]+/);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const clean = String(item ?? '').trim().slice(0, 120);
+    if (clean.length < 2) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function formatForbiddenPhrasesPromptBlock(phrases?: string[]): string {
+  const list = normalizeForbiddenPhrases(phrases);
+  if (list.length === 0) return '';
+  return [
+    '【严禁承诺与禁用词红线（绝对不可违反）】',
+    '以下词语、句子或承诺严禁出现在任何回复或建议中，也不得变相承诺：',
+    ...list.map((p, idx) => `${idx + 1}. ${p}`),
+    '遇到相关提问一律引导以小黄车详情页为准或联系客服核实，严禁擅自承诺！',
+  ].join('\n');
+}
+
+function compactMatchText(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[\s，。、！？；：,.!?;:~～"'“”‘’()（）[\]【】\-_/]/g, '');
+}
+
+export function findForbiddenPhraseHits(text: string, phrases?: string[]): string[] {
+  const list = normalizeForbiddenPhrases(phrases);
+  if (list.length === 0) return [];
+  const rawLower = String(text || '').toLowerCase();
+  const compactTarget = compactMatchText(text);
+  const hits: string[] = [];
+  for (const phrase of list) {
+    const pLower = phrase.toLowerCase();
+    const pCompact = compactMatchText(phrase);
+    if (
+      (pLower && rawLower.includes(pLower)) ||
+      (pCompact.length >= 2 && compactTarget.includes(pCompact))
+    ) {
+      hits.push(phrase);
+    }
+  }
+  return hits;
+}
+
+export function filterRepliesByForbiddenPhrases(
+  replies: string[],
+  phrases?: string[],
+): {
+  safe: string[];
+  blocked: Array<{ text: string; hits: string[] }>;
+} {
+  const list = normalizeForbiddenPhrases(phrases);
+  if (list.length === 0) {
+    return { safe: [...replies], blocked: [] };
+  }
+  const safe: string[] = [];
+  const blocked: Array<{ text: string; hits: string[] }> = [];
+  for (const r of replies) {
+    const hits = findForbiddenPhraseHits(r, list);
+    if (hits.length > 0) {
+      blocked.push({ text: r, hits });
+    } else {
+      safe.push(r);
+    }
+  }
+  return { safe, blocked };
+}
+
 export function buildModeratorMessages(
   comment: Pick<CommentItem, 'author' | 'text' | 'topics' | 'userTags'>,
   faqs: FaqItem[],
@@ -412,7 +489,14 @@ export function buildModeratorMessages(
   knowledgeDocs: KnowledgeDocItem[] = [],
 ): ChatMessagePayload[] {
   const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
-  const system = `${config.systemPrompt || DEFAULT_SYSTEM_PROMPT}\n每条回复严格控制在 ${maxChars} 个汉字以内。`;
+  const forbiddenBlock = formatForbiddenPhrasesPromptBlock(config.forbiddenPhrases);
+  const system = [
+    config.systemPrompt || DEFAULT_SYSTEM_PROMPT,
+    `每条回复严格控制在 ${maxChars} 个汉字以内。`,
+    forbiddenBlock,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   const combinedQuery = [...userContext.map((u) => u.text), comment.text].join(' ');
   const contextText =
@@ -464,7 +548,14 @@ export function buildWarmupMessages(
   knowledgeDocs: KnowledgeDocItem[] = [],
 ): ChatMessagePayload[] {
   const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
-  const system = `${config.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT}\n每条暖场消息严格控制在 ${maxChars} 个汉字以内。`;
+  const forbiddenBlock = formatForbiddenPhrasesPromptBlock(config.forbiddenPhrases);
+  const system = [
+    config.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT,
+    `每条暖场消息严格控制在 ${maxChars} 个汉字以内。`,
+    forbiddenBlock,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   const query = recentViewerTopics.join(' ');
   const template =

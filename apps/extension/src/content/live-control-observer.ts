@@ -114,8 +114,17 @@ export function parseLiveControlCommentData(input: {
     .filter(Boolean);
 
   const cleanAuthor = cleanConsoleAuthorName(input.nicknameText, rawTags);
+  const compactRawNick = String(input.nicknameText || '')
+    .replace(/[\u200B-\u200D\uFEFF\s]+/g, '')
+    .trim();
   const hasAnchorBadge = rawTags.some((t) => isAnchorBadgeLabel(t));
-  const isAnchor = hasAnchorBadge || cleanAuthor === '我' || cleanAuthor === '主播';
+  const isAnchor =
+    hasAnchorBadge ||
+    cleanAuthor === '我' ||
+    cleanAuthor === '主播' ||
+    /^(?:主播我?|自动回复我?|自动发评|智能回复|智能客服|管理员|房管|场控)$/.test(cleanAuthor) ||
+    /^(?:主播|自动回复|自动发评|智能回复|智能客服|管理员|房管|场控)/.test(cleanAuthor) ||
+    /^(?:主播|自动回复)\S*我?[：:]?$/.test(compactRawNick);
   const author = cleanAuthor || (isAnchor ? '我' : '观众');
   const userTags = isAnchor ? [] : normalizeBuyerTags(rawTags);
   const isSystem =
@@ -564,6 +573,54 @@ export class LiveControlObserver {
     return this.latestProducts;
   }
 
+  /**
+   * 在中控台商品列表中滚动定位到指定编号/ID 的商品行并短暂高亮闪烁。
+   */
+  scrollToProductRow(linkIndex: number, productId?: string, title?: string): boolean {
+    const rows = [...document.querySelectorAll<HTMLElement>('.rpa_lc__live-goods__goods-item')];
+    if (rows.length === 0) return false;
+
+    const targetIdxStr = linkIndex > 0 ? String(linkIndex) : '';
+    const normTitle = title ? normalizeText(title).slice(0, 12) : '';
+
+    const matchedRow =
+      rows.find((row) => {
+        const idxInput = row.querySelector<HTMLInputElement>('[class*="indexWrapper-"] input');
+        const idxVal = (idxInput?.value || row.querySelector('[class*="indexWrapper-"]')?.textContent || '').replace(
+          /[^\d]/g,
+          '',
+        );
+        if (targetIdxStr && idxVal === targetIdxStr) return true;
+        if (productId && (row.textContent || '').includes(productId)) return true;
+        if (normTitle && normTitle.length >= 4) {
+          const rowTitle = normalizeText(row.querySelector('[class*="title-"]')?.textContent || '');
+          if (rowTitle.includes(normTitle)) return true;
+        }
+        return false;
+      }) || null;
+
+    if (!matchedRow) return false;
+
+    try {
+      matchedRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch {
+      matchedRow.scrollIntoView();
+    }
+
+    const prevOutline = matchedRow.style.outline;
+    const prevOutlineOffset = matchedRow.style.outlineOffset;
+    const prevTransition = matchedRow.style.transition;
+    matchedRow.style.transition = 'outline 0.2s ease';
+    matchedRow.style.outline = '2px solid #3b82f6';
+    matchedRow.style.outlineOffset = '-2px';
+    window.setTimeout(() => {
+      matchedRow.style.outline = prevOutline;
+      matchedRow.style.outlineOffset = prevOutlineOffset;
+      matchedRow.style.transition = prevTransition;
+    }, 2200);
+    return true;
+  }
+
   getCommentElement(
     commentId?: string,
     author?: string,
@@ -929,11 +986,16 @@ export class LiveControlObserver {
       this.lastMetricsSnapProducts = this.latestProducts.map((item) => ({ ...item }));
     }
 
+    const explainingItem = this.latestProducts.find((p) => p.isExplaining);
+
     const snapshot: LiveConsoleMetricsSnapshot = {
       ...parsed,
       deltaOrders: deltas.deltaOrders > 0 ? deltas.deltaOrders : undefined,
       deltaGmvYuan: deltas.deltaGmvYuan > 0 ? deltas.deltaGmvYuan : undefined,
       newOrderLinks: deltas.newOrderLinks.length > 0 ? deltas.newOrderLinks : undefined,
+      explainingLinkNo: explainingItem?.linkNo,
+      explainingProductId: explainingItem?.productId,
+      explainingTitle: explainingItem?.title,
     };
 
     this.callbacks.onMetricsSnapshot?.(snapshot, this.getRoomMeta());

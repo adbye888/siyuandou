@@ -5,6 +5,7 @@ import {
   buildLlmHeaders,
   buildModeratorMessages,
   buildWarmupMessages,
+  filterRepliesByForbiddenPhrases,
   formatEmptyCompletionDiagnostic,
   generateId,
   parseDraftReplies,
@@ -333,7 +334,13 @@ export class NodeLlmClient {
       knowledgeDocs,
     );
     const res = await this.postChatCompletionRouted('draft', config, messages, profiles);
-    const replies = parseDraftReplies(res.rawText, config.maxReplyChars);
+    const rawReplies = parseDraftReplies(res.rawText, config.maxReplyChars);
+    const filtered = filterRepliesByForbiddenPhrases(rawReplies, config.forbiddenPhrases);
+    const replies = filtered.safe;
+    const blockedError =
+      filtered.blocked.length > 0 && replies.length === 0
+        ? `AI 草稿触发禁用词/禁承诺红线（命中：${filtered.blocked[0].hits.join('、')}），已自动拦截`
+        : undefined;
     return {
       ok: res.ok && replies.length > 0,
       replies,
@@ -349,7 +356,7 @@ export class NodeLlmClient {
       finishReason: res.finishReason,
       reasoningPreview: res.reasoningPreview,
       streamed: res.streamed,
-      error: res.error || (replies.length === 0 ? '模型未返回可用话术' : undefined),
+      error: res.error || blockedError || (replies.length === 0 ? '模型未返回可用话术' : undefined),
       logEntry: res.logEntry,
       usedFallback: res.usedFallback,
       channel: res.channel,
@@ -375,7 +382,13 @@ export class NodeLlmClient {
       knowledgeDocs,
     );
     const res = await this.postChatCompletionRouted('warmup', config, messages, profiles);
-    const replies = parseDraftReplies(res.rawText, config.maxReplyChars);
+    const rawWarmups = parseDraftReplies(res.rawText, config.maxReplyChars);
+    const filtered = filterRepliesByForbiddenPhrases(rawWarmups, config.forbiddenPhrases);
+    const replies = filtered.safe;
+    const blockedError =
+      filtered.blocked.length > 0 && replies.length === 0
+        ? `AI 暖场触发禁用词/禁承诺红线（命中：${filtered.blocked[0].hits.join('、')}），已自动拦截`
+        : undefined;
     return {
       ok: res.ok && replies.length > 0,
       replies,
@@ -391,7 +404,7 @@ export class NodeLlmClient {
       finishReason: res.finishReason,
       reasoningPreview: res.reasoningPreview,
       streamed: res.streamed,
-      error: res.error || (replies.length === 0 ? '模型未返回暖场话题' : undefined),
+      error: res.error || blockedError || (replies.length === 0 ? '模型未返回暖场话题' : undefined),
       logEntry: res.logEntry,
       usedFallback: res.usedFallback,
       channel: res.channel,

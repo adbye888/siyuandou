@@ -10,6 +10,7 @@ import {
   type StoreProfile,
 } from '@douyin-assistant/shared';
 import {
+  BarChart3,
   BookOpenText,
   BrainCircuit,
   KeyRound,
@@ -32,12 +33,14 @@ import { DashboardView } from './components/DashboardView';
 import { ExtensionCenterView } from './components/ExtensionCenterView';
 import { HelpView } from './components/HelpView';
 import { InsightsView } from './components/InsightsView';
+import { LiveWarRoomView } from './components/live-war-room/LiveWarRoomView';
 import { LoginView } from './components/LoginView';
 import { RemoteControlView, type RemoteConfigSection } from './components/RemoteControlView';
 import { UsersView } from './components/UsersView';
 
 type TabKey =
   | 'dashboard'
+  | 'live_screen'
   | 'users'
   | 'insights'
   | 'knowledge'
@@ -74,6 +77,15 @@ const NAV_ITEMS: NavItem[] = [
     title: '实时监控与考核',
     description: '在线中控、浏览器画面/标签巡检与团队绩效一屏掌握',
     icon: LayoutDashboard,
+  },
+  {
+    key: 'live_screen',
+    group: 'monitor',
+    label: '直播中控运营大屏',
+    shortLabel: '运营大屏',
+    title: '直播中控运营大屏',
+    description: '全链路串联成交走势、主播/管理员话术过滤、买家意图标签、值班绩效与商品转化漏斗',
+    icon: BarChart3,
   },
   {
     key: 'users',
@@ -513,6 +525,15 @@ export function App() {
             />
           )}
 
+          {tab === 'live_screen' && (
+            <LiveWarRoomView
+              stores={stores}
+              onlineOperators={onlineOperators}
+              onNotify={notify}
+              onOpenInsights={() => selectTab('insights')}
+            />
+          )}
+
           {tab === 'users' && (
             <UsersView
               currentUser={user}
@@ -542,7 +563,12 @@ export function App() {
           )}
 
           {tab === 'insights' && (
-            <InsightsView users={users} stores={stores} onNotify={notify} />
+            <InsightsView
+              users={users}
+              stores={stores}
+              onNotify={notify}
+              onOpenLiveScreen={() => selectTab('live_screen')}
+            />
           )}
 
           {tab === 'plugins' && (

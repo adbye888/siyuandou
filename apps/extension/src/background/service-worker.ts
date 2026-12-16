@@ -16,6 +16,7 @@ import {
   exportConfigBundle,
   extractMentionedLinkNumbers,
   extractUserContext,
+  filterRepliesByForbiddenPhrases,
   formatDateKey,
   formatEmptyCompletionDiagnostic,
   generateId,
@@ -1910,7 +1911,13 @@ async function handleLlmDraft(
     messages,
     state.llmProfiles,
   );
-  const replies = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
+  const rawReplies = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
+  const filtered = filterRepliesByForbiddenPhrases(rawReplies, state.llmConfig.forbiddenPhrases);
+  const replies = filtered.safe;
+  const blockedError =
+    filtered.blocked.length > 0 && replies.length === 0
+      ? `AI 草稿触发禁用词/禁承诺红线（命中：${filtered.blocked[0].hits.join('、')}），已自动拦截`
+      : undefined;
   if (replies.length > 0) {
     await updateTopicRecord(comment.id, { aiDrafts: replies });
     await recordExtKpiEvent({
@@ -1937,7 +1944,7 @@ async function handleLlmDraft(
     finishReason: res.finishReason,
     reasoningPreview: res.reasoningPreview,
     streamed: res.streamed,
-    error: res.error || (replies.length === 0 ? '模型未返回可用话术' : undefined),
+    error: res.error || blockedError || (replies.length === 0 ? '模型未返回可用话术' : undefined),
     logEntry: res.logEntry,
     usedFallback: res.usedFallback,
     channel: res.channel,
@@ -1983,7 +1990,16 @@ async function handleLlmWarmup(payload: {
     messages,
     state.llmProfiles,
   );
-  const replies = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
+  const rawWarmups = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
+  const filteredWarmups = filterRepliesByForbiddenPhrases(
+    rawWarmups,
+    state.llmConfig.forbiddenPhrases,
+  );
+  const replies = filteredWarmups.safe;
+  const blockedWarmupError =
+    filteredWarmups.blocked.length > 0 && replies.length === 0
+      ? `AI 暖场触发禁用词/禁承诺红线（命中：${filteredWarmups.blocked[0].hits.join('、')}），已自动拦截`
+      : undefined;
   if (replies.length > 0) {
     await recordExtKpiEvent({
       actionType: 'ai_warmup',
@@ -2006,7 +2022,7 @@ async function handleLlmWarmup(payload: {
     finishReason: res.finishReason,
     reasoningPreview: res.reasoningPreview,
     streamed: res.streamed,
-    error: res.error || (replies.length === 0 ? '模型未返回暖场话术' : undefined),
+    error: res.error || blockedWarmupError || (replies.length === 0 ? '模型未返回暖场话术' : undefined),
     logEntry: res.logEntry,
     usedFallback: res.usedFallback,
     channel: res.channel,

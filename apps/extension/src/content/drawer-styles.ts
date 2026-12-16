@@ -74,6 +74,11 @@ export const DRAWER_CSS = `
   flex-direction: column;
   overflow: hidden;
   z-index: 2147483000;
+  transition: width 0.18s ease;
+}
+
+.drawer.compact {
+  width: 316px;
 }
 
 .hidden {
@@ -886,5 +891,50 @@ pre.diag {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.console-explaining-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  border: 1px solid rgba(34, 197, 94, 0.36);
+  background: rgba(16, 185, 129, 0.14);
+  color: #a7f3d0;
+  border-radius: 7px;
+  padding: 4px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.console-explaining-bar:hover {
+  background: rgba(16, 185, 129, 0.22);
+}
+
+.link-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  background: rgba(37, 99, 235, 0.16);
+  color: #bfdbfe;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.link-ref-chip:hover {
+  background: rgba(37, 99, 235, 0.28);
+}
+
+.btn.console-toggle-active {
+  background: rgba(37, 99, 235, 0.26);
+  border-color: rgba(59, 130, 246, 0.55);
+  color: #bfdbfe;
+  font-weight: 600;
 }
 `;
