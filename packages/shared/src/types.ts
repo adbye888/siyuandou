@@ -778,6 +778,18 @@ export interface CloudAiAnalysisResult {
   appliedBy?: string;
 }
 
+export interface CloudAiAnalysisJob {
+  id: string;
+  status: 'running' | 'success' | 'failed';
+  progress: number;
+  stage: string;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  result?: CloudAiAnalysisResult;
+  error?: string;
+}
+
 export type LlmBenchmarkMode = 'primary' | 'fallback' | 'both';
 
 export interface LlmBenchmarkRun {

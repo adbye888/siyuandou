@@ -405,4 +405,57 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       await app.close();
     }
   });
+
+  it('returns an async AI analysis job immediately and exposes failure progress', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-ai-job-test-'));
+    cleanupDirs.push(tempRoot);
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-999999',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const login = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      expect(login.ok).toBe(true);
+      const started = await jsonRequest<{
+        ok: boolean;
+        job: { id: string; status: string; progress: number; stage: string };
+      }>(`${base}/api/admin/ai/analyze-jobs`, {
+        method: 'POST',
+        token: login.token,
+        body: JSON.stringify({ scope: 'both', date: '2026-12-16' }),
+      });
+      expect(started.ok).toBe(true);
+      expect(started.job.status).toBe('running');
+      expect(started.job.progress).toBeGreaterThan(0);
+
+      let finalJob:
+        | { status: string; progress: number; stage: string; error?: string }
+        | undefined;
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+        const polled = await jsonRequest<{
+          ok: boolean;
+          job: { status: string; progress: number; stage: string; error?: string };
+        }>(`${base}/api/admin/ai/analyze-jobs/${encodeURIComponent(started.job.id)}`, {
+          token: login.token,
+        });
+        finalJob = polled.job;
+        if (polled.job.status !== 'running') break;
+      }
+      expect(finalJob?.status).toBe('failed');
+      expect(finalJob?.error).toContain('API Key');
+    } finally {
+      await app.close();
+    }
+  });
 });

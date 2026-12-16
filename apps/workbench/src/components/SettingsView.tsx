@@ -1221,7 +1221,7 @@ export function SettingsView({
                 <strong>{keepaliveStatus ? `${keepaliveStatus.pausedDurationSec}s` : '-'}</strong>
               </span>
               <span className="metric-pill">
-                下次定时保活：
+                距离下次保活：
                 <strong>
                   {keepaliveStatus?.nextPulseInSec !== null &&
                   keepaliveStatus?.nextPulseInSec !== undefined
@@ -1296,7 +1296,7 @@ export function SettingsView({
                     }))
                   }
                 />
-                定时播几秒再暂停保活
+                公屏静默后自动“播几秒再暂停”保活
               </label>
               <label className="row">
                 <input

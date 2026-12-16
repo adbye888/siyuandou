@@ -22,6 +22,7 @@ import {
   parseConfigBundle,
   type AiAnalysisScope,
   type AssistantStateBundle,
+  type CloudAiAnalysisJob,
   type CloudOnlineOperator,
   type CloudTopicRecord,
   type CloudUserOverride,
@@ -256,6 +257,52 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       date: date || formatDateKey(),
       dates: store.listTopicDates(),
       records,
+    };
+  };
+
+  const aiAnalysisJobs = new Map<string, CloudAiAnalysisJob>();
+
+  const resolveAnalysisRecords = (body: {
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+    startTime?: number;
+    endTime?: number;
+    storeId?: string;
+  }) => {
+    const startTime =
+      typeof body.startTime === 'number' && body.startTime > 0 ? body.startTime : undefined;
+    const endTime =
+      typeof body.endTime === 'number' && body.endTime > 0 ? body.endTime : undefined;
+    const useRange = Boolean(body.startDate || body.endDate || startTime || endTime);
+    let records = store.queryTopicRecords({
+      date: useRange ? undefined : body.date || formatDateKey(),
+      startDate: useRange
+        ? startTime
+          ? formatDateKey(startTime)
+          : body.startDate
+        : undefined,
+      endDate: useRange
+        ? endTime
+          ? formatDateKey(endTime)
+          : body.endDate
+        : undefined,
+      storeId: body.storeId || undefined,
+    });
+    if (startTime) records = records.filter((record) => record.timestamp >= startTime);
+    if (endTime) records = records.filter((record) => record.timestamp <= endTime);
+    return {
+      records,
+      startDate: useRange
+        ? startTime
+          ? formatDateKey(startTime)
+          : body.startDate
+        : body.date || formatDateKey(),
+      endDate: useRange
+        ? endTime
+          ? formatDateKey(endTime)
+          : body.endDate
+        : body.date || formatDateKey(),
     };
   };
 
@@ -800,6 +847,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const targets = store.getTeamRawState().kpiTargets;
         const summary = computeOperatorKpi(events, targets);
         const online = getOnlineOperators();
+        const visibleEvents = events.filter((event) => event.actionType !== 'keepalive_recover');
         sendJson(res, 200, {
           ok: true,
           date,
@@ -808,7 +856,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           summary,
           targets,
           configVersion: store.getTeamRawState().configVersion,
-          recentEvents: events.slice(0, 50),
+          recentEvents: visibleEvents.slice(0, 50),
         });
         return;
       }
@@ -995,46 +1043,99 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           storeId?: string;
           scope?: AiAnalysisScope;
         }>(req);
-        const startTime =
-          typeof body.startTime === 'number' && body.startTime > 0 ? body.startTime : undefined;
-        const endTime =
-          typeof body.endTime === 'number' && body.endTime > 0 ? body.endTime : undefined;
-        const useRange = Boolean(body.startDate || body.endDate || startTime || endTime);
-        let records = store.queryTopicRecords({
-          date: useRange ? undefined : body.date || formatDateKey(),
-          startDate: useRange
-            ? startTime
-              ? formatDateKey(startTime)
-              : body.startDate
-            : undefined,
-          endDate: useRange
-            ? endTime
-              ? formatDateKey(endTime)
-              : body.endDate
-            : undefined,
-          storeId: body.storeId || undefined,
-        });
-        if (startTime) records = records.filter((record) => record.timestamp >= startTime);
-        if (endTime) records = records.filter((record) => record.timestamp <= endTime);
+        const resolved = resolveAnalysisRecords(body);
         const analysis = await analyzeScriptsWithLlm({
-          records,
+          records: resolved.records,
           state: store.getTeamRawState().state,
           scope: body.scope || 'both',
           createdBy: auth.claims.displayName,
-          startDate: useRange
-            ? startTime
-              ? formatDateKey(startTime)
-              : body.startDate
-            : body.date || formatDateKey(),
-          endDate: useRange
-            ? endTime
-              ? formatDateKey(endTime)
-              : body.endDate
-            : body.date || formatDateKey(),
+          startDate: resolved.startDate,
+          endDate: resolved.endDate,
           storeId: body.storeId || undefined,
         });
         store.saveAiAnalysis(analysis);
         sendJson(res, 200, { ok: true, analysis });
+        return;
+      }
+
+      if (pathname === '/api/admin/ai/analyze-jobs' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          date?: string;
+          startDate?: string;
+          endDate?: string;
+          startTime?: number;
+          endTime?: number;
+          storeId?: string;
+          scope?: AiAnalysisScope;
+        }>(req);
+        const now = Date.now();
+        for (const [id, existing] of aiAnalysisJobs.entries()) {
+          if (now - existing.createdAt > 60 * 60_000) aiAnalysisJobs.delete(id);
+        }
+        const job: CloudAiAnalysisJob = {
+          id: generateId('aijob'),
+          status: 'running',
+          progress: 5,
+          stage: '分析任务已创建',
+          createdAt: now,
+          updatedAt: now,
+        };
+        aiAnalysisJobs.set(job.id, job);
+        sendJson(res, 202, { ok: true, job: { ...job } });
+
+        void (async () => {
+          try {
+            job.progress = 12;
+            job.stage = '正在读取并汇总正常买家问题';
+            job.updatedAt = Date.now();
+            const resolved = resolveAnalysisRecords(body);
+            job.progress = 20;
+            job.stage = `已加载 ${resolved.records.length} 条弹幕，准备调用模型`;
+            job.updatedAt = Date.now();
+            const analysis = await analyzeScriptsWithLlm({
+              records: resolved.records,
+              state: store.getTeamRawState().state,
+              scope: body.scope || 'both',
+              createdBy: auth.claims.displayName,
+              startDate: resolved.startDate,
+              endDate: resolved.endDate,
+              storeId: body.storeId || undefined,
+              onProgress: (progress, stage) => {
+                job.progress = Math.max(job.progress, Math.min(99, progress));
+                job.stage = stage;
+                job.updatedAt = Date.now();
+              },
+            });
+            store.saveAiAnalysis(analysis);
+            job.status = 'success';
+            job.progress = 100;
+            job.stage = 'AI 分析完成';
+            job.result = analysis;
+            job.updatedAt = Date.now();
+            job.finishedAt = job.updatedAt;
+          } catch (err) {
+            job.status = 'failed';
+            job.stage = 'AI 分析失败';
+            job.error = err instanceof Error ? err.message : String(err);
+            job.updatedAt = Date.now();
+            job.finishedAt = job.updatedAt;
+          }
+        })();
+        return;
+      }
+
+      const aiAnalysisJobMatch = pathname.match(/^\/api\/admin\/ai\/analyze-jobs\/([^/]+)$/);
+      if (aiAnalysisJobMatch && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const job = aiAnalysisJobs.get(decodeURIComponent(aiAnalysisJobMatch[1]));
+        if (!job) {
+          sendJson(res, 404, { ok: false, error: '分析任务不存在或服务端已重启' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, job });
         return;
       }
 
@@ -1211,7 +1312,11 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const endDate = reqUrl.searchParams.get('endDate') || undefined;
         const operatorId = reqUrl.searchParams.get('operatorId') || undefined;
         const limit = Math.min(1000, Math.max(1, Number(reqUrl.searchParams.get('limit') || 300)));
-        const events = store.queryEvents({ date, startDate, endDate, operatorId });
+        const includeKeepalive = reqUrl.searchParams.get('includeKeepalive') === '1';
+        const allEvents = store.queryEvents({ date, startDate, endDate, operatorId });
+        const events = includeKeepalive
+          ? allEvents
+          : allEvents.filter((event) => event.actionType !== 'keepalive_recover');
         sendJson(res, 200, {
           ok: true,
           total: events.length,

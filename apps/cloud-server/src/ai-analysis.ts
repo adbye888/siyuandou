@@ -240,6 +240,7 @@ export async function analyzeScriptsWithLlm(options: {
   startDate?: string;
   endDate?: string;
   storeId?: string;
+  onProgress?: (progress: number, stage: string) => void;
 }): Promise<CloudAiAnalysisResult> {
   const { state } = options;
   const config = state.llmConfig;
@@ -259,10 +260,16 @@ export async function analyzeScriptsWithLlm(options: {
     state,
     scope: options.scope,
   });
+  options.onProgress?.(25, '已汇总正常买家问题，准备调用模型');
 
   let lastError = 'AI 分析失败';
   for (let index = 0; index < plan.attempts.length; index += 1) {
     const item = plan.attempts[index];
+    const channelLabel = item.channel === 'fallback' ? '兜底通道' : '默认通道';
+    options.onProgress?.(
+      35 + Math.round((index / Math.max(1, plan.attempts.length)) * 45),
+      `正在调用${channelLabel}（第 ${index + 1}/${plan.attempts.length} 次）`,
+    );
     const analysisConfig = {
       ...item.config,
       thinkingEnabled: false,
@@ -277,6 +284,7 @@ export async function analyzeScriptsWithLlm(options: {
     if (result.ok) {
       const parsed = extractJsonObject(result.rawText);
       if (parsed) {
+        options.onProgress?.(92, '模型已返回结果，正在整理优化建议');
         return normalizeAnalysisPayload(parsed, {
           createdBy: options.createdBy,
           scope: options.scope,
@@ -292,6 +300,10 @@ export async function analyzeScriptsWithLlm(options: {
       lastError = result.error || `HTTP ${result.status}`;
     }
     if (index < plan.attempts.length - 1 && plan.retryDelayMs > 0) {
+      options.onProgress?.(
+        30,
+        `${channelLabel}请求失败，${Math.max(1, Math.round(plan.retryDelayMs / 1000))} 秒后重试`,
+      );
       await sleep(plan.retryDelayMs);
     }
   }

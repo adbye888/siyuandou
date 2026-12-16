@@ -1,6 +1,7 @@
 import type {
   AiAnalysisScope,
   AssistantStateBundle,
+  CloudAiAnalysisJob,
   CloudAiAnalysisResult,
   CloudDeployStatus,
   CloudExtensionPackage,
@@ -312,6 +313,28 @@ export const cloudAdminApi = {
         method: 'POST',
         body: JSON.stringify(payload),
       },
+    ),
+
+  startAiAnalysisJob: (payload: {
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+    startTime?: number;
+    endTime?: number;
+    storeId?: string;
+    scope: AiAnalysisScope;
+  }) =>
+    apiFetch<{ ok: boolean; job?: CloudAiAnalysisJob; error?: string }>(
+      '/api/admin/ai/analyze-jobs',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  getAiAnalysisJob: (id: string) =>
+    apiFetch<{ ok: boolean; job?: CloudAiAnalysisJob; error?: string }>(
+      `/api/admin/ai/analyze-jobs/${encodeURIComponent(id)}`,
     ),
 
   markAiAnalysisApplied: (id: string, appliedFaqCount: number, appliedWarmupCount: number) =>

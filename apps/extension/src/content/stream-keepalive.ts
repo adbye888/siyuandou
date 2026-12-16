@@ -12,6 +12,20 @@ export interface StreamKeepaliveCallbacks {
 }
 
 const RELOAD_STORAGE_KEY = '__douyin_assistant_last_reload_at';
+const PLAYER_CONTROL_TOKENS = [
+  '进入全屏',
+  '退出全屏',
+  '退出网页全屏',
+  '开启小窗',
+  '屏幕旋转',
+  '原画',
+  '超清',
+  '高清',
+  '标清',
+  '倍速',
+  '音量',
+  '静音',
+];
 
 function describeElementSelector(el: Element): string {
   const tag = el.tagName.toLowerCase();
@@ -59,6 +73,10 @@ export class DouyinStreamKeepalive {
       this.hadActiveCommentsBeforePause = Date.now() - this.lastCommentAt <= 120_000;
     }
     this.pausedStateBeforeError = 'paused';
+    const playSec = Math.max(2, Math.min(20, this.config.pulsePlaySeconds || 4));
+    const stallSec = Math.max(30, this.config.commentStallSeconds || 90);
+    this.lastAction = `画面已暂停，继续监听公屏；公屏静默 ${stallSec}s 后自动静音播放 ${playSec}s 再恢复暂停`;
+    this.lastActionAt = Date.now();
     this.emitStatus();
   };
 
@@ -83,6 +101,9 @@ export class DouyinStreamKeepalive {
 
   notifyCommentReceived(ts = Date.now()): void {
     this.lastCommentAt = Math.max(this.lastCommentAt, ts);
+    if (this.pausedSince !== null) {
+      this.hadActiveCommentsBeforePause = true;
+    }
   }
 
   start(): void {
@@ -218,12 +239,33 @@ export class DouyinStreamKeepalive {
       if (!(node instanceof HTMLElement)) continue;
       if (this.isExcludedElement(node)) continue;
       if (node.children.length > 2 && !node.matches('button, a, [role="button"]')) continue;
+      if (node.querySelectorAll('button').length > 1) continue;
 
-      const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!text || text.length < 2 || text.length > 42) continue;
+      const ariaText = (node.getAttribute('aria-label') || node.getAttribute('title') || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const visibleText = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      const text =
+        ariaText && keywords.some((kw) => ariaText.includes(kw)) ? ariaText : visibleText;
+      if (!text || text.length < 2 || text.length > 28) continue;
+
+      const controlHits = PLAYER_CONTROL_TOKENS.filter((token) => text.includes(token)).length;
+      if (controlHits >= 2) continue;
+      const inControlBar = Boolean(
+        node.closest(
+          '[class*="controls"], [class*="control-bar"], [class*="player-control"], .xgplayer-controls',
+        ),
+      );
+      const dedicatedRecoveryControl = Boolean(
+        node.closest(
+          '[class*="reload"], [class*="resume"], [class*="reconnect"], .xgplayer-reload, [data-e2e*="reload"], [aria-label*="刷新"], [aria-label*="恢复"]',
+        ),
+      );
+      if (inControlBar && !dedicatedRecoveryControl) continue;
 
       const matchedKw = keywords.find((kw) => text.includes(kw));
       if (!matchedKw) continue;
+      if (text === '刷新' && !dedicatedRecoveryControl) continue;
 
       const rect = this.isVisibleElement(node);
       if (!rect) continue;
@@ -329,18 +371,20 @@ export class DouyinStreamKeepalive {
     }
 
     const sinceCommentSec = Math.round((Date.now() - this.lastCommentAt) / 1000);
+    const commentStallSec = Math.max(30, this.config.commentStallSeconds || 90);
+    const playSec = Math.max(2, Math.min(20, this.config.pulsePlaySeconds || 4));
     if (
       video?.paused &&
       this.hadActiveCommentsBeforePause &&
-      pausedSec >= Math.max(30, this.config.commentStallSeconds || 90) &&
-      sinceCommentSec >= Math.max(30, this.config.commentStallSeconds || 90)
+      pausedSec >= commentStallSec &&
+      sinceCommentSec >= commentStallSec
     ) {
       this.recordSample(
         'comment-stall',
         pausedSec,
         this.config.measureOnlyMode
           ? '仅测算模式：检测到暂停后公屏停更'
-          : '检测到暂停后公屏停更，尝试保活恢复',
+          : `暂停期间公屏已静默 ${sinceCommentSec}s，静音播放 ${playSec}s 后恢复暂停`,
       );
       if (!this.config.measureOnlyMode && !this.pulseInProgress && !this.recovering) {
         await this.runKeepalivePulse(true);
@@ -354,7 +398,8 @@ export class DouyinStreamKeepalive {
       !this.config.measureOnlyMode &&
       !this.pulseInProgress &&
       !this.recovering &&
-      pausedSec >= Math.max(1, this.config.pulseIntervalMinutes || 4) * 60
+      !this.hadActiveCommentsBeforePause &&
+      pausedSec >= Math.max(commentStallSec, Math.max(1, this.config.pulseIntervalMinutes || 4) * 60)
     ) {
       await this.runKeepalivePulse(true);
       return;
@@ -513,12 +558,19 @@ export class DouyinStreamKeepalive {
     const video = this.attachedVideo;
     const pausedDurationSec = this.getPausedDurationSec();
     const intervalSec = Math.max(1, this.config.pulseIntervalMinutes || 4) * 60;
+    const stallSec = Math.max(30, this.config.commentStallSeconds || 90);
+    const sinceCommentSec = Math.round((Date.now() - this.lastCommentAt) / 1000);
     const nextPulseInSec =
       this.config.enabled &&
       this.config.periodicPulseEnabled &&
       !this.config.measureOnlyMode &&
       video?.paused
-        ? Math.max(0, intervalSec - pausedDurationSec)
+        ? this.hadActiveCommentsBeforePause
+          ? Math.max(
+              0,
+              Math.max(stallSec - pausedDurationSec, stallSec - sinceCommentSec),
+            )
+          : Math.max(0, Math.max(stallSec, intervalSec) - pausedDurationSec)
         : null;
 
     const videoState: StreamKeepaliveStatus['videoState'] = !video

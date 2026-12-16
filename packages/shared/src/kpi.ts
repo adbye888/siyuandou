@@ -25,7 +25,6 @@ const ACTIVE_OP_TYPES = new Set<OperatorActionType>([
   'ai_draft',
   'ai_warmup',
   'manual_copy',
-  'keepalive_recover',
 ]);
 
 export function isActiveOperatorAction(actionType: OperatorActionType): boolean {
@@ -230,8 +229,7 @@ export function computeOperatorKpi(
         scriptCount +
         reminderCount +
         aiAssistCount +
-        copyCount +
-        keepaliveCount;
+        copyCount;
       const opsPerHour = computeHourlyRate(totalOps, onlineMinutes);
       const avgResponseSec =
         sLatencies.length > 0

@@ -1875,13 +1875,6 @@ chrome.runtime.onConnect.addListener((port) => {
         const nextSamples = [sample, ...(st.streamPauseSamples || [])].slice(0, 30);
         const saved = await saveState({ ...st, streamPauseSamples: nextSamples });
         await pushStateToServerIfBridge(saved);
-        if (sample.recovered) {
-          await recordExtKpiEvent({
-            actionType: 'keepalive_recover',
-            source: 'keepalive',
-            textPreview: sample.actionTaken,
-          });
-        }
       }
     });
 

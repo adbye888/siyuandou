@@ -6,6 +6,7 @@ import {
   type AiFaqSuggestion,
   type AiReplySuggestion,
   type AiWarmupSuggestion,
+  type CloudAiAnalysisJob,
   type CloudAiAnalysisResult,
   type CloudTopicInsights,
   type CloudTopicRecord,
@@ -92,6 +93,9 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
   const [scope, setScope] = useState<AiAnalysisScope>('both');
   const [loading, setLoading] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [analysisJob, setAnalysisJob] = useState<CloudAiAnalysisJob | null>(null);
+  const [analysisStartedAt, setAnalysisStartedAt] = useState<number | null>(null);
+  const [analysisElapsed, setAnalysisElapsed] = useState(0);
   const [applying, setApplying] = useState(false);
   const [faqDraft, setFaqDraft] = useState<FaqDraft | null>(null);
 
@@ -167,6 +171,68 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
     void loadData();
   }, [loadData]);
 
+  useEffect(() => {
+    if (!analyzing || !analysisStartedAt) return;
+    setAnalysisElapsed(0);
+    const timer = window.setInterval(() => {
+      setAnalysisElapsed(Math.max(0, Math.floor((Date.now() - analysisStartedAt) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [analyzing, analysisStartedAt]);
+
+  useEffect(() => {
+    if (!analysisJob || analysisJob.status !== 'running') return;
+    const jobId = analysisJob.id;
+    let cancelled = false;
+
+    const poll = async () => {
+      try {
+        const res = await cloudAdminApi.getAiAnalysisJob(jobId);
+        if (cancelled) return;
+        if (!res.ok || !res.job) {
+          setAnalyzing(false);
+          setAnalysisJob((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'failed',
+                  stage: '分析任务查询失败',
+                  error: res.error || '任务不存在，可能服务端已重启',
+                }
+              : prev,
+          );
+          onNotify(res.error || 'AI 分析任务查询失败，请重新发起', true);
+          return;
+        }
+        const job = res.job;
+        setAnalysisJob(job);
+        if (job.status === 'success' && job.result) {
+          setAnalyzing(false);
+          setSelectedAnalysis(job.result);
+          setAnalyses((prev) =>
+            [job.result!, ...prev.filter((item) => item.id !== job.result!.id)].slice(0, 40),
+          );
+          onNotify('AI 分析完成，已生成话术优化方案');
+          await loadData();
+        } else if (job.status === 'failed') {
+          setAnalyzing(false);
+          onNotify(job.error || 'AI 分析失败', true);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setAnalyzing(false);
+        onNotify(err instanceof Error ? err.message : 'AI 分析进度查询失败', true);
+      }
+    };
+
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [analysisJob?.id, analysisJob?.status]);
+
   const exportUrl = useMemo(() => {
     const q = new URLSearchParams({ token: getStoredToken() });
     for (const [key, value] of Object.entries(rangeParams)) {
@@ -177,21 +243,24 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
 
   const runAnalysis = async () => {
     setAnalyzing(true);
+    setAnalysisJob(null);
+    setAnalysisStartedAt(Date.now());
+    setAnalysisElapsed(0);
     try {
-      const res = await cloudAdminApi.analyzeScripts({
+      const res = await cloudAdminApi.startAiAnalysisJob({
         ...rangeParams,
         scope,
       });
-      if (res.ok && res.analysis) {
-        setSelectedAnalysis(res.analysis);
-        setAnalyses((prev) => [res.analysis!, ...prev.filter((x) => x.id !== res.analysis!.id)].slice(0, 40));
-        onNotify('AI 已完成买家问题与话术分析，可在下方查看并一键应用');
-        await loadData();
+      if (res.ok && res.job) {
+        setAnalysisJob(res.job);
+        onNotify('AI 分析任务已启动，下方会实时显示分析进度');
       } else {
+        setAnalyzing(false);
         onNotify(res.error || 'AI 分析失败', true);
       }
-    } finally {
+    } catch (err) {
       setAnalyzing(false);
+      onNotify(err instanceof Error ? err.message : 'AI 分析任务创建失败', true);
     }
   };
 
@@ -802,10 +871,48 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
               disabled={analyzing}
               onClick={() => void runAnalysis()}
             >
-              {analyzing ? 'AI 分析中，请稍候...' : '开始 AI 分析并生成优化方案'}
+              {analyzing
+                ? `AI 分析中 ${analysisJob?.progress ?? 3}%`
+                : '开始 AI 分析并生成优化方案'}
             </button>
           </div>
         </div>
+        {(analyzing || analysisJob) && (
+          <div
+            className={`analysis-progress ${
+              analysisJob?.status === 'failed'
+                ? 'failed'
+                : analysisJob?.status === 'success'
+                  ? 'success'
+                  : ''
+            }`}
+          >
+            <div className="between" style={{ flexWrap: 'wrap' }}>
+              <strong>
+                {analysisJob?.status === 'success'
+                  ? 'AI 分析完成'
+                  : analysisJob?.status === 'failed'
+                    ? 'AI 分析失败'
+                    : 'AI 分析进行中'}
+              </strong>
+              <span className="muted">
+                进度 {analysisJob?.progress ?? (analyzing ? 3 : 0)}% · 已耗时 {analysisElapsed}s
+              </span>
+            </div>
+            <div className="analysis-progress-track">
+              <div
+                className="analysis-progress-fill"
+                style={{ width: `${analysisJob?.progress ?? (analyzing ? 3 : 0)}%` }}
+              />
+            </div>
+            <div className="muted">
+              {analysisJob?.stage || (analyzing ? '正在提交分析任务...' : '等待开始')}
+            </div>
+            {analysisJob?.error && (
+              <div className="analysis-progress-error">{analysisJob.error}</div>
+            )}
+          </div>
+        )}
       </div>
 
       {selectedAnalysis && (
