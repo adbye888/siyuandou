@@ -27,7 +27,29 @@ export function isAnchorBadgeLabel(raw: string): boolean {
     compact === '本店主播' ||
     compact === '店铺主播' ||
     compact === '官方主播' ||
-    compact === '主播账号'
+    compact === '主播账号' ||
+    compact === '房管' ||
+    compact === '管理员' ||
+    compact === '场控' ||
+    compact === '主播助理' ||
+    compact === '官方' ||
+    compact === '本店' ||
+    compact === '商家' ||
+    compact === '店铺'
+  );
+}
+
+export function isAnchorBadgeImageSrc(rawSrc: string): boolean {
+  const lower = String(rawSrc || '').trim().toLowerCase();
+  if (!lower) return false;
+  if (/(new_user_grade_level|fansclub|noble|vip|emoji|avatar)/i.test(lower)) {
+    return false;
+  }
+  return (
+    /webcast_anchor/i.test(lower) ||
+    /(?:webcast_)?(?:anchor|host|admin|room_admin|manager|shop_anchor|store_anchor|co_host)[_-]?(?:badge|icon|tag|label)/i.test(
+      lower,
+    )
   );
 }
 
@@ -337,7 +359,7 @@ export class DouyinChatObserver {
     }
 
     const semanticCandidates = el.querySelectorAll(
-      '[class*="anchor"], [class*="host"], [data-e2e*="anchor"], [data-e2e*="host"], [aria-label*="主播"], [title*="主播"], img[alt*="主播"]',
+      '[class*="anchor"], [class*="host"], [data-e2e*="anchor"], [data-e2e*="host"], [aria-label*="主播"], [title*="主播"], img[alt*="主播"], [aria-label*="房管"], [title*="房管"], img[alt*="房管"], [aria-label*="管理员"], [title*="管理员"], img[alt*="管理员"]',
     );
     for (const node of semanticCandidates) {
       const className = typeof node.className === 'string' ? node.className : '';
@@ -346,9 +368,9 @@ export class DouyinChatObserver {
       const alt = node.getAttribute('alt') || '';
       if (
         /(anchor|host)/i.test(className) ||
-        /主播/.test(ariaLabel) ||
-        /主播/.test(title) ||
-        /主播/.test(alt)
+        /(主播|房管|管理员)/.test(ariaLabel) ||
+        /(主播|房管|管理员)/.test(title) ||
+        /(主播|房管|管理员)/.test(alt)
       ) {
         return true;
       }
@@ -356,6 +378,44 @@ export class DouyinChatObserver {
 
     const contentSpans = [...el.querySelectorAll(this.selectors.contentTextSelector)];
     const firstContentSpan = contentSpans[0] || null;
+
+    // Built-in badge image detection (e.g. webcast_anchor_badge.png where alt="" and no anchor class)
+    const prefixImages = el.querySelectorAll('img');
+    for (const img of prefixImages) {
+      if (firstContentSpan) {
+        if (
+          img === firstContentSpan ||
+          img.contains(firstContentSpan) ||
+          firstContentSpan.contains(img) ||
+          !(img.compareDocumentPosition(firstContentSpan) & Node.DOCUMENT_POSITION_FOLLOWING)
+        ) {
+          continue;
+        }
+      }
+      const imgSrc =
+        (img instanceof HTMLImageElement ? img.currentSrc : '') ||
+        img.getAttribute('src') ||
+        img.getAttribute('data-src') ||
+        '';
+      if (isAnchorBadgeImageSrc(imgSrc)) return true;
+    }
+
+    const styledNodes = el.querySelectorAll('[style*="background"]');
+    for (const node of styledNodes) {
+      if (firstContentSpan) {
+        if (
+          node === firstContentSpan ||
+          node.contains(firstContentSpan) ||
+          firstContentSpan.contains(node) ||
+          !(node.compareDocumentPosition(firstContentSpan) & Node.DOCUMENT_POSITION_FOLLOWING)
+        ) {
+          continue;
+        }
+      }
+      const bg = node instanceof HTMLElement ? node.style.backgroundImage : '';
+      if (bg && isAnchorBadgeImageSrc(bg)) return true;
+    }
+
     if (!firstContentSpan) return false;
     const labelNodes = el.querySelectorAll('span, em, i, b, strong, small');
     for (const node of labelNodes) {

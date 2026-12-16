@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { aggregateTopicInsights } from '../insights.js';
+import { aggregateTopicInsights, inferStoreAnchorRecords } from '../insights.js';
 import type { CloudTopicRecord } from '../types.js';
 
 function makeRecord(patch: Partial<CloudTopicRecord>): CloudTopicRecord {
@@ -63,5 +63,67 @@ describe('aggregateTopicInsights', () => {
     expect(insights.byStore.find((s) => s.storeName === '二号店')?.questionCount).toBe(1);
     expect(insights.byDate.find((d) => d.date === '2026-12-15')?.totalMessages).toBe(1);
     expect(insights.faqHitRate).toBeCloseTo(1 / 3);
+  });
+
+  it('infers missed store anchor broadcasts via cross-operator match and store-prefix heuristics', () => {
+    const baseTs = 1_700_000_100_000;
+    const processed = inferStoreAnchorRecords([
+      makeRecord({
+        id: 'a1',
+        roomId: '941236185866',
+        roomTitle: '振林家具旗舰店的抖音直播间',
+        storeName: '振林家具旗舰店',
+        author: '振*****',
+        text: '不要拍3号原价！今天拍1 2 4号都免费升级到3号的1.2公分黑金岩板和电力滑轨，升级名额有限！',
+        isQuestion: false,
+        isAnchor: false,
+        operatorName: '张强',
+        timestamp: baseTs,
+      }),
+      makeRecord({
+        id: 'a2',
+        roomId: '942848568655',
+        roomTitle: '敬杰家具旗舰店的抖音直播间',
+        storeName: '敬杰家具旗舰店',
+        author: '敬*****',
+        text: '我们直播5年，卖了一万多套家具',
+        isQuestion: false,
+        isAnchor: true,
+        operatorName: '廖鑫荣',
+        timestamp: baseTs,
+      }),
+      makeRecord({
+        id: 'a3',
+        roomId: '942848568655',
+        roomTitle: '敬杰家具旗舰店的抖音直播间',
+        storeName: '敬杰家具旗舰店',
+        author: '敬*****',
+        text: '我们直播5年，卖了一万多套家具',
+        isQuestion: false,
+        isAnchor: false,
+        operatorName: '张强',
+        timestamp: baseTs + 1000,
+      }),
+      makeRecord({
+        id: 'b1',
+        roomId: '941236185866',
+        roomTitle: '振林家具旗舰店的抖音直播间',
+        storeName: '振林家具旗舰店',
+        author: '振*****',
+        text: '1.4米白色什么时候发货？',
+        isQuestion: true,
+        isAnchor: false,
+        operatorName: '张强',
+        timestamp: baseTs + 2000,
+      }),
+    ]);
+
+    expect(processed[0].isAnchor).toBe(true);
+    expect(processed[0].messageKind).toBe('anchor');
+    expect(processed[1].isAnchor).toBe(true);
+    expect(processed[2].isAnchor).toBe(true);
+    expect(processed[2].messageKind).toBe('anchor');
+    expect(processed[3].isAnchor).toBe(false);
+    expect(processed[3].messageKind).toBe('question');
   });
 });

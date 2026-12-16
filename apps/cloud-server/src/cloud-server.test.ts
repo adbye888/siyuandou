@@ -273,6 +273,16 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(notice.payload.displayMode).toBe('fullscreen_danmaku');
       ws.close();
 
+      const overview = await jsonRequest<{
+        ok: boolean;
+        latestExtensionAppVersion?: string;
+        latestExtensionBuildId?: string;
+        latestExtension?: { appVersion: string; buildId: string; revision: number };
+      }>(`${base}/api/admin/overview?date=2026-12-16`, { token: adminToken });
+      expect(overview.ok).toBe(true);
+      expect(overview.latestExtension?.buildId).toBe(updateCheck.update.latestBuildId);
+      expect(overview.latestExtension?.revision).toBe(1);
+
       const deploy = await jsonRequest<{ ok: boolean; webhookEnabled: boolean }>(
         `${base}/api/admin/deploy/status`,
         { token: adminToken },
@@ -454,6 +464,13 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       }
       expect(finalJob?.status).toBe('failed');
       expect(finalJob?.error).toContain('API Key');
+
+      const jobsList = await jsonRequest<{
+        ok: boolean;
+        jobs: Array<{ id: string; status: string }>;
+      }>(`${base}/api/admin/ai/analyze-jobs`, { token: login.token });
+      expect(jobsList.ok).toBe(true);
+      expect(jobsList.jobs.some((j) => j.id === started.job.id)).toBe(true);
     } finally {
       await app.close();
     }

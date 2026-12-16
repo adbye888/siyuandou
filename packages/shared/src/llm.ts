@@ -316,6 +316,7 @@ export function formatProductCatalog(products: ProductItem[]): string {
   return enabledProducts
     .map((p) => {
       const lines = [`- [${p.linkNo || '未设链接'}] ${p.name}`];
+      if (p.productType) lines.push(`  产品品类：${p.productType}`);
       if (p.material) lines.push(`  材质工艺：${p.material}`);
       if (p.dimensions) lines.push(`  尺寸规格：${p.dimensions}`);
       if (p.colors) lines.push(`  可选配色：${p.colors}`);
@@ -323,6 +324,8 @@ export function formatProductCatalog(products: ProductItem[]): string {
       if (p.specs && p.specs !== p.dimensions) lines.push(`  综合规格：${p.specs}`);
       if (p.sellingPoints) lines.push(`  核心卖点：${p.sellingPoints}`);
       if (p.priceInfo) lines.push(`  价格参考：${p.priceInfo}`);
+      if (p.freeShipping) lines.push(`  是否包邮：${p.freeShipping}`);
+      if (p.installationInfo) lines.push(`  是否包安装：${p.installationInfo}`);
       const logistics = [
         p.courier ? `快递：${p.courier}` : '',
         p.shipFrom ? `发货地：${p.shipFrom}` : '',

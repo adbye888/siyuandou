@@ -29,7 +29,41 @@ function cleanStringArray(value: unknown, maxItems = 8, maxChars = 60): string[]
     .slice(0, maxItems);
 }
 
-function extractJsonObject(rawText: string): Record<string, unknown> | null {
+function sanitizeJsonCandidate(candidate: string): string {
+  // Strip trailing commas before } or ] and escape unescaped literal newlines inside strings
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < candidate.length; i += 1) {
+    const ch = candidate[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+  return out.replace(/,(\s*[}\]])/g, '$1');
+}
+
+export function parseAnalysisJson(rawText: string): Record<string, unknown> | null {
   const cleaned = rawText
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
@@ -38,13 +72,21 @@ function extractJsonObject(rawText: string): Record<string, unknown> | null {
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
   if (start === -1 || end <= start) return null;
+  const candidate = cleaned.slice(start, end + 1);
   try {
-    const parsed = JSON.parse(cleaned.slice(start, end + 1));
+    const parsed = JSON.parse(candidate);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null;
   } catch {
-    return null;
+    try {
+      const repaired = JSON.parse(sanitizeJsonCandidate(candidate));
+      return repaired && typeof repaired === 'object' && !Array.isArray(repaired)
+        ? (repaired as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -88,7 +130,7 @@ export function buildScriptAnalysisPrompt(options: {
   const system = [
     '你是抖音直播间话术运营分析专家，擅长根据真实观众提问、FAQ、快捷话术与暖场话术，发现高客单商品直播中的转化阻碍并给出可落地的话术优化。',
     '必须只依据输入中的事实，不得编造商品参数、价格、物流承诺；资料没写的，应建议话术引导观众看详情页或主播实拍，而不是自行承诺。',
-    '输出必须是严格 JSON 对象，不要 Markdown 代码块，不要解释。',
+    '输出必须是严格合法的 JSON 对象，不要 Markdown 代码块，不要解释；JSON 字符串内禁止出现未转义的双引号或直接换行符。',
     'JSON 结构：',
     '{"summary":"总体结论","buyerPainPoints":[{"topic":"痛点主题","insight":"买家真实顾虑","evidence":["证据1"]}],"suggestedFaqs":[{"category":"分类","question":"建议FAQ问题","keywords":["词1","词2"],"answer":"可直接使用的话术","reason":"为什么这样改"}],"suggestedWarmups":[{"category":"暖场分组","text":"可直接用于公屏的暖场问题","reason":"为什么能带动互动"}],"improvedReplies":[{"faqId":"可对应已有FAQ id，没有则留空","question":"对应问题","originalAnswer":"原有话术","improvedAnswer":"优化后话术","reason":"优化理由"}]}',
     scope === 'faqs'
@@ -126,7 +168,7 @@ export function buildScriptAnalysisPrompt(options: {
     '【资料库补充】',
     formatKnowledgeDocs(state.knowledgeDocs),
     '',
-    '请输出 3-5 个买家痛点、3-6 条建议FAQ、3-6 条暖场问题、2-5 条现有话术优化。每条都要有明确理由，语言保持直播间可直接口播的风格。',
+    '请输出 3-4 个买家痛点、3-5 条建议FAQ、3-5 条暖场问题、2-4 条现有话术优化；summary 不超过 120 字，每条建议 answer 不超过 45 字，reason 不超过 30 字，保持直播间可直接口播的风格。',
   ].join('\n');
 
   return {
@@ -244,15 +286,19 @@ export async function analyzeScriptsWithLlm(options: {
 }): Promise<CloudAiAnalysisResult> {
   const { state } = options;
   const config = state.llmConfig;
-  const plan = buildLlmAttemptPlan(config, state.llmProfiles);
-  if (
-    !plan.attempts.some(
-      (item) =>
-        item.config.baseUrl.trim() &&
-        item.config.model.trim() &&
-        item.config.apiKey.trim(),
-    )
-  ) {
+  const rawPlan = buildLlmAttemptPlan(config, state.llmProfiles);
+  const channelCounts: Record<'primary' | 'fallback', number> = { primary: 0, fallback: 0 };
+  const attempts = rawPlan.attempts.filter((item) => {
+    const valid =
+      Boolean(item.config.baseUrl.trim()) &&
+      Boolean(item.config.model.trim()) &&
+      Boolean(item.config.apiKey.trim());
+    if (!valid) return false;
+    if (channelCounts[item.channel] >= 2) return false;
+    channelCounts[item.channel] += 1;
+    return true;
+  });
+  if (attempts.length === 0) {
     throw new Error('团队 AI 接口尚未配置 API Key，请先到“远程配置与提示词下发”填写并保存');
   }
   const { insights, messages } = buildScriptAnalysisPrompt({
@@ -260,31 +306,38 @@ export async function analyzeScriptsWithLlm(options: {
     state,
     scope: options.scope,
   });
-  options.onProgress?.(25, '已汇总正常买家问题，准备调用模型');
+  let currentProgress = 25;
+  const emitProgress = (progress: number, stage: string) => {
+    currentProgress = Math.max(currentProgress, Math.min(99, Math.round(progress)));
+    options.onProgress?.(currentProgress, stage);
+  };
+  emitProgress(25, '已汇总正常买家问题，准备调用模型');
 
   let lastError = 'AI 分析失败';
-  for (let index = 0; index < plan.attempts.length; index += 1) {
-    const item = plan.attempts[index];
+  const retryDelayMs = Math.min(2000, Math.max(0, rawPlan.retryDelayMs));
+
+  for (let index = 0; index < attempts.length; index += 1) {
+    const item = attempts[index];
     const channelLabel = item.channel === 'fallback' ? '兜底通道' : '默认通道';
-    options.onProgress?.(
-      35 + Math.round((index / Math.max(1, plan.attempts.length)) * 45),
-      `正在调用${channelLabel}（第 ${index + 1}/${plan.attempts.length} 次）`,
+    emitProgress(
+      30 + Math.round((index / Math.max(1, attempts.length)) * 55),
+      `正在调用${channelLabel}（${item.config.model} · 第 ${index + 1}/${attempts.length} 次）`,
     );
     const analysisConfig = {
       ...item.config,
       thinkingEnabled: false,
-      maxTokens: Math.max(1600, Number(item.config.maxTokens) || 1600),
+      maxTokens: Math.min(4096, Math.max(3200, Number(item.config.maxTokens) || 3200)),
     };
     const result = await executeCloudChatCompletion({
       kind: 'draft',
       config: analysisConfig,
       messages,
-      timeoutMs: 70_000,
+      timeoutMs: 60_000,
     });
     if (result.ok) {
-      const parsed = extractJsonObject(result.rawText);
+      const parsed = parseAnalysisJson(result.rawText);
       if (parsed) {
-        options.onProgress?.(92, '模型已返回结果，正在整理优化建议');
+        emitProgress(94, '模型已返回结果，正在整理优化建议');
         return normalizeAnalysisPayload(parsed, {
           createdBy: options.createdBy,
           scope: options.scope,
@@ -295,16 +348,39 @@ export async function analyzeScriptsWithLlm(options: {
           insights,
         });
       }
-      lastError = 'AI 未返回可解析的分析 JSON';
+      lastError =
+        result.finishReason === 'length'
+          ? `模型输出达到长度上限被截断（${result.rawText.length}字），无法解析完整 JSON`
+          : `模型未返回可解析的 JSON（${result.rawText.slice(0, 60).replace(/\s+/g, ' ')}）`;
     } else {
       lastError = result.error || `HTTP ${result.status}`;
     }
-    if (index < plan.attempts.length - 1 && plan.retryDelayMs > 0) {
-      options.onProgress?.(
-        30,
-        `${channelLabel}请求失败，${Math.max(1, Math.round(plan.retryDelayMs / 1000))} 秒后重试`,
+
+    const nonRetryableStatus =
+      result.status === 400 ||
+      result.status === 401 ||
+      result.status === 403 ||
+      result.status === 404 ||
+      result.status === 422;
+    if (nonRetryableStatus) {
+      while (
+        index + 1 < attempts.length &&
+        attempts[index + 1].channel === item.channel
+      ) {
+        index += 1;
+      }
+    }
+
+    if (index < attempts.length - 1) {
+      const nextChannel = attempts[index + 1];
+      const nextLabel = nextChannel.channel === 'fallback' ? '兜底通道' : '默认通道';
+      emitProgress(
+        currentProgress,
+        `${channelLabel}（${item.config.model}）失败：${lastError.slice(0, 80)}，准备切换/重试${nextLabel}`,
       );
-      await sleep(plan.retryDelayMs);
+      if (retryDelayMs > 0) {
+        await sleep(retryDelayMs);
+      }
     }
   }
   throw new Error(`AI 分析失败：${lastError}`);

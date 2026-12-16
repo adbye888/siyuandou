@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  compareExtensionVersions,
   formatDateKey,
   formatStatusLabel,
   type CloudOnlineOperator,
   type CloudUserPublic,
+  type ExtensionLatestInfo,
   type KpiStatusLevel,
   type KpiTargetsConfig,
   type OperatorActionEvent,
@@ -18,6 +20,7 @@ interface DashboardViewProps {
   onlineOperators: CloudOnlineOperator[];
   latestExtensionAppVersion?: string;
   latestExtensionBuildId?: string;
+  latestExtension?: ExtensionLatestInfo | null;
   onOpenUserOverride: (userId: string) => void;
   onNotify: (msg: string, err?: boolean) => void;
 }
@@ -39,6 +42,7 @@ export function DashboardView({
   onlineOperators,
   latestExtensionAppVersion,
   latestExtensionBuildId,
+  latestExtension,
   onOpenUserOverride,
   onNotify,
 }: DashboardViewProps) {
@@ -103,6 +107,21 @@ export function DashboardView({
 
   const maxHourlyTotal = Math.max(1, ...(summary?.hourlyBreakdown || []).map((h) => h.total));
   const slackingLimitSec = Math.max(120, (targets?.slackingIdleMinutes || 10) * 60);
+  const effectiveLatestAppVersion = latestExtension?.appVersion || latestExtensionAppVersion || '';
+  const effectiveLatestBuildId = latestExtension?.buildId || latestExtensionBuildId || '';
+  const extensionOperators = onlineOperators.filter((op) => op.clientType !== 'workbench');
+  const extensionUpToDateCount = extensionOperators.filter(
+    (op) =>
+      !compareExtensionVersions({
+        clientType: op.clientType,
+        clientAppVersion: op.appVersion,
+        clientBuildId: op.buildId,
+        latest: latestExtension,
+        latestAppVersion: effectiveLatestAppVersion,
+        latestBuildId: effectiveLatestBuildId,
+      }).isOutdated,
+  ).length;
+  const extensionOutdatedCount = extensionOperators.length - extensionUpToDateCount;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -150,8 +169,20 @@ export function DashboardView({
         <div className="between" style={{ flexWrap: 'wrap' }}>
           <div className="row wrap">
             <strong>实时在线中控监控墙（自动监测是否长时间未操作 / 偷懒）</strong>
-            {latestExtensionAppVersion && (
-              <span className="tag">团队最新插件 v{latestExtensionAppVersion}</span>
+            {effectiveLatestAppVersion && (
+              <span className="tag q">
+                服务器最新插件 v{effectiveLatestAppVersion}
+                {latestExtension ? ` · 构建 #${latestExtension.revision}` : ''}
+                {effectiveLatestBuildId ? ` (${effectiveLatestBuildId.slice(0, 8)})` : ''}
+                {latestExtension
+                  ? ` · ${new Date(latestExtension.builtAt).toLocaleString('zh-CN', { hour12: false })}`
+                  : ''}
+              </span>
+            )}
+            {extensionOperators.length > 0 && (
+              <span className={`tag ${extensionOutdatedCount > 0 ? 'amber' : 'ok'}`}>
+                在线插件：最新 {extensionUpToDateCount} 人 / 待更新 {extensionOutdatedCount} 人
+              </span>
             )}
           </div>
           <div className="row wrap">
@@ -229,19 +260,22 @@ export function DashboardView({
             <tbody>
               {onlineOperators.map((op) => {
                 const isIdleAlert = op.idleSeconds >= slackingLimitSec;
-                const isWorkbench = op.clientType === 'workbench';
-                const buildOutdated = Boolean(
-                  !isWorkbench &&
-                    op.buildId &&
-                    latestExtensionBuildId &&
-                    op.buildId !== latestExtensionBuildId,
-                );
-                const buildCurrent = Boolean(
-                  !isWorkbench &&
-                    op.buildId &&
-                    latestExtensionBuildId &&
-                    op.buildId === latestExtensionBuildId,
-                );
+                const versionComp = compareExtensionVersions({
+                  clientType: op.clientType,
+                  clientAppVersion: op.appVersion,
+                  clientBuildId: op.buildId,
+                  latest: latestExtension,
+                  latestAppVersion: effectiveLatestAppVersion,
+                  latestBuildId: effectiveLatestBuildId,
+                });
+                const versionTagClass =
+                  versionComp.status === 'latest'
+                    ? 'ok'
+                    : versionComp.status === 'legacy'
+                      ? 'danger'
+                      : versionComp.status === 'outdated'
+                        ? 'amber'
+                        : '';
                 return (
                   <tr key={`${op.userId}_${op.clientType}`}>
                     <td>
@@ -254,18 +288,23 @@ export function DashboardView({
                       </span>
                     </td>
                     <td>
-                      <div>
-                        <strong>{op.appVersion ? `v${op.appVersion}` : '-'}</strong>
+                      <div className="row wrap" style={{ gap: 6 }}>
+                        <strong>
+                          {op.appVersion && op.appVersion !== 'unknown'
+                            ? `v${op.appVersion.replace(/^v/i, '')}`
+                            : op.clientType === 'workbench'
+                              ? '工作台'
+                              : '旧版插件'}
+                        </strong>
+                        <span className={`tag ${versionTagClass}`}>{versionComp.label}</span>
                       </div>
                       <div className="muted">
-                        {isWorkbench
-                          ? '工作台'
-                          : op.buildId
-                            ? `构建 ${op.buildId.slice(0, 8)}`
-                            : '版本待上报'}
+                        {op.clientType === 'workbench'
+                          ? '桌面工作台'
+                          : op.buildId && op.buildId !== 'dev'
+                            ? `构建 ${op.buildId.slice(0, 8)} · ${versionComp.gapText}`
+                            : versionComp.gapText}
                       </div>
-                      {buildOutdated && <span className="tag amber">建议更新</span>}
-                      {buildCurrent && <span className="tag ok">最新</span>}
                     </td>
                     <td>
                       <div>{op.roomTitle || '待连直播间'}</div>

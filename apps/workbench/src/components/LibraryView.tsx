@@ -1,14 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import {
   applyStoreToState,
+  buildBlankProductLinkTemplate,
   copyStoreLibraryBetweenStores,
   createWarmupFromQuestion,
+  duplicateProductForNextLink,
   formatDateKey,
+  formatProductAsTemplateText,
   generateId,
+  getProductMissingRecommendedFields,
   getWarmupGroups,
   hasSimilarWarmup,
+  KNOWLEDGE_DOC_TEMPLATES,
+  parseProductLinkTemplates,
   parseWarmupText,
+  RECOMMENDED_LINK_KNOWLEDGE_FIELDS,
   STORE_LIBRARY_SECTIONS,
+  suggestNextLinkNo,
   type AssistantStateBundle,
   type FaqItem,
   type KnowledgeDocItem,
@@ -39,10 +47,11 @@ export type LibSection =
   | 'reminders'
   | 'bundle';
 
-function emptyProductDraft(): Omit<ProductItem, 'id' | 'enabled'> {
+function emptyProductDraft(linkNo = ''): Omit<ProductItem, 'id' | 'enabled'> {
   return {
-    linkNo: '',
+    linkNo,
     name: '',
+    productType: '',
     material: '',
     dimensions: '',
     colors: '',
@@ -50,6 +59,8 @@ function emptyProductDraft(): Omit<ProductItem, 'id' | 'enabled'> {
     courier: '',
     shipFrom: '',
     shipTime: '',
+    freeShipping: '',
+    installationInfo: '',
     afterSales: '',
     priceInfo: '',
     sellingPoints: '',
@@ -90,8 +101,10 @@ export function LibraryView({
   } | null>(null);
 
   // Structured Product form + inline edit
-  const [newProd, setNewProd] = useState(emptyProductDraft);
+  const [newProd, setNewProd] = useState(() => emptyProductDraft());
   const [editingProd, setEditingProd] = useState<ProductItem | null>(null);
+  const [showTemplateImport, setShowTemplateImport] = useState(false);
+  const [templatePasteText, setTemplatePasteText] = useState('');
 
   // Knowledge Docs form + inline edit
   const [docCat, setDocCat] = useState('材质与物流');
@@ -234,14 +247,21 @@ export function LibraryView({
         />
         <input
           className="input"
-          style={{ flex: 1, minWidth: 220 }}
+          style={{ flex: 1, minWidth: 200 }}
           placeholder="商品名称"
           value={val.name}
           onChange={(e) => onChange({ name: e.target.value })}
         />
         <input
           className="input"
-          style={{ width: 220 }}
+          style={{ width: 160 }}
+          placeholder="产品品类（如 餐边柜/矮柜）"
+          value={val.productType || ''}
+          onChange={(e) => onChange({ productType: e.target.value })}
+        />
+        <input
+          className="input"
+          style={{ width: 210 }}
           placeholder="价格参考（如 699~1299以详情页为准）"
           value={val.priceInfo}
           onChange={(e) => onChange({ priceInfo: e.target.value })}
@@ -250,19 +270,19 @@ export function LibraryView({
       <div className="grid-3" style={{ flex: 'none' }}>
         <input
           className="input"
-          placeholder="材质工艺（如 不锈钢电镀+马鞍皮+岩板）"
+          placeholder="材质工艺（如 实木+1.2cm黑金岩板+电力滑轨）"
           value={val.material || ''}
           onChange={(e) => onChange({ material: e.target.value })}
         />
         <input
           className="input"
-          placeholder="尺寸高度（如 40/60/80/100cm，高178cm）"
+          placeholder="尺寸高度（如 1.0/1.2/1.4/1.6米，高175cm）"
           value={val.dimensions || ''}
           onChange={(e) => onChange({ dimensions: e.target.value })}
         />
         <input
           className="input"
-          placeholder="可选颜色（如 香槟金/枪灰/奶油白）"
+          placeholder="可选颜色（如 胡桃色/原木色/奶油白）"
           value={val.colors || ''}
           onChange={(e) => onChange({ colors: e.target.value })}
         />
@@ -289,6 +309,18 @@ export function LibraryView({
           placeholder="发货时效（如 48小时内发出）"
           value={val.shipTime || ''}
           onChange={(e) => onChange({ shipTime: e.target.value })}
+        />
+        <input
+          className="input"
+          placeholder="是否包邮（如 全国大部分包邮，偏远补差）"
+          value={val.freeShipping || ''}
+          onChange={(e) => onChange({ freeShipping: e.target.value })}
+        />
+        <input
+          className="input"
+          placeholder="是否包安装（如 整装免安装 / 包送货上门+安装）"
+          value={val.installationInfo || ''}
+          onChange={(e) => onChange({ installationInfo: e.target.value })}
         />
         <input
           className="input"
@@ -714,7 +746,124 @@ export function LibraryView({
       {section === 'products' && (
         <>
           <div className="card">
-            <strong>新增结构化商品参数（几号链接 / 材质 / 尺寸 / 快递 / 发货地 / 售后）</strong>
+            <div className="between" style={{ flexWrap: 'wrap' }}>
+              <strong>新增结构化商品参数（1/2/3号链接 · 尺寸 / 材质 / 颜色 / 快递 / 发货地 / 包邮 / 安装）</strong>
+              <div className="row wrap">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    const tpl = buildBlankProductLinkTemplate(suggestNextLinkNo(state.products));
+                    void navigator.clipboard?.writeText(tpl);
+                    onNotify('已复制空白链接参数模板');
+                  }}
+                >
+                  复制空白模板
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => setShowTemplateImport((prev) => !prev)}
+                >
+                  {showTemplateImport ? '收起模板导入' : '粘贴模板批量导入'}
+                </button>
+              </div>
+            </div>
+            <div className="chip-row">
+              {RECOMMENDED_LINK_KNOWLEDGE_FIELDS.map((field) => (
+                <span key={field.key} className="tag q" title={field.tip}>
+                  {field.label}：{field.example}
+                </span>
+              ))}
+            </div>
+            {showTemplateImport && (
+              <div className="subbox">
+                <div className="between" style={{ flexWrap: 'wrap' }}>
+                  <strong>粘贴填好的链接模板文本（多个链接用 --- 分隔）</strong>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() =>
+                      setTemplatePasteText(
+                        [
+                          buildBlankProductLinkTemplate('1号链接'),
+                          '---',
+                          buildBlankProductLinkTemplate('2号链接'),
+                        ].join('\n'),
+                      )
+                    }
+                  >
+                    填入示例框架
+                  </button>
+                </div>
+                <textarea
+                  className="textarea"
+                  value={templatePasteText}
+                  onChange={(e) => setTemplatePasteText(e.target.value)}
+                  placeholder="粘贴填好的模板文本后点击下方导入..."
+                />
+                <div className="row" style={{ justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => {
+                      const drafts = parseProductLinkTemplates(templatePasteText);
+                      if (drafts.length === 0) {
+                        onNotify('未识别到有效的链接模板内容', true);
+                        return;
+                      }
+                      const nextProducts = [...state.products];
+                      for (const draft of drafts) {
+                        const idx = nextProducts.findIndex(
+                          (p) => p.linkNo.trim() && p.linkNo.trim() === draft.linkNo.trim(),
+                        );
+                        if (idx !== -1) {
+                          nextProducts[idx] = {
+                            ...nextProducts[idx],
+                            ...draft,
+                            id: nextProducts[idx].id,
+                            enabled: nextProducts[idx].enabled,
+                          };
+                        } else {
+                          nextProducts.unshift({
+                            ...draft,
+                            id: generateId('prod'),
+                            enabled: true,
+                          });
+                        }
+                      }
+                      setTemplatePasteText('');
+                      setShowTemplateImport(false);
+                      void onSaveState({ ...state, products: nextProducts });
+                      onNotify(`已识别并保存 ${drafts.length} 个链接商品参数`);
+                    }}
+                  >
+                    识别并导入
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className="chip-row">
+              {['1号链接', '2号链接', '3号链接', '4号链接'].map((linkLabel) => (
+                <button
+                  key={linkLabel}
+                  type="button"
+                  className={`chip ${newProd.linkNo === linkLabel ? 'active' : ''}`}
+                  onClick={() => setNewProd({ ...newProd, linkNo: linkLabel })}
+                >
+                  + {linkLabel}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="chip"
+                onClick={() =>
+                  setNewProd({ ...newProd, linkNo: suggestNextLinkNo(state.products) })
+                }
+              >
+                自动顺延 ({suggestNextLinkNo(state.products)})
+              </button>
+            </div>
             {renderProductFields(newProd, (patch) => setNewProd({ ...newProd, ...patch }))}
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button
@@ -727,12 +876,12 @@ export function LibraryView({
                   const nextProd: ProductItem = {
                     ...newProd,
                     id: generateId('prod'),
-                    linkNo: newProd.linkNo.trim() || '主推',
+                    linkNo: newProd.linkNo.trim() || suggestNextLinkNo(state.products),
                     name: newProd.name.trim(),
                     priceInfo: newProd.priceInfo.trim() || '以小黄车实际到手价为准',
                     enabled: true,
                   };
-                  setNewProd(emptyProductDraft());
+                  setNewProd(emptyProductDraft(suggestNextLinkNo([nextProd, ...state.products])));
                   void onSaveState({ ...state, products: [nextProd, ...state.products] });
                   onNotify('已添加结构化商品参数');
                 }}
@@ -775,7 +924,7 @@ export function LibraryView({
             ) : (
               <div key={p.id} className="card">
                 <div className="between">
-                  <div className="row">
+                  <div className="row wrap">
                     <input
                       type="checkbox"
                       checked={p.enabled}
@@ -791,8 +940,42 @@ export function LibraryView({
                     <strong>
                       [{p.linkNo}] {p.name}
                     </strong>
+                    {p.productType && <span className="tag">{p.productType}</span>}
+                    {(() => {
+                      const missing = getProductMissingRecommendedFields(p);
+                      return missing.length > 0 ? (
+                        <span className="tag amber">建议补充：{missing.join(' / ')}</span>
+                      ) : (
+                        <span className="tag ok">核心字段齐全</span>
+                      );
+                    })()}
                   </div>
-                  <div className="row">
+                  <div className="row wrap">
+                    <button
+                      className="btn"
+                      onClick={() => {
+                        const draft = duplicateProductForNextLink(p, state.products);
+                        const nextProd: ProductItem = {
+                          ...draft,
+                          id: generateId('prod'),
+                          enabled: true,
+                        };
+                        void onSaveState({ ...state, products: [nextProd, ...state.products] });
+                        setEditingProd(nextProd);
+                        onNotify(`已复制为 ${nextProd.linkNo}，请修改差异项后保存`);
+                      }}
+                    >
+                      复制为下一链接
+                    </button>
+                    <button
+                      className="btn"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(formatProductAsTemplateText(p));
+                        onNotify(`已复制「${p.linkNo}」模板文本`);
+                      }}
+                    >
+                      复制模板
+                    </button>
                     <button className="btn" onClick={() => setEditingProd({ ...p })}>
                       编辑参数
                     </button>
@@ -852,6 +1035,18 @@ export function LibraryView({
                       {p.shipTime}
                     </div>
                   )}
+                  {p.freeShipping && (
+                    <div className="muted">
+                      <strong>包邮：</strong>
+                      {p.freeShipping}
+                    </div>
+                  )}
+                  {p.installationInfo && (
+                    <div className="muted">
+                      <strong>安装：</strong>
+                      {p.installationInfo}
+                    </div>
+                  )}
                   {p.afterSales && (
                     <div className="muted">
                       <strong>售后：</strong>
@@ -877,7 +1072,39 @@ export function LibraryView({
       {section === 'knowledge' && (
         <>
           <div className="card">
-            <strong>新增知识库 / 资料库条目（品牌工艺、快递仓配、售后规则等，直接注入 AI 提示词）</strong>
+            <div className="between" style={{ flexWrap: 'wrap' }}>
+              <strong>新增知识库 / 资料库条目（品牌工艺、快递仓配、包邮安装与售后规则，直接注入 AI 提示词）</strong>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const tpl = buildBlankProductLinkTemplate(suggestNextLinkNo(state.products));
+                  void navigator.clipboard?.writeText(tpl);
+                  onNotify('已复制链接参数模板');
+                }}
+              >
+                复制链接参数模板
+              </button>
+            </div>
+            <div className="chip-row">
+              {KNOWLEDGE_DOC_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  className="chip active"
+                  title={tpl.description}
+                  onClick={() => {
+                    setDocCat(tpl.category);
+                    setDocTitle(tpl.title);
+                    setDocTags(tpl.tags.join(' | '));
+                    setDocContent(tpl.content);
+                    onNotify(`已套用模板「${tpl.name}」`);
+                  }}
+                >
+                  套用：{tpl.name}
+                </button>
+              ))}
+            </div>
             <div className="row wrap">
               <input
                 className="input"

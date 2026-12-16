@@ -2,10 +2,13 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   ALL_BUNDLE_SECTION_KEYS,
   APP_SEMVER,
+  compareExtensionVersions,
   CONFIG_BUNDLE_SECTIONS,
   type CloudExtensionPackage,
+  type CloudOnlineOperator,
   type CloudUserPublic,
   type ConfigBundleSectionKey,
+  type ExtensionLatestInfo,
   type StoreProfile,
 } from '@douyin-assistant/shared';
 import { cloudAdminApi, getStoredToken } from '../api';
@@ -13,18 +16,25 @@ import { cloudAdminApi, getStoredToken } from '../api';
 interface ExtensionCenterViewProps {
   users: CloudUserPublic[];
   stores: StoreProfile[];
+  onlineOperators?: CloudOnlineOperator[];
+  latestExtension?: ExtensionLatestInfo | null;
   onNotify: (msg: string, err?: boolean) => void;
 }
 
 export function ExtensionCenterView({
   users,
   stores,
+  onlineOperators = [],
+  latestExtension: initialLatestExtension,
   onNotify,
 }: ExtensionCenterViewProps) {
   const [packages, setPackages] = useState<CloudExtensionPackage[]>([]);
   const [extensionReady, setExtensionReady] = useState(true);
   const [extensionDistDir, setExtensionDistDir] = useState('');
   const [serverBaseUrl, setServerBaseUrl] = useState(location.origin);
+  const [latestExtension, setLatestExtension] = useState<ExtensionLatestInfo | null>(
+    initialLatestExtension || null,
+  );
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [userId, setUserId] = useState('');
@@ -44,6 +54,7 @@ export function ExtensionCenterView({
         setExtensionReady(res.extensionReady);
         setExtensionDistDir(res.extensionDistDir);
         if (res.publicServerUrl) setServerBaseUrl(res.publicServerUrl);
+        if (res.latestExtension) setLatestExtension(res.latestExtension);
       } else {
         onNotify('读取预登录插件包失败', true);
       }
@@ -113,7 +124,18 @@ export function ExtensionCenterView({
               后台会打包当前扩展、你的团队配置、指定员工激活码和服务器地址；中控第一次打开自动登录并拉取最新配置。
             </div>
           </div>
-          <span className="tag q">当前应用版本 v{APP_SEMVER}</span>
+          <div className="row wrap">
+            <span className="tag q">
+              服务器最新插件 v{latestExtension?.appVersion || APP_SEMVER}
+              {latestExtension ? ` · 构建 #${latestExtension.revision}` : ''}
+            </span>
+            {latestExtension && (
+              <span className="tag">
+                构建ID {latestExtension.buildId.slice(0, 8)} ·{' '}
+                {new Date(latestExtension.builtAt).toLocaleString('zh-CN', { hour12: false })}
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="subbox">
@@ -261,6 +283,109 @@ export function ExtensionCenterView({
       </div>
 
       <div className="card">
+        <div className="between" style={{ flexWrap: 'wrap' }}>
+          <strong>在线员工插件版本与服务器最新版对照 ({onlineOperators.length} 人在线)</strong>
+          <span className="muted">
+            最新标准：v{latestExtension?.appVersion || APP_SEMVER}
+            {latestExtension ? ` · 构建 #${latestExtension.revision} (${latestExtension.buildId.slice(0, 8)})` : ''}
+          </span>
+        </div>
+        {onlineOperators.length === 0 ? (
+          <div className="muted">当前暂无在线员工客户端。</div>
+        ) : (
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>员工</th>
+                <th>客户端</th>
+                <th>员工当前版本</th>
+                <th>与服务器最新版差距</th>
+                <th>所在店铺 / 直播间</th>
+                <th>快捷操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {onlineOperators.map((op) => {
+                const comp = compareExtensionVersions({
+                  clientType: op.clientType,
+                  clientAppVersion: op.appVersion,
+                  clientBuildId: op.buildId,
+                  latest: latestExtension,
+                  latestAppVersion: latestExtension?.appVersion || APP_SEMVER,
+                  latestBuildId: latestExtension?.buildId,
+                });
+                const matchedPkg = packages.find((pkg) => pkg.userId === op.userId && pkg.enabled);
+                return (
+                  <tr key={`${op.userId}_${op.clientType}`}>
+                    <td>
+                      <strong>{op.displayName}</strong>
+                      <div className="muted">{op.username}</div>
+                    </td>
+                    <td>{op.clientType === 'extension' ? 'Chrome 插件' : '本地工作台'}</td>
+                    <td>
+                      <div>
+                        <strong>
+                          {op.appVersion && op.appVersion !== 'unknown'
+                            ? `v${op.appVersion.replace(/^v/i, '')}`
+                            : op.clientType === 'workbench'
+                              ? '工作台'
+                              : '旧版未上报'}
+                        </strong>
+                      </div>
+                      <div className="muted">
+                        {op.buildId && op.buildId !== 'dev' ? `构建 ${op.buildId.slice(0, 8)}` : '-'}
+                      </div>
+                    </td>
+                    <td>
+                      <span
+                        className={`tag ${
+                          comp.status === 'latest'
+                            ? 'ok'
+                            : comp.status === 'legacy'
+                              ? 'danger'
+                              : comp.status === 'outdated'
+                                ? 'amber'
+                                : ''
+                        }`}
+                      >
+                        {comp.label}
+                      </span>
+                      <div className="muted" style={{ marginTop: 4 }}>
+                        {comp.gapText}
+                      </div>
+                    </td>
+                    <td>
+                      <div>{op.storeName || '-'}</div>
+                      <div className="muted">{op.roomTitle || '-'}</div>
+                    </td>
+                    <td>
+                      {op.clientType === 'extension' && matchedPkg ? (
+                        <button
+                          className="btn primary"
+                          onClick={() => downloadPackage(matchedPkg)}
+                        >
+                          下载最新 ZIP 发给Ta
+                        </button>
+                      ) : op.clientType === 'extension' ? (
+                        <button
+                          className="btn"
+                          onClick={() => setUserId(op.userId)}
+                        >
+                          选为打包账号
+                        </button>
+                      ) : (
+                        <span className="muted">-</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <div className="card">
         <div className="between">
           <strong>已生成的插件包 ({packages.length})</strong>
           <button className="btn" onClick={() => void loadPackages()} disabled={loading}>
@@ -273,7 +398,7 @@ export function ExtensionCenterView({
               <th>状态</th>
               <th>插件包名称</th>
               <th>绑定账号 / 店铺</th>
-              <th>配置版本</th>
+              <th>配置 / 上次下发版本</th>
               <th>下载 / 激活</th>
               <th>有效期</th>
               <th>创建信息</th>
@@ -296,7 +421,32 @@ export function ExtensionCenterView({
                   <div>{pkg.displayName} ({pkg.username})</div>
                   <div className="muted">{pkg.storeName || '跟随账号/房间自动识别'}</div>
                 </td>
-                <td>v{pkg.configVersion}</td>
+                <td>
+                  <div>配置 v{pkg.configVersion}</div>
+                  <div className="muted">
+                    {pkg.lastDownloadBuildId
+                      ? `上次下载 v${pkg.lastDownloadAppVersion || '?'}${
+                          typeof pkg.lastDownloadBuildRevision === 'number'
+                            ? ` (#${pkg.lastDownloadBuildRevision})`
+                            : ''
+                        }`
+                      : '下载时始终打入服务器最新构建'}
+                  </div>
+                  {pkg.lastDownloadBuildId && latestExtension && (
+                    <span
+                      className={`tag ${
+                        pkg.lastDownloadBuildId === latestExtension.buildId ? 'ok' : 'amber'
+                      }`}
+                    >
+                      {pkg.lastDownloadBuildId === latestExtension.buildId
+                        ? '已发最新构建'
+                        : typeof pkg.lastDownloadBuildRevision === 'number' &&
+                            latestExtension.revision > pkg.lastDownloadBuildRevision
+                          ? `比最新落后 ${latestExtension.revision - pkg.lastDownloadBuildRevision} 次构建`
+                          : '有新版可重下'}
+                    </span>
+                  )}
+                </td>
                 <td>
                   下载 {pkg.downloadCount} 次 · 激活 {pkg.activationCount} 次
                   {pkg.lastActivatedAt && (

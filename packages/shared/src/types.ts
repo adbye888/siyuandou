@@ -31,6 +31,7 @@ export interface ProductItem {
   id: string;
   linkNo: string;
   name: string;
+  productType?: string;
   material?: string;
   dimensions?: string;
   colors?: string;
@@ -38,6 +39,8 @@ export interface ProductItem {
   courier?: string;
   shipFrom?: string;
   shipTime?: string;
+  freeShipping?: string;
+  installationInfo?: string;
   afterSales?: string;
   specs: string;
   priceInfo: string;
@@ -637,7 +640,23 @@ export interface ExtensionBuildInfo {
   format: 'jjzl-extension-build';
   buildId: string;
   appVersion: string;
+  buildRevision?: number;
   builtAt: number;
+}
+
+export interface ExtensionBuildRecord {
+  buildId: string;
+  appVersion: string;
+  revision: number;
+  builtAt: number;
+}
+
+export interface ExtensionLatestInfo {
+  appVersion: string;
+  buildId: string;
+  revision: number;
+  builtAt: number;
+  history: ExtensionBuildRecord[];
 }
 
 export interface ExtensionUpdateInfo {
@@ -668,6 +687,9 @@ export interface CloudExtensionPackage {
   expiresAt?: number;
   downloadCount: number;
   lastDownloadedAt?: number;
+  lastDownloadAppVersion?: string;
+  lastDownloadBuildId?: string;
+  lastDownloadBuildRevision?: number;
   lastActivatedAt?: number;
   activationCount: number;
 }

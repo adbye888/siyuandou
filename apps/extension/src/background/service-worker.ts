@@ -1,5 +1,6 @@
 import {
   ALL_BUNDLE_SECTION_KEYS,
+  APP_SEMVER,
   applyConfigBundleImport,
   applyStoreToState,
   buildChatCompletionBody,
@@ -796,7 +797,7 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
         sessionReplies: extSessionReplies,
         lastActionAt: extLastActionAt,
         lastActionText: extLastActionText,
-        appVersion: buildInfo?.appVersion || 'unknown',
+        appVersion: buildInfo?.appVersion || chrome.runtime.getManifest?.().version || APP_SEMVER,
         buildId: buildInfo?.buildId || 'dev',
       },
     });

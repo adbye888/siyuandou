@@ -15,6 +15,7 @@ import type {
   ConfigBundleImportSummary,
   ConfigBundlePackage,
   ConfigBundleSectionKey,
+  ExtensionLatestInfo,
   KpiTargetsConfig,
   LlmBenchmarkMode,
   LlmBenchmarkResponse,
@@ -83,6 +84,7 @@ export const cloudAdminApi = {
       configVersion: number;
       latestExtensionAppVersion?: string;
       latestExtensionBuildId?: string;
+      latestExtension?: ExtensionLatestInfo;
       recentEvents: OperatorActionEvent[];
     }>(`/api/admin/overview?date=${encodeURIComponent(date)}`),
 
@@ -339,6 +341,9 @@ export const cloudAdminApi = {
       `/api/admin/ai/analyze-jobs/${encodeURIComponent(id)}`,
     ),
 
+  listAiAnalysisJobs: () =>
+    apiFetch<{ ok: boolean; jobs: CloudAiAnalysisJob[] }>('/api/admin/ai/analyze-jobs'),
+
   markAiAnalysisApplied: (id: string, appliedFaqCount: number, appliedWarmupCount: number) =>
     apiFetch<{ ok: boolean; analysis?: CloudAiAnalysisResult; error?: string }>(
       `/api/admin/ai/analyses/${encodeURIComponent(id)}/applied`,
@@ -364,6 +369,7 @@ export const cloudAdminApi = {
       extensionReady: boolean;
       extensionDistDir: string;
       publicServerUrl?: string;
+      latestExtension?: ExtensionLatestInfo;
     }>('/api/admin/extension-packages'),
 
   createExtensionPackage: (payload: {

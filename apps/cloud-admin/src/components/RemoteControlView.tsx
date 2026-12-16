@@ -26,6 +26,7 @@ import {
   PROMPT_VARIABLES,
 } from '@douyin-assistant/shared';
 import { cloudAdminApi } from '../api';
+import { KnowledgeLibraryEditor } from './KnowledgeLibraryEditor';
 
 interface RemoteControlViewProps {
   users: CloudUserPublic[];
@@ -56,9 +57,7 @@ export function RemoteControlView({
   const [benchmarking, setBenchmarking] = useState(false);
   const [benchmarkResult, setBenchmarkResult] = useState<LlmBenchmarkResponse | null>(null);
 
-  // Quick add knowledge / warmup in global config
-  const [newDocTitle, setNewDocTitle] = useState('');
-  const [newDocContent, setNewDocContent] = useState('');
+  // Quick add warmup in global config
   const [newWarmupCat, setNewWarmupCat] = useState('材质实测');
   const [newWarmupText, setNewWarmupText] = useState('');
   const [newStoreName, setNewStoreName] = useState('');
@@ -726,52 +725,12 @@ export function RemoteControlView({
             )}
           </div>
 
-          {/* Quick Add Knowledge & Warmups + KPI Thresholds */}
+          {/* Quick Add Knowledge & Link Templates + Warmups & KPI Thresholds */}
+          <KnowledgeLibraryEditor state={state} onChangeState={setState} onNotify={onNotify} />
+
           <div className="grid-2">
             <div className="card">
-              <strong>远程新增知识库 / 暖场话术 (当前知识 {state.knowledgeDocs.length} 条 · 暖场 {state.warmups.length} 条)</strong>
-              <div className="row wrap">
-                <input
-                  className="input"
-                  style={{ width: 170 }}
-                  placeholder="知识标题"
-                  value={newDocTitle}
-                  onChange={(e) => setNewDocTitle(e.target.value)}
-                />
-                <input
-                  className="input"
-                  style={{ flex: 1 }}
-                  placeholder="知识库详情内容..."
-                  value={newDocContent}
-                  onChange={(e) => setNewDocContent(e.target.value)}
-                />
-                <button
-                  className="btn primary"
-                  onClick={() => {
-                    if (!newDocTitle.trim() || !newDocContent.trim()) return;
-                    setState({
-                      ...state,
-                      knowledgeDocs: [
-                        {
-                          id: generateId('doc'),
-                          category: '远程下发知识',
-                          title: newDocTitle.trim(),
-                          tags: [],
-                          content: newDocContent.trim(),
-                          enabled: true,
-                        },
-                        ...state.knowledgeDocs,
-                      ],
-                    });
-                    setNewDocTitle('');
-                    setNewDocContent('');
-                    onNotify('已添加至团队草稿，点击右上角「保存并立即远程下发」即可生效');
-                  }}
-                >
-                  +知识
-                </button>
-              </div>
-
+              <strong>远程新增暖场话术 (当前暖场 {state.warmups.length} 条)</strong>
               <div className="row wrap">
                 <input
                   className="input"

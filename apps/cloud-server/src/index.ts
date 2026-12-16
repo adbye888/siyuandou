@@ -8,6 +8,7 @@ import {
   APP_FULL_TITLE,
   APP_SEMVER,
   aggregateTopicInsights,
+  applyStoreToState,
   classifyTopicMessage,
   computeOperatorKpi,
   exportConfigBundle,
@@ -17,6 +18,7 @@ import {
   filterTopicRecordsBySender,
   formatDateKey,
   generateId,
+  inferStoreAnchorRecords,
   isActiveOperatorAction,
   matchStoreForRoom,
   parseConfigBundle,
@@ -32,6 +34,7 @@ import {
   type ConfigBundleImportMode,
   type ConfigBundlePackage,
   type ConfigBundleSectionKey,
+  type ExtensionLatestInfo,
   type ExtensionPreconfig,
   type ExtensionUpdateInfo,
   type KpiTargetsConfig,
@@ -49,6 +52,7 @@ import {
 import {
   buildPreconfiguredExtensionZip,
   computeExtensionBuildId,
+  getExtensionDistBuiltAt,
 } from './extension-package.js';
 import { benchmarkLlmChannels } from './llm-benchmark.js';
 import { CloudDataStore, SUPER_ADMIN_ID, toPublicUser } from './store.js';
@@ -165,12 +169,28 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     return `${proto}://${requestHost}`.replace(/\/+$/, '');
   };
 
+  const getLatestExtensionInfo = (): ExtensionLatestInfo | undefined => {
+    try {
+      if (!existsSync(resolve(extensionDistDir, 'manifest.json'))) return undefined;
+      const buildId = computeExtensionBuildId(extensionDistDir);
+      const builtAt = getExtensionDistBuiltAt(extensionDistDir);
+      return store.recordExtensionBuild({
+        buildId,
+        appVersion: APP_SEMVER,
+        builtAt,
+      });
+    } catch {
+      return undefined;
+    }
+  };
+
   const sendExtensionPackageZip = (
     req: IncomingMessage,
     res: ServerResponse,
     pkg: NonNullable<ReturnType<CloudDataStore['findExtensionPackageById']>>,
   ): void => {
     const serverUrl = resolvePublicServerUrl(req);
+    const latestExtension = getLatestExtensionInfo();
     const preconfig: ExtensionPreconfig = {
       format: 'jjzl-extension-preconfig',
       version: 1,
@@ -189,8 +209,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       preconfig,
       packageName: pkg.name,
       expiresAt: pkg.expiresAt,
+      buildRevision: latestExtension?.revision,
     });
-    store.markExtensionPackageDownloaded(pkg.id);
+    store.markExtensionPackageDownloaded(pkg.id, {
+      appVersion: latestExtension?.appVersion || APP_SEMVER,
+      buildId: latestExtension?.buildId,
+      buildRevision: latestExtension?.revision,
+    });
     const safeFileName = `${pkg.displayName || pkg.username}-预登录插件-v${APP_SEMVER}.zip`.replace(
       /[\\/:*?"<>|]/g,
       '_',
@@ -222,17 +247,15 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     const derivedEndDate = endTime ? formatDateKey(endTime) : endDate;
     const date = hasRange ? undefined : dateParam || formatDateKey();
 
-    let records = store.queryTopicRecords({
-      date,
-      startDate: hasRange ? derivedStartDate : undefined,
-      endDate: hasRange ? derivedEndDate : undefined,
-      operatorId,
-      storeId,
-    });
-    records = records.map((record) => ({
-      ...record,
-      messageKind: classifyTopicMessage(record),
-    }));
+    let records = inferStoreAnchorRecords(
+      store.queryTopicRecords({
+        date,
+        startDate: hasRange ? derivedStartDate : undefined,
+        endDate: hasRange ? derivedEndDate : undefined,
+        operatorId,
+        storeId,
+      }),
+    );
     if (startTime) records = records.filter((record) => record.timestamp >= startTime);
     if (endTime) records = records.filter((record) => record.timestamp <= endTime);
     records = filterTopicRecordsBySender(records, senderType);
@@ -275,20 +298,22 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     const endTime =
       typeof body.endTime === 'number' && body.endTime > 0 ? body.endTime : undefined;
     const useRange = Boolean(body.startDate || body.endDate || startTime || endTime);
-    let records = store.queryTopicRecords({
-      date: useRange ? undefined : body.date || formatDateKey(),
-      startDate: useRange
-        ? startTime
-          ? formatDateKey(startTime)
-          : body.startDate
-        : undefined,
-      endDate: useRange
-        ? endTime
-          ? formatDateKey(endTime)
-          : body.endDate
-        : undefined,
-      storeId: body.storeId || undefined,
-    });
+    let records = inferStoreAnchorRecords(
+      store.queryTopicRecords({
+        date: useRange ? undefined : body.date || formatDateKey(),
+        startDate: useRange
+          ? startTime
+            ? formatDateKey(startTime)
+            : body.startDate
+          : undefined,
+        endDate: useRange
+          ? endTime
+            ? formatDateKey(endTime)
+            : body.endDate
+          : undefined,
+        storeId: body.storeId || undefined,
+      }),
+    );
     if (startTime) records = records.filter((record) => record.timestamp >= startTime);
     if (endTime) records = records.filter((record) => record.timestamp <= endTime);
     return {
@@ -445,11 +470,14 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     try {
       // --- Health ---
       if (pathname === '/api/health' && req.method === 'GET') {
+        const latestExtension = getLatestExtensionInfo();
         sendJson(res, 200, {
           ok: true,
           service: 'cloud-server',
           appName: `${APP_FULL_TITLE} · 团队云端`,
           version: APP_SEMVER,
+          latestExtensionBuildId: latestExtension?.buildId,
+          latestExtensionRevision: latestExtension?.revision,
           uptimeSec: Math.round((Date.now() - startedAt) / 1000),
           onlineCount: getOnlineOperators().length,
           userCount: store.listUsers().length,
@@ -848,14 +876,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const summary = computeOperatorKpi(events, targets);
         const online = getOnlineOperators();
         const visibleEvents = events.filter((event) => event.actionType !== 'keepalive_recover');
-        let latestExtensionBuildId: string | undefined;
-        try {
-          if (existsSync(resolve(extensionDistDir, 'manifest.json'))) {
-            latestExtensionBuildId = computeExtensionBuildId(extensionDistDir);
-          }
-        } catch {
-          latestExtensionBuildId = undefined;
-        }
+        const latestExtension = getLatestExtensionInfo();
         sendJson(res, 200, {
           ok: true,
           date,
@@ -864,8 +885,9 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           summary,
           targets,
           configVersion: store.getTeamRawState().configVersion,
-          latestExtensionAppVersion: APP_SEMVER,
-          latestExtensionBuildId,
+          latestExtensionAppVersion: latestExtension?.appVersion || APP_SEMVER,
+          latestExtensionBuildId: latestExtension?.buildId,
+          latestExtension,
           recentEvents: visibleEvents.slice(0, 50),
         });
         return;
@@ -1054,9 +1076,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           scope?: AiAnalysisScope;
         }>(req);
         const resolved = resolveAnalysisRecords(body);
+        const rawTeamState = store.getTeamRawState().state;
+        const analysisState = body.storeId
+          ? applyStoreToState(rawTeamState, body.storeId)
+          : rawTeamState;
         const analysis = await analyzeScriptsWithLlm({
           records: resolved.records,
-          state: store.getTeamRawState().state,
+          state: analysisState,
           scope: body.scope || 'both',
           createdBy: auth.claims.displayName,
           startDate: resolved.startDate,
@@ -1065,6 +1091,16 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         });
         store.saveAiAnalysis(analysis);
         sendJson(res, 200, { ok: true, analysis });
+        return;
+      }
+
+      if (pathname === '/api/admin/ai/analyze-jobs' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const jobs = [...aiAnalysisJobs.values()]
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .slice(0, 10);
+        sendJson(res, 200, { ok: true, jobs });
         return;
       }
 
@@ -1104,9 +1140,12 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             job.progress = 20;
             job.stage = `已加载 ${resolved.records.length} 条弹幕，准备调用模型`;
             job.updatedAt = Date.now();
+            const analysisState = body.storeId
+              ? applyStoreToState(store.getTeamRawState().state, body.storeId)
+              : store.getTeamRawState().state;
             const analysis = await analyzeScriptsWithLlm({
               records: resolved.records,
-              state: store.getTeamRawState().state,
+              state: analysisState,
               scope: body.scope || 'both',
               createdBy: auth.claims.displayName,
               startDate: resolved.startDate,
@@ -1193,12 +1232,14 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       if (pathname === '/api/admin/extension-packages' && req.method === 'GET') {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
+        const latestExtension = getLatestExtensionInfo();
         sendJson(res, 200, {
           ok: true,
           packages: store.listExtensionPackages(),
           extensionReady: existsSync(resolve(extensionDistDir, 'manifest.json')),
           extensionDistDir,
           publicServerUrl: publicServerUrl || undefined,
+          latestExtension,
         });
         return;
       }

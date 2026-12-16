@@ -2,6 +2,7 @@ import {
   APP_FULL_TITLE,
   APP_VERSION_TAG,
   applyLlmProfileToConfig,
+  buildBlankProductLinkTemplate,
   createWarmupFromQuestion,
   evaluateCommentFilter,
   exportFaqsToCsv,
@@ -10,10 +11,12 @@ import {
   extractProfileFromConfig,
   extractUserContext,
   formatDateKey,
+  formatProductAsTemplateText,
   generateId,
   generateSessionId,
   getWarmupGroups,
   hasSimilarWarmup,
+  KNOWLEDGE_DOC_TEMPLATES,
   LLM_PRESETS,
   MAX_IDLE_WARMUP_SECONDS,
   matchFaqs,
@@ -22,6 +25,7 @@ import {
   pickWarmupSuggestions,
   PROMPT_STYLE_PRESETS,
   PROMPT_VARIABLES,
+  suggestNextLinkNo,
   summarizePauseSamples,
   summarizeTopics,
   type AssistantStateBundle,
@@ -1512,9 +1516,27 @@ export class AssistantDrawer {
     );
     const kTitleIn = el('input') as HTMLInputElement;
     kTitleIn.type = 'text';
-    kTitleIn.placeholder = '知识标题（如：发货地与顺丰/德邦快递说明）';
+    kTitleIn.placeholder = '知识标题（如：1/2/3号链接尺寸材质包邮与安装说明）';
     const kContentIn = el('textarea') as HTMLTextAreaElement;
     kContentIn.placeholder = '输入知识内容，AI 将直接引用...';
+    const kTplRow = el('div', 'row');
+    kTplRow.style.flexWrap = 'wrap';
+    for (const tpl of KNOWLEDGE_DOC_TEMPLATES.slice(0, 3)) {
+      const tBtn = el('button', 'btn', `套用:${tpl.name.replace(/模板$/, '')}`);
+      tBtn.addEventListener('click', () => {
+        kTitleIn.value = tpl.title;
+        kContentIn.value = tpl.content;
+        this.showToast(`已套用「${tpl.name}」`);
+      });
+      kTplRow.appendChild(tBtn);
+    }
+    const copyLinkTplBtn = el('button', 'btn', '复制链接参数模板');
+    copyLinkTplBtn.addEventListener('click', () => {
+      const text = buildBlankProductLinkTemplate(suggestNextLinkNo(this.state.products));
+      void navigator.clipboard?.writeText(text);
+      this.showToast('已复制 1/2/3 号链接参数模板');
+    });
+    kTplRow.appendChild(copyLinkTplBtn);
     const kAddBtn = el('button', 'btn btn-primary', '+ 添加知识条目');
     kAddBtn.addEventListener('click', async () => {
       if (!kTitleIn.value.trim() || !kContentIn.value.trim()) return;
@@ -1531,7 +1553,7 @@ export class AssistantDrawer {
       this.showToast('已添加知识条目');
       this.renderPage();
     });
-    kCard.append(kTitleIn, kContentIn, kAddBtn);
+    kCard.append(kTplRow, kTitleIn, kContentIn, kAddBtn);
 
     for (const d of this.state.knowledgeDocs || []) {
       const box = el('div', 'reply-pill');
@@ -1593,9 +1615,22 @@ export class AssistantDrawer {
     pCard.appendChild(el('div', 'section-title', `商品参数速查 (${this.state.products.length})`));
     for (const p of this.state.products) {
       const box = el('div', 'reply-pill');
+      const head = el('div', 'row');
+      head.style.justifyContent = 'space-between';
+      head.appendChild(el('div', '', `[${p.linkNo}] ${p.name}`));
+      const cpBtn = el('button', 'btn', '复制');
+      cpBtn.addEventListener('click', () => {
+        void navigator.clipboard?.writeText(formatProductAsTemplateText(p));
+        this.showToast(`已复制「${p.linkNo}」参数模板`);
+      });
+      head.appendChild(cpBtn);
       box.append(
-        el('div', '', `[${p.linkNo}] ${p.name}`),
-        el('div', 'muted', `${p.material || p.specs} | 快递:${p.courier || '-'} | 发货:${p.shipFrom || '-'}`),
+        head,
+        el(
+          'div',
+          'muted',
+          `${p.material || p.specs} | 颜色:${p.colors || '-'} | 快递:${p.courier || '-'} | 发货:${p.shipFrom || '-'} | 包邮:${p.freeShipping || '-'} | 安装:${p.installationInfo || '-'}`,
+        ),
       );
       pCard.appendChild(box);
     }

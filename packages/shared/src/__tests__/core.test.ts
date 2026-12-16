@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  APP_BRAND_NAME,
   APP_FULL_TITLE,
+  APP_VERSION_TAG,
   applyConfigBundleImport,
   applyStoreToState,
   buildChatCompletionBody,
@@ -596,7 +598,8 @@ describe('LLM headers, presets, and prompt builders', () => {
   });
 
   it('evaluates admin block rules (exact/broad/core) and length/word thresholds accurately', () => {
-    expect(APP_FULL_TITLE).toBe('敬杰振林抖音直播中控辅助助手 v1.1');
+    expect(APP_FULL_TITLE).toBe(`${APP_BRAND_NAME} ${APP_VERSION_TAG}`);
+    expect(APP_FULL_TITLE).toMatch(/^敬杰振林抖音直播中控辅助助手 v\d+\.\d+(\.\d+)?$/);
     const state = createDefaultStateBundle();
     const fc = state.filterConfig;
 

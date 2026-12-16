@@ -4,10 +4,12 @@ import {
   ALL_BUNDLE_SECTION_KEYS,
   APP_FULL_TITLE,
   applyLlmProfileToConfig,
+  buildBlankProductLinkTemplate,
   copyStoreLibraryBetweenStores,
   computeOperatorKpi,
   createDefaultStateBundle,
   createWarmupFromQuestion,
+  duplicateProductForNextLink,
   evaluateCommentFilter,
   exportFaqsToCsv,
   exportTopicsToCsv,
@@ -15,18 +17,22 @@ import {
   extractProfileFromConfig,
   extractUserContext,
   formatDateKey,
+  formatProductAsTemplateText,
   generateId,
   generateSessionId,
   getWarmupGroups,
   hasSimilarWarmup,
+  KNOWLEDGE_DOC_TEMPLATES,
   LLM_PRESETS,
   MAX_IDLE_WARMUP_SECONDS,
   matchFaqs,
   parseFaqText,
+  parseProductLinkTemplates,
   parseWarmupText,
   pickWarmupSuggestions,
   PROMPT_STYLE_PRESETS,
   PROMPT_VARIABLES,
+  suggestNextLinkNo,
   summarizeLlmMetrics,
   summarizePauseSamples,
   summarizeTopics,
@@ -1514,6 +1520,35 @@ function SidePanelApp() {
               <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
                 知识库 / 资料库配置 ({(state.knowledgeDocs || []).length}条)
               </summary>
+              <div className="sp-row" style={{ flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                {KNOWLEDGE_DOC_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className="sp-btn"
+                    onClick={() => {
+                      setDocCat(tpl.category);
+                      setDocTitle(tpl.title);
+                      setDocTags(tpl.tags.join('|'));
+                      setDocContent(tpl.content);
+                      notify(`已填入模板「${tpl.name}」`);
+                    }}
+                  >
+                    套用：{tpl.name}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="sp-btn"
+                  onClick={() => {
+                    const tplText = buildBlankProductLinkTemplate(suggestNextLinkNo(state.products));
+                    void navigator.clipboard?.writeText(tplText);
+                    notify('已复制链接参数模板到剪贴板');
+                  }}
+                >
+                  复制链接参数模板
+                </button>
+              </div>
               <div className="sp-row" style={{ marginTop: 6 }}>
                 <input
                   className="sp-input"
@@ -1656,6 +1691,138 @@ function SidePanelApp() {
               <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
                 商品参数快捷配置 ({state.products.length})
               </summary>
+              <div className="sp-row" style={{ flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="sp-btn primary"
+                  onClick={() =>
+                    setEditingProd({
+                      id: generateId('prod'),
+                      linkNo: suggestNextLinkNo(state.products),
+                      name: '',
+                      productType: '',
+                      material: '',
+                      dimensions: '',
+                      colors: '',
+                      weightCapacity: '',
+                      courier: '',
+                      shipFrom: '',
+                      shipTime: '',
+                      freeShipping: '',
+                      installationInfo: '',
+                      afterSales: '',
+                      specs: '',
+                      priceInfo: '以小黄车实际到手价为准',
+                      shippingInfo: '',
+                      sellingPoints: '',
+                      enabled: true,
+                    })
+                  }
+                >
+                  + 新增链接 ({suggestNextLinkNo(state.products)})
+                </button>
+                <button
+                  type="button"
+                  className="sp-btn"
+                  onClick={() => {
+                    const text = buildBlankProductLinkTemplate(suggestNextLinkNo(state.products));
+                    void navigator.clipboard?.writeText(text);
+                    notify('已复制空白链接参数模板');
+                  }}
+                >
+                  复制空白模板
+                </button>
+              </div>
+              {editingProd && !state.products.some((item) => item.id === editingProd.id) && (
+                <div className="sp-subbox">
+                  <input
+                    className="sp-input"
+                    value={editingProd.linkNo}
+                    onChange={(e) => setEditingProd({ ...editingProd, linkNo: e.target.value })}
+                    placeholder="链接号（如 1号链接）"
+                  />
+                  <input
+                    className="sp-input"
+                    value={editingProd.name}
+                    onChange={(e) => setEditingProd({ ...editingProd, name: e.target.value })}
+                    placeholder="商品名称"
+                  />
+                  <input
+                    className="sp-input"
+                    value={editingProd.productType || ''}
+                    onChange={(e) =>
+                      setEditingProd({ ...editingProd, productType: e.target.value })
+                    }
+                    placeholder="产品品类（如 餐边柜 / 矮柜）"
+                  />
+                  <input
+                    className="sp-input"
+                    value={editingProd.material || ''}
+                    onChange={(e) => setEditingProd({ ...editingProd, material: e.target.value })}
+                    placeholder="材质工艺"
+                  />
+                  <input
+                    className="sp-input"
+                    value={editingProd.dimensions || ''}
+                    onChange={(e) =>
+                      setEditingProd({ ...editingProd, dimensions: e.target.value })
+                    }
+                    placeholder="尺寸规格"
+                  />
+                  <input
+                    className="sp-input"
+                    value={editingProd.colors || ''}
+                    onChange={(e) => setEditingProd({ ...editingProd, colors: e.target.value })}
+                    placeholder="可选颜色"
+                  />
+                  <input
+                    className="sp-input"
+                    value={editingProd.courier || ''}
+                    onChange={(e) => setEditingProd({ ...editingProd, courier: e.target.value })}
+                    placeholder="发货快递"
+                  />
+                  <input
+                    className="sp-input"
+                    value={editingProd.shipFrom || ''}
+                    onChange={(e) => setEditingProd({ ...editingProd, shipFrom: e.target.value })}
+                    placeholder="发货地"
+                  />
+                  <input
+                    className="sp-input"
+                    value={editingProd.freeShipping || ''}
+                    onChange={(e) =>
+                      setEditingProd({ ...editingProd, freeShipping: e.target.value })
+                    }
+                    placeholder="是否包邮（如 全国大部分包邮，偏远补差）"
+                  />
+                  <input
+                    className="sp-input"
+                    value={editingProd.installationInfo || ''}
+                    onChange={(e) =>
+                      setEditingProd({ ...editingProd, installationInfo: e.target.value })
+                    }
+                    placeholder="是否包安装（如 整装免安装 / 包安装）"
+                  />
+                  <div className="sp-row">
+                    <button
+                      className="sp-btn primary"
+                      onClick={() => {
+                        if (!editingProd.name.trim()) return notify('请填写商品名称', true);
+                        void persistState(
+                          { ...state, products: [editingProd, ...state.products] },
+                          '已添加链接商品参数',
+                        );
+                        setEditingProd(null);
+                      }}
+                    >
+                      保存新增
+                    </button>
+                    <button className="sp-btn" onClick={() => setEditingProd(null)}>
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
               {state.products.map((p) =>
                 editingProd?.id === p.id ? (
                   <div key={p.id} className="sp-subbox">
@@ -1673,6 +1840,14 @@ function SidePanelApp() {
                     />
                     <input
                       className="sp-input"
+                      value={editingProd.productType || ''}
+                      onChange={(e) =>
+                        setEditingProd({ ...editingProd, productType: e.target.value })
+                      }
+                      placeholder="产品品类"
+                    />
+                    <input
+                      className="sp-input"
                       value={editingProd.material || ''}
                       onChange={(e) => setEditingProd({ ...editingProd, material: e.target.value })}
                       placeholder="材质"
@@ -1687,6 +1862,12 @@ function SidePanelApp() {
                     />
                     <input
                       className="sp-input"
+                      value={editingProd.colors || ''}
+                      onChange={(e) => setEditingProd({ ...editingProd, colors: e.target.value })}
+                      placeholder="可选颜色"
+                    />
+                    <input
+                      className="sp-input"
                       value={editingProd.courier || ''}
                       onChange={(e) => setEditingProd({ ...editingProd, courier: e.target.value })}
                       placeholder="快递"
@@ -1696,6 +1877,22 @@ function SidePanelApp() {
                       value={editingProd.shipFrom || ''}
                       onChange={(e) => setEditingProd({ ...editingProd, shipFrom: e.target.value })}
                       placeholder="发货地"
+                    />
+                    <input
+                      className="sp-input"
+                      value={editingProd.freeShipping || ''}
+                      onChange={(e) =>
+                        setEditingProd({ ...editingProd, freeShipping: e.target.value })
+                      }
+                      placeholder="是否包邮"
+                    />
+                    <input
+                      className="sp-input"
+                      value={editingProd.installationInfo || ''}
+                      onChange={(e) =>
+                        setEditingProd({ ...editingProd, installationInfo: e.target.value })
+                      }
+                      placeholder="是否包安装"
                     />
                     <div className="sp-row">
                       <button
@@ -1721,12 +1918,42 @@ function SidePanelApp() {
                       <strong>
                         [{p.linkNo}] {p.name}
                       </strong>
-                      <button className="sp-btn" onClick={() => setEditingProd({ ...p })}>
-                        编辑
-                      </button>
+                      <div className="sp-row">
+                        <button
+                          className="sp-btn"
+                          onClick={() => {
+                            const draft = duplicateProductForNextLink(p, state.products);
+                            const nextProd: ProductItem = {
+                              ...draft,
+                              id: generateId('prod'),
+                              enabled: true,
+                            };
+                            void persistState(
+                              { ...state, products: [nextProd, ...state.products] },
+                              `已复制为 ${nextProd.linkNo}`,
+                            );
+                          }}
+                        >
+                          复制下一链接
+                        </button>
+                        <button
+                          className="sp-btn"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(formatProductAsTemplateText(p));
+                            notify(`已复制「${p.linkNo}」模板文本`);
+                          }}
+                        >
+                          复制
+                        </button>
+                        <button className="sp-btn" onClick={() => setEditingProd({ ...p })}>
+                          编辑
+                        </button>
+                      </div>
                     </div>
                     <div className="sp-muted">
-                      {p.material || p.specs} | 快递：{p.courier || '-'} | 发货：{p.shipFrom || '-'}
+                      {p.material || p.specs} | 颜色：{p.colors || '-'} | 快递：{p.courier || '-'} |
+                      发货：{p.shipFrom || '-'} | 包邮：{p.freeShipping || '-'} | 安装：
+                      {p.installationInfo || '-'}
                     </div>
                   </div>
                 ),

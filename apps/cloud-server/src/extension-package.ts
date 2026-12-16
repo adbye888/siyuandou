@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { APP_SEMVER, type ExtensionPreconfig } from '@douyin-assistant/shared';
 import { createZip, type ZipEntryInput } from './zip.js';
@@ -50,12 +50,25 @@ export function computeExtensionBuildId(extensionDistDir: string): string {
   return hash.digest('hex').slice(0, 20);
 }
 
+export function getExtensionDistBuiltAt(extensionDistDir: string): number {
+  try {
+    const manifestPath = resolve(extensionDistDir, 'manifest.json');
+    if (existsSync(manifestPath)) {
+      return Math.round(statSync(manifestPath).mtimeMs);
+    }
+  } catch {
+    // ignore stat failure
+  }
+  return Date.now();
+}
+
 export function buildPreconfiguredExtensionZip(options: {
   extensionDistDir: string;
   serverUrl: string;
   preconfig: ExtensionPreconfig;
   packageName: string;
   expiresAt?: number;
+  buildRevision?: number;
 }): Buffer {
   const distDir = resolve(options.extensionDistDir);
   if (!existsSync(distDir)) {
@@ -97,7 +110,10 @@ export function buildPreconfiguredExtensionZip(options: {
         format: 'jjzl-extension-build',
         buildId,
         appVersion: APP_SEMVER,
-        builtAt: Date.now(),
+        ...(typeof options.buildRevision === 'number'
+          ? { buildRevision: options.buildRevision }
+          : {}),
+        builtAt: getExtensionDistBuiltAt(distDir),
       },
       null,
       2,

@@ -410,6 +410,15 @@ code {
   color: #f5c778;
 }
 
+.status-pill.btn-pill {
+  cursor: pointer;
+}
+
+.status-pill.btn-pill:hover {
+  border-color: rgba(217, 139, 37, 0.52);
+  background: rgba(217, 139, 37, 0.22);
+}
+
 .main-wrap {
   width: 100%;
   max-width: 1560px;
@@ -484,6 +493,12 @@ code {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
+}
+
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
 }
 
 .row {
@@ -1394,7 +1409,8 @@ table.tbl tr:last-child td {
     gap: 10px;
   }
 
-  .grid-2 {
+  .grid-2,
+  .grid-3 {
     grid-template-columns: 1fr;
     gap: 12px;
   }

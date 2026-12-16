@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   APP_FULL_TITLE,
+  compareExtensionVersions,
   formatDateKey,
   type CloudOnlineOperator,
   type CloudUserPublic,
   type CloudWsServerMessage,
+  type ExtensionLatestInfo,
   type StoreProfile,
 } from '@douyin-assistant/shared';
 import {
@@ -102,6 +104,7 @@ export function App() {
   const [onlineOperators, setOnlineOperators] = useState<CloudOnlineOperator[]>([]);
   const [latestExtensionAppVersion, setLatestExtensionAppVersion] = useState('');
   const [latestExtensionBuildId, setLatestExtensionBuildId] = useState('');
+  const [latestExtension, setLatestExtension] = useState<ExtensionLatestInfo | null>(null);
   const [focusUserId, setFocusUserId] = useState<string | undefined>(undefined);
   const [wsConnected, setWsConnected] = useState(false);
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
@@ -142,6 +145,7 @@ export function App() {
       setOnlineOperators(oRes.online);
       if (oRes.latestExtensionAppVersion) setLatestExtensionAppVersion(oRes.latestExtensionAppVersion);
       if (oRes.latestExtensionBuildId) setLatestExtensionBuildId(oRes.latestExtensionBuildId);
+      if (oRes.latestExtension) setLatestExtension(oRes.latestExtension);
     }
   }, []);
 
@@ -234,6 +238,17 @@ export function App() {
   }
 
   const currentMeta = NAV_ITEMS.find((item) => item.key === tab) || NAV_ITEMS[0];
+  const outdatedOnlineCount = onlineOperators.filter(
+    (op) =>
+      compareExtensionVersions({
+        clientType: op.clientType,
+        clientAppVersion: op.appVersion,
+        clientBuildId: op.buildId,
+        latest: latestExtension,
+        latestAppVersion: latestExtensionAppVersion,
+        latestBuildId: latestExtensionBuildId,
+      }).isOutdated,
+  ).length;
 
   const renderNavItems = (mobile = false) =>
     NAV_ITEMS.map((item) => {
@@ -338,6 +353,31 @@ export function App() {
           </div>
 
           <div className="topbar-actions">
+            {latestExtensionAppVersion && (
+              <span
+                className="status-pill"
+                title={
+                  latestExtension
+                    ? `构建 ID：${latestExtension.buildId} · 构建时间：${new Date(latestExtension.builtAt).toLocaleString('zh-CN')}`
+                    : `最新插件版本 v${latestExtensionAppVersion}`
+                }
+              >
+                <span>
+                  最新插件 v{latestExtensionAppVersion}
+                  {latestExtension ? ` (#${latestExtension.revision})` : ''}
+                </span>
+              </span>
+            )}
+            {outdatedOnlineCount > 0 && (
+              <button
+                type="button"
+                className="status-pill offline btn-pill"
+                onClick={() => selectTab('plugins')}
+                title="点击前往预配置插件包下载新版发给对应员工"
+              >
+                <span>{outdatedOnlineCount} 人插件待更新</span>
+              </button>
+            )}
             <span className={`status-pill ${wsConnected ? 'online' : 'offline'}`}>
               {wsConnected ? <Wifi size={14} /> : <WifiOff size={14} />}
               <span>{wsConnected ? `${onlineOperators.length} 人在线` : '连接重试中'}</span>
@@ -384,6 +424,7 @@ export function App() {
               onlineOperators={onlineOperators}
               latestExtensionAppVersion={latestExtensionAppVersion}
               latestExtensionBuildId={latestExtensionBuildId}
+              latestExtension={latestExtension}
               onOpenUserOverride={(uid) => {
                 setFocusUserId(uid);
                 setTab('remote');
@@ -397,6 +438,8 @@ export function App() {
             <UsersView
               users={users}
               stores={stores}
+              onlineOperators={onlineOperators}
+              latestExtension={latestExtension}
               onRefresh={loadMetadata}
               onOpenUserOverride={(uid) => {
                 setFocusUserId(uid);
@@ -421,7 +464,13 @@ export function App() {
           )}
 
           {tab === 'plugins' && (
-            <ExtensionCenterView users={users} stores={stores} onNotify={notify} />
+            <ExtensionCenterView
+              users={users}
+              stores={stores}
+              onlineOperators={onlineOperators}
+              latestExtension={latestExtension}
+              onNotify={notify}
+            />
           )}
 
           {tab === 'help' && <HelpView />}

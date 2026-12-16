@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  applyStoreToState,
   formatDateKey,
   generateId,
   type AiAnalysisScope,
@@ -150,9 +151,10 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [insightRes, analysisRes] = await Promise.all([
+      const [insightRes, analysisRes, jobsRes] = await Promise.all([
         cloudAdminApi.getTopicInsights(rangeParams),
         cloudAdminApi.getAiAnalyses(),
+        cloudAdminApi.listAiAnalysisJobs(),
       ]);
       if (insightRes.ok) {
         setInsights(insightRes.insights);
@@ -161,6 +163,20 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
       }
       if (analysisRes.ok) {
         setAnalyses(analysisRes.analyses);
+      }
+      if (jobsRes.ok && Array.isArray(jobsRes.jobs)) {
+        const runningJob = jobsRes.jobs.find((j) => j.status === 'running');
+        if (runningJob) {
+          setAnalysisJob(runningJob);
+          setAnalyzing(true);
+          setAnalysisStartedAt(runningJob.createdAt);
+          setAnalysisElapsed(Math.max(0, Math.floor((Date.now() - runningJob.createdAt) / 1000)));
+        } else if (!analysisJob && jobsRes.jobs[0]?.status === 'failed') {
+          const recentFailed = jobsRes.jobs[0];
+          if (Date.now() - recentFailed.updatedAt < 5 * 60_000) {
+            setAnalysisJob(recentFailed);
+          }
+        }
       }
     } finally {
       setLoading(false);
@@ -278,6 +294,13 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
         return;
       }
       let nextState = JSON.parse(JSON.stringify(cfg.state)) as typeof cfg.state;
+      if (
+        sourceAnalysis.storeId &&
+        nextState.stores.some((store) => store.id === sourceAnalysis.storeId) &&
+        nextState.activeStoreId !== sourceAnalysis.storeId
+      ) {
+        nextState = applyStoreToState(nextState, sourceAnalysis.storeId);
+      }
       let addedFaqs = 0;
       let addedWarmups = 0;
       let improvedReplies = 0;

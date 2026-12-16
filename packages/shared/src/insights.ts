@@ -67,7 +67,103 @@ export function filterTopicRecordsBySender(
   });
 }
 
-export function aggregateTopicInsights(records: CloudTopicRecord[]): CloudTopicInsights {
+function authorMatchesStorePrefix(
+  author?: string,
+  storeName?: string,
+  roomTitle?: string,
+): boolean {
+  const trimmed = String(author || '').trim();
+  const maskedMatch = trimmed.match(/^([\u4e00-\u9fa5A-Za-z0-9])\*{2,}$/);
+  if (!maskedMatch) return false;
+  const prefix = maskedMatch[1].toLowerCase();
+  const candidates = [storeName, roomTitle]
+    .map((v) => String(v || '').trim())
+    .filter((v) => v && v !== '未绑定店铺' && v !== '默认店铺');
+  return candidates.some((candidate) => candidate.charAt(0).toLowerCase() === prefix);
+}
+
+const STORE_ANCHOR_BROADCAST_RE =
+  /(不要拍\d*号?原价|免费升级|点关注有福利|店铺大额补贴|爆款榜第|我们不是市面上|我们直播\d+年|个人店铺.{0,12}关店|黑标保障|黑标旗舰|直播间这款|升级名额有限|价值\d+.*赠品|错过等一年|卖了[\d.一二三四五六七八九十万]+套)/;
+const STORE_ANCHOR_MENTION_RE =
+  /(免费升级|店铺.*补贴|直播间这款|拍下|黑金岩板|滑轨|官方|旗舰)/;
+
+export function inferStoreAnchorRecords(records: CloudTopicRecord[]): CloudTopicRecord[] {
+  const anchorKeys = new Map<string, number[]>();
+  const prefixRepeatCounts = new Map<string, number>();
+
+  for (const rec of records) {
+    const norm = normalizeText(rec.text) || String(rec.text || '').trim();
+    if (!norm) continue;
+    const key = `${rec.roomId || ''}::${(rec.author || '').trim()}::${norm}`;
+    if (rec.isAnchor) {
+      const list = anchorKeys.get(key) || [];
+      list.push(rec.timestamp || 0);
+      anchorKeys.set(key, list);
+    }
+    if (
+      !rec.isSystem &&
+      !rec.isQuestion &&
+      norm.length >= 14 &&
+      !/[?？]/.test(rec.text || '') &&
+      authorMatchesStorePrefix(rec.author, rec.storeName, rec.roomTitle)
+    ) {
+      prefixRepeatCounts.set(key, (prefixRepeatCounts.get(key) || 0) + 1);
+    }
+  }
+
+  return records.map((rec) => {
+    if (rec.isSystem) {
+      return {
+        ...rec,
+        messageKind: classifyTopicMessage(rec),
+      };
+    }
+    if (rec.isAnchor) {
+      const next: CloudTopicRecord = {
+        ...rec,
+        isAnchor: true,
+        isQuestion: false,
+      };
+      next.messageKind = classifyTopicMessage(next);
+      return next;
+    }
+
+    const text = String(rec.text || '').trim();
+    const norm = normalizeText(text) || text;
+    const key = `${rec.roomId || ''}::${(rec.author || '').trim()}::${norm}`;
+    const anchorTimes = anchorKeys.get(key);
+    const matchesCrossOperatorAnchor = Boolean(
+      anchorTimes?.some((ts) => Math.abs((rec.timestamp || 0) - ts) <= 120_000),
+    );
+
+    const matchesPrefixHeuristic =
+      !rec.isQuestion &&
+      authorMatchesStorePrefix(rec.author, rec.storeName, rec.roomTitle) &&
+      (STORE_ANCHOR_BROADCAST_RE.test(text) ||
+        (/^@\S+\s+/.test(text) && STORE_ANCHOR_MENTION_RE.test(text)) ||
+        ((prefixRepeatCounts.get(key) || 0) >= 2 &&
+          norm.length >= 14 &&
+          !/[?？]/.test(text)));
+
+    if (matchesCrossOperatorAnchor || matchesPrefixHeuristic) {
+      const next: CloudTopicRecord = {
+        ...rec,
+        isAnchor: true,
+        isQuestion: false,
+      };
+      next.messageKind = classifyTopicMessage(next);
+      return next;
+    }
+
+    return {
+      ...rec,
+      messageKind: classifyTopicMessage(rec),
+    };
+  });
+}
+
+export function aggregateTopicInsights(rawRecords: CloudTopicRecord[]): CloudTopicInsights {
+  const records = inferStoreAnchorRecords(rawRecords);
   let totalQuestions = 0;
   let normalBuyerMessageCount = 0;
   let luckyBagSpamCount = 0;

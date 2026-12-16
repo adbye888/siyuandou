@@ -1,10 +1,19 @@
 import React, { useState } from 'react';
-import type { CloudUserPublic, CloudUserRole, StoreProfile } from '@douyin-assistant/shared';
+import {
+  compareExtensionVersions,
+  type CloudOnlineOperator,
+  type CloudUserPublic,
+  type CloudUserRole,
+  type ExtensionLatestInfo,
+  type StoreProfile,
+} from '@douyin-assistant/shared';
 import { cloudAdminApi } from '../api';
 
 interface UsersViewProps {
   users: CloudUserPublic[];
   stores: StoreProfile[];
+  onlineOperators?: CloudOnlineOperator[];
+  latestExtension?: ExtensionLatestInfo | null;
   onRefresh: () => Promise<void>;
   onOpenUserOverride: (userId: string) => void;
   onNotify: (msg: string, err?: boolean) => void;
@@ -13,6 +22,8 @@ interface UsersViewProps {
 export function UsersView({
   users,
   stores,
+  onlineOperators = [],
+  latestExtension,
   onRefresh,
   onOpenUserOverride,
   onNotify,
@@ -258,6 +269,23 @@ export function UsersView({
                   </td>
                   <td>
                     <strong>{u.displayName}</strong>
+                    {(() => {
+                      const online = onlineOperators.find((op) => op.userId === u.id);
+                      if (!online) return null;
+                      const comp = compareExtensionVersions({
+                        clientType: online.clientType,
+                        clientAppVersion: online.appVersion,
+                        clientBuildId: online.buildId,
+                        latest: latestExtension,
+                      });
+                      return (
+                        <div className="row wrap" style={{ marginTop: 4, gap: 4 }}>
+                          <span className={`tag ${comp.isOutdated ? 'amber' : 'ok'}`}>
+                            在线 · {online.appVersion && online.appVersion !== 'unknown' ? `v${online.appVersion}` : '旧版'} · {comp.label}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td>{u.username}</td>
                   <td>

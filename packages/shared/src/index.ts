@@ -7,3 +7,5 @@ export * from './llm.js';
 export * from './bundle.js';
 export * from './kpi.js';
 export * from './insights.js';
+export * from './extension-version.js';
+export * from './knowledge-templates.js';

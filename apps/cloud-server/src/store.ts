@@ -31,6 +31,8 @@ import {
   type ConfigBundleImportSummary,
   type ConfigBundlePackage,
   type ConfigBundleSectionKey,
+  type ExtensionBuildRecord,
+  type ExtensionLatestInfo,
   type KpiTargetsConfig,
   type OperatorActionEvent,
 } from '@douyin-assistant/shared';
@@ -102,6 +104,7 @@ export class CloudDataStore {
   private overrides = new Map<string, CloudUserOverride>();
   private eventIdsByDate = new Map<string, Set<string>>();
   private extensionPackages: StoredExtensionPackage[] = [];
+  private extensionBuilds: ExtensionBuildRecord[] = [];
   private aiAnalyses: CloudAiAnalysisResult[] = [];
 
   constructor(dataDir: string, options?: { jwtSecret?: string; adminPassword?: string }) {
@@ -117,6 +120,7 @@ export class CloudDataStore {
     this.loadOrInitTeamConfig();
     this.loadOverrides();
     this.loadExtensionPackages();
+    this.loadExtensionBuilds();
     this.loadAiAnalyses();
   }
 
@@ -134,6 +138,9 @@ export class CloudDataStore {
   }
   private get extensionPackagesPath() {
     return resolve(this.dataDir, 'extension-packages.json');
+  }
+  private get extensionBuildsPath() {
+    return resolve(this.dataDir, 'extension-builds.json');
   }
   private get aiAnalysesPath() {
     return resolve(this.dataDir, 'ai-analyses.json');
@@ -232,6 +239,13 @@ export class CloudDataStore {
       : [];
   }
 
+  private loadExtensionBuilds(): void {
+    const loaded = readJsonOrNull<ExtensionBuildRecord[]>(this.extensionBuildsPath);
+    this.extensionBuilds = Array.isArray(loaded)
+      ? loaded.filter((item) => item?.buildId && typeof item?.revision === 'number')
+      : [];
+  }
+
   private loadAiAnalyses(): void {
     const loaded = readJsonOrNull<CloudAiAnalysisResult[]>(this.aiAnalysesPath);
     this.aiAnalyses = Array.isArray(loaded) ? loaded.filter((item) => item?.id) : [];
@@ -251,6 +265,10 @@ export class CloudDataStore {
 
   private saveExtensionPackages(): void {
     writeJsonAtomic(this.extensionPackagesPath, this.extensionPackages);
+  }
+
+  private saveExtensionBuilds(): void {
+    writeJsonAtomic(this.extensionBuildsPath, this.extensionBuilds);
   }
 
   private saveAiAnalyses(): void {
@@ -673,15 +691,73 @@ export class CloudDataStore {
     return { ok: true };
   }
 
-  markExtensionPackageDownloaded(id: string): void {
+  markExtensionPackageDownloaded(
+    id: string,
+    meta?: { appVersion?: string; buildId?: string; buildRevision?: number },
+  ): void {
     const idx = this.extensionPackages.findIndex((item) => item.id === id);
     if (idx === -1) return;
     this.extensionPackages[idx] = {
       ...this.extensionPackages[idx],
       downloadCount: this.extensionPackages[idx].downloadCount + 1,
       lastDownloadedAt: Date.now(),
+      ...(meta?.appVersion ? { lastDownloadAppVersion: meta.appVersion } : {}),
+      ...(meta?.buildId ? { lastDownloadBuildId: meta.buildId } : {}),
+      ...(typeof meta?.buildRevision === 'number'
+        ? { lastDownloadBuildRevision: meta.buildRevision }
+        : {}),
     };
     this.saveExtensionPackages();
+  }
+
+  recordExtensionBuild(input: {
+    buildId: string;
+    appVersion: string;
+    builtAt: number;
+  }): ExtensionLatestInfo {
+    const existingIdx = this.extensionBuilds.findIndex((item) => item.buildId === input.buildId);
+    if (existingIdx !== -1) {
+      const existing = this.extensionBuilds[existingIdx];
+      if (existing.appVersion !== input.appVersion) {
+        this.extensionBuilds[existingIdx] = {
+          ...existing,
+          appVersion: input.appVersion,
+        };
+        this.saveExtensionBuilds();
+      }
+      const current = this.extensionBuilds[existingIdx];
+      return {
+        appVersion: current.appVersion,
+        buildId: current.buildId,
+        revision: current.revision,
+        builtAt: current.builtAt,
+        history: [...this.extensionBuilds],
+      };
+    }
+
+    const maxRevision = this.extensionBuilds.reduce(
+      (max, item) => Math.max(max, item.revision || 0),
+      0,
+    );
+    const entry: ExtensionBuildRecord = {
+      buildId: input.buildId,
+      appVersion: input.appVersion,
+      revision: maxRevision + 1,
+      builtAt: input.builtAt,
+    };
+    this.extensionBuilds = [...this.extensionBuilds, entry].slice(-100);
+    this.saveExtensionBuilds();
+    return {
+      appVersion: entry.appVersion,
+      buildId: entry.buildId,
+      revision: entry.revision,
+      builtAt: entry.builtAt,
+      history: [...this.extensionBuilds],
+    };
+  }
+
+  getExtensionBuildHistory(): ExtensionBuildRecord[] {
+    return [...this.extensionBuilds];
   }
 
   markExtensionPackageActivated(id: string): void {
