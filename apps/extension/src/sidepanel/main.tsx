@@ -4,6 +4,7 @@ import {
   ALL_BUNDLE_SECTION_KEYS,
   APP_FULL_TITLE,
   applyLlmProfileToConfig,
+  copyStoreLibraryBetweenStores,
   computeOperatorKpi,
   createDefaultStateBundle,
   createWarmupFromQuestion,
@@ -29,6 +30,7 @@ import {
   summarizeLlmMetrics,
   summarizePauseSamples,
   summarizeTopics,
+  STORE_LIBRARY_SECTIONS,
   type AssistantStateBundle,
   type AutoDraftMode,
   type BlockMatchMode,
@@ -50,6 +52,7 @@ import {
   type ReasoningEffort,
   type RemoteNoticePayload,
   type RoomStatus,
+  type StoreLibrarySectionKey,
   type StreamKeepaliveStatus,
   type ThinkingParamStyle,
   type TopicRecord,
@@ -152,6 +155,12 @@ function SidePanelApp() {
   const [bundleIncludeKeys, setBundleIncludeKeys] = useState(false);
 
   const [importText, setImportText] = useState('');
+  const [copySourceStoreId, setCopySourceStoreId] = useState('');
+  const [copySections, setCopySections] = useState<StoreLibrarySectionKey[]>(
+    STORE_LIBRARY_SECTIONS.map((item) => item.key),
+  );
+  const [copyMode, setCopyMode] = useState<'append' | 'replace'>('append');
+  const [copyBusy, setCopyBusy] = useState(false);
   const [testResult, setTestResult] = useState<LlmTestResult | null>(null);
   const [testingLlm, setTestingLlm] = useState(false);
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
@@ -390,6 +399,38 @@ function SidePanelApp() {
       setState(res.state);
       const active = res.state.stores.find((s) => s.id === res.state!.activeStoreId);
       notify(`已切换到店铺「${active?.name || storeId}」`);
+    }
+  };
+
+  const handleCopyStoreLibrary = async () => {
+    if (!copySourceStoreId) {
+      notify('请先选择来源店铺', true);
+      return;
+    }
+    if (copySections.length === 0) {
+      notify('请至少选择一个要复制的模块', true);
+      return;
+    }
+    setCopyBusy(true);
+    try {
+      const result = copyStoreLibraryBetweenStores(state, {
+        sourceStoreId: copySourceStoreId,
+        targetStoreId: state.activeStoreId,
+        sections: copySections,
+        mode: copyMode,
+      });
+      const copiedTotal = Object.values(result.copied).reduce((sum, count) => sum + count, 0);
+      const skippedTotal = Object.values(result.skipped).reduce((sum, count) => sum + count, 0);
+      if (copiedTotal === 0 && skippedTotal === 0) {
+        notify('没有可复制的内容', true);
+        return;
+      }
+      await persistState(
+        result.nextState,
+        `已复制 ${copiedTotal} 条到当前店${skippedTotal > 0 ? `，跳过 ${skippedTotal} 条重复内容` : ''}`,
+      );
+    } finally {
+      setCopyBusy(false);
     }
   };
 
@@ -1405,6 +1446,69 @@ function SidePanelApp() {
                 })}
               </div>
             )}
+
+            <details className="sp-card">
+              <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                跨店复制话术 / 资料（当前：
+                {state.stores.find((store) => store.id === state.activeStoreId)?.name || '默认店铺'}）
+              </summary>
+              <div className="sp-row wrap" style={{ marginTop: 6 }}>
+                <select
+                  className="sp-select"
+                  style={{ flex: 1, minWidth: 150 }}
+                  value={copySourceStoreId}
+                  onChange={(e) => setCopySourceStoreId(e.target.value)}
+                >
+                  <option value="">选择来源店铺</option>
+                  {state.stores
+                    .filter((store) => store.id !== state.activeStoreId)
+                    .map((store) => (
+                      <option key={store.id} value={store.id}>
+                        {store.name}
+                      </option>
+                    ))}
+                </select>
+                <select
+                  className="sp-select"
+                  style={{ width: 118 }}
+                  value={copyMode}
+                  onChange={(e) => setCopyMode(e.target.value as 'append' | 'replace')}
+                >
+                  <option value="append">追加去重</option>
+                  <option value="replace">覆盖模块</option>
+                </select>
+              </div>
+              <div className="sp-row wrap" style={{ marginTop: 6 }}>
+                {STORE_LIBRARY_SECTIONS.map((item) => {
+                  const checked = copySections.includes(item.key);
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      className={`sp-btn ${checked ? 'primary' : ''}`}
+                      onClick={() =>
+                        setCopySections(
+                          checked
+                            ? copySections.filter((key) => key !== item.key)
+                            : [...copySections, item.key],
+                        )
+                      }
+                    >
+                      {checked ? '✓ ' : ''}
+                      {item.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                className="sp-btn success"
+                style={{ width: '100%', marginTop: 6 }}
+                disabled={copyBusy || !copySourceStoreId || copySections.length === 0}
+                onClick={() => void handleCopyStoreLibrary()}
+              >
+                {copyBusy ? '复制中...' : '复制到当前店铺'}
+              </button>
+            </details>
 
             <details className="sp-card">
               <summary style={{ cursor: 'pointer', fontWeight: 600 }}>

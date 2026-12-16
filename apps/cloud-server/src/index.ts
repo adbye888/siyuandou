@@ -848,6 +848,14 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const summary = computeOperatorKpi(events, targets);
         const online = getOnlineOperators();
         const visibleEvents = events.filter((event) => event.actionType !== 'keepalive_recover');
+        let latestExtensionBuildId: string | undefined;
+        try {
+          if (existsSync(resolve(extensionDistDir, 'manifest.json'))) {
+            latestExtensionBuildId = computeExtensionBuildId(extensionDistDir);
+          }
+        } catch {
+          latestExtensionBuildId = undefined;
+        }
         sendJson(res, 200, {
           ok: true,
           date,
@@ -856,6 +864,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           summary,
           targets,
           configVersion: store.getTeamRawState().configVersion,
+          latestExtensionAppVersion: APP_SEMVER,
+          latestExtensionBuildId,
           recentEvents: visibleEvents.slice(0, 50),
         });
         return;
@@ -1691,6 +1701,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             sessionOps: p.sessionOps,
             sessionWarmups: p.sessionWarmups,
             sessionReplies: p.sessionReplies,
+            ...(p.appVersion ? { appVersion: p.appVersion } : {}),
+            ...(p.buildId ? { buildId: p.buildId } : {}),
             ...(p.lastActionAt ? { lastActionAt: p.lastActionAt } : {}),
             ...(p.lastActionText ? { lastActionText: p.lastActionText } : {}),
           };

@@ -5,12 +5,14 @@ import {
   applyLlmProfileToConfig,
   applyStoreToState,
   CONFIG_BUNDLE_SECTIONS,
+  copyStoreLibraryBetweenStores,
   createStoreProfile,
   DEFAULT_KPI_TARGETS,
   extractProfileFromConfig,
   extractProvidersPayload,
   generateId,
   LLM_PRESETS,
+  STORE_LIBRARY_SECTIONS,
   type AssistantStateBundle,
   type CloudUserPublic,
   type ConfigBundleImportMode,
@@ -19,6 +21,7 @@ import {
   type LlmBenchmarkMode,
   type LlmBenchmarkResponse,
   type PromptVariableKey,
+  type StoreLibrarySectionKey,
   type WorkspaceRoleMode,
   PROMPT_VARIABLES,
 } from '@douyin-assistant/shared';
@@ -61,6 +64,12 @@ export function RemoteControlView({
   const [newStoreName, setNewStoreName] = useState('');
   const [newStoreRoomIds, setNewStoreRoomIds] = useState('');
   const [newStoreTitleKeywords, setNewStoreTitleKeywords] = useState('');
+  const [copySourceStoreId, setCopySourceStoreId] = useState('');
+  const [copyTargetStoreId, setCopyTargetStoreId] = useState('');
+  const [copySections, setCopySections] = useState<StoreLibrarySectionKey[]>(
+    STORE_LIBRARY_SECTIONS.map((item) => item.key),
+  );
+  const [copyMode, setCopyMode] = useState<'append' | 'replace'>('append');
 
   // Per-user remote override state
   const [selectedUserId, setSelectedUserId] = useState(focusUserId || '');
@@ -266,6 +275,42 @@ export function RemoteControlView({
     } else {
       onNotify(res.error || '保存失败', true);
     }
+  };
+
+  const handleCopyStoreLibrary = () => {
+    const targetStoreId = copyTargetStoreId || state.activeStoreId;
+    if (!copySourceStoreId) {
+      onNotify('请先选择来源店铺', true);
+      return;
+    }
+    if (copySourceStoreId === targetStoreId) {
+      onNotify('来源店铺和目标店铺不能相同', true);
+      return;
+    }
+    if (copySections.length === 0) {
+      onNotify('请至少选择一个要复制的模块', true);
+      return;
+    }
+    const result = copyStoreLibraryBetweenStores(state, {
+      sourceStoreId: copySourceStoreId,
+      targetStoreId,
+      sections: copySections,
+      mode: copyMode,
+    });
+    const copiedTotal = Object.values(result.copied).reduce((sum, count) => sum + count, 0);
+    const skippedTotal = Object.values(result.skipped).reduce((sum, count) => sum + count, 0);
+    if (copiedTotal === 0 && skippedTotal === 0) {
+      onNotify('没有可复制的内容', true);
+      return;
+    }
+    setState(result.nextState);
+    const sourceName = state.stores.find((store) => store.id === copySourceStoreId)?.name || '来源店';
+    const targetName = state.stores.find((store) => store.id === targetStoreId)?.name || '目标店';
+    onNotify(
+      `已从「${sourceName}」复制 ${copiedTotal} 条到「${targetName}」${
+        skippedTotal > 0 ? `，跳过 ${skippedTotal} 条重复内容` : ''
+      }。请点击右上角保存并下发`,
+    );
   };
 
   return (
@@ -805,11 +850,109 @@ export function RemoteControlView({
           </div>
 
           <div className="card">
-            <strong>多店铺配置与直播间自动识别（当前 {state.stores.length} 个店铺）</strong>
+            <div className="row wrap">
+              <strong>多店铺配置与直播间自动识别（当前 {state.stores.length} 个店铺）</strong>
+              <span className="tag ok">
+                当前编辑：
+                {state.stores.find((store) => store.id === state.activeStoreId)?.name || '默认店铺'}
+              </span>
+            </div>
             <div className="muted">
               修改店铺名称或房间号/标题关键词后，点击右上角“保存并立即远程下发给员工”；员工插件进入匹配直播间会自动切店。
             </div>
-            {state.stores.map((store) => (
+
+            <div className="subbox">
+              <strong>跨店复制题库 / 话术</strong>
+              <div className="row wrap">
+                <select
+                  className="select"
+                  style={{ width: 190 }}
+                  value={copySourceStoreId}
+                  onChange={(e) => setCopySourceStoreId(e.target.value)}
+                >
+                  <option value="">选择来源店铺</option>
+                  {state.stores
+                    .filter((store) => store.id !== (copyTargetStoreId || state.activeStoreId))
+                    .map((store) => (
+                      <option key={store.id} value={store.id}>
+                        {store.name}
+                      </option>
+                    ))}
+                </select>
+                <span className="muted">复制到</span>
+                <select
+                  className="select"
+                  style={{ width: 190 }}
+                  value={copyTargetStoreId || state.activeStoreId}
+                  onChange={(e) => {
+                    const nextTarget = e.target.value;
+                    setCopyTargetStoreId(nextTarget);
+                    if (copySourceStoreId === nextTarget) setCopySourceStoreId('');
+                  }}
+                >
+                  {state.stores.map((store) => (
+                    <option key={store.id} value={store.id}>
+                      {store.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="select"
+                  style={{ width: 150 }}
+                  value={copyMode}
+                  onChange={(e) => setCopyMode(e.target.value as 'append' | 'replace')}
+                >
+                  <option value="append">追加并去重</option>
+                  <option value="replace">覆盖对应模块</option>
+                </select>
+                <button
+                  className="btn primary"
+                  disabled={!copySourceStoreId || copySections.length === 0}
+                  onClick={handleCopyStoreLibrary}
+                >
+                  执行跨店复制
+                </button>
+              </div>
+              <div className="chip-row">
+                {STORE_LIBRARY_SECTIONS.map((item) => {
+                  const checked = copySections.includes(item.key);
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      className={`chip ${checked ? 'active' : ''}`}
+                      onClick={() =>
+                        setCopySections(
+                          checked
+                            ? copySections.filter((key) => key !== item.key)
+                            : [...copySections, item.key],
+                        )
+                      }
+                    >
+                      {checked ? '✓ ' : ''}
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {[...state.stores]
+              .sort(
+                (a, b) =>
+                  Number(b.id === state.activeStoreId) -
+                  Number(a.id === state.activeStoreId),
+              )
+              .map((store) => {
+              const faqCount =
+                store.id === state.activeStoreId ? state.faqs.length : store.faqs.length;
+              const warmupCount =
+                store.id === state.activeStoreId ? state.warmups.length : store.warmups.length;
+              const docCount =
+                store.id === state.activeStoreId
+                  ? state.knowledgeDocs.length
+                  : store.knowledgeDocs.length;
+              return (
               <div key={store.id} className="subbox">
                 <div className="row wrap">
                   <input
@@ -898,8 +1041,16 @@ export function RemoteControlView({
                     删除
                   </button>
                 </div>
+                <div className="row wrap muted">
+                  <span>FAQ {faqCount}</span>
+                  <span>知识库 {docCount}</span>
+                  <span>暖场 {warmupCount}</span>
+                  <span>商品 {store.products.length}</span>
+                  <span>快捷话术 {store.scripts.length}</span>
+                </div>
               </div>
-            ))}
+              );
+            })}
             <div className="row wrap">
               <input
                 className="input"

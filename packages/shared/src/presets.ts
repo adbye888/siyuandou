@@ -2,6 +2,7 @@ import type {
   AssistantStateBundle,
   BlockRule,
   CloudSyncConfig,
+  FaqItem,
   FilterConfig,
   IdleWarmupConfig,
   KnowledgeDocItem,
@@ -10,11 +11,15 @@ import type {
   LlmPresetId,
   LlmProfile,
   PromptVariableKey,
+  ProductItem,
+  QuickScriptItem,
+  ReminderRule,
   SelectorConfig,
   StoreLlmOverride,
   StoreMatchRules,
   StoreProfile,
   StreamKeepaliveConfig,
+  WarmupTopicItem,
 } from './types.js';
 
 export const MIN_IDLE_WARMUP_SECONDS = 15;
@@ -593,6 +598,257 @@ export function applyStoreToState(
       promptKeywords: [...(target.streamKeepaliveConfig.promptKeywords || [])],
     },
   };
+}
+
+type StoreLibraryArrayMap = {
+  faqs: FaqItem[];
+  products: ProductItem[];
+  knowledgeDocs: KnowledgeDocItem[];
+  warmups: WarmupTopicItem[];
+  scripts: QuickScriptItem[];
+  reminders: ReminderRule[];
+};
+
+export type StoreLibrarySectionKey = keyof StoreLibraryArrayMap;
+
+export const STORE_LIBRARY_SECTIONS: Array<{
+  key: StoreLibrarySectionKey;
+  label: string;
+  shortLabel: string;
+}> = [
+  { key: 'faqs', label: 'FAQ 问答库', shortLabel: 'FAQ' },
+  { key: 'products', label: '商品参数库', shortLabel: '商品' },
+  { key: 'knowledgeDocs', label: '资料库 / 知识库', shortLabel: '知识库' },
+  { key: 'warmups', label: '暖场话术库', shortLabel: '暖场' },
+  { key: 'scripts', label: '快捷话术', shortLabel: '快捷话术' },
+  { key: 'reminders', label: '定时人工提醒', shortLabel: '提醒' },
+];
+
+export interface StoreLibraryCopyResult {
+  nextState: AssistantStateBundle;
+  copied: Record<StoreLibrarySectionKey, number>;
+  skipped: Record<StoreLibrarySectionKey, number>;
+}
+
+function emptyStoreLibraryCounts(): Record<StoreLibrarySectionKey, number> {
+  return {
+    faqs: 0,
+    products: 0,
+    knowledgeDocs: 0,
+    warmups: 0,
+    scripts: 0,
+    reminders: 0,
+  };
+}
+
+function normalizeCopyKey(value: string): string {
+  return (value || '').trim().toLowerCase().replace(/\s+/g, '');
+}
+
+function getStoreLibrarySnapshot(
+  state: AssistantStateBundle,
+  storeId: string,
+): StoreLibraryArrayMap | null {
+  const store = state.stores.find((item) => item.id === storeId);
+  if (!store) return null;
+  if (store.id === state.activeStoreId) {
+    return {
+      faqs: state.faqs,
+      products: state.products,
+      knowledgeDocs: state.knowledgeDocs,
+      warmups: state.warmups,
+      scripts: state.scripts,
+      reminders: state.reminders,
+    };
+  }
+  return {
+    faqs: store.faqs,
+    products: store.products,
+    knowledgeDocs: store.knowledgeDocs,
+    warmups: store.warmups,
+    scripts: store.scripts,
+    reminders: store.reminders,
+  };
+}
+
+type StoreLibraryItem =
+  | FaqItem
+  | ProductItem
+  | KnowledgeDocItem
+  | WarmupTopicItem
+  | QuickScriptItem
+  | ReminderRule;
+
+type StoreLibraryArray = StoreLibraryItem[];
+
+function cloneStoreLibraryItem(
+  section: StoreLibrarySectionKey,
+  item: StoreLibraryItem,
+): StoreLibraryItem {
+  switch (section) {
+    case 'faqs': {
+      const faq = item as FaqItem;
+      return {
+        ...faq,
+        id: generateId('faq'),
+        keywords: [...(faq.keywords || [])],
+      };
+    }
+    case 'products': {
+      const product = item as ProductItem;
+      return { ...product, id: generateId('prod') };
+    }
+    case 'knowledgeDocs': {
+      const doc = item as KnowledgeDocItem;
+      return {
+        ...doc,
+        id: generateId('doc'),
+        tags: [...(doc.tags || [])],
+      };
+    }
+    case 'warmups': {
+      const warmup = item as WarmupTopicItem;
+      return { ...warmup, id: generateId('warmup') };
+    }
+    case 'scripts': {
+      const script = item as QuickScriptItem;
+      return { ...script, id: generateId('script') };
+    }
+    case 'reminders': {
+      const reminder = item as ReminderRule;
+      const { lastRemindedAt: _lastRemindedAt, ...rest } = reminder;
+      return { ...rest, id: generateId('rem') };
+    }
+    default:
+      return item;
+  }
+}
+
+function storeLibraryDedupKey(
+  section: StoreLibrarySectionKey,
+  item: StoreLibraryItem,
+): string {
+  switch (section) {
+    case 'faqs':
+      return normalizeCopyKey((item as FaqItem).question);
+    case 'products': {
+      const product = item as ProductItem;
+      return `${normalizeCopyKey(product.linkNo)}::${normalizeCopyKey(product.name)}`;
+    }
+    case 'knowledgeDocs':
+      return normalizeCopyKey((item as KnowledgeDocItem).title);
+    case 'warmups':
+      return normalizeCopyKey((item as WarmupTopicItem).text);
+    case 'scripts':
+      return normalizeCopyKey((item as QuickScriptItem).title);
+    case 'reminders':
+      return normalizeCopyKey((item as ReminderRule).title);
+    default:
+      return '';
+  }
+}
+
+function mergeStoreLibrarySection(
+  section: StoreLibrarySectionKey,
+  current: StoreLibraryArray,
+  source: StoreLibraryArray,
+  mode: 'append' | 'replace',
+): { items: StoreLibraryArray; copied: number; skipped: number } {
+  const incoming = (source as StoreLibraryItem[]).map((item) =>
+    cloneStoreLibraryItem(section, item),
+  );
+  if (mode === 'replace') {
+    return { items: incoming, copied: incoming.length, skipped: 0 };
+  }
+
+  const seen = new Set(
+    (current as StoreLibraryItem[]).map((item) => storeLibraryDedupKey(section, item)),
+  );
+  const fresh: StoreLibraryItem[] = [];
+  let skipped = 0;
+  for (const item of incoming) {
+    const key = storeLibraryDedupKey(section, item);
+    if (seen.has(key)) {
+      skipped += 1;
+      continue;
+    }
+    seen.add(key);
+    fresh.push(item);
+  }
+  return {
+    items: [...(current as StoreLibraryItem[]), ...fresh],
+    copied: fresh.length,
+    skipped,
+  };
+}
+
+function setStoreLibrarySection(
+  target: StoreLibraryArrayMap,
+  section: StoreLibrarySectionKey,
+  items: StoreLibraryArray,
+): void {
+  switch (section) {
+    case 'faqs':
+      target.faqs = items as FaqItem[];
+      break;
+    case 'products':
+      target.products = items as ProductItem[];
+      break;
+    case 'knowledgeDocs':
+      target.knowledgeDocs = items as KnowledgeDocItem[];
+      break;
+    case 'warmups':
+      target.warmups = items as WarmupTopicItem[];
+      break;
+    case 'scripts':
+      target.scripts = items as QuickScriptItem[];
+      break;
+    case 'reminders':
+      target.reminders = items as ReminderRule[];
+      break;
+  }
+}
+
+export function copyStoreLibraryBetweenStores(
+  state: AssistantStateBundle,
+  options: {
+    sourceStoreId: string;
+    targetStoreId: string;
+    sections: StoreLibrarySectionKey[];
+    mode: 'append' | 'replace';
+  },
+): StoreLibraryCopyResult {
+  const copied = emptyStoreLibraryCounts();
+  const skipped = emptyStoreLibraryCounts();
+  const targetStore = state.stores.find((item) => item.id === options.targetStoreId);
+  const sourceLibrary = getStoreLibrarySnapshot(state, options.sourceStoreId);
+  const targetLibrary = getStoreLibrarySnapshot(state, options.targetStoreId);
+  if (!targetStore || !sourceLibrary || !targetLibrary || options.sourceStoreId === options.targetStoreId) {
+    return { nextState: state, copied, skipped };
+  }
+
+  const nextLibrary: StoreLibraryArrayMap = { ...targetLibrary };
+  for (const section of options.sections) {
+    const result = mergeStoreLibrarySection(
+      section,
+      targetLibrary[section] as StoreLibraryArray,
+      sourceLibrary[section] as StoreLibraryArray,
+      options.mode,
+    );
+    setStoreLibrarySection(nextLibrary, section, result.items);
+    copied[section] = result.copied;
+    skipped[section] = result.skipped;
+  }
+
+  const targetIsActive = targetStore.id === state.activeStoreId;
+  const nextState: AssistantStateBundle = {
+    ...state,
+    ...(targetIsActive ? nextLibrary : {}),
+    stores: state.stores.map((store) =>
+      store.id === targetStore.id ? { ...store, ...nextLibrary } : store,
+    ),
+  };
+  return { nextState, copied, skipped };
 }
 
 export function createDefaultKpiTargets(): KpiTargetsConfig {

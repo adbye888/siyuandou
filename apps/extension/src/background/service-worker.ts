@@ -138,7 +138,6 @@ chrome.runtime.onStartup.addListener(() => {
 let activeLiveTabPort: chrome.runtime.Port | null = null;
 let activeLiveTabId: number | null = null;
 let latestKeepaliveStatus: StreamKeepaliveStatus | null = null;
-let lastAutoMatchedRoomKey = '';
 let lastCommentAt = Date.now();
 const swSessionId = generateId('ext_sess');
 const sidepanelPorts = new Set<chrome.runtime.Port>();
@@ -367,7 +366,10 @@ async function applyRemoteCloudConfig(payload: {
       lastSyncAt: Date.now(),
     },
   };
-  const saved = await saveState(next);
+  let saved = await saveState(next);
+  if (!payload.assignedStoreId) {
+    saved = await ensureActiveStoreMatchesRoom(await getRoomStatus(), saved);
+  }
   sendCloudWs({
     type: 'CONFIG_ACK',
     payload: { configVersion: payload.configVersion, appliedAt: Date.now() },
@@ -772,8 +774,12 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
   cloudWs = sock;
 
   const sendExtHeartbeat = async () => {
-    const latest = await getState();
-    const room = await getRoomStatus();
+    const [initialState, room, buildInfo] = await Promise.all([
+      getState(),
+      getRoomStatus(),
+      getLocalExtensionBuildInfo(),
+    ]);
+    const latest = await ensureActiveStoreMatchesRoom(room, initialState);
     const store = latest.stores.find((s) => s.id === latest.activeStoreId);
     sendCloudWs({
       type: 'CLIENT_HEARTBEAT',
@@ -790,6 +796,8 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
         sessionReplies: extSessionReplies,
         lastActionAt: extLastActionAt,
         lastActionText: extLastActionText,
+        appVersion: buildInfo?.appVersion || 'unknown',
+        buildId: buildInfo?.buildId || 'dev',
       },
     });
   };
@@ -974,6 +982,19 @@ async function getRoomStatus(): Promise<RoomStatus> {
       lastUpdated: 0,
     }
   );
+}
+
+async function ensureActiveStoreMatchesRoom(
+  room: RoomStatus,
+  currentState?: AssistantStateBundle,
+): Promise<AssistantStateBundle> {
+  const state = currentState || (await getState());
+  if (!state.autoSwitchStoreByRoom || !room.connected) return state;
+  const matched = matchStoreForRoom(state.stores, room);
+  if (!matched || matched.store.id === state.activeStoreId) return state;
+  const switched = await saveState(applyStoreToState(state, matched.store.id));
+  await pushStateToServerIfBridge(switched);
+  return switched;
 }
 
 async function setRoomStatus(status: RoomStatus): Promise<void> {
@@ -1816,18 +1837,7 @@ chrome.runtime.onConnect.addListener((port) => {
           lastUpdated: Date.now(),
         };
         await setRoomStatus(roomStatusPayload);
-        const roomKey = `${meta.roomId}::${meta.roomTitle}`;
-        if (roomKey !== lastAutoMatchedRoomKey) {
-          lastAutoMatchedRoomKey = roomKey;
-          const st = await getState();
-          if (st.autoSwitchStoreByRoom) {
-            const matched = matchStoreForRoom(st.stores, roomStatusPayload);
-            if (matched && matched.store.id !== st.activeStoreId) {
-              const switched = await saveState(applyStoreToState(st, matched.store.id));
-              await pushStateToServerIfBridge(switched);
-            }
-          }
-        }
+        await ensureActiveStoreMatchesRoom(roomStatusPayload);
       } else if (msg.type === 'COMMENT_CAPTURED') {
         const comment = msg.payload as CommentItem;
         if (!comment.isSystem && !comment.isAnchor) lastCommentAt = Date.now();

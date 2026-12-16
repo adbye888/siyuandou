@@ -573,6 +573,8 @@ export interface CloudOnlineOperator {
   sessionWarmups: number;
   sessionReplies: number;
   configVersion: number;
+  appVersion?: string;
+  buildId?: string;
 }
 
 export interface CloudUserOverride {
@@ -874,6 +876,8 @@ export type CloudWsClientMessage =
         sessionReplies: number;
         lastActionAt?: number;
         lastActionText?: string;
+        appVersion?: string;
+        buildId?: string;
       };
     }
   | { type: 'CLIENT_EVENT'; payload: OperatorActionEvent }

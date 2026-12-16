@@ -12,6 +12,7 @@ import {
   classifyFillActionType,
   classifyTopics,
   computeOperatorKpi,
+  copyStoreLibraryBetweenStores,
   createDefaultLlmConfig,
   createDefaultStateBundle,
   createStoreProfile,
@@ -726,6 +727,88 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(backToA.activeStoreId).toBe('store_a');
     expect(backToA.faqs.length).toBeGreaterThan(5);
     expect(backToA.stores.find((s) => s.id === 'store_b')?.warmups).toEqual([]);
+  });
+
+  it('copies store library sections with fresh ids and deduplicates appended content', () => {
+    const base = createDefaultStateBundle();
+    const storeA = createStoreProfile({
+      id: 'store_a',
+      name: 'A 店',
+      cloneFrom: base,
+    });
+    const storeB = createStoreProfile({
+      id: 'store_b',
+      name: 'B 店',
+      cloneFrom: base,
+    });
+    storeB.faqs = [
+      {
+        id: 'faq_b1',
+        category: '材质',
+        question: 'B 店专属问题？',
+        keywords: ['专属'],
+        answer: 'B 店专属答复',
+        enabled: true,
+      },
+    ];
+    storeB.warmups = [
+      {
+        id: 'warmup_b1',
+        category: '暖场',
+        text: 'B 店专属暖场问题',
+        enabled: true,
+      },
+    ];
+    const state = {
+      ...base,
+      stores: [storeA, storeB],
+      activeStoreId: 'store_a',
+      faqs: storeA.faqs,
+      warmups: storeA.warmups,
+    };
+
+    const firstCopy = copyStoreLibraryBetweenStores(state, {
+      sourceStoreId: 'store_b',
+      targetStoreId: 'store_a',
+      sections: ['faqs', 'warmups'],
+      mode: 'append',
+    });
+    expect(firstCopy.copied.faqs).toBe(1);
+    expect(firstCopy.copied.warmups).toBe(1);
+    expect(firstCopy.nextState.faqs.some((faq) => faq.question === 'B 店专属问题？')).toBe(true);
+    expect(firstCopy.nextState.faqs.find((faq) => faq.question === 'B 店专属问题？')?.id).not.toBe(
+      'faq_b1',
+    );
+    expect(
+      firstCopy.nextState.stores
+        .find((store) => store.id === 'store_a')
+        ?.faqs.some((faq) => faq.question === 'B 店专属问题？'),
+    ).toBe(true);
+
+    const secondCopy = copyStoreLibraryBetweenStores(firstCopy.nextState, {
+      sourceStoreId: 'store_b',
+      targetStoreId: 'store_a',
+      sections: ['faqs', 'warmups'],
+      mode: 'append',
+    });
+    expect(secondCopy.copied.faqs).toBe(0);
+    expect(secondCopy.skipped.faqs).toBe(1);
+    expect(secondCopy.copied.warmups).toBe(0);
+    expect(secondCopy.skipped.warmups).toBe(1);
+
+    const activeToInactive = copyStoreLibraryBetweenStores(firstCopy.nextState, {
+      sourceStoreId: 'store_a',
+      targetStoreId: 'store_b',
+      sections: ['faqs'],
+      mode: 'append',
+    });
+    expect(activeToInactive.copied.faqs).toBeGreaterThan(0);
+    expect(
+      activeToInactive.nextState.stores
+        .find((store) => store.id === 'store_b')
+        ?.faqs.some((faq) => faq.question.includes('为什么卖几百到一千多')),
+    ).toBe(true);
+    expect(activeToInactive.nextState.faqs).toBe(firstCopy.nextState.faqs);
   });
 
   it('exports partial/full bundles safely and supports incremental merge and selective overwrite', () => {

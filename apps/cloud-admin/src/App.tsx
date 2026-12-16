@@ -100,6 +100,8 @@ export function App() {
   const [users, setUsers] = useState<CloudUserPublic[]>([]);
   const [stores, setStores] = useState<StoreProfile[]>([]);
   const [onlineOperators, setOnlineOperators] = useState<CloudOnlineOperator[]>([]);
+  const [latestExtensionAppVersion, setLatestExtensionAppVersion] = useState('');
+  const [latestExtensionBuildId, setLatestExtensionBuildId] = useState('');
   const [focusUserId, setFocusUserId] = useState<string | undefined>(undefined);
   const [wsConnected, setWsConnected] = useState(false);
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
@@ -136,7 +138,11 @@ export function App() {
     ]);
     if (uRes.ok) setUsers(uRes.users);
     if (cRes.ok && cRes.state?.stores) setStores(cRes.state.stores);
-    if (oRes.ok) setOnlineOperators(oRes.online);
+    if (oRes.ok) {
+      setOnlineOperators(oRes.online);
+      if (oRes.latestExtensionAppVersion) setLatestExtensionAppVersion(oRes.latestExtensionAppVersion);
+      if (oRes.latestExtensionBuildId) setLatestExtensionBuildId(oRes.latestExtensionBuildId);
+    }
   }, []);
 
   useEffect(() => {
@@ -376,6 +382,8 @@ export function App() {
             <DashboardView
               users={users}
               onlineOperators={onlineOperators}
+              latestExtensionAppVersion={latestExtensionAppVersion}
+              latestExtensionBuildId={latestExtensionBuildId}
               onOpenUserOverride={(uid) => {
                 setFocusUserId(uid);
                 setTab('remote');

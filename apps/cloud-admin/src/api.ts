@@ -81,6 +81,8 @@ export const cloudAdminApi = {
       summary: OperatorKpiSummary;
       targets: KpiTargetsConfig;
       configVersion: number;
+      latestExtensionAppVersion?: string;
+      latestExtensionBuildId?: string;
       recentEvents: OperatorActionEvent[];
     }>(`/api/admin/overview?date=${encodeURIComponent(date)}`),
 

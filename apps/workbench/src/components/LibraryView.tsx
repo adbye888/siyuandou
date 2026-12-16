@@ -1,17 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import {
+  applyStoreToState,
+  copyStoreLibraryBetweenStores,
   createWarmupFromQuestion,
   formatDateKey,
   generateId,
   getWarmupGroups,
   hasSimilarWarmup,
   parseWarmupText,
+  STORE_LIBRARY_SECTIONS,
   type AssistantStateBundle,
   type FaqItem,
   type KnowledgeDocItem,
   type ProductItem,
   type QuickScriptItem,
   type ReminderRule,
+  type StoreLibrarySectionKey,
   type TopicSummary,
   type WarmupTopicItem,
 } from '@douyin-assistant/shared';
@@ -65,6 +69,12 @@ export function LibraryView({
   const [warmupGroupFilter, setWarmupGroupFilter] = useState('');
   const [importContent, setImportContent] = useState('');
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
+  const [copySourceStoreId, setCopySourceStoreId] = useState('');
+  const [copySections, setCopySections] = useState<StoreLibrarySectionKey[]>(
+    STORE_LIBRARY_SECTIONS.map((item) => item.key),
+  );
+  const [copyMode, setCopyMode] = useState<'append' | 'replace'>('append');
+  const [copyBusy, setCopyBusy] = useState(false);
 
   // FAQ form + inline edit
   const [faqCat, setFaqCat] = useState('材质工艺');
@@ -141,6 +151,47 @@ export function LibraryView({
   const displayedWarmups = warmupGroupFilter
     ? state.warmups.filter((w) => (w.category || '默认分组').trim() === warmupGroupFilter)
     : state.warmups;
+  const activeStore = state.stores.find((store) => store.id === state.activeStoreId);
+  const copySourceOptions = state.stores.filter((store) => store.id !== state.activeStoreId);
+  const copySourceStore = copySourceOptions.find((store) => store.id === copySourceStoreId);
+
+  const handleSwitchActiveStore = async (storeId: string) => {
+    if (!storeId || storeId === state.activeStoreId) return;
+    const next = applyStoreToState(state, storeId);
+    await onSaveState(next);
+    const target = next.stores.find((store) => store.id === storeId);
+    onNotify(`已切换到「${target?.name || storeId}」，当前话术库已同步切换`);
+  };
+
+  const handleCopyStoreLibrary = async () => {
+    if (!copySourceStoreId) {
+      onNotify('请先选择要从哪个店铺复制', true);
+      return;
+    }
+    if (copySections.length === 0) {
+      onNotify('请至少选择一个要复制的模块', true);
+      return;
+    }
+    setCopyBusy(true);
+    try {
+      const result = copyStoreLibraryBetweenStores(state, {
+        sourceStoreId: copySourceStoreId,
+        targetStoreId: state.activeStoreId,
+        sections: copySections,
+        mode: copyMode,
+      });
+      await onSaveState(result.nextState);
+      const copiedTotal = Object.values(result.copied).reduce((sum, count) => sum + count, 0);
+      const skippedTotal = Object.values(result.skipped).reduce((sum, count) => sum + count, 0);
+      onNotify(
+        `已从「${copySourceStore?.name || '来源店'}」复制 ${copiedTotal} 条到当前店${
+          skippedTotal > 0 ? `，跳过 ${skippedTotal} 条重复内容` : ''
+        }`,
+      );
+    } finally {
+      setCopyBusy(false);
+    }
+  };
 
   const handleImportFaqs = async () => {
     if (!importContent.trim()) {
@@ -269,6 +320,111 @@ export function LibraryView({
 
   return (
     <div className="page-scroll">
+      <div className="card">
+        <div className="between" style={{ flexWrap: 'wrap', gap: 10 }}>
+          <div className="row wrap">
+            <strong>当前编辑店铺</strong>
+            <select
+              className="select"
+              style={{ width: 220 }}
+              value={state.activeStoreId}
+              onChange={(e) => void handleSwitchActiveStore(e.target.value)}
+            >
+              {state.stores.map((store) => (
+                <option key={store.id} value={store.id}>
+                  {store.name}
+                  {store.isDefault ? '（默认兜底）' : ''}
+                </option>
+              ))}
+            </select>
+            <span className="tag ok">{activeStore?.name || '默认店铺'}</span>
+            <span className="tag">
+              FAQ {state.faqs.length} · 知识库 {state.knowledgeDocs.length} · 暖场{' '}
+              {state.warmups.length}
+            </span>
+          </div>
+          <span className={`tag ${state.autoSwitchStoreByRoom !== false ? 'ok' : 'amber'}`}>
+            {state.autoSwitchStoreByRoom !== false ? '进房自动切店已开启' : '进房自动切店已关闭'}
+          </span>
+        </div>
+
+        <div className="subbox">
+          <div className="between" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <strong>从其他店铺复制话术与资料</strong>
+              <div className="muted">
+                追加模式会自动跳过重复问题或标题；覆盖模式会替换当前店对应模块。
+              </div>
+            </div>
+            <div className="row wrap">
+              <select
+                className="select"
+                style={{ width: 200 }}
+                value={copySourceStoreId}
+                onChange={(e) => setCopySourceStoreId(e.target.value)}
+              >
+                <option value="">选择来源店铺</option>
+                {copySourceOptions.map((store) => (
+                  <option key={store.id} value={store.id}>
+                    {store.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="select"
+                style={{ width: 150 }}
+                value={copyMode}
+                onChange={(e) => setCopyMode(e.target.value as 'append' | 'replace')}
+              >
+                <option value="append">追加并去重</option>
+                <option value="replace">覆盖对应模块</option>
+              </select>
+              <button
+                className="btn primary"
+                disabled={copyBusy || !copySourceStoreId || copySections.length === 0}
+                onClick={() => void handleCopyStoreLibrary()}
+              >
+                {copyBusy ? '复制中...' : '复制到当前店'}
+              </button>
+            </div>
+          </div>
+
+          <div className="chip-row">
+            {STORE_LIBRARY_SECTIONS.map((item) => {
+              const checked = copySections.includes(item.key);
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  className={`chip ${checked ? 'active' : ''}`}
+                  onClick={() =>
+                    setCopySections(
+                      checked
+                        ? copySections.filter((key) => key !== item.key)
+                        : [...copySections, item.key],
+                    )
+                  }
+                >
+                  {checked ? '✓ ' : ''}
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {copySourceStore && (
+            <div className="row wrap muted">
+              <span>来源店现有：</span>
+              <span>FAQ {copySourceStore.faqs.length}</span>
+              <span>商品 {copySourceStore.products.length}</span>
+              <span>知识库 {copySourceStore.knowledgeDocs.length}</span>
+              <span>暖场 {copySourceStore.warmups.length}</span>
+              <span>快捷话术 {copySourceStore.scripts.length}</span>
+            </div>
+          )}
+        </div>
+      </div>
+
       <div className="row wrap">
         {(
           [

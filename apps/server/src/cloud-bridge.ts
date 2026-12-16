@@ -2,11 +2,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, resolve } from 'node:path';
 import WebSocket from 'ws';
 import {
+  APP_SEMVER,
   applyConfigBundleImport,
   applyStoreToState,
   formatDateKey,
   generateId,
   isActiveOperatorAction,
+  matchStoreForRoom,
   type AssistantStateBundle,
   type CloudClientStatus,
   type CloudUserPublic,
@@ -51,6 +53,8 @@ export interface CloudBridgeHooks {
     roomId: string;
     roomTitle: string;
     idleSeconds: number;
+    appVersion?: string;
+    buildId?: string;
   };
   onStateApplied: (state: AssistantStateBundle) => void;
   onNotice: (notice: {
@@ -326,7 +330,18 @@ export class CloudBridgeManager {
         lastSyncAt: Date.now(),
       },
     };
-    const saved = this.hooks.storage.saveState(nextState);
+    let saved = this.hooks.storage.saveState(nextState);
+    if (!payload.assignedStoreId && saved.autoSwitchStoreByRoom) {
+      const runtime = this.hooks.getRuntimeInfo();
+      const matched = matchStoreForRoom(saved.stores, {
+        roomId: runtime.roomId,
+        roomTitle: runtime.roomTitle,
+        url: '',
+      });
+      if (matched && matched.store.id !== saved.activeStoreId) {
+        saved = this.hooks.storage.saveState(applyStoreToState(saved, matched.store.id));
+      }
+    }
     this.hooks.onStateApplied(saved);
     this.sendWs({
       type: 'CONFIG_ACK',
@@ -527,6 +542,8 @@ export class CloudBridgeManager {
         sessionReplies: this.sessionReplies,
         lastActionAt: this.lastActionAt,
         lastActionText: this.lastActionText,
+        appVersion: runtime.appVersion || APP_SEMVER,
+        ...(runtime.buildId ? { buildId: runtime.buildId } : {}),
       },
     });
   }

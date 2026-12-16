@@ -16,6 +16,8 @@ import { cloudAdminApi, getStoredToken } from '../api';
 interface DashboardViewProps {
   users: CloudUserPublic[];
   onlineOperators: CloudOnlineOperator[];
+  latestExtensionAppVersion?: string;
+  latestExtensionBuildId?: string;
   onOpenUserOverride: (userId: string) => void;
   onNotify: (msg: string, err?: boolean) => void;
 }
@@ -35,6 +37,8 @@ function formatClock(ts: number): string {
 export function DashboardView({
   users,
   onlineOperators,
+  latestExtensionAppVersion,
+  latestExtensionBuildId,
   onOpenUserOverride,
   onNotify,
 }: DashboardViewProps) {
@@ -144,7 +148,12 @@ export function DashboardView({
       {/* Live Online Monitor + Quick Notice */}
       <div className="card">
         <div className="between" style={{ flexWrap: 'wrap' }}>
-          <strong>实时在线中控监控墙（自动监测是否长时间未操作 / 偷懒）</strong>
+          <div className="row wrap">
+            <strong>实时在线中控监控墙（自动监测是否长时间未操作 / 偷懒）</strong>
+            {latestExtensionAppVersion && (
+              <span className="tag">团队最新插件 v{latestExtensionAppVersion}</span>
+            )}
+          </div>
           <div className="row wrap">
             <select
               className="select"
@@ -208,6 +217,7 @@ export function DashboardView({
               <tr>
                 <th>员工</th>
                 <th>客户端</th>
+                <th>客户端版本</th>
                 <th>所在直播间 & 店铺</th>
                 <th>当前模式</th>
                 <th>本场操作 (暖场 / 答疑)</th>
@@ -219,6 +229,19 @@ export function DashboardView({
             <tbody>
               {onlineOperators.map((op) => {
                 const isIdleAlert = op.idleSeconds >= slackingLimitSec;
+                const isWorkbench = op.clientType === 'workbench';
+                const buildOutdated = Boolean(
+                  !isWorkbench &&
+                    op.buildId &&
+                    latestExtensionBuildId &&
+                    op.buildId !== latestExtensionBuildId,
+                );
+                const buildCurrent = Boolean(
+                  !isWorkbench &&
+                    op.buildId &&
+                    latestExtensionBuildId &&
+                    op.buildId === latestExtensionBuildId,
+                );
                 return (
                   <tr key={`${op.userId}_${op.clientType}`}>
                     <td>
@@ -229,6 +252,20 @@ export function DashboardView({
                       <span className="tag">
                         {op.clientType === 'extension' ? 'Chrome 插件' : '本地工作台'}
                       </span>
+                    </td>
+                    <td>
+                      <div>
+                        <strong>{op.appVersion ? `v${op.appVersion}` : '-'}</strong>
+                      </div>
+                      <div className="muted">
+                        {isWorkbench
+                          ? '工作台'
+                          : op.buildId
+                            ? `构建 ${op.buildId.slice(0, 8)}`
+                            : '版本待上报'}
+                      </div>
+                      {buildOutdated && <span className="tag amber">建议更新</span>}
+                      {buildCurrent && <span className="tag ok">最新</span>}
                     </td>
                     <td>
                       <div>{op.roomTitle || '待连直播间'}</div>

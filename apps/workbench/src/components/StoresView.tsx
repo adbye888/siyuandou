@@ -14,6 +14,7 @@ interface StoresViewProps {
   onSaveState: (next: AssistantStateBundle) => Promise<void>;
   onSwitchStore: (storeId: string) => Promise<void>;
   onBindCurrentRoom: (storeId: string, bindBy?: 'roomId' | 'title' | 'both') => Promise<void>;
+  onOpenLibrary: () => void;
   onNotify: (msg: string, err?: boolean) => void;
 }
 
@@ -30,6 +31,7 @@ export function StoresView({
   onSaveState,
   onSwitchStore,
   onBindCurrentRoom,
+  onOpenLibrary,
   onNotify,
 }: StoresViewProps) {
   const [name, setName] = useState('');
@@ -144,6 +146,9 @@ export function StoresView({
               一键绑定当前直播间到「{activeStore.name}」
             </button>
           )}
+          <button className="btn success" onClick={onOpenLibrary}>
+            编辑当前店话术库
+          </button>
         </div>
       </div>
 
@@ -368,6 +373,15 @@ export function StoresView({
                     切换到此店
                   </button>
                 )}
+                <button
+                  className="btn primary"
+                  onClick={async () => {
+                    if (!isActive) await onSwitchStore(s.id);
+                    onOpenLibrary();
+                  }}
+                >
+                  {isActive ? '编辑话术库' : '切到并编辑话术'}
+                </button>
                 {roomStatus.connected && (
                   <button
                     className="btn primary"

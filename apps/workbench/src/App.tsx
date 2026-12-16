@@ -742,6 +742,10 @@ function App() {
             onSaveState={handleSaveState}
             onSwitchStore={handleSwitchStore}
             onBindCurrentRoom={handleBindCurrentRoom}
+            onOpenLibrary={() => {
+              setLibrarySectionHint(undefined);
+              setNav('library');
+            }}
             onNotify={notify}
           />
         )}
