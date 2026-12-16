@@ -4,6 +4,13 @@ import {
   type StreamKeepaliveStatus,
   type StreamPauseSample,
 } from '@douyin-assistant/shared';
+import {
+  isBlockedPromoText,
+  isPausePromptHintText,
+  normalizePromptText,
+  pickBestResumeCandidate,
+  type ResumeCandidateDescriptor,
+} from './keepalive-matcher.js';
 
 export interface StreamKeepaliveCallbacks {
   getRoomMeta: () => { roomId: string; roomTitle: string; url: string };
@@ -12,20 +19,8 @@ export interface StreamKeepaliveCallbacks {
 }
 
 const RELOAD_STORAGE_KEY = '__douyin_assistant_last_reload_at';
-const PLAYER_CONTROL_TOKENS = [
-  '进入全屏',
-  '退出全屏',
-  '退出网页全屏',
-  '开启小窗',
-  '屏幕旋转',
-  '原画',
-  '超清',
-  '高清',
-  '标清',
-  '倍速',
-  '音量',
-  '静音',
-];
+const EXCLUDED_HOST_SELECTOR = '#douyin-assistant-root, #douyin-live-assistant-host';
+const PROMPT_RECOVERY_COOLDOWN_MS = 12_000;
 
 function describeElementSelector(el: Element): string {
   const tag = el.tagName.toLowerCase();
@@ -52,6 +47,7 @@ export class DouyinStreamKeepalive {
   private lastCommentAt = Date.now();
   private hadActiveCommentsBeforePause = false;
   private lastSampleAt = 0;
+  private lastPromptRecoverAt = 0;
   private pulseInProgress = false;
   private recovering = false;
   private lastPromptText: string | undefined;
@@ -141,14 +137,27 @@ export class DouyinStreamKeepalive {
   private findMainVideo(): HTMLVideoElement | null {
     const videos = [...document.querySelectorAll('video')];
     if (videos.length === 0) return null;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
     let best: HTMLVideoElement | null = null;
-    let bestArea = -1;
+    let bestScore = -1;
     for (const v of videos) {
-      if (v.closest('#douyin-assistant-root')) continue;
+      if (v.closest(EXCLUDED_HOST_SELECTOR)) continue;
       const rect = v.getBoundingClientRect();
-      const area = rect.width * rect.height;
-      if (area > bestArea) {
-        bestArea = area;
+      const area = Math.max(0, rect.width) * Math.max(0, rect.height);
+      const visibleInViewport =
+        rect.width >= 100 &&
+        rect.height >= 100 &&
+        rect.right > 0 &&
+        rect.left < vw &&
+        rect.bottom > 0 &&
+        rect.top < vh;
+      let score = area;
+      if (visibleInViewport) score += 10_000_000;
+      if (!v.paused) score += 2_000_000;
+      if (v.readyState >= 2) score += 1_000_000;
+      if (score > bestScore) {
+        bestScore = score;
         best = v;
       }
     }
@@ -186,7 +195,7 @@ export class DouyinStreamKeepalive {
   }
 
   private isExcludedElement(el: Element): boolean {
-    if (el.closest('#douyin-assistant-root')) return true;
+    if (el.closest(EXCLUDED_HOST_SELECTOR)) return true;
     if (el.closest('#chatInput')) return true;
     if (el.closest('.webcast-chatroom')) return true;
     if (el.closest('[data-slate-editor="true"]')) return true;
@@ -198,27 +207,85 @@ export class DouyinStreamKeepalive {
     if (rect.width < 12 || rect.height < 12) return null;
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden') return null;
+    if (style.pointerEvents === 'none') return null;
     if (Number(style.opacity || '1') <= 0.05) return null;
     return rect;
   }
 
+  private collectQueryRoots(): ParentNode[] {
+    const roots: ParentNode[] = [document];
+    const visited = new Set<ParentNode>([document]);
+    const hostCandidates = document.querySelectorAll(
+      '[class*="xgplayer"], [class*="player"], [id*="player"], [class*="video"]',
+    );
+    for (const host of hostCandidates) {
+      if (this.isExcludedElement(host)) continue;
+      const sr = (host as HTMLElement).shadowRoot;
+      if (sr && !visited.has(sr)) {
+        visited.add(sr);
+        roots.push(sr);
+      }
+    }
+    return roots;
+  }
+
+  private dispatchReliableClick(el: HTMLElement): void {
+    try {
+      el.focus?.({ preventScroll: true });
+    } catch {
+      // Ignore focus errors on non-focusable elements.
+    }
+    const rect = el.getBoundingClientRect();
+    const clientX = Math.round(rect.left + rect.width / 2);
+    const clientY = Math.round(rect.top + rect.height / 2);
+    const mouseInit: MouseEventInit = {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX,
+      clientY,
+      button: 0,
+      buttons: 1,
+    };
+    if (typeof PointerEvent === 'function') {
+      try {
+        el.dispatchEvent(new PointerEvent('pointerdown', { ...mouseInit, pointerType: 'mouse', isPrimary: true }));
+      } catch {
+        // Fallback below
+      }
+    }
+    el.dispatchEvent(new MouseEvent('mousedown', mouseInit));
+    if (typeof PointerEvent === 'function') {
+      try {
+        el.dispatchEvent(new PointerEvent('pointerup', { ...mouseInit, buttons: 0, pointerType: 'mouse', isPrimary: true }));
+      } catch {
+        // Fallback below
+      }
+    }
+    el.dispatchEvent(new MouseEvent('mouseup', { ...mouseInit, buttons: 0 }));
+    el.click();
+  }
+
   private findBottomLeftPrompt(): { element: HTMLElement; text: string; selector: string } | null {
     const customSel = (this.config.customPromptSelector || '').trim();
+    const roots = this.collectQueryRoots();
     if (customSel) {
-      try {
-        const customEl = document.querySelector(customSel);
-        if (customEl instanceof HTMLElement && !this.isExcludedElement(customEl)) {
-          const rect = this.isVisibleElement(customEl);
-          if (rect) {
-            return {
-              element: customEl,
-              text: (customEl.textContent || '').replace(/\s+/g, ' ').trim() || customSel,
-              selector: customSel,
-            };
+      for (const root of roots) {
+        try {
+          const customEl = root.querySelector(customSel);
+          if (customEl instanceof HTMLElement && !this.isExcludedElement(customEl)) {
+            const rect = this.isVisibleElement(customEl);
+            if (rect) {
+              return {
+                element: customEl,
+                text: normalizePromptText(customEl.textContent || '') || customSel,
+                selector: customSel,
+              };
+            }
           }
+        } catch {
+          // ignore invalid user selector
         }
-      } catch {
-        // ignore invalid user selector
       }
     }
 
@@ -231,26 +298,44 @@ export class DouyinStreamKeepalive {
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 720;
 
-    const candidates = document.querySelectorAll(
-      'button, a, [role="button"], [class*="xgplayer"] *, [class*="player"] *, [class*="toast"] *, [class*="tip"] *, [class*="reload"], [class*="resume"], [class*="pause"], div, span',
-    );
+    // 1. Locate floating idle-pause prompt cards first (e.g. "长时间无操作，已暂停播放 / 累计节能 1 分钟").
+    const pauseCards = new Set<Element>();
+    for (const root of roots) {
+      const hintNodes = root.querySelectorAll('div, span, p, strong');
+      for (const node of hintNodes) {
+        if (!(node instanceof HTMLElement)) continue;
+        if (node.children.length > 4) continue;
+        if (this.isExcludedElement(node)) continue;
+        const txt = normalizePromptText(node.textContent || '');
+        if (!isPausePromptHintText(txt)) continue;
+        if (!this.isVisibleElement(node)) continue;
 
-    for (const node of candidates) {
-      if (!(node instanceof HTMLElement)) continue;
-      if (this.isExcludedElement(node)) continue;
-      if (node.children.length > 2 && !node.matches('button, a, [role="button"]')) continue;
-      if (node.querySelectorAll('button').length > 1) continue;
+        let cur: HTMLElement | null = node.parentElement;
+        for (let depth = 0; depth < 4 && cur; depth += 1) {
+          if (cur === document.body || cur === document.documentElement) break;
+          if (this.isExcludedElement(cur)) break;
+          const r = cur.getBoundingClientRect();
+          if (r.width > 650 || r.height > 420) break;
+          if (r.width >= 80 && r.height >= 40) pauseCards.add(cur);
+          cur = cur.parentElement;
+        }
+      }
+    }
 
-      const ariaText = (node.getAttribute('aria-label') || node.getAttribute('title') || '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      const visibleText = (node.textContent || '').replace(/\s+/g, ' ').trim();
-      const text =
-        ariaText && keywords.some((kw) => ariaText.includes(kw)) ? ariaText : visibleText;
-      if (!text || text.length < 2 || text.length > 28) continue;
+    // 2. Score all visible resume-action candidates and pick the highest-priority button.
+    const seenNodes = new Set<HTMLElement>();
+    const descriptors: ResumeCandidateDescriptor<HTMLElement>[] = [];
+    const candidateSelector =
+      'button, a, [role="button"], [class*="xgplayer"] *, [class*="player"] *, [class*="toast"] *, [class*="tip"] *, [class*="reload"], [class*="resume"], [class*="pause"], div, span';
 
-      const controlHits = PLAYER_CONTROL_TOKENS.filter((token) => text.includes(token)).length;
-      if (controlHits >= 2) continue;
+    const pushCandidate = (node: HTMLElement, forceInsidePauseCard = false) => {
+      if (seenNodes.has(node)) return;
+      seenNodes.add(node);
+      if (this.isExcludedElement(node)) return;
+      const rect = this.isVisibleElement(node);
+      if (!rect) return;
+
+      const style = window.getComputedStyle(node);
       const inControlBar = Boolean(
         node.closest(
           '[class*="controls"], [class*="control-bar"], [class*="player-control"], .xgplayer-controls',
@@ -261,45 +346,101 @@ export class DouyinStreamKeepalive {
           '[class*="reload"], [class*="resume"], [class*="reconnect"], .xgplayer-reload, [data-e2e*="reload"], [aria-label*="刷新"], [aria-label*="恢复"]',
         ),
       );
-      if (inControlBar && !dedicatedRecoveryControl) continue;
+      let insidePauseCard = forceInsidePauseCard;
+      if (!insidePauseCard && pauseCards.size > 0) {
+        for (const card of pauseCards) {
+          if (card.contains(node)) {
+            insidePauseCard = true;
+            break;
+          }
+        }
+      }
 
-      const matchedKw = keywords.find((kw) => text.includes(kw));
-      if (!matchedKw) continue;
-      if (text === '刷新' && !dedicatedRecoveryControl) continue;
+      descriptors.push({
+        ref: node,
+        text: node.textContent || '',
+        ariaText: node.getAttribute('aria-label') || node.getAttribute('title') || '',
+        tagName: node.tagName,
+        role: node.getAttribute('role') || '',
+        cursorPointer: style.cursor === 'pointer',
+        inControlBar,
+        dedicatedRecoveryControl,
+        insidePauseCard,
+        childCount: node.children.length,
+        nestedButtonCount: node.querySelectorAll('button').length,
+        rect: {
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+          width: rect.width,
+          height: rect.height,
+        },
+        selector: describeElementSelector(node),
+      });
+    };
 
-      const rect = this.isVisibleElement(node);
-      if (!rect) continue;
-
-      const inBottomLeftScreen = rect.left < vw * 0.65 && rect.bottom > vh * 0.42;
-      const inPlayerOverlay = Boolean(
-        videoRect &&
-          rect.left >= videoRect.left - 20 &&
-          rect.right <= videoRect.right + 20 &&
-          rect.top >= videoRect.top &&
-          rect.bottom <= videoRect.bottom + 40,
-      );
-
-      if (!inBottomLeftScreen && !inPlayerOverlay) continue;
-
-      const clickable = (node.closest('button, a, [role="button"]') as HTMLElement) || node;
-      return {
-        element: clickable,
-        text,
-        selector: describeElementSelector(clickable),
-      };
+    for (const card of pauseCards) {
+      const cardNodes = card.querySelectorAll('button, a, [role="button"], div, span');
+      for (const node of cardNodes) {
+        if (node instanceof HTMLElement) pushCandidate(node, true);
+      }
+    }
+    for (const root of roots) {
+      const nodes = root.querySelectorAll(candidateSelector);
+      for (const node of nodes) {
+        if (node instanceof HTMLElement) pushCandidate(node, false);
+      }
     }
 
-    return null;
+    const best = pickBestResumeCandidate(
+      descriptors,
+      { width: vw, height: vh },
+      videoRect
+        ? {
+            left: videoRect.left,
+            right: videoRect.right,
+            top: videoRect.top,
+            bottom: videoRect.bottom,
+            width: videoRect.width,
+            height: videoRect.height,
+          }
+        : null,
+      keywords,
+    );
+    if (!best) return null;
+
+    const closestAction = best.ref.closest('button, a, [role="button"]');
+    const clickable =
+      closestAction instanceof HTMLElement &&
+      !isBlockedPromoText(closestAction.textContent || '') &&
+      closestAction.querySelectorAll('button').length <= 1
+        ? closestAction
+        : best.ref;
+    return {
+      element: clickable,
+      text: best.text,
+      selector: describeElementSelector(clickable),
+    };
   }
 
   private clickReloadOrPlay(video: HTMLVideoElement | null): boolean {
+    if (video?.paused) {
+      const playBtns = document.querySelectorAll('.xgplayer-play, [class*="xgplayer-play"]');
+      for (const el of playBtns) {
+        if (el instanceof HTMLElement && !this.isExcludedElement(el) && this.isVisibleElement(el)) {
+          this.dispatchReliableClick(el);
+        }
+      }
+      void video.play().catch(() => {});
+    }
     const reloadCandidates = document.querySelectorAll(
       '.xgplayer-reload, [class*="xgplayer-reload"], [data-e2e*="reload"], [aria-label*="刷新"]',
     );
     for (const el of reloadCandidates) {
       if (!(el instanceof HTMLElement) || this.isExcludedElement(el)) continue;
       if (this.isVisibleElement(el)) {
-        el.click();
+        this.dispatchReliableClick(el);
         return true;
       }
     }
@@ -364,7 +505,11 @@ export class DouyinStreamKeepalive {
         return;
       }
 
-      if (this.config.autoClickBottomLeftPrompt && !this.recovering) {
+      if (
+        this.config.autoClickBottomLeftPrompt &&
+        !this.recovering &&
+        Date.now() - this.lastPromptRecoverAt >= PROMPT_RECOVERY_COOLDOWN_MS
+      ) {
         await this.recoverFromPrompt(prompt, pausedSec);
         return;
       }
@@ -413,23 +558,33 @@ export class DouyinStreamKeepalive {
     pausedSec: number,
   ): Promise<void> {
     this.recovering = true;
+    this.lastPromptRecoverAt = Date.now();
     try {
-      const commentBaseline = this.lastCommentAt;
-      prompt.element.click();
-      this.lastAction = `点击左下角「${prompt.text}」恢复播放`;
+      this.dispatchReliableClick(prompt.element);
+      this.lastAction = `正在点击左下角「${prompt.text}」恢复播放`;
       this.lastActionAt = Date.now();
       this.emitStatus();
 
-      await new Promise((r) => setTimeout(r, 3500));
-      const video = this.attachedVideo;
-      let recovered = Boolean((video && !video.paused) || this.lastCommentAt > commentBaseline);
+      await new Promise((r) => setTimeout(r, 1800));
+      let video = this.attachVideoIfNeeded();
+      let promptStillVisible = Boolean(this.findBottomLeftPrompt());
+      let recovered = !promptStillVisible && (!video || !video.paused);
 
-      if (!recovered && this.config.autoClickPlayerReload) {
-        this.clickReloadOrPlay(video);
-        this.lastAction = `点击「${prompt.text}」后补充刷新播放器`;
+      if (!recovered) {
+        const retryPrompt = this.findBottomLeftPrompt();
+        if (retryPrompt) {
+          this.dispatchReliableClick(retryPrompt.element);
+        }
+        if (this.config.autoClickPlayerReload) {
+          this.clickReloadOrPlay(video);
+        }
+        this.lastAction = `已二次点击「${prompt.text}」并尝试恢复播放`;
         this.lastActionAt = Date.now();
-        await new Promise((r) => setTimeout(r, 3500));
-        recovered = Boolean((video && !video.paused) || this.lastCommentAt > commentBaseline);
+        this.emitStatus();
+        await new Promise((r) => setTimeout(r, 2500));
+        video = this.attachVideoIfNeeded();
+        promptStillVisible = Boolean(this.findBottomLeftPrompt());
+        recovered = !promptStillVisible && (!video || !video.paused);
       }
 
       if (!recovered && this.config.allowPageReloadFallback) {
@@ -449,6 +604,12 @@ export class DouyinStreamKeepalive {
         }
       }
 
+      if (recovered) {
+        this.pausedSince = null;
+        this.pausedStateBeforeError = 'playing';
+        this.lastAction = `已点击左下角「${prompt.text}」恢复播放`;
+        this.lastActionAt = Date.now();
+      }
       this.recordSample(
         'bottom-left-prompt',
         pausedSec,
@@ -457,9 +618,6 @@ export class DouyinStreamKeepalive {
         prompt.selector,
         recovered,
       );
-      if (recovered && video && !video.paused) {
-        this.pausedSince = null;
-      }
       this.emitStatus();
     } finally {
       this.recovering = false;
