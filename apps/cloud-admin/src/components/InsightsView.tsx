@@ -301,6 +301,7 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
         return;
       }
       let nextState = JSON.parse(JSON.stringify(cfg.state)) as typeof cfg.state;
+      const originalActiveStoreId = nextState.activeStoreId;
       if (
         sourceAnalysis.storeId &&
         nextState.stores.some((store) => store.id === sourceAnalysis.storeId) &&
@@ -363,9 +364,14 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
         return;
       }
 
+      if (originalActiveStoreId && nextState.activeStoreId !== originalActiveStoreId) {
+        nextState = applyStoreToState(nextState, originalActiveStoreId);
+      }
+
       const sections = [
         ...(addedFaqs > 0 || improvedReplies > 0 ? (['faqs'] as const) : []),
         ...(addedWarmups > 0 ? (['warmups'] as const) : []),
+        ...(sourceAnalysis.storeId ? (['stores'] as const) : []),
       ];
       const saved = await cloudAdminApi.saveTeamConfig({
         state: nextState,
@@ -886,7 +892,18 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
       <div className="card">
         <div className="between" style={{ flexWrap: 'wrap' }}>
           <div>
-            <strong>AI 自动分析话术与暖场优化</strong>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <strong>AI 自动分析话术与暖场优化</strong>
+              {storeId ? (
+                <span className="tag ok">
+                  当前分析店铺：{stores.find((s) => s.id === storeId)?.name || storeId}
+                </span>
+              ) : (
+                <span className="tag amber">
+                  当前范围：全部店铺（建议先在上方筛选单家店铺后再分析）
+                </span>
+              )}
+            </div>
             <div className="muted">
               使用后台已配置的团队 AI 接口，结合买家上下文追问、中控已填回复、主播/店铺公屏回复口径以及现有 FAQ 与暖场库，输出可直接入库的优化建议。
             </div>

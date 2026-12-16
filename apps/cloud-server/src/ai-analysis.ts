@@ -105,7 +105,10 @@ function formatQuestionList(items: CloudQuestionInsight[], limit = 24): string {
     .join('\n');
 }
 
-function formatContextualExchanges(items: ContextualQaExchange[]): string {
+function formatContextualExchanges(
+  items: ContextualQaExchange[],
+  validFaqQuestions?: Set<string>,
+): string {
   if (items.length === 0) return '（暂无带上下文追问或真实回复的对话样本）';
   return items
     .map((item, idx) => {
@@ -122,7 +125,10 @@ function formatContextualExchanges(items: ContextualQaExchange[]): string {
       if (item.anchorReplies.length > 0) {
         lines.push(`   主播/店铺回复：${item.anchorReplies.join(' | ')}`);
       }
-      if (item.matchedFaqQuestion) {
+      if (
+        item.matchedFaqQuestion &&
+        (!validFaqQuestions || validFaqQuestions.has(item.matchedFaqQuestion.trim()))
+      ) {
         lines.push(`   当前命中FAQ：${item.matchedFaqQuestion}`);
       }
       return lines.join('\n');
@@ -144,6 +150,7 @@ export function buildScriptAnalysisPrompt(options: {
   records: CloudTopicRecord[];
   state: AssistantStateBundle;
   scope: AiAnalysisScope;
+  storeId?: string;
 }): {
   insights: CloudTopicInsights;
   messages: Array<{ role: 'system' | 'user'; content: string }>;
@@ -152,6 +159,13 @@ export function buildScriptAnalysisPrompt(options: {
   const contextualExchanges = extractContextualQaExchanges(options.records, 18);
   const anchorSamples = extractAnchorReplySamples(options.records, 15);
   const { state, scope } = options;
+  const activeStore = options.storeId
+    ? state.stores.find((s) => s.id === options.storeId)
+    : state.stores.find((s) => s.id === state.activeStoreId);
+  const validFaqQuestions = new Set(
+    state.faqs.map((f) => f.question.trim()).filter(Boolean),
+  );
+  const contextualBlock = formatContextualExchanges(contextualExchanges, validFaqQuestions);
   const faqText = state.faqs
     .slice(0, 35)
     .map(
@@ -183,6 +197,7 @@ export function buildScriptAnalysisPrompt(options: {
   ].join('\n');
 
   const user = [
+    `【当前分析目标店铺】${activeStore?.name || '全部店铺'}（仅围绕该店铺自身商品参数库与主播公屏口径分析，严禁混入其他店铺材质或历史已废弃FAQ）`,
     `【观众数据概况】总弹幕 ${insights.totalMessages} 条，正常买家弹幕 ${insights.normalBuyerMessageCount} 条，正常问题 ${insights.totalQuestions} 条，福袋/刷屏 ${insights.luckyBagSpamCount} 条（已从问题分析中排除），正常非提问互动 ${insights.normalChatCount} 条，FAQ命中率 ${Math.round(insights.faqHitRate * 100)}%，未命中问题 ${insights.unmatchedQuestionCount} 条。`,
     `【高频话题】${insights.topTopics
       .slice(0, 15)
@@ -196,7 +211,7 @@ export function buildScriptAnalysisPrompt(options: {
     formatQuestionList(insights.unmatchedQuestions, 18),
     '',
     '【买家上下文对话与管理员/店铺真实回复样本（重点结合优化）】',
-    formatContextualExchanges(contextualExchanges),
+    contextualBlock,
     '',
     '【主播/店铺近期公屏高频口径参考】',
     formatAnchorReplySamples(anchorSamples),
@@ -353,6 +368,7 @@ export async function analyzeScriptsWithLlm(options: {
     records: options.records,
     state,
     scope: options.scope,
+    storeId: options.storeId,
   });
   let currentProgress = 25;
   const emitProgress = (progress: number, stage: string) => {

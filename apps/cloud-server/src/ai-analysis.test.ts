@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDefaultStateBundle, type CloudTopicRecord } from '@douyin-assistant/shared';
+import {
+  applyBuiltinStorePresetToState,
+  applyStoreToState,
+  createDefaultStateBundle,
+  createStoreProfile,
+  type CloudTopicRecord,
+} from '@douyin-assistant/shared';
 import {
   analyzeScriptsWithLlm,
   buildScriptAnalysisPrompt,
@@ -68,6 +74,67 @@ describe('parseAnalysisJson', () => {
     expect(built.messages[1].content).toContain('买家上下文对话与管理员/店铺真实回复样本');
     expect(built.messages[1].content).toContain('亲，2号1米券后以小黄车为准');
     expect(built.messages[1].content).toContain('@好*** 今天拍124免费升级1.2公分黑金岩板');
+  });
+
+  it('filters out stale historical matchedFaqQuestion strings that do not belong to the target store library', () => {
+    const base = createDefaultStateBundle();
+    const jingjieStore = createStoreProfile({
+      id: 'store_jj',
+      name: '敬杰家具旗舰店',
+      cloneFrom: base,
+    });
+    const jingjieState = applyBuiltinStorePresetToState(
+      applyStoreToState(
+        { ...base, stores: [...base.stores, jingjieStore], activeStoreId: 'store_default' },
+        'store_jj',
+      ),
+      'jingjie_solid_wood_rack',
+    );
+    const records: CloudTopicRecord[] = [
+      {
+        id: 'old_q1',
+        date: '2026-12-16',
+        timestamp: 1_700_000_300_000,
+        roomId: 'room_jj',
+        roomTitle: '敬杰家具旗舰店的抖音直播间',
+        author: '买*****',
+        authorKey: 'uid:buyer_env',
+        text: '环保吗',
+        isQuestion: true,
+        topics: ['环保细节'],
+        matchedFaqQuestion: '马鞍皮和粘合工艺有异味吗？新家放卧室环保吗？',
+        operatorId: 'emp_1',
+        operatorName: '廖鑫荣',
+        storeId: 'store_jj',
+        storeName: '敬杰家具旗舰店',
+      },
+      {
+        id: 'old_a1',
+        date: '2026-12-16',
+        timestamp: 1_700_000_304_000,
+        roomId: 'room_jj',
+        roomTitle: '敬杰家具旗舰店的抖音直播间',
+        author: '敬*****',
+        text: '@买*** 咱家使用全实木材质，升级母婴级环保水性漆上色',
+        isQuestion: false,
+        isAnchor: true,
+        topics: ['材质工艺'],
+        operatorId: 'emp_1',
+        operatorName: '廖鑫荣',
+        storeId: 'store_jj',
+        storeName: '敬杰家具旗舰店',
+      },
+    ];
+
+    const built = buildScriptAnalysisPrompt({
+      records,
+      state: jingjieState,
+      scope: 'both',
+      storeId: 'store_jj',
+    });
+    expect(built.messages[1].content).toContain('敬杰家具旗舰店');
+    expect(built.messages[1].content).toContain('全实木');
+    expect(built.messages[1].content).not.toContain('马鞍皮');
   });
 });
 
