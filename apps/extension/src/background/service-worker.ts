@@ -17,6 +17,7 @@ import {
   extractMentionedLinkNumbers,
   extractUserContext,
   filterRepliesByForbiddenPhrases,
+  filterWarmupsByBuyerPerspective,
   formatDateKey,
   formatEmptyCompletionDiagnostic,
   generateId,
@@ -1995,11 +1996,14 @@ async function handleLlmWarmup(payload: {
     rawWarmups,
     state.llmConfig.forbiddenPhrases,
   );
-  const replies = filteredWarmups.safe;
+  const perspectiveFiltered = filterWarmupsByBuyerPerspective(filteredWarmups.safe);
+  const replies = perspectiveFiltered.safe;
   const blockedWarmupError =
-    filteredWarmups.blocked.length > 0 && replies.length === 0
+    filteredWarmups.blocked.length > 0 && filteredWarmups.safe.length === 0
       ? `AI 暖场触发禁用词/禁承诺红线（命中：${filteredWarmups.blocked[0].hits.join('、')}），已自动拦截`
-      : undefined;
+      : perspectiveFiltered.blocked.length > 0 && replies.length === 0
+        ? `AI 暖场生成了主播/场控口吻话术（${perspectiveFiltered.blocked[0].reason}），已自动拦截，请重试`
+        : undefined;
   if (replies.length > 0) {
     await recordExtKpiEvent({
       actionType: 'ai_warmup',

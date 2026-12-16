@@ -1,6 +1,7 @@
 import {
   aggregateTopicInsights,
   buildLlmAttemptPlan,
+  detectHostVoiceWarmupReason,
   extractAnchorReplySamples,
   extractContextualQaExchanges,
   findForbiddenPhraseHits,
@@ -191,10 +192,15 @@ export function buildScriptAnalysisPrompt(options: {
     '你是抖音直播间话术运营分析专家，擅长根据真实观众提问与上下文追问、管理员/中控已答话术、主播/店铺公屏回复口径、FAQ、快捷话术与暖场话术，发现高客单商品直播中的转化阻碍并给出可落地的话术优化。',
     '请特别关注【买家上下文对话与管理员/店铺真实回复样本】与【主播/店铺近期公屏高频口径参考】：结合买家的前置与后续追问理解真实需求（如指代哪号链接、颜色、尺寸或价格），把主播/管理员行之有效的回复沉淀为标准 FAQ，把口语冗长、不够清晰或有遗漏的回复优化为可直接发送的高转化话术放入 improvedReplies。',
     '必须只依据输入中的事实（含商品资料、知识库、主播/店铺明确给出的活动口径），不得擅自编造未提及的参数、底价或物流承诺；资料没写的，应建议话术引导观众看详情页或主播实拍，而不是自行承诺。',
+    '【严格区分发言人视角（极重要）】',
+    '1. suggestedFaqs[].answer 与 improvedReplies[].improvedAnswer：是【官方场控/客服】回复买家的话术（可用「亲」，<= 45 字）。',
+    '2. suggestedWarmups[].text：是【暖场小号假装真实普通买家/意向观众】发到公屏向主播提问的弹幕（15~40 字），用来帮主播自然接话展示产品！',
+    '   - 必须站在普通买家第一人称提问：如「主播镜头前这款是几号呀？占地多大，我家墙宽1米2放得下不？」「带旋转镜的款能现场转一圈看看顺不顺滑、照全身变形不？」「新房还在装修，现在拍下支持先锁定活动再延迟发货吗？」',
+    '   - 严禁写成主播/场控反问观众或指挥扣字的话术！绝对禁止在 suggestedWarmups 中出现「家人们」「亲，」「扣“xx”」「报城市/楼层」「主播马上报号」「主播帮你」「主播现场照」「咱家」「点击小黄车」等主播或客服口吻。',
     forbiddenBlock,
     '输出必须是严格合法的 JSON 对象，不要 Markdown 代码块，不要解释；JSON 字符串内禁止出现未转义的双引号或直接换行符。',
     'JSON 结构：',
-    '{"summary":"总体结论","buyerPainPoints":[{"topic":"痛点主题","insight":"买家真实顾虑","evidence":["证据1"]}],"suggestedFaqs":[{"category":"分类","question":"建议FAQ问题","keywords":["词1","词2"],"answer":"可直接使用的话术","reason":"为什么这样改"}],"suggestedWarmups":[{"category":"暖场分组","text":"可直接用于公屏的暖场问题","reason":"为什么能带动互动"}],"improvedReplies":[{"faqId":"可对应已有FAQ id，没有则留空","question":"对应问题","originalAnswer":"原有话术","improvedAnswer":"优化后话术","reason":"优化理由"}]}',
+    '{"summary":"总体结论","buyerPainPoints":[{"topic":"痛点主题","insight":"买家真实顾虑","evidence":["证据1"]}],"suggestedFaqs":[{"category":"分类","question":"建议FAQ问题","keywords":["词1","词2"],"answer":"可直接使用的话术","reason":"为什么这样改"}],"suggestedWarmups":[{"category":"暖场分组","text":"以真实普通买家第一人称口吻向主播提问的公屏弹幕（严禁写成主播/场控让观众扣字或报信息的口播话术）","reason":"为什么能带动主播接话与互动"}],"improvedReplies":[{"faqId":"可对应已有FAQ id，没有则留空","question":"对应问题","originalAnswer":"原有话术","improvedAnswer":"优化后话术","reason":"优化理由"}]}',
     scope === 'faqs'
       ? '本次重点是 FAQ 与答疑话术改进；暖场建议可少量输出。'
       : scope === 'warmups'
@@ -246,7 +252,7 @@ export function buildScriptAnalysisPrompt(options: {
     '【资料库补充】',
     formatKnowledgeDocs(state.knowledgeDocs),
     '',
-    '请输出 3-4 个买家痛点、3-5 条建议FAQ、3-5 条暖场问题、2-4 条现有话术优化；summary 不超过 120 字，每条建议 answer 不超过 45 字，reason 不超过 30 字，保持直播间可直接口播的风格。',
+    '请输出 3-4 个买家痛点、3-5 条建议FAQ、3-5 条暖场问题、2-4 条现有话术优化；summary 不超过 120 字；每条 FAQ/优化 answer 不超过 45 字（官方答疑口吻）；每条暖场提问 15-40 字且必须以真实普通买家口吻向主播发问（严禁写成主播/场控反问观众或引导扣字），reason 不超过 30 字。',
   ].join('\n');
 
   return {
@@ -273,6 +279,7 @@ function normalizeAnalysisPayload(
 ): CloudAiAnalysisResult {
   const forbidden = normalizeForbiddenPhrases(base.forbiddenPhrases);
   let blockedCount = 0;
+  let blockedHostWarmupCount = 0;
 
   const painPoints: AiPainPoint[] = Array.isArray(parsed.buyerPainPoints)
     ? parsed.buyerPainPoints
@@ -330,6 +337,10 @@ function normalizeAnalysisPayload(
             blockedCount += 1;
             return false;
           }
+          if (detectHostVoiceWarmupReason(item.text)) {
+            blockedHostWarmupCount += 1;
+            return false;
+          }
           return true;
         })
     : [];
@@ -362,10 +373,15 @@ function normalizeAnalysisPayload(
     : [];
 
   const baseSummary = cleanString(parsed.summary, 700) || '已完成话术与问题分析。';
+  const summaryNotes: string[] = [];
+  if (blockedCount > 0) {
+    summaryNotes.push(`已按禁用词红线自动拦截 ${blockedCount} 条违规建议`);
+  }
+  if (blockedHostWarmupCount > 0) {
+    summaryNotes.push(`已自动剔除 ${blockedHostWarmupCount} 条主播/场控口吻的暖场建议`);
+  }
   const summary =
-    blockedCount > 0
-      ? `${baseSummary}（已按禁用词红线自动拦截 ${blockedCount} 条违规建议）`
-      : baseSummary;
+    summaryNotes.length > 0 ? `${baseSummary}（${summaryNotes.join('；')}）` : baseSummary;
 
   return {
     id: generateId('analysis'),

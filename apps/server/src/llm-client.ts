@@ -6,6 +6,7 @@ import {
   buildModeratorMessages,
   buildWarmupMessages,
   filterRepliesByForbiddenPhrases,
+  filterWarmupsByBuyerPerspective,
   formatEmptyCompletionDiagnostic,
   generateId,
   parseDraftReplies,
@@ -384,11 +385,14 @@ export class NodeLlmClient {
     const res = await this.postChatCompletionRouted('warmup', config, messages, profiles);
     const rawWarmups = parseDraftReplies(res.rawText, config.maxReplyChars);
     const filtered = filterRepliesByForbiddenPhrases(rawWarmups, config.forbiddenPhrases);
-    const replies = filtered.safe;
+    const perspectiveFiltered = filterWarmupsByBuyerPerspective(filtered.safe);
+    const replies = perspectiveFiltered.safe;
     const blockedError =
-      filtered.blocked.length > 0 && replies.length === 0
+      filtered.blocked.length > 0 && filtered.safe.length === 0
         ? `AI 暖场触发禁用词/禁承诺红线（命中：${filtered.blocked[0].hits.join('、')}），已自动拦截`
-        : undefined;
+        : perspectiveFiltered.blocked.length > 0 && replies.length === 0
+          ? `AI 暖场生成了主播/场控口吻话术（${perspectiveFiltered.blocked[0].reason}），已自动拦截，请重试`
+          : undefined;
     return {
       ok: res.ok && replies.length > 0,
       replies,

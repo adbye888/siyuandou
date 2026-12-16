@@ -176,7 +176,7 @@ describe('parseAnalysisJson', () => {
                   ],
                   suggestedWarmups: [
                     { category: '暖场', text: '全网最低价抢购中，扣1看看', reason: '违规' },
-                    { category: '暖场', text: '想看哪个颜色细节扣在公屏~', reason: '合规' },
+                    { category: '暖场', text: '主播能把香槟金和枪灰放一起近景看看色泽吗？', reason: '合规' },
                   ],
                   improvedReplies: [
                     {
@@ -204,9 +204,61 @@ describe('parseAnalysisJson', () => {
     expect(result.suggestedFaqs).toHaveLength(1);
     expect(result.suggestedFaqs[0].answer).toContain('运费险');
     expect(result.suggestedWarmups).toHaveLength(1);
-    expect(result.suggestedWarmups[0].text).toContain('想看哪个颜色细节');
+    expect(result.suggestedWarmups[0].text).toContain('香槟金和枪灰');
     expect(result.improvedReplies).toHaveLength(0);
     expect(result.summary).toContain('自动拦截 3 条违规建议');
+  });
+
+  it('enforces buyer-perspective in script analysis prompt and filters host-voice warmup suggestions', async () => {
+    const state = createDefaultStateBundle();
+    state.llmConfig.baseUrl = 'https://mock.example.com/v1';
+    state.llmConfig.model = 'mock-model';
+    state.llmConfig.apiKey = 'sk-test-123456';
+
+    const promptBuilt = buildScriptAnalysisPrompt({ records: [], state, scope: 'warmups' });
+    expect(promptBuilt.messages[0].content).toContain('严格区分发言人视角');
+    expect(promptBuilt.messages[0].content).toContain('暖场小号假装真实普通买家');
+    expect(promptBuilt.messages[1].content).toContain('严禁写成主播/场控反问观众或引导扣字');
+
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: '暖场优化完成',
+                  buyerPainPoints: [],
+                  suggestedFaqs: [],
+                  suggestedWarmups: [
+                    { category: '尺寸对比', text: '看中镜头这款的家人扣“几号”，主播马上报号并量占地尺寸。', reason: '主播口吻1' },
+                    { category: '墙宽实测', text: '家里预留墙宽多少？扣“1米/1米2/1米3”，主播帮你对3号4号。', reason: '主播口吻2' },
+                    { category: '镜子演示', text: '想看旋转镜的扣“转镜”，主播现场照全身和左右空间。', reason: '主播口吻3' },
+                    { category: '安装确认', text: '问安装的家人报城市和楼层，主播按SKU帮你看整装还是简易安装。', reason: '主播口吻4' },
+                    { category: '延迟发货', text: '新房还在装修的扣“延迟”，主播讲先拍锁活动和备注方法。', reason: '主播口吻5' },
+                    { category: '尺寸对比', text: '主播镜头前这款是几号呀？卧室墙宽1米2拍3号还是4号合适？', reason: '真实买家视角' },
+                  ],
+                  improvedReplies: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const result = await analyzeScriptsWithLlm({
+      records: [],
+      state,
+      scope: 'warmups',
+      createdBy: 'admin',
+    });
+
+    expect(result.suggestedWarmups).toHaveLength(1);
+    expect(result.suggestedWarmups[0].text).toBe('主播镜头前这款是几号呀？卧室墙宽1米2拍3号还是4号合适？');
+    expect(result.summary).toContain('已自动剔除 5 条主播/场控口吻的暖场建议');
   });
 });
 

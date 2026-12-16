@@ -1213,7 +1213,7 @@ export function KnowledgeLibraryEditor({
                 <input
                   className="input"
                   style={{ flex: 1, minWidth: 220 }}
-                  placeholder="输入可发公屏的暖场提问或引导话术..."
+                  placeholder="输入买家视角发给主播的暖场提问（如：主播能近景量下这款占地尺寸吗？）..."
                   value={newWarmupText}
                   onChange={(e) => setNewWarmupText(e.target.value)}
                 />

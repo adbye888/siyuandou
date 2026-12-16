@@ -480,6 +480,64 @@ export function filterRepliesByForbiddenPhrases(
   return { safe, blocked };
 }
 
+export const BUYER_WARMUP_PERSPECTIVE_RULE = [
+  '【核心角色铁律：暖场提问 = 假装真实买家发问，绝不是主播或场控发言】',
+  '你生成的“暖场提问”是由后台暖场小号发到抖音直播间公屏上的弹幕，用来替真实观众先问出大家想看、但暂时没问的问题，好让主播自然接话演示。',
+  '1. 必须站在【准备下单的真实普通买家/意向观众】第一人称口吻向主播或直播间提问/提需求（15~40字）。',
+  '   ✓ 正确示例：「主播能拉近看下3号链接实木纹理和旋转镜面吗？」、「新房还在装修，现在拍下能联系客服延迟发货吗？」、「卧室墙宽1米2，拍3号还是4号合适呀？」',
+  '2. 严禁写成【主播、官方场控或店铺客服】对观众喊话/指挥观众的口吻：',
+  '   ✗ 禁止称呼：家人们、宝宝们、亲、各位老板、看中XX的家人',
+  '   ✗ 禁止指挥观众：扣“xx”、扣1、打在公屏、报城市和楼层、留地址',
+  '   ✗ 禁止主播视角/促销：主播马上报号、主播帮你看、主播现场照、咱家、本店、点击小黄车、放心拍',
+].join('\n');
+
+const HOST_ADDRESSING_VIEWERS_RE =
+  /(?:^|[，,。！？!?\s])(?:家人们|各位家人|宝宝们|姐妹们|宝子们|各位老板|亲[，,！!~～\s]|亲亲|欢迎(?:新进|来到|进入|各位))|(?:看中|想看|问|需要|想要|还在|新房|准备|刚进|拍了)[^，。！？!?]{0,14}的家人(?:扣|报|打|发|留|看|私|点|可以|直接)/;
+
+const PROMPTING_VIEWERS_ACTION_RE =
+  /(?:扣\s*[“"「『'][^”"」』']{1,16}[”"」』']|(?:^|[，,。！？!?\s]|的|请|快|直接|公屏|评论区)扣\s*(?:[0-9]{1,2}(?![0-9.])|[一二三]|小\d|字|出来|在公屏)|(?:打|发|扣|留|写)(?:在|到|一下)?(?:公屏|评论区)|(?:报|留)(?:一下|下)?(?:城市|地址|楼层|墙宽|链接号|编号)|(?:评论区|公屏|留言|私信)(?:告诉我|发给我))/;
+
+const HOST_ANNOUNCING_SELF_RE =
+  /(?:^|[，,。；;！!\s])主播(?:马上|立刻|这就|现在就|接下来|按[a-zA-Z0-9\u4e00-\u9fa5]{1,8}|为你|为您|帮你|帮您|给你|给您|带大家|一对一)|(?:^|[，,。；;！!\s])主播(?:现场(?:照|讲|演示|展示|量|报号|安排|介绍|对比|测试|试)|讲(?!一下|讲))(?![^，。！？!?]{0,16}(?:吗|不|嘛|呢|[?？]|一下|行不|好不))/;
+
+const MERCHANT_CTA_RE =
+  /(?:咱家|本店|本直播间|我们厂家|(?:给您|帮您|为您)(?:备注|安排|发货|核对|推荐|展示|介绍|量)|点击(?:下方)?小黄车|小黄车直接拍|放心(?:拍|下单|购买)|(?:赶紧|抓紧)(?:拍|下单|抢)|点关注拍下|拍下(?:之后|后)?(?:给您|帮您)备注|(?:你们|您们|各位|大家)家(?:里|的)?(?:卧室|客厅|餐厅|玄关|墙宽|尺寸|装修)|^(?:支持|今天|现在).{0,18}联系客服备注(?![^，。！？!?]{0,12}(?:吗|行吗|可以吗|[?？])))/;
+
+export function detectHostVoiceWarmupReason(text: string): string | null {
+  const cleaned = String(text || '').trim();
+  if (!cleaned) return null;
+  if (HOST_ADDRESSING_VIEWERS_RE.test(cleaned)) {
+    return '包含主播对观众的称呼或欢迎语';
+  }
+  if (PROMPTING_VIEWERS_ACTION_RE.test(cleaned)) {
+    return '包含引导观众扣字或报信息的场控口吻';
+  }
+  if (HOST_ANNOUNCING_SELF_RE.test(cleaned)) {
+    return '以主播视角预告讲解或报号';
+  }
+  if (MERCHANT_CTA_RE.test(cleaned)) {
+    return '包含商家自称或促单引导口吻';
+  }
+  return null;
+}
+
+export function filterWarmupsByBuyerPerspective(warmups: string[]): {
+  safe: string[];
+  blocked: Array<{ text: string; reason: string }>;
+} {
+  const safe: string[] = [];
+  const blocked: Array<{ text: string; reason: string }> = [];
+  for (const w of warmups) {
+    const reason = detectHostVoiceWarmupReason(w);
+    if (reason) {
+      blocked.push({ text: w, reason });
+    } else {
+      safe.push(w);
+    }
+  }
+  return { safe, blocked };
+}
+
 export function buildModeratorMessages(
   comment: Pick<CommentItem, 'author' | 'text' | 'topics' | 'userTags'>,
   faqs: FaqItem[],
@@ -551,6 +609,7 @@ export function buildWarmupMessages(
   const forbiddenBlock = formatForbiddenPhrasesPromptBlock(config.forbiddenPhrases);
   const system = [
     config.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT,
+    BUYER_WARMUP_PERSPECTIVE_RULE,
     `每条暖场消息严格控制在 ${maxChars} 个汉字以内。`,
     forbiddenBlock,
   ]

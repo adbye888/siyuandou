@@ -3,6 +3,8 @@ import {
   APP_BRAND_NAME,
   APP_FULL_TITLE,
   APP_VERSION_TAG,
+  BUILTIN_STORE_PRESETS,
+  BUYER_WARMUP_PERSPECTIVE_RULE,
   analyzeLiveProducts,
   applyConfigBundleImport,
   applyStoreToState,
@@ -25,6 +27,7 @@ import {
   createStoreProfile,
   createWarmupFromQuestion,
   dedupeTopicRecords,
+  detectHostVoiceWarmupReason,
   detectQuestion,
   evaluateCommentFilter,
   exportConfigBundle,
@@ -37,6 +40,7 @@ import {
   extractMentionedLinkNumbers,
   extractUserContext,
   filterRepliesByForbiddenPhrases,
+  filterWarmupsByBuyerPerspective,
   findForbiddenPhraseHits,
   formatEmptyCompletionDiagnostic,
   getWarmupGroups,
@@ -1448,5 +1452,45 @@ describe('LLM headers, presets, and prompt builders', () => {
     );
     expect(msgs[0].content).toContain('全网最低价');
     expect(msgs[0].content).toContain('包终身质保');
+  });
+
+  it('rejects host/moderator voice warmups and keeps all preset buyer-voice warmups intact', () => {
+    const hostVoiceSamples = [
+      '看中镜头这款的家人扣“几号”，主播马上报号并量占地尺寸。',
+      '家里预留墙宽多少？扣“1米/1米2/1米3”，主播帮你对3号4号。',
+      '想看旋转镜的扣“转镜”，主播现场照全身和左右空间。',
+      '问安装的家人报城市和楼层，主播按SKU帮你看整装还是简易安装。',
+      '新房还在装修的扣“延迟”，主播讲先拍锁活动和备注方法。',
+      '想看哪个颜色细节扣在公屏~',
+    ];
+    for (const sample of hostVoiceSamples) {
+      expect(detectHostVoiceWarmupReason(sample)).not.toBeNull();
+    }
+
+    const validBuyerSamples = [
+      '主播镜头前这款是几号呀？占地多大，我家墙宽1米2放得下不？',
+      '带旋转镜的款能现场转一圈看看顺不顺滑、照全身变形不？',
+      '新房还在装修，现在拍下联系客服备注延迟发货行吗？',
+      '你家这款是全实木还是贴皮呀？有环保检测报告吗？',
+      ...createDefaultStateBundle().warmups.map((w) => w.text),
+      ...BUILTIN_STORE_PRESETS.flatMap((preset) => preset.warmups.map((w) => w.text)),
+    ];
+    for (const sample of validBuyerSamples) {
+      expect(detectHostVoiceWarmupReason(sample), `False positive on: ${sample}`).toBeNull();
+    }
+
+    const filtered = filterWarmupsByBuyerPerspective([
+      hostVoiceSamples[0],
+      validBuyerSamples[0],
+      hostVoiceSamples[3],
+    ]);
+    expect(filtered.safe).toEqual([validBuyerSamples[0]]);
+    expect(filtered.blocked).toHaveLength(2);
+
+    const legacyCfg = createDefaultLlmConfig('opencode-go');
+    legacyCfg.warmupSystemPrompt = '你是历史保存的暖场提示词';
+    const warmupMsgs = buildWarmupMessages([], [], [], ['尺寸规格'], legacyCfg);
+    expect(warmupMsgs[0].content).toContain('你是历史保存的暖场提示词');
+    expect(warmupMsgs[0].content).toContain(BUYER_WARMUP_PERSPECTIVE_RULE);
   });
 });

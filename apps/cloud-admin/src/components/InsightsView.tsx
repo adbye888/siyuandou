@@ -1193,7 +1193,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
             </div>
 
             <div className="subbox">
-              <strong>建议暖场提问（{selectedAnalysis.suggestedWarmups.length}）</strong>
+              <strong>建议暖场提问 · 买家视角发问（{selectedAnalysis.suggestedWarmups.length}）</strong>
               {selectedAnalysis.suggestedWarmups.map((item) => (
                 <div key={item.id} className="suggest-card">
                   <div className="between">
@@ -1211,7 +1211,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
                 </div>
               ))}
               {selectedAnalysis.suggestedWarmups.length === 0 && (
-                <span className="muted">本次未生成暖场建议</span>
+                <span className="muted">本次未生成可用的买家视角暖场建议（若模型返回主播口吻已自动拦截）</span>
               )}
             </div>
           </div>
