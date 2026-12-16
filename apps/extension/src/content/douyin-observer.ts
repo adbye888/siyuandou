@@ -20,6 +20,17 @@ export interface ObserverCallbacks {
   onRoomChange?: (room: { roomId: string; roomTitle: string; url: string }) => void;
 }
 
+export function isAnchorBadgeLabel(raw: string): boolean {
+  const compact = String(raw || '').replace(/\s+/g, '');
+  return (
+    compact === '主播' ||
+    compact === '本店主播' ||
+    compact === '店铺主播' ||
+    compact === '官方主播' ||
+    compact === '主播账号'
+  );
+}
+
 function stableIdentityHash(value: string): string {
   let hash = 2166136261;
   for (let i = 0; i < value.length; i += 1) {
@@ -225,7 +236,7 @@ export class DouyinChatObserver {
       Boolean(this.selectors.bottomMessageClass) && cls.includes(this.selectors.bottomMessageClass);
     if (isBottomBanner) return;
 
-    const isAnchor = Boolean(el.querySelector(this.selectors.anchorBadgeSelector));
+    const isAnchor = this.detectAnchorMessage(el);
     const parsed = this.extractAuthorAndText(el);
     if (!parsed || !parsed.text) return;
 
@@ -313,5 +324,55 @@ export class DouyinChatObserver {
       text: rawText,
       isSystem: true,
     };
+  }
+
+  private detectAnchorMessage(el: Element): boolean {
+    const configured = this.selectors.anchorBadgeSelector;
+    if (configured) {
+      try {
+        if (el.querySelector(configured)) return true;
+      } catch {
+        // Ignore invalid custom selectors.
+      }
+    }
+
+    const semanticCandidates = el.querySelectorAll(
+      '[class*="anchor"], [class*="host"], [data-e2e*="anchor"], [data-e2e*="host"], [aria-label*="主播"], [title*="主播"], img[alt*="主播"]',
+    );
+    for (const node of semanticCandidates) {
+      const className = typeof node.className === 'string' ? node.className : '';
+      const ariaLabel = node.getAttribute('aria-label') || '';
+      const title = node.getAttribute('title') || '';
+      const alt = node.getAttribute('alt') || '';
+      if (
+        /(anchor|host)/i.test(className) ||
+        /主播/.test(ariaLabel) ||
+        /主播/.test(title) ||
+        /主播/.test(alt)
+      ) {
+        return true;
+      }
+    }
+
+    const contentSpans = [...el.querySelectorAll(this.selectors.contentTextSelector)];
+    const firstContentSpan = contentSpans[0] || null;
+    if (!firstContentSpan) return false;
+    const labelNodes = el.querySelectorAll('span, em, i, b, strong, small');
+    for (const node of labelNodes) {
+      if (
+        node === firstContentSpan ||
+        node.contains(firstContentSpan) ||
+        firstContentSpan.contains(node)
+      ) {
+        continue;
+      }
+      if (
+        !(node.compareDocumentPosition(firstContentSpan) & Node.DOCUMENT_POSITION_FOLLOWING)
+      ) {
+        continue;
+      }
+      if (isAnchorBadgeLabel(node.textContent || '')) return true;
+    }
+    return false;
   }
 }
