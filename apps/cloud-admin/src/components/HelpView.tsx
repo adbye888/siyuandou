@@ -70,7 +70,7 @@ export function HelpView() {
           <div className="help-step">
             <b>2</b>
             <span>
-              在“远程配置与提示词下发”填写团队 AI 接口、API Key、模型、答疑提示词和暖场提示词，维护 FAQ、商品资料、知识库和暖场话术，然后点击“保存并立即远程下发给员工”。
+              在“远程配置与提示词下发”填写默认模型通道、兜底通道、失败重试次数/间隔、API Key、模型和提示词，维护 FAQ、商品资料与暖场话术；可点击“开始测速”查看平均首字延迟、平均完整输出耗时和平均输出速度，再保存并下发。
             </span>
           </div>
           <div className="help-step">
@@ -82,13 +82,13 @@ export function HelpView() {
           <div className="help-step">
             <b>4</b>
             <span>
-              中控电脑解压 ZIP，在 Chrome/Edge 扩展管理页开启开发者模式并“加载已解压的扩展程序”，打开抖音直播间后插件会自动激活登录并同步最新配置。
+              中控电脑解压 ZIP，在 Chrome/Edge 扩展管理页开启开发者模式并“加载已解压的扩展程序”，打开 douyin.com 页面后插件会自动激活登录、同步配置，并在开始前选择管理员答疑、暖场提问或双模式。
             </span>
           </div>
           <div className="help-step">
             <b>5</b>
             <span>
-              在“实时监控”查看在线中控与考核；需要督导时选择目标人和提醒方式，可选醒目弹窗或全屏弹幕强提醒。
+              在“实时监控”查看在线中控与考核；需要督导时选择目标人和提醒方式，可选醒目通知卡或顶部弹幕强提醒。
             </span>
           </div>
           <div className="help-step">
@@ -103,7 +103,7 @@ export function HelpView() {
           <strong>二、中控端每日使用说明</strong>
           <div className="help-step">
             <b>1</b>
-            <span>先打开 <code>https://douyin.com</code> 或任意 <code>*.douyin.com</code> 子域名页面，插件会自动显示侧边栏入口和右侧悬浮工作台。</span>
+            <span>先打开 <code>https://douyin.com</code> 或任意 <code>*.douyin.com</code> 子域名页面，选择本次模式后进入对应界面；双模式会分区展示答疑与暖场，填入按钮分别标注用途。</span>
           </div>
           <div className="help-step">
             <b>2</b>
@@ -121,7 +121,7 @@ export function HelpView() {
           </div>
           <div className="help-step">
             <b>5</b>
-            <span>收到后台强提醒时，直播间页面会弹出大卡片；全屏弹幕模式下需点击“我已知悉”关闭。</span>
+            <span>收到后台强提醒时会显示非阻塞通知卡和顶部弹幕条，不会覆盖直播画面或阻断中控操作，需点击“我已知悉”关闭。</span>
           </div>
           <div className="help-step">
             <b>6</b>

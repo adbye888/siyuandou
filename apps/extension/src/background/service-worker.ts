@@ -4,6 +4,7 @@ import {
   applyStoreToState,
   buildChatCompletionBody,
   buildChatCompletionUrl,
+  buildLlmAttemptPlan,
   buildLlmHeaders,
   buildModeratorMessages,
   buildTopicRecordFromComment,
@@ -186,7 +187,7 @@ async function getState(): Promise<AssistantStateBundle> {
 async function saveState(next: AssistantStateBundle): Promise<AssistantStateBundle> {
   const normalized = normalizeStateBundle(next);
   await chrome.storage.local.set({ [STORAGE_KEYS.state]: normalized });
-  await syncDnrRules(normalized.llmConfig);
+  await syncDnrRules(normalized);
   broadcastToUi({ type: 'STATE_CHANGED', payload: normalized });
   if (activeLiveTabPort) {
     try {
@@ -1056,57 +1057,68 @@ async function ensureBridgeSocket(stateOverride?: AssistantStateBundle): Promise
   }
 }
 
-async function syncDnrRules(config: LlmConfig): Promise<string[]> {
-  const url = buildChatCompletionUrl(config);
-  const { forbiddenHeaders } = buildLlmHeaders(config);
-  const forbiddenNames = Object.keys(forbiddenHeaders);
+async function syncDnrRules(state: AssistantStateBundle): Promise<string[]> {
+  const configs = [
+    state.llmConfig,
+    ...buildLlmAttemptPlan(state.llmConfig, state.llmProfiles).attempts.map((item) => item.config),
+  ];
+  return syncDnrRulesForConfigs(configs);
+}
 
-  if (!url || forbiddenNames.length === 0) {
-    await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [DNR_RULE_ID],
-      addRules: [],
-    });
-    return [];
+async function syncDnrRulesForConfigs(configs: LlmConfig[]): Promise<string[]> {
+  const uniqueConfigs = new Map<string, LlmConfig>();
+  for (const config of configs) {
+    const url = buildChatCompletionUrl(config);
+    if (!url) continue;
+    const forbiddenHeaders = buildLlmHeaders(config).forbiddenHeaders;
+    if (Object.keys(forbiddenHeaders).length === 0) continue;
+    uniqueConfigs.set(`${url}::${JSON.stringify(forbiddenHeaders)}`, config);
   }
 
-  let urlFilter = '';
-  try {
-    const parsed = new URL(url);
-    urlFilter = `|${parsed.origin}${parsed.pathname}*`;
-  } catch {
-    return [];
-  }
+  const ruleIds = Array.from({ length: 8 }, (_, idx) => DNR_RULE_ID + idx);
+  const rules: chrome.declarativeNetRequest.Rule[] = [];
+  let ruleId = DNR_RULE_ID;
+  const movedNonces: string[] = [];
 
-  const requestHeaders: chrome.declarativeNetRequest.ModifyHeaderInfo[] = Object.entries(
-    forbiddenHeaders,
-  ).map(([header, value]) => ({
-    header: header.toLowerCase(),
-    operation: chrome.declarativeNetRequest.HeaderOperation.SET,
-    value,
-  }));
-
-  await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [DNR_RULE_ID],
-    addRules: [
-      {
-        id: DNR_RULE_ID,
+  for (const config of uniqueConfigs.values()) {
+    const url = buildChatCompletionUrl(config);
+    const forbiddenHeaders = buildLlmHeaders(config).forbiddenHeaders;
+    try {
+      const parsed = new URL(url);
+      const requestHeaders: chrome.declarativeNetRequest.ModifyHeaderInfo[] = Object.entries(
+        forbiddenHeaders,
+      ).map(([header, value]) => ({
+        header: header.toLowerCase(),
+        operation: chrome.declarativeNetRequest.HeaderOperation.SET,
+        value,
+      }));
+      rules.push({
+        id: ruleId,
         priority: 1,
         action: {
           type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
           requestHeaders,
         },
         condition: {
-          urlFilter,
+          urlFilter: `|${parsed.origin}${parsed.pathname}*`,
           resourceTypes: [
             chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST,
             chrome.declarativeNetRequest.ResourceType.OTHER,
           ],
         },
-      },
-    ],
-  });
+      });
+      movedNonces.push(...Object.keys(forbiddenHeaders));
+      ruleId += 1;
+    } catch {
+      // Ignore malformed custom URLs until the user fixes them.
+    }
+  }
 
-  return forbiddenNames;
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: ruleIds,
+    addRules: rules,
+  });
+  return [...new Set(movedNonces)];
 }
 
 async function callServerLlm<T>(
@@ -1117,7 +1129,7 @@ async function callServerLlm<T>(
   if (state.mode !== 'bridge') return null;
   const base = (state.serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 20_000);
+  const timer = setTimeout(() => ctrl.abort(), 120_000);
   try {
     const resp = await fetch(`${base}${endpoint}`, {
       method: 'POST',
@@ -1134,10 +1146,11 @@ async function callServerLlm<T>(
   }
 }
 
-async function executeDirectLlmRequest(
+async function executeSingleDirectLlmRequest(
   kind: 'test' | 'draft' | 'warmup',
   config: LlmConfig,
   messages: ChatMessagePayload[],
+  routing?: { channel: 'primary' | 'fallback'; attempt: number },
 ): Promise<{
   ok: boolean;
   status: number;
@@ -1157,10 +1170,11 @@ async function executeDirectLlmRequest(
   error?: string;
   forbiddenMoved: string[];
   logEntry: LlmLogEntry;
+  model: string;
 }> {
   const url = buildChatCompletionUrl(config);
   const { fetchHeaders, forbiddenHeaders, redactedHeaders } = buildLlmHeaders(config);
-  const forbiddenMoved = await syncDnrRules(config);
+  const forbiddenMoved = Object.keys(forbiddenHeaders);
   const started = Date.now();
   const thinkingEnabled = Boolean(config.thinkingEnabled);
 
@@ -1179,6 +1193,8 @@ async function executeDirectLlmRequest(
       headerKeys: Object.keys(redactedHeaders),
       redactedHeaders,
       error: err,
+      channel: routing?.channel,
+      attempt: routing?.attempt,
     };
     await appendLlmLog(logEntry);
     return {
@@ -1192,6 +1208,7 @@ async function executeDirectLlmRequest(
       error: err,
       forbiddenMoved: Object.keys(forbiddenHeaders),
       logEntry,
+      model: config.model,
     };
   }
 
@@ -1226,6 +1243,8 @@ async function executeDirectLlmRequest(
         headerKeys: Object.keys(redactedHeaders),
         redactedHeaders,
         error,
+        channel: routing?.channel,
+        attempt: routing?.attempt,
       };
       await appendLlmLog(logEntry);
       return {
@@ -1239,6 +1258,7 @@ async function executeDirectLlmRequest(
         error,
         forbiddenMoved,
         logEntry,
+        model: config.model,
       };
     }
 
@@ -1275,6 +1295,8 @@ async function executeDirectLlmRequest(
       redactedHeaders,
       error,
       preview: content.slice(0, 120),
+      channel: routing?.channel,
+      attempt: routing?.attempt,
     };
     await appendLlmLog(logEntry);
 
@@ -1297,6 +1319,7 @@ async function executeDirectLlmRequest(
       error,
       forbiddenMoved,
       logEntry,
+      model: config.model,
     };
   } catch (err) {
     const latencyMs = Math.max(1, Date.now() - started);
@@ -1318,6 +1341,8 @@ async function executeDirectLlmRequest(
       headerKeys: Object.keys(redactedHeaders),
       redactedHeaders,
       error: hint,
+      channel: routing?.channel,
+      attempt: routing?.attempt,
     };
     await appendLlmLog(logEntry);
 
@@ -1332,10 +1357,50 @@ async function executeDirectLlmRequest(
       error: hint,
       forbiddenMoved,
       logEntry,
+      model: config.model,
     };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function executeDirectLlmRequest(
+  kind: 'test' | 'draft' | 'warmup',
+  config: LlmConfig,
+  messages: ChatMessagePayload[],
+  profiles: AssistantStateBundle['llmProfiles'],
+) {
+  const plan = buildLlmAttemptPlan(config, profiles);
+  await syncDnrRulesForConfigs(plan.attempts.map((item) => item.config));
+  let last: Awaited<ReturnType<typeof executeSingleDirectLlmRequest>> | null = null;
+
+  for (let index = 0; index < plan.attempts.length; index += 1) {
+    const item = plan.attempts[index];
+    const result = await executeSingleDirectLlmRequest(kind, item.config, messages, {
+      channel: item.channel,
+      attempt: item.attempt,
+    });
+    last = result;
+    if (result.ok) {
+      return {
+        ...result,
+        usedFallback: item.channel === 'fallback',
+        channel: item.channel,
+        attempts: index + 1,
+      };
+    }
+    if (index < plan.attempts.length - 1 && plan.retryDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, plan.retryDelayMs));
+    }
+  }
+
+  const channel = last?.logEntry.channel || 'primary';
+  return {
+    ...(last as Awaited<ReturnType<typeof executeSingleDirectLlmRequest>>),
+    usedFallback: channel === 'fallback',
+    channel,
+    attempts: Math.max(1, plan.attempts.length),
+  };
 }
 
 async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult> {
@@ -1343,7 +1408,10 @@ async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult>
   const config = overrideConfig || state.llmConfig;
 
   if (state.mode === 'bridge') {
-    const proxied = await callServerLlm<LlmTestResult>(state, '/api/llm/test', { llmConfig: config });
+    const proxied = await callServerLlm<LlmTestResult>(state, '/api/llm/test', {
+      llmConfig: config,
+      llmProfiles: state.llmProfiles,
+    });
     if (proxied) {
       if (proxied.logEntry) await appendLlmLog(proxied.logEntry);
       return proxied;
@@ -1353,7 +1421,7 @@ async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult>
   const { redactedHeaders } = buildLlmHeaders(config);
   const res = await executeDirectLlmRequest('test', config, [
     { role: 'user', content: '请只回复 OK' },
-  ]);
+  ], state.llmProfiles);
 
   return {
     ok: res.ok,
@@ -1370,12 +1438,15 @@ async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult>
     reasoningPreview: res.reasoningPreview,
     streamed: res.streamed,
     url: res.url,
-    model: config.model,
+    model: res.model,
     appliedHeaders: redactedHeaders,
     forbiddenHeadersMovedToDnr: res.forbiddenMoved,
     rawReply: res.rawText,
     error: res.error,
     logEntry: res.logEntry,
+    usedFallback: res.usedFallback,
+    channel: res.channel,
+    attempts: res.attempts,
   };
 }
 
@@ -1401,6 +1472,7 @@ async function handleLlmDraft(
       products: state.products,
       knowledgeDocs: state.knowledgeDocs,
       llmConfig: state.llmConfig,
+      llmProfiles: state.llmProfiles,
       userContext,
     });
     if (proxied) {
@@ -1420,7 +1492,12 @@ async function handleLlmDraft(
     userContext,
     state.knowledgeDocs,
   );
-  const res = await executeDirectLlmRequest('draft', state.llmConfig, messages);
+  const res = await executeDirectLlmRequest(
+    'draft',
+    state.llmConfig,
+    messages,
+    state.llmProfiles,
+  );
   const replies = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
   if (replies.length > 0) {
     await updateTopicRecord(comment.id, { aiDrafts: replies });
@@ -1450,6 +1527,9 @@ async function handleLlmDraft(
     streamed: res.streamed,
     error: res.error || (replies.length === 0 ? '模型未返回可用话术' : undefined),
     logEntry: res.logEntry,
+    usedFallback: res.usedFallback,
+    channel: res.channel,
+    attempts: res.attempts,
   };
 }
 
@@ -1469,6 +1549,7 @@ async function handleLlmWarmup(payload: {
       recentWarmups,
       recentViewerTopics,
       llmConfig: state.llmConfig,
+      llmProfiles: state.llmProfiles,
     });
     if (proxied) {
       if (proxied.logEntry) await appendLlmLog(proxied.logEntry);
@@ -1484,7 +1565,12 @@ async function handleLlmWarmup(payload: {
     state.llmConfig,
     state.knowledgeDocs,
   );
-  const res = await executeDirectLlmRequest('warmup', state.llmConfig, messages);
+  const res = await executeDirectLlmRequest(
+    'warmup',
+    state.llmConfig,
+    messages,
+    state.llmProfiles,
+  );
   const replies = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
   if (replies.length > 0) {
     await recordExtKpiEvent({
@@ -1510,6 +1596,9 @@ async function handleLlmWarmup(payload: {
     streamed: res.streamed,
     error: res.error || (replies.length === 0 ? '模型未返回暖场话术' : undefined),
     logEntry: res.logEntry,
+    usedFallback: res.usedFallback,
+    channel: res.channel,
+    attempts: res.attempts,
   };
 }
 
@@ -1723,7 +1812,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         getLlmLogs(),
         getKpiEvents(),
       ]);
-      void syncDnrRules(state.llmConfig);
+      void syncDnrRules(state);
       void bootstrapPreconfiguredExtension();
       if (state.mode === 'bridge') {
         void ensureBridgeSocket(state);

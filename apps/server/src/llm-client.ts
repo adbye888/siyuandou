@@ -1,6 +1,7 @@
 import {
   buildChatCompletionBody,
   buildChatCompletionUrl,
+  buildLlmAttemptPlan,
   buildLlmHeaders,
   buildModeratorMessages,
   buildWarmupMessages,
@@ -15,6 +16,7 @@ import {
   type LlmConfig,
   type LlmDraftResult,
   type LlmLogEntry,
+  type LlmProfile,
   type LlmTestResult,
   type ProductItem,
   type UserContextTurn,
@@ -40,6 +42,7 @@ export class NodeLlmClient {
     kind: 'test' | 'draft' | 'warmup',
     config: LlmConfig,
     messages: ChatMessagePayload[],
+    routing?: { channel: 'primary' | 'fallback'; attempt: number },
   ): Promise<{
     ok: boolean;
     status: number;
@@ -80,6 +83,8 @@ export class NodeLlmClient {
         headerKeys: Object.keys(redactedHeaders),
         redactedHeaders,
         error: err,
+        channel: routing?.channel,
+        attempt: routing?.attempt,
       };
       this.pushLog(logEntry);
       return {
@@ -127,6 +132,8 @@ export class NodeLlmClient {
           headerKeys: Object.keys(redactedHeaders),
           redactedHeaders,
           error,
+          channel: routing?.channel,
+          attempt: routing?.attempt,
         };
         this.pushLog(logEntry);
         return {
@@ -176,6 +183,8 @@ export class NodeLlmClient {
         redactedHeaders,
         error,
         preview: content.slice(0, 140),
+        channel: routing?.channel,
+        attempt: routing?.attempt,
       };
       this.pushLog(logEntry);
 
@@ -215,6 +224,8 @@ export class NodeLlmClient {
         headerKeys: Object.keys(redactedHeaders),
         redactedHeaders,
         error: message,
+        channel: routing?.channel,
+        attempt: routing?.attempt,
       };
       this.pushLog(logEntry);
 
@@ -235,10 +246,49 @@ export class NodeLlmClient {
     }
   }
 
-  async testConnection(config: LlmConfig): Promise<LlmTestResult> {
-    const res = await this.postChatCompletion('test', config, [
-      { role: 'user', content: '请只回复 OK' },
-    ]);
+  private async postChatCompletionRouted(
+    kind: 'test' | 'draft' | 'warmup',
+    config: LlmConfig,
+    messages: ChatMessagePayload[],
+    profiles: LlmProfile[],
+  ) {
+    const plan = buildLlmAttemptPlan(config, profiles);
+    let last: Awaited<ReturnType<NodeLlmClient['postChatCompletion']>> | null = null;
+    for (let index = 0; index < plan.attempts.length; index += 1) {
+      const item = plan.attempts[index];
+      const result = await this.postChatCompletion(kind, item.config, messages, {
+        channel: item.channel,
+        attempt: item.attempt,
+      });
+      last = result;
+      if (result.ok) {
+        return {
+          ...result,
+          usedFallback: item.channel === 'fallback',
+          channel: item.channel,
+          attempts: index + 1,
+        };
+      }
+      if (index < plan.attempts.length - 1 && plan.retryDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, plan.retryDelayMs));
+      }
+    }
+    const channel = last?.logEntry.channel || 'primary';
+    return {
+      ...(last as Awaited<ReturnType<NodeLlmClient['postChatCompletion']>>),
+      usedFallback: channel === 'fallback',
+      channel,
+      attempts: Math.max(1, plan.attempts.length),
+    };
+  }
+
+  async testConnection(config: LlmConfig, profiles: LlmProfile[] = []): Promise<LlmTestResult> {
+    const res = await this.postChatCompletionRouted(
+      'test',
+      config,
+      [{ role: 'user', content: '请只回复 OK' }],
+      profiles,
+    );
     return {
       ok: res.ok,
       status: res.status,
@@ -259,6 +309,9 @@ export class NodeLlmClient {
       rawReply: res.rawText,
       error: res.error,
       logEntry: res.logEntry,
+      usedFallback: res.usedFallback,
+      channel: res.channel,
+      attempts: res.attempts,
     };
   }
 
@@ -269,6 +322,7 @@ export class NodeLlmClient {
     config: LlmConfig,
     userContext: UserContextTurn[] = [],
     knowledgeDocs: KnowledgeDocItem[] = [],
+    profiles: LlmProfile[] = [],
   ): Promise<LlmDraftResult> {
     const messages = buildModeratorMessages(
       comment,
@@ -278,7 +332,7 @@ export class NodeLlmClient {
       userContext,
       knowledgeDocs,
     );
-    const res = await this.postChatCompletion('draft', config, messages);
+    const res = await this.postChatCompletionRouted('draft', config, messages, profiles);
     const replies = parseDraftReplies(res.rawText, config.maxReplyChars);
     return {
       ok: res.ok && replies.length > 0,
@@ -297,6 +351,9 @@ export class NodeLlmClient {
       streamed: res.streamed,
       error: res.error || (replies.length === 0 ? '模型未返回可用话术' : undefined),
       logEntry: res.logEntry,
+      usedFallback: res.usedFallback,
+      channel: res.channel,
+      attempts: res.attempts,
     };
   }
 
@@ -307,6 +364,7 @@ export class NodeLlmClient {
     recentViewerTopics: string[],
     config: LlmConfig,
     knowledgeDocs: KnowledgeDocItem[] = [],
+    profiles: LlmProfile[] = [],
   ): Promise<LlmDraftResult> {
     const messages = buildWarmupMessages(
       products,
@@ -316,7 +374,7 @@ export class NodeLlmClient {
       config,
       knowledgeDocs,
     );
-    const res = await this.postChatCompletion('warmup', config, messages);
+    const res = await this.postChatCompletionRouted('warmup', config, messages, profiles);
     const replies = parseDraftReplies(res.rawText, config.maxReplyChars);
     return {
       ok: res.ok && replies.length > 0,
@@ -335,6 +393,9 @@ export class NodeLlmClient {
       streamed: res.streamed,
       error: res.error || (replies.length === 0 ? '模型未返回暖场话题' : undefined),
       logEntry: res.logEntry,
+      usedFallback: res.usedFallback,
+      channel: res.channel,
+      attempts: res.attempts,
     };
   }
 }

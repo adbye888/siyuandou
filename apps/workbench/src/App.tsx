@@ -645,11 +645,10 @@ function App() {
         >
           {remoteNotice.displayMode === 'fullscreen_danmaku' && (
             <div className="workbench-danmaku-layer" aria-hidden="true">
-              {Array.from({ length: 8 }).map((_, idx) => (
+              {Array.from({ length: 3 }).map((_, idx) => (
                 <span
                   key={idx}
                   style={{
-                    top: `${8 + (idx % 5) * 16}%`,
                     animationDelay: `${idx * 0.45}s`,
                     animationDuration: `${7.5 + (idx % 3)}s`,
                   }}
@@ -663,7 +662,7 @@ function App() {
             <div className="between">
               <span className="tag amber">
                 {remoteNotice.displayMode === 'fullscreen_danmaku'
-                  ? '全屏弹幕强提醒'
+                  ? '顶部弹幕强提醒'
                   : '后台强提醒'}
               </span>
               <span className="muted">来自：{remoteNotice.from}</span>

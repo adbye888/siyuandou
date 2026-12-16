@@ -10,6 +10,7 @@ import {
   generateId,
   generateSessionId,
   LLM_PRESETS,
+  MAX_IDLE_WARMUP_SECONDS,
   previewModeratorPrompt,
   PROMPT_STYLE_PRESETS,
   PROMPT_VARIABLES,
@@ -1127,7 +1128,7 @@ export function SettingsView({
             <div className="row wrap">
               <span>静默阈值(秒)：</span>
               <div className="chip-row">
-                {[30, 45, 60, 90, 120].map((sec) => (
+                {[30, 60, 120, 180, 300].map((sec) => (
                   <button
                     key={sec}
                     type="button"
@@ -1148,14 +1149,20 @@ export function SettingsView({
                 style={{ width: 90 }}
                 type="number"
                 min={15}
-                max={600}
+                max={MAX_IDLE_WARMUP_SECONDS}
                 value={idle.idleSeconds}
                 onChange={(e) =>
                   updateDraft((prev) => ({
                     ...prev,
                     idleWarmupConfig: {
                       ...idle,
-                      idleSeconds: Math.max(15, Number(e.target.value) || 60),
+                      idleSeconds: Math.max(
+                        15,
+                        Math.min(
+                          MAX_IDLE_WARMUP_SECONDS,
+                          Number(e.target.value) || 60,
+                        ),
+                      ),
                     },
                   }))
                 }

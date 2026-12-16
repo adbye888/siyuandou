@@ -3,6 +3,7 @@ import type {
   BlockRule,
   CloudSyncConfig,
   FilterConfig,
+  IdleWarmupConfig,
   KnowledgeDocItem,
   KpiTargetsConfig,
   LlmConfig,
@@ -15,6 +16,42 @@ import type {
   StoreProfile,
   StreamKeepaliveConfig,
 } from './types.js';
+
+export const MIN_IDLE_WARMUP_SECONDS = 15;
+export const MAX_IDLE_WARMUP_SECONDS = 300;
+
+function normalizeIdleWarmupConfig(
+  input: Partial<IdleWarmupConfig> | undefined,
+  defaults: IdleWarmupConfig,
+): IdleWarmupConfig {
+  const merged = {
+    ...defaults,
+    ...(input || {}),
+  };
+  const idleSeconds = Number(merged.idleSeconds);
+  const cooldownSeconds = Number(merged.cooldownSeconds);
+  return {
+    ...merged,
+    idleSeconds: Math.max(
+      MIN_IDLE_WARMUP_SECONDS,
+      Math.min(
+        MAX_IDLE_WARMUP_SECONDS,
+        Number.isFinite(idleSeconds) && idleSeconds > 0
+          ? Math.round(idleSeconds)
+          : defaults.idleSeconds,
+      ),
+    ),
+    cooldownSeconds: Math.max(
+      15,
+      Math.min(
+        3600,
+        Number.isFinite(cooldownSeconds) && cooldownSeconds > 0
+          ? Math.round(cooldownSeconds)
+          : defaults.cooldownSeconds,
+      ),
+    ),
+  };
+}
 
 export function generateId(prefix = 'id'): string {
   const rand =
@@ -310,6 +347,10 @@ export function createDefaultLlmConfig(preset: LlmPresetId = 'opencode-go'): Llm
     autoPrefillAiReply: false,
     contextWindowSize: 5,
     autoDraftCooldownMs: 2500,
+    fallbackEnabled: false,
+    fallbackProfileId: '',
+    retryCount: 2,
+    retryDelayMs: 1000,
   };
 }
 
@@ -947,6 +988,22 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
         ? rawLlm.maxTokens
         : defaultLlm.maxTokens,
     enableStream: typeof rawLlm.enableStream === 'boolean' ? rawLlm.enableStream : true,
+    fallbackEnabled:
+      typeof rawLlm.fallbackEnabled === 'boolean'
+        ? rawLlm.fallbackEnabled
+        : defaultLlm.fallbackEnabled,
+    fallbackProfileId:
+      typeof rawLlm.fallbackProfileId === 'string'
+        ? rawLlm.fallbackProfileId
+        : defaultLlm.fallbackProfileId,
+    retryCount:
+      typeof rawLlm.retryCount === 'number'
+        ? Math.max(0, Math.min(5, Math.round(rawLlm.retryCount)))
+        : defaultLlm.retryCount,
+    retryDelayMs:
+      typeof rawLlm.retryDelayMs === 'number'
+        ? Math.max(0, Math.min(10_000, Math.round(rawLlm.retryDelayMs)))
+        : defaultLlm.retryDelayMs,
   };
 
   // Merge saved profiles with built-in 4 target profiles
@@ -988,6 +1045,15 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
     raw.activeLlmProfileId && profileMap.has(raw.activeLlmProfileId)
       ? raw.activeLlmProfileId
       : profiles.find((p) => p.preset === mergedLlmConfig.preset)?.id || defaults.activeLlmProfileId;
+
+  if (
+    mergedLlmConfig.fallbackProfileId &&
+    (!profileMap.has(mergedLlmConfig.fallbackProfileId) ||
+      mergedLlmConfig.fallbackProfileId === activeProfileId)
+  ) {
+    mergedLlmConfig.fallbackProfileId = '';
+    mergedLlmConfig.fallbackEnabled = false;
+  }
 
   // Keep active profile aligned with llmConfig
   const syncedProfiles = profiles.map((p) =>
@@ -1054,17 +1120,18 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
     ...defaults,
     ...raw,
     schemaVersion: 4,
-    roleMode: raw.roleMode === 'warmup' ? 'warmup' : 'admin',
+    roleMode:
+      raw.roleMode === 'warmup' || raw.roleMode === 'dual' ? raw.roleMode : 'admin',
     faqs: Array.isArray(raw.faqs) ? raw.faqs : defaults.faqs,
     products,
     knowledgeDocs: Array.isArray(raw.knowledgeDocs) ? raw.knowledgeDocs : defaults.knowledgeDocs,
     scripts: Array.isArray(raw.scripts) ? raw.scripts : defaults.scripts,
     warmups: Array.isArray(raw.warmups) ? raw.warmups : defaults.warmups,
     reminders: Array.isArray(raw.reminders) ? raw.reminders : defaults.reminders,
-    idleWarmupConfig: {
-      ...defaults.idleWarmupConfig,
-      ...(raw.idleWarmupConfig ?? {}),
-    },
+    idleWarmupConfig: normalizeIdleWarmupConfig(
+      raw.idleWarmupConfig,
+      defaults.idleWarmupConfig,
+    ),
     cloudConfig: {
       ...createDefaultCloudSyncConfig(),
       ...(raw.cloudConfig ?? {}),
@@ -1130,10 +1197,10 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
         scripts: Array.isArray(s.scripts) ? s.scripts : defaults.scripts,
         warmups: Array.isArray(s.warmups) ? s.warmups : defaults.warmups,
         reminders: Array.isArray(s.reminders) ? s.reminders : defaults.reminders,
-        idleWarmupConfig: {
-          ...defaults.idleWarmupConfig,
-          ...(s.idleWarmupConfig ?? {}),
-        },
+        idleWarmupConfig: normalizeIdleWarmupConfig(
+          s.idleWarmupConfig,
+          defaults.idleWarmupConfig,
+        ),
         filterConfig: sFilter,
         streamKeepaliveConfig: {
           ...defaults.streamKeepaliveConfig,

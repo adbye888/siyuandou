@@ -235,4 +235,85 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       await app.close();
     }
   });
+
+  it('protects the super administrator from admin edits, deletion and extension packaging', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-super-admin-test-'));
+    cleanupDirs.push(tempRoot);
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-777777',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const superLogin = await jsonRequest<{
+        ok: boolean;
+        token: string;
+        user: { id: string; isSuperAdmin: boolean };
+      }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      expect(superLogin.user.isSuperAdmin).toBe(true);
+
+      const secondAdmin = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: superLogin.token,
+          body: JSON.stringify({
+            username: 'ops_admin',
+            password: 'ops-pass-1234',
+            displayName: '运营管理员',
+            role: 'admin',
+          }),
+        },
+      );
+      expect(secondAdmin.ok).toBe(true);
+      const opsLogin = await jsonRequest<{ ok: boolean; token: string }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'ops_admin', password: 'ops-pass-1234' }),
+        },
+      );
+      expect(opsLogin.ok).toBe(true);
+
+      const updateResp = await fetch(`${base}/api/admin/users/user_admin`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${opsLogin.token}`,
+        },
+        body: JSON.stringify({ enabled: false, displayName: '被修改' }),
+      });
+      expect(updateResp.status).toBe(403);
+
+      const deleteResp = await fetch(`${base}/api/admin/users/user_admin`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${opsLogin.token}` },
+      });
+      expect(deleteResp.status).toBe(403);
+
+      const packageResp = await fetch(`${base}/api/admin/extension-packages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${opsLogin.token}`,
+        },
+        body: JSON.stringify({ userId: 'user_admin' }),
+      });
+      expect(packageResp.status).toBe(400);
+      const packageData = (await packageResp.json()) as { ok: boolean; error?: string };
+      expect(packageData.ok).toBe(false);
+      expect(packageData.error).toContain('超级管理员');
+    } finally {
+      await app.close();
+    }
+  });
 });

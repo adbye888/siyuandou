@@ -16,6 +16,8 @@ import {
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
   type KpiTargetsConfig,
+  type LlmBenchmarkMode,
+  type LlmBenchmarkResponse,
   type PromptVariableKey,
   type WorkspaceRoleMode,
   PROMPT_VARIABLES,
@@ -46,6 +48,10 @@ export function RemoteControlView({
   );
   const [targetUserIds, setTargetUserIds] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
+  const [benchmarkMode, setBenchmarkMode] = useState<LlmBenchmarkMode>('primary');
+  const [benchmarkRuns, setBenchmarkRuns] = useState(3);
+  const [benchmarking, setBenchmarking] = useState(false);
+  const [benchmarkResult, setBenchmarkResult] = useState<LlmBenchmarkResponse | null>(null);
 
   // Quick add knowledge / warmup in global config
   const [newDocTitle, setNewDocTitle] = useState('');
@@ -135,12 +141,32 @@ export function RemoteControlView({
     );
     const target = synced.find((p) => p.id === targetId);
     if (!target) return;
+    const nextLlm = applyLlmProfileToConfig(target, llm);
+    if (llm.fallbackProfileId === target.id) {
+      nextLlm.fallbackEnabled = false;
+      nextLlm.fallbackProfileId = '';
+    }
     setState({
       ...state,
       llmProfiles: synced,
       activeLlmProfileId: target.id,
-      llmConfig: applyLlmProfileToConfig(target, llm),
+      llmConfig: nextLlm,
     });
+  };
+
+  const runModelBenchmark = async () => {
+    setBenchmarking(true);
+    try {
+      const res = await cloudAdminApi.benchmarkModels(benchmarkMode, benchmarkRuns);
+      if (res.ok && res.benchmark) {
+        setBenchmarkResult(res.benchmark);
+        onNotify('模型通道测速完成，已更新首字延迟与平均输出耗时');
+      } else {
+        onNotify(res.error || '模型通道测速失败', true);
+      }
+    } finally {
+      setBenchmarking(false);
+    }
   };
 
   const handleSaveGlobal = async (pushImmediately: boolean) => {
@@ -366,6 +392,7 @@ export function RemoteControlView({
             {/* AI Providers & Interface */}
             <div className="card">
               <strong>远程 AI 接口与深度思考控制</strong>
+              <span className="muted">默认模型通道（主通道）</span>
               <div className="chip-row">
                 {(state.llmProfiles || []).map((p) => (
                   <button
@@ -428,6 +455,71 @@ export function RemoteControlView({
                   SSE 流式输出
                 </label>
               </div>
+
+              <div className="subbox">
+                <strong>兜底通道与失败重试</strong>
+                <span className="muted">
+                  主通道按设定次数重试仍失败后，自动切换到兜底通道；兜底通道也按相同次数重试。
+                </span>
+                <span className="muted">兜底模型通道</span>
+                <select
+                  className="select"
+                  value={llm.fallbackEnabled ? llm.fallbackProfileId : ''}
+                  onChange={(e) => {
+                    const fallbackProfileId = e.target.value;
+                    updateLlm({
+                      fallbackProfileId,
+                      fallbackEnabled: Boolean(fallbackProfileId),
+                    });
+                  }}
+                >
+                  <option value="">不启用兜底通道</option>
+                  {(state.llmProfiles || [])
+                    .filter((p) => p.id !== state.activeLlmProfileId)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label} · {p.model}
+                        {p.apiKey.trim() ? '（已配置 Key）' : '（未配置 Key）'}
+                      </option>
+                    ))}
+                </select>
+                <div className="grid-2 benchmark-settings">
+                  <label className="field-label">
+                    <span>失败重试次数（0-5）</span>
+                    <input
+                      className="input"
+                      type="number"
+                      min={0}
+                      max={5}
+                      value={llm.retryCount}
+                      onChange={(e) =>
+                        updateLlm({
+                          retryCount: Math.max(0, Math.min(5, Number(e.target.value) || 0)),
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="field-label">
+                    <span>失败重试间隔（秒）</span>
+                    <input
+                      className="input"
+                      type="number"
+                      min={0}
+                      max={10}
+                      step={0.5}
+                      value={Number((llm.retryDelayMs / 1000).toFixed(1))}
+                      onChange={(e) =>
+                        updateLlm({
+                          retryDelayMs: Math.max(
+                            0,
+                            Math.min(10_000, Math.round((Number(e.target.value) || 0) * 1000)),
+                          ),
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+              </div>
             </div>
 
             {/* Prompts & Variables */}
@@ -471,6 +563,122 @@ export function RemoteControlView({
                 })}
               </div>
             </div>
+          </div>
+
+          <div className="card benchmark-card">
+            <div className="between benchmark-head">
+              <div>
+                <strong>模型通道速度测试</strong>
+                <div className="muted">
+                  使用固定 40-60 字任务实测平均首字延迟、平均完整输出耗时和平均输出速度。测速会按当前已保存的团队配置执行。
+                </div>
+              </div>
+              <div className="row wrap">
+                <select
+                  className="select"
+                  style={{ width: 190 }}
+                  value={benchmarkMode}
+                  onChange={(e) => setBenchmarkMode(e.target.value as LlmBenchmarkMode)}
+                >
+                  <option value="primary">只测默认通道</option>
+                  <option value="fallback">只测兜底通道</option>
+                  <option value="both">同时测试默认 + 兜底</option>
+                </select>
+                <label className="row benchmark-runs">
+                  <span className="muted">次数</span>
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={5}
+                    style={{ width: 76 }}
+                    value={benchmarkRuns}
+                    onChange={(e) =>
+                      setBenchmarkRuns(Math.max(1, Math.min(5, Number(e.target.value) || 1)))
+                    }
+                  />
+                </label>
+                <button
+                  className="btn primary"
+                  disabled={benchmarking || saving}
+                  onClick={() => void runModelBenchmark()}
+                >
+                  {benchmarking ? '正在测速...' : '开始测速'}
+                </button>
+              </div>
+            </div>
+
+            <div className="muted">
+              测速前请先点击右上角“保存团队配置”，否则本次页面里的未保存修改不会参与测速。
+            </div>
+
+            {benchmarkResult && (
+              <div className="benchmark-grid">
+                {benchmarkResult.channels.map((channel) => (
+                  <div key={`${channel.channel}_${channel.profileId}`} className="benchmark-result">
+                    <div className="between">
+                      <div>
+                        <strong>{channel.label}</strong>
+                        <div className="muted">
+                          {channel.model} · {channel.baseUrl}
+                        </div>
+                      </div>
+                      <span
+                        className={`tag ${
+                          channel.successCount === channel.runCount
+                            ? 'ok'
+                            : channel.successCount > 0
+                              ? 'amber'
+                              : 'danger'
+                        }`}
+                      >
+                        成功 {channel.successCount}/{channel.runCount}
+                      </span>
+                    </div>
+
+                    <div className="benchmark-metrics">
+                      <div className="benchmark-metric">
+                        <span>平均首字延迟</span>
+                        <strong>
+                          {channel.avgTtftMs !== undefined ? `${channel.avgTtftMs} ms` : '-'}
+                        </strong>
+                      </div>
+                      <div className="benchmark-metric">
+                        <span>平均完整输出</span>
+                        <strong>
+                          {channel.avgLatencyMs !== undefined
+                            ? `${channel.avgLatencyMs} ms`
+                            : '-'}
+                        </strong>
+                      </div>
+                      <div className="benchmark-metric">
+                        <span>平均输出速度</span>
+                        <strong>
+                          {channel.avgTokensPerSec !== undefined
+                            ? `${channel.avgTokensPerSec} tok/s`
+                            : '-'}
+                        </strong>
+                      </div>
+                    </div>
+
+                    <div className="benchmark-run-list">
+                      {channel.runs.map((run, idx) => (
+                        <span
+                          key={idx}
+                          className={`benchmark-run-chip ${run.ok ? 'ok' : 'err'}`}
+                          title={run.error}
+                        >
+                          第 {idx + 1} 次：
+                          {run.ok
+                            ? `首字 ${run.ttftMs ?? run.latencyMs}ms / 完整 ${run.latencyMs}ms`
+                            : run.error || `失败 HTTP ${run.status}`}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Quick Add Knowledge & Warmups + KPI Thresholds */}
@@ -765,7 +973,9 @@ export function RemoteControlView({
               onChange={(e) => setSelectedUserId(e.target.value)}
             >
               <option value="">-- 请选择要远程调整的员工 --</option>
-              {users.map((u) => (
+              {users
+                .filter((u) => !u.isSuperAdmin)
+                .map((u) => (
                 <option key={u.id} value={u.id}>
                   {u.displayName} ({u.username})
                 </option>
@@ -781,6 +991,7 @@ export function RemoteControlView({
               <option value="">不限制工作模式</option>
               <option value="admin">强制为：管理员 · 答疑</option>
               <option value="warmup">强制为：暖场 · 提问</option>
+              <option value="dual">强制为：双模式（独立分区）</option>
             </select>
 
             <select

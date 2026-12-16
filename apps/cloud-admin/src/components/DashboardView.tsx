@@ -167,7 +167,7 @@ export function DashboardView({
               title="在线中控收到提醒时的展示方式"
             >
               <option value="modal">醒目弹窗提醒</option>
-              <option value="fullscreen_danmaku">全屏弹幕强提醒</option>
+              <option value="fullscreen_danmaku">顶部弹幕强提醒（不遮挡操作）</option>
               <option value="toast">普通顶部提示</option>
             </select>
             <input
@@ -235,8 +235,20 @@ export function DashboardView({
                       <div className="muted">{op.storeName}</div>
                     </td>
                     <td>
-                      <span className={`tag ${op.roleMode === 'warmup' ? 'amber' : 'q'}`}>
-                        {op.roleMode === 'warmup' ? '暖场 · 提问' : '管理员 · 答疑'}
+                      <span
+                        className={`tag ${
+                          op.roleMode === 'warmup'
+                            ? 'amber'
+                            : op.roleMode === 'dual'
+                              ? 'ok'
+                              : 'q'
+                        }`}
+                      >
+                        {op.roleMode === 'warmup'
+                          ? '暖场 · 提问'
+                          : op.roleMode === 'dual'
+                            ? '双模式'
+                            : '管理员 · 答疑'}
                       </span>
                     </td>
                     <td>

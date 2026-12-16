@@ -118,7 +118,7 @@ export const DRAWER_CSS = `
 
 .role-switch {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   padding: 3px;
   background: #090b10;
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -145,6 +145,107 @@ export const DRAWER_CSS = `
 .role-btn.warmup-active {
   background: #d97706;
   color: #fff;
+}
+
+.role-btn.dual-active {
+  background: #15803d;
+  color: #f0fdf4;
+}
+
+.mode-gate-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  padding: 16px;
+  background: #090d13;
+  display: flex;
+  align-items: center;
+  overflow-y: auto;
+}
+
+.mode-gate-card {
+  width: 100%;
+  padding: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  background: #111923;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mode-gate-choice {
+  width: 100%;
+  padding: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  color: #f1f5f9;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mode-gate-choice:hover {
+  background: rgba(255, 255, 255, 0.075);
+}
+
+.mode-gate-choice strong {
+  font-size: 12px;
+}
+
+.mode-gate-choice span {
+  color: #8b95a8;
+  font-size: 10.5px;
+}
+
+.mode-gate-choice.admin {
+  border-left: 3px solid #3b82f6;
+}
+
+.mode-gate-choice.warmup {
+  border-left: 3px solid #f59e0b;
+}
+
+.mode-gate-choice.dual {
+  border-left: 3px solid #22c55e;
+}
+
+.mode-pane {
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 9px;
+  overflow: hidden;
+}
+
+.mode-pane + .mode-pane {
+  margin-top: 10px;
+}
+
+.mode-pane-body {
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mode-pane-heading {
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(37, 99, 235, 0.12);
+  color: #93c5fd;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.mode-pane-heading.warmup {
+  background: rgba(217, 119, 6, 0.12);
+  color: #fde68a;
+}
+
+.dual-dock {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .subnav-bar {
@@ -461,61 +562,70 @@ pre.diag {
 
 .remote-notice-overlay {
   position: fixed;
-  inset: 0;
+  top: 12px;
+  right: 16px;
   z-index: 2147483600;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(3, 6, 12, 0.76);
-  backdrop-filter: blur(4px);
-  padding: 24px;
-}
-
-.remote-notice-overlay.fullscreen_danmaku {
-  background:
-    radial-gradient(circle at 50% 18%, rgba(245, 158, 11, 0.24), transparent 42%),
-    rgba(3, 6, 12, 0.88);
+  width: min(420px, calc(100vw - 32px));
+  display: block;
+  background: transparent;
+  padding: 0;
   pointer-events: none;
 }
 
+.remote-notice-overlay.fullscreen_danmaku {
+  top: 0;
+  right: 0;
+  left: 0;
+  width: auto;
+}
+
 .remote-danmaku-layer {
-  position: absolute;
-  inset: 0;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 42px;
   overflow: hidden;
+  background: rgba(9, 14, 21, 0.92);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.42);
   pointer-events: none;
 }
 
 .remote-danmaku-item {
   position: absolute;
-  top: calc(6% + var(--lane) * 14%);
+  top: 8px;
   left: 100%;
   white-space: nowrap;
-  font-size: clamp(24px, 3.2vw, 52px);
-  font-weight: 900;
+  font-size: 18px;
+  font-weight: 800;
   letter-spacing: 0;
   color: #fde68a;
-  text-shadow: 0 3px 0 rgba(0, 0, 0, 0.65), 0 0 22px rgba(245, 158, 11, 0.85);
   animation: remote-notice-flow var(--duration) linear var(--delay) infinite;
 }
 
 .remote-notice-card {
   position: relative;
-  width: min(620px, calc(100vw - 48px));
-  border: 2px solid rgba(245, 158, 11, 0.78);
-  border-radius: 14px;
-  padding: 22px;
-  background: #111521;
+  width: 100%;
+  max-height: min(300px, calc(100vh - 72px));
+  margin-left: auto;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  border-left: 4px solid #f59e0b;
+  border-radius: 10px;
+  padding: 13px 14px;
+  background: #111923;
   color: #f8fafc;
-  box-shadow: 0 0 0 8px rgba(245, 158, 11, 0.12), 0 28px 90px rgba(0, 0, 0, 0.82);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 9px;
+  overflow-y: auto;
   pointer-events: auto;
 }
 
 .fullscreen_danmaku .remote-notice-card {
-  width: min(760px, calc(100vw - 64px));
-  padding: 30px;
+  width: min(420px, calc(100vw - 32px));
+  margin: 52px 16px 0 auto;
+  padding: 13px 14px;
 }
 
 .remote-notice-top,
@@ -547,15 +657,15 @@ pre.diag {
 }
 
 .remote-notice-message {
-  font-size: clamp(20px, 2.2vw, 30px);
-  font-weight: 800;
+  font-size: 15px;
+  font-weight: 700;
   line-height: 1.55;
   word-break: break-word;
 }
 
 .remote-notice-footer .btn {
-  padding: 8px 16px;
-  font-size: 13px;
+  padding: 5px 10px;
+  font-size: 11.5px;
   font-weight: 700;
 }
 

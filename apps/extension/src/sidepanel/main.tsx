@@ -19,6 +19,7 @@ import {
   getWarmupGroups,
   hasSimilarWarmup,
   LLM_PRESETS,
+  MAX_IDLE_WARMUP_SECONDS,
   matchFaqs,
   parseFaqText,
   parseWarmupText,
@@ -154,6 +155,8 @@ function SidePanelApp() {
   const [testingLlm, setTestingLlm] = useState(false);
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
   const [tabAccess, setTabAccess] = useState<'checking' | 'allowed' | 'blocked'>('checking');
+  const [modeGateOpen, setModeGateOpen] = useState(true);
+  const [initLoaded, setInitLoaded] = useState(false);
 
   const notify = (msg: string, err = false) => setToast({ msg, err });
 
@@ -245,6 +248,7 @@ function SidePanelApp() {
       }
       if (init?.llmLogs) setLlmLogs(init.llmLogs);
       setBridgeConnected(Boolean(init?.bridgeConnected));
+      setInitLoaded(true);
     };
 
     void loadInit();
@@ -406,7 +410,11 @@ function SidePanelApp() {
     if (state.roleMode !== roleMode) {
       void persistState(
         { ...state, roleMode },
-        roleMode === 'admin' ? '已切到【管理员 · 答疑】' : '已切到【暖场 · 提问】',
+        roleMode === 'admin'
+          ? '已切到【管理员 · 答疑】'
+          : roleMode === 'warmup'
+            ? '已切到【暖场 · 提问】'
+            : '已切到【双模式 · 答疑/暖场独立分区】',
       );
     }
   };
@@ -543,9 +551,15 @@ function SidePanelApp() {
     return { filteredComments: list, noiseFilteredCount: noiseCount, verdictsById: map };
   }, [comments, state.filterConfig, showBlocked]);
 
-  const threshold = Math.max(15, state.idleWarmupConfig.idleSeconds || 60);
+  const threshold = Math.max(
+    15,
+    Math.min(MAX_IDLE_WARMUP_SECONDS, state.idleWarmupConfig.idleSeconds || 60),
+  );
   const idlePct = Math.min(100, Math.round((idleElapsedSec / threshold) * 100));
   const presetMeta = LLM_PRESETS[state.llmConfig.preset] || LLM_PRESETS['opencode-go'];
+  const showAdminPane = state.roleMode === 'admin' || state.roleMode === 'dual';
+  const showWarmupPane = state.roleMode === 'warmup' || state.roleMode === 'dual';
+  const isDualMode = state.roleMode === 'dual';
 
   if (tabAccess !== 'allowed') {
     return (
@@ -567,6 +581,69 @@ function SidePanelApp() {
               打开抖音直播间
             </button>
           )}
+        </div>
+      </div>
+    );
+  }
+
+  if (!initLoaded) {
+    return (
+      <div className="sp-shell sp-guard-shell">
+        <div className="sp-guard-card">
+          <span className="sp-guard-badge">正在加载</span>
+          <strong>正在读取插件配置...</strong>
+          <span className="sp-muted">加载完成后请先确认本次直播工作模式。</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (modeGateOpen) {
+    const chooseMode = (roleMode: WorkspaceRoleMode) => {
+      setModeGateOpen(false);
+      handleSwitchRole(roleMode);
+    };
+    return (
+      <div className="sp-shell sp-mode-gate">
+        <div className="sp-mode-gate-card">
+          <span className="sp-guard-badge">开始前确认工作模式</span>
+          <strong>请选择本次直播的工作模式</strong>
+          <span className="sp-muted">
+            管理员模式和暖场模式使用独立界面与不同按钮标识；双模式会同时展示两个独立分区，方便核对后再填入。
+          </span>
+          <button
+            type="button"
+            className="sp-mode-choice admin"
+            onClick={() => chooseMode('admin')}
+          >
+            <span className="sp-mode-choice-icon">答</span>
+            <span>
+              <strong>管理员 · 答疑模式</strong>
+              <small>只处理观众提问、FAQ 和 AI 答疑回复</small>
+            </span>
+          </button>
+          <button
+            type="button"
+            className="sp-mode-choice warmup"
+            onClick={() => chooseMode('warmup')}
+          >
+            <span className="sp-mode-choice-icon">暖</span>
+            <span>
+              <strong>暖场 · 提问模式</strong>
+              <small>只处理冷场监测、暖场话题与快捷话术</small>
+            </span>
+          </button>
+          <button
+            type="button"
+            className="sp-mode-choice dual"
+            onClick={() => chooseMode('dual')}
+          >
+            <span className="sp-mode-choice-icon">双</span>
+            <span>
+              <strong>双模式 · 独立分区</strong>
+              <small>同时查看答疑区与暖场区，各区域按钮单独标识</small>
+            </span>
+          </button>
         </div>
       </div>
     );
@@ -673,6 +750,12 @@ function SidePanelApp() {
               >
                 暖场 · 提问
               </button>
+              <button
+                className={`sp-role-btn ${state.roleMode === 'dual' ? 'dual' : ''}`}
+                onClick={() => handleSwitchRole('dual')}
+              >
+                双模式
+              </button>
             </div>
             <div className="sp-room">
               <span>{roomStatus.connected ? `🟢 ${roomStatus.roomTitle}` : `⚪ ${roomStatus.roomTitle}`}</span>
@@ -703,7 +786,7 @@ function SidePanelApp() {
         >
           <div className="sp-between">
             <span className="sp-tag amber">
-              {remoteAlert.displayMode === 'fullscreen_danmaku' ? '全屏弹幕提醒' : '后台强提醒'}
+              {remoteAlert.displayMode === 'fullscreen_danmaku' ? '顶部弹幕提醒' : '后台强提醒'}
             </span>
             <button className="sp-btn" onClick={() => setRemoteAlert(null)}>
               我已知悉
@@ -715,8 +798,14 @@ function SidePanelApp() {
       )}
 
       <div className="sp-body">
-        {page === 'workspace' && state.roleMode === 'admin' && (
+        {page === 'workspace' && showAdminPane && (
           <>
+            {isDualMode && (
+              <div className="sp-mode-heading admin">
+                <strong>管理员 · 答疑区</strong>
+                <span>仅显示观众问题、FAQ 与答疑回复，按钮统一标注“填入答疑”</span>
+              </div>
+            )}
             <div className="sp-between">
               <select
                 className="sp-select"
@@ -827,7 +916,7 @@ function SidePanelApp() {
                             className="sp-btn success"
                             onClick={() => void handleFill(aiDrafts[0], c.id, 'ai')}
                           >
-                            填入
+                            填入答疑
                           </button>
                         </div>
                       </div>
@@ -855,7 +944,7 @@ function SidePanelApp() {
                             className="sp-btn success"
                             onClick={() => void handleFill(matches[0].faq.answer, c.id, 'faq')}
                           >
-                            填入
+                            填入答疑
                           </button>
                         </div>
                       </div>
@@ -884,8 +973,14 @@ function SidePanelApp() {
           </>
         )}
 
-        {page === 'workspace' && state.roleMode === 'warmup' && (
+        {page === 'workspace' && showWarmupPane && (
           <>
+            {isDualMode && (
+              <div className="sp-mode-heading warmup">
+                <strong>暖场 · 提问区</strong>
+                <span>仅显示冷场提醒、暖场话题与快捷话术，按钮统一标注“填入暖场”</span>
+              </div>
+            )}
             <div className={`sp-card ${idleElapsedSec >= threshold ? 'amber' : ''}`}>
               <div className="sp-between">
                 <span className="sp-muted">
@@ -900,7 +995,7 @@ function SidePanelApp() {
               </div>
 
               <div className="sp-chips">
-                {[30, 45, 60, 90, 120].map((sec) => (
+                {[30, 60, 120, 180, 300].map((sec) => (
                   <button
                     key={sec}
                     type="button"
@@ -1063,7 +1158,7 @@ function SidePanelApp() {
                       void handleFill(w.text, undefined, 'warmup');
                     }}
                   >
-                    填入输入框
+                    填入暖场
                   </button>
                 </div>
                 <div>{w.text}</div>
@@ -1168,7 +1263,7 @@ function SidePanelApp() {
                           className="sp-btn success"
                           onClick={() => void handleFill(w.text, undefined, 'warmup')}
                         >
-                          填
+                          填暖
                         </button>
                       </div>
                     </div>
@@ -2334,10 +2429,12 @@ function SidePanelApp() {
         )}
       </div>
 
-      {page === 'workspace' && state.roleMode === 'admin' && (
+      {page === 'workspace' && showAdminPane && (
         <div className="sp-footer">
           <div className="sp-between">
-            <span className="sp-muted">待确认编辑框（只填不发）</span>
+            <span className="sp-muted">
+              {isDualMode ? '管理员答疑草稿（只填答疑，不发）' : '待确认编辑框（只填不发）'}
+            </span>
             <span className="sp-muted">
               {composerText.length}/{state.llmConfig.maxReplyChars}字
             </span>
@@ -2354,7 +2451,7 @@ function SidePanelApp() {
               style={{ flex: 1 }}
               onClick={() => void handleFill(composerText, activeCommentId, 'composer')}
             >
-              填入直播间输入框
+              填入答疑
             </button>
             <button
               className="sp-btn"

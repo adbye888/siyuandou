@@ -15,6 +15,7 @@ import {
   getWarmupGroups,
   hasSimilarWarmup,
   LLM_PRESETS,
+  MAX_IDLE_WARMUP_SECONDS,
   matchFaqs,
   parseFaqText,
   parseWarmupText,
@@ -150,6 +151,7 @@ export class AssistantDrawer {
   private storeSelectEl!: HTMLSelectElement;
   private adminRoleBtn!: HTMLButtonElement;
   private warmupRoleBtn!: HTMLButtonElement;
+  private dualRoleBtn!: HTMLButtonElement;
   private subnavBarEl!: HTMLDivElement;
   private subnavTitleEl!: HTMLSpanElement;
   private toastSlot!: HTMLDivElement;
@@ -225,7 +227,10 @@ export class AssistantDrawer {
   setKeepaliveStatus(status: StreamKeepaliveStatus): void {
     this.keepaliveStatus = status;
     this.renderPill();
-    if (this.page === 'workspace' && this.state.roleMode === 'warmup') {
+    if (
+      this.page === 'workspace' &&
+      (this.state.roleMode === 'warmup' || this.state.roleMode === 'dual')
+    ) {
       this.renderWarmupStatusBar();
     }
   }
@@ -244,6 +249,58 @@ export class AssistantDrawer {
     if (this.page === 'settings') this.renderPage();
   }
 
+  private showModeGate(): void {
+    this.drawerEl.querySelector('.mode-gate-overlay')?.remove();
+    const overlay = el('div', 'mode-gate-overlay');
+    const card = el('div', 'mode-gate-card');
+    card.append(
+      el('span', 'tag q', '开始前确认工作模式'),
+      el('div', 'section-title', '请选择本次直播的工作模式'),
+      el(
+        'div',
+        'muted',
+        '管理员答疑、暖场提问和双模式使用不同界面。双模式会同时展示两个独立分区，所有填入按钮都会标明用途，减少误填。',
+      ),
+    );
+    const choices: Array<{
+      mode: WorkspaceRoleMode;
+      title: string;
+      desc: string;
+      className: string;
+    }> = [
+      {
+        mode: 'admin',
+        title: '管理员 · 答疑模式',
+        desc: '只显示观众问题、FAQ 与 AI 答疑回复',
+        className: 'admin',
+      },
+      {
+        mode: 'warmup',
+        title: '暖场 · 提问模式',
+        desc: '只显示冷场监测、暖场话题与快捷话术',
+        className: 'warmup',
+      },
+      {
+        mode: 'dual',
+        title: '双模式 · 独立分区',
+        desc: '同时显示答疑区与暖场区，分别标识填入按钮',
+        className: 'dual',
+      },
+    ];
+    for (const item of choices) {
+      const btn = el('button', `mode-gate-choice ${item.className}`) as HTMLButtonElement;
+      btn.type = 'button';
+      btn.append(el('strong', '', item.title), el('span', '', item.desc));
+      btn.addEventListener('click', () => {
+        overlay.remove();
+        void this.switchRoleMode(item.mode);
+      });
+      card.appendChild(btn);
+    }
+    overlay.appendChild(card);
+    this.drawerEl.appendChild(overlay);
+  }
+
   showRemoteNotice(notice: RemoteNoticePayload): void {
     const displayMode =
       notice.displayMode || (notice.level === 'warning' ? 'modal' : 'toast');
@@ -256,11 +313,10 @@ export class AssistantDrawer {
     const overlay = el('div', `remote-notice-overlay ${displayMode}`);
     const danmakuLayer = el('div', 'remote-danmaku-layer');
     if (displayMode === 'fullscreen_danmaku') {
-      for (let i = 0; i < 12; i += 1) {
+      for (let i = 0; i < 3; i += 1) {
         const item = el('div', 'remote-danmaku-item', notice.message);
-        item.style.setProperty('--lane', String(i % 6));
-        item.style.setProperty('--delay', `${(i * 0.43) % 3.2}s`);
-        item.style.setProperty('--duration', `${7 + (i % 4) * 1.2}s`);
+        item.style.setProperty('--delay', `${i * 0.9}s`);
+        item.style.setProperty('--duration', `${9 + i * 1.4}s`);
         danmakuLayer.appendChild(item);
       }
     }
@@ -289,7 +345,7 @@ export class AssistantDrawer {
     const closeBtn = el(
       'button',
       'btn btn-amber',
-      displayMode === 'fullscreen_danmaku' ? '我已知悉 · 关闭全屏弹幕' : '我已知悉',
+      displayMode === 'fullscreen_danmaku' ? '我已知悉 · 关闭弹幕提醒' : '我已知悉',
     );
     footer.appendChild(closeBtn);
     card.append(top, message, footer);
@@ -342,6 +398,7 @@ export class AssistantDrawer {
     if (cloudStatus) this.cloudStatus = cloudStatus;
     this.refreshWarmupPool(false);
     this.renderAll();
+    this.showModeGate();
   }
 
   setBridgeConnected(connected: boolean): void {
@@ -369,7 +426,7 @@ export class AssistantDrawer {
       const autoMode = llm.autoDraftMode;
       if (
         !this.isBridgeOwned &&
-        this.state.roleMode === 'admin' &&
+        (this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
         autoMode !== 'off' &&
         verdict.eligibleForAutoAi &&
         llm.apiKey.trim() &&
@@ -397,7 +454,10 @@ export class AssistantDrawer {
     if (this.commentFlushTimer !== null) return;
     this.commentFlushTimer = window.setTimeout(() => {
       this.commentFlushTimer = null;
-      if (this.page === 'workspace' && this.state.roleMode === 'admin') {
+      if (
+        this.page === 'workspace' &&
+        (this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
+      ) {
         if (this.bodyEl.scrollTop > 40) {
           this.deferredNewCount += 1;
           this.renderDeferredBanner();
@@ -521,7 +581,9 @@ export class AssistantDrawer {
     this.adminRoleBtn.addEventListener('click', () => void this.switchRoleMode('admin'));
     this.warmupRoleBtn = el('button', 'role-btn', '暖场 · 提问') as HTMLButtonElement;
     this.warmupRoleBtn.addEventListener('click', () => void this.switchRoleMode('warmup'));
-    roleSwitch.append(this.adminRoleBtn, this.warmupRoleBtn);
+    this.dualRoleBtn = el('button', 'role-btn', '双模式') as HTMLButtonElement;
+    this.dualRoleBtn.addEventListener('click', () => void this.switchRoleMode('dual'));
+    roleSwitch.append(this.adminRoleBtn, this.warmupRoleBtn, this.dualRoleBtn);
     this.roleBarEl.append(storeRow, roleSwitch);
 
     this.subnavBarEl = el('div', 'subnav-bar hidden');
@@ -566,7 +628,11 @@ export class AssistantDrawer {
       this.state = { ...this.state, roleMode };
       await this.callbacks.onSaveState(this.state);
       this.showToast(
-        roleMode === 'admin' ? '已切到【管理员 · 答疑】' : '已切到【暖场 · 提问】',
+        roleMode === 'admin'
+          ? '已切到【管理员 · 答疑】'
+          : roleMode === 'warmup'
+            ? '已切到【暖场 · 提问】'
+            : '已切到【双模式 · 独立分区】',
       );
     }
     this.renderAll();
@@ -591,7 +657,13 @@ export class AssistantDrawer {
       el(
         'span',
         '',
-        `敬杰振林 ${APP_VERSION_TAG} · ${this.state.roleMode === 'admin' ? '答疑中' : '暖场中'}`,
+        `敬杰振林 ${APP_VERSION_TAG} · ${
+          this.state.roleMode === 'admin'
+            ? '答疑中'
+            : this.state.roleMode === 'warmup'
+              ? '暖场中'
+              : '双模式'
+        }`,
       ),
     );
     if (this.unreadQuestions > 0) {
@@ -615,9 +687,15 @@ export class AssistantDrawer {
   }
 
   private renderRoleSwitch(): void {
-    const isAdmin = this.state.roleMode === 'admin';
-    this.adminRoleBtn.className = `role-btn ${isAdmin ? 'admin-active' : ''}`;
-    this.warmupRoleBtn.className = `role-btn ${!isAdmin ? 'warmup-active' : ''}`;
+    this.adminRoleBtn.className = `role-btn ${
+      this.state.roleMode === 'admin' ? 'admin-active' : ''
+    }`;
+    this.warmupRoleBtn.className = `role-btn ${
+      this.state.roleMode === 'warmup' ? 'warmup-active' : ''
+    }`;
+    this.dualRoleBtn.className = `role-btn ${
+      this.state.roleMode === 'dual' ? 'dual-active' : ''
+    }`;
   }
 
   private renderToast(): void {
@@ -656,7 +734,10 @@ export class AssistantDrawer {
 
     if (this.collapsed) {
       this.renderPill();
-    } else if (this.page === 'workspace' && this.state.roleMode === 'warmup') {
+    } else if (
+      this.page === 'workspace' &&
+      (this.state.roleMode === 'warmup' || this.state.roleMode === 'dual')
+    ) {
       this.renderWarmupStatusBar();
     }
   }
@@ -700,7 +781,10 @@ export class AssistantDrawer {
       this.resetInteractionTimer();
       if (commentId) this.filledReplies.set(commentId, cleaned);
       if (!onlyIfEmpty) this.showToast(res.message);
-      if (this.page === 'workspace' && this.state.roleMode === 'admin') {
+      if (
+        this.page === 'workspace' &&
+        (this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
+      ) {
         this.renderLiveCommentsOnly();
       }
     } else if (res.method !== 'skipped-not-empty') {
@@ -721,7 +805,10 @@ export class AssistantDrawer {
   private async triggerAiDraft(comment: CommentItem, isAuto = false): Promise<void> {
     if (this.loadingDraftIds.has(comment.id)) return;
     this.loadingDraftIds.add(comment.id);
-    if (this.page === 'workspace' && this.state.roleMode === 'admin') {
+    if (
+      this.page === 'workspace' &&
+      (this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
+    ) {
       this.renderLiveCommentsOnly();
     }
 
@@ -749,7 +836,7 @@ export class AssistantDrawer {
       if (
         isAuto &&
         !this.isBridgeOwned &&
-        this.state.roleMode === 'admin' &&
+        (this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
         this.state.llmConfig.autoPrefillAiReply
       ) {
         await this.handleFillAction(res.replies[0], comment.id, 'ai-auto', true);
@@ -758,7 +845,10 @@ export class AssistantDrawer {
       this.showToast(res.error || 'AI 起草失败，请检查配置与协议头', true);
     }
 
-    if (this.page === 'workspace' && this.state.roleMode === 'admin') {
+    if (
+      this.page === 'workspace' &&
+      (this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
+    ) {
       this.renderLiveCommentsOnly();
     }
   }
@@ -806,7 +896,31 @@ export class AssistantDrawer {
     if (this.page === 'workspace') {
       this.roleBarEl.classList.remove('hidden');
       this.subnavBarEl.classList.add('hidden');
-      if (this.state.roleMode === 'admin') {
+      if (this.state.roleMode === 'dual') {
+        const originalBody = this.bodyEl;
+        const originalFooter = this.footerEl;
+
+        const adminPane = el('div', 'mode-pane admin-pane');
+        const adminBody = el('div', 'mode-pane-body');
+        const adminFooter = el('div', 'dock-footer dual-dock hidden');
+        adminPane.append(adminBody, adminFooter);
+
+        const warmupPane = el('div', 'mode-pane warmup-pane');
+        const warmupBody = el('div', 'mode-pane-body');
+        warmupPane.appendChild(warmupBody);
+
+        originalBody.append(adminPane, warmupPane);
+
+        this.bodyEl = adminBody;
+        this.footerEl = adminFooter;
+        this.renderAdminWorkspace();
+
+        this.bodyEl = warmupBody;
+        this.renderWarmupWorkspace();
+
+        this.bodyEl = originalBody;
+        this.footerEl = originalFooter;
+      } else if (this.state.roleMode === 'admin') {
         this.renderAdminWorkspace();
       } else {
         this.renderWarmupWorkspace();
@@ -828,6 +942,11 @@ export class AssistantDrawer {
   private renderAdminWorkspace(): void {
     const f = this.state.filterConfig;
     const llm = this.state.llmConfig;
+    if (this.state.roleMode === 'dual') {
+      this.bodyEl.appendChild(
+        el('div', 'mode-pane-heading admin', '管理员 · 答疑区（以下按钮仅填入答疑回复）'),
+      );
+    }
 
     const ctrlRow = el('div', 'filter-row');
     ctrlRow.style.flexWrap = 'wrap';
@@ -916,7 +1035,7 @@ export class AssistantDrawer {
     this.composerTextareaEl = ta;
 
     const btnRow = el('div', 'row');
-    const fillBtn = el('button', 'btn btn-success', '填入直播间输入框');
+    const fillBtn = el('button', 'btn btn-success', '填入答疑');
     fillBtn.style.flex = '1';
     fillBtn.style.padding = '6px 10px';
     fillBtn.addEventListener('click', () =>
@@ -1013,7 +1132,7 @@ export class AssistantDrawer {
         const btns = el('div', 'row');
         const editBtn = el('button', 'btn', '微调');
         editBtn.addEventListener('click', () => this.setComposerValue(reply, c.id));
-        const fillBtn = el('button', 'btn btn-success', '填入');
+        const fillBtn = el('button', 'btn btn-success', '填入答疑');
         fillBtn.addEventListener('click', () => void this.handleFillAction(reply, c.id, 'ai'));
         btns.append(editBtn, fillBtn);
         rHead.appendChild(btns);
@@ -1031,7 +1150,7 @@ export class AssistantDrawer {
         const btns = el('div', 'row');
         const editBtn = el('button', 'btn', '微调');
         editBtn.addEventListener('click', () => this.setComposerValue(m.faq.answer, c.id));
-        const fillBtn = el('button', 'btn btn-success', '填入');
+        const fillBtn = el('button', 'btn btn-success', '填入答疑');
         fillBtn.addEventListener('click', () =>
           void this.handleFillAction(m.faq.answer, c.id, 'faq'),
         );
@@ -1060,7 +1179,10 @@ export class AssistantDrawer {
     this.warmupProgressSlot.replaceChildren();
     const cfg = this.state.idleWarmupConfig;
     const elapsed = Math.floor((Date.now() - this.lastInteractionAt) / 1000);
-    const threshold = Math.max(15, cfg.idleSeconds || 60);
+    const threshold = Math.max(
+      15,
+      Math.min(MAX_IDLE_WARMUP_SECONDS, cfg.idleSeconds || 60),
+    );
     const pct = Math.min(100, Math.round((elapsed / threshold) * 100));
 
     const head = el('div', 'row');
@@ -1090,13 +1212,18 @@ export class AssistantDrawer {
 
   private renderWarmupWorkspace(): void {
     const cfg = this.state.idleWarmupConfig;
+    if (this.state.roleMode === 'dual') {
+      this.bodyEl.appendChild(
+        el('div', 'mode-pane-heading warmup', '暖场 · 提问区（以下按钮仅填入暖场内容）'),
+      );
+    }
 
     const statusCard = el('div', `card ${this.warmupBannerVisible ? 'amber' : ''}`);
     this.warmupProgressSlot = el('div', 'col');
     statusCard.appendChild(this.warmupProgressSlot);
 
     const chipRow = el('div', 'chip-row');
-    for (const sec of [30, 45, 60, 90, 120]) {
+    for (const sec of [30, 60, 120, 180, 300]) {
       const chip = el('button', `chip amber ${cfg.idleSeconds === sec ? 'active' : ''}`, `${sec}s`);
       chip.addEventListener('click', async () => {
         this.state = {
@@ -1207,7 +1334,7 @@ export class AssistantDrawer {
       const card = el('div', 'card');
       const head = el('div', 'card-head');
       head.append(el('span', 'tag amber', w.category));
-      const fillBtn = el('button', 'btn btn-primary', '填入输入框');
+      const fillBtn = el('button', 'btn btn-primary', '填入暖场');
       fillBtn.addEventListener('click', () => {
         this.recentUsedWarmups = [w.text, ...this.recentUsedWarmups].slice(0, 12);
         void this.handleFillAction(w.text, undefined, 'warmup');
@@ -1227,7 +1354,7 @@ export class AssistantDrawer {
         const h = el('div', 'row');
         h.style.justifyContent = 'space-between';
         h.append(el('span', 'tag', w.category));
-        const fb = el('button', 'btn btn-success', '填入');
+        const fb = el('button', 'btn btn-success', '填入暖场');
         fb.addEventListener('click', () => void this.handleFillAction(w.text, undefined, 'warmup'));
         h.appendChild(fb);
         box.append(h, el('div', '', w.text));
@@ -1243,7 +1370,7 @@ export class AssistantDrawer {
       const head = el('div', 'row');
       head.style.justifyContent = 'space-between';
       head.append(el('span', 'muted', `[${sc.category}] ${sc.title}`));
-      const fillBtn = el('button', 'btn btn-success', '填入');
+      const fillBtn = el('button', 'btn btn-success', '填入暖场');
       fillBtn.addEventListener('click', () =>
         void this.handleFillAction(sc.content, undefined, 'script'),
       );

@@ -90,11 +90,6 @@ export function LoginView({ onSuccess }: LoginViewProps) {
           </div>
         </div>
 
-        <div className="login-hint">
-          首次部署默认账号为 <code>admin</code>，默认密码为 <code>jjzl123456</code>
-          ，登录后系统会要求立即修改。
-        </div>
-
         {error && <div className="login-error">{error}</div>}
 
         <label className="login-field">

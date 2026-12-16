@@ -124,7 +124,7 @@ export type PromptVariableKey =
   | 'recent_viewer_topics'
   | 'max_chars';
 
-export type WorkspaceRoleMode = 'admin' | 'warmup';
+export type WorkspaceRoleMode = 'admin' | 'warmup' | 'dual';
 
 export type AutoDraftMode = 'off' | 'unmatched' | 'all_questions';
 
@@ -181,6 +181,10 @@ export interface LlmConfig {
   autoPrefillAiReply: boolean;
   contextWindowSize: number;
   autoDraftCooldownMs: number;
+  fallbackEnabled: boolean;
+  fallbackProfileId: string;
+  retryCount: number;
+  retryDelayMs: number;
 }
 
 export type BlockMatchMode = 'exact' | 'broad' | 'core';
@@ -541,6 +545,7 @@ export interface CloudUserPublic {
   username: string;
   displayName: string;
   role: CloudUserRole;
+  isSuperAdmin: boolean;
   enabled: boolean;
   boundStoreId?: string;
   notes?: string;
@@ -746,6 +751,40 @@ export interface CloudAiAnalysisResult {
   appliedBy?: string;
 }
 
+export type LlmBenchmarkMode = 'primary' | 'fallback' | 'both';
+
+export interface LlmBenchmarkRun {
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  ttftMs?: number;
+  completionTokens?: number;
+  tokensPerSec?: number;
+  streamed: boolean;
+  finishReason?: string;
+  error?: string;
+}
+
+export interface LlmChannelBenchmarkResult {
+  channel: 'primary' | 'fallback';
+  profileId: string;
+  label: string;
+  model: string;
+  baseUrl: string;
+  runCount: number;
+  successCount: number;
+  avgTtftMs?: number;
+  avgLatencyMs?: number;
+  avgTokensPerSec?: number;
+  runs: LlmBenchmarkRun[];
+}
+
+export interface LlmBenchmarkResponse {
+  testedAt: number;
+  runCount: number;
+  channels: LlmChannelBenchmarkResult[];
+}
+
 export interface CloudDeployStatus {
   status: 'idle' | 'running' | 'success' | 'failed' | 'restart_required';
   taskId?: string;
@@ -892,6 +931,8 @@ export interface LlmLogEntry {
   redactedHeaders: Record<string, string>;
   error?: string;
   preview?: string;
+  channel?: 'primary' | 'fallback';
+  attempt?: number;
 }
 
 export interface LlmMetricsSummary {
@@ -929,6 +970,9 @@ export interface LlmTestResult {
   rawReply?: string;
   error?: string;
   logEntry?: LlmLogEntry;
+  usedFallback?: boolean;
+  channel?: 'primary' | 'fallback';
+  attempts?: number;
 }
 
 export interface LlmDraftResult {
@@ -948,6 +992,9 @@ export interface LlmDraftResult {
   streamed?: boolean;
   error?: string;
   logEntry?: LlmLogEntry;
+  usedFallback?: boolean;
+  channel?: 'primary' | 'fallback';
+  attempts?: number;
 }
 
 export interface FillResult {

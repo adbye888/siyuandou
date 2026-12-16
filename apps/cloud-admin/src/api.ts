@@ -15,6 +15,8 @@ import type {
   ConfigBundlePackage,
   ConfigBundleSectionKey,
   KpiTargetsConfig,
+  LlmBenchmarkMode,
+  LlmBenchmarkResponse,
   OperatorActionEvent,
   OperatorKpiSummary,
   RemoteNoticeDisplayMode,
@@ -306,6 +308,15 @@ export const cloudAdminApi = {
       {
         method: 'POST',
         body: JSON.stringify({ appliedFaqCount, appliedWarmupCount }),
+      },
+    ),
+
+  benchmarkModels: (mode: LlmBenchmarkMode, runs: number) =>
+    apiFetch<{ ok: boolean; benchmark?: LlmBenchmarkResponse; error?: string }>(
+      '/api/admin/ai/benchmark',
+      {
+        method: 'POST',
+        body: JSON.stringify({ mode, runs }),
       },
     ),
 

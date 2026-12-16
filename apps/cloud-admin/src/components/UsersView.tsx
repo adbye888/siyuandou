@@ -149,7 +149,7 @@ export function UsersView({
             {users.map((u) => {
               const storeName =
                 stores.find((s) => s.id === u.boundStoreId)?.name || '跟随团队';
-              if (editing?.id === u.id) {
+              if (editing?.id === u.id && !u.isSuperAdmin) {
                 return (
                   <tr key={u.id}>
                     <td colSpan={8}>
@@ -262,7 +262,7 @@ export function UsersView({
                   <td>{u.username}</td>
                   <td>
                     <span className={`tag ${u.role === 'admin' ? 'amber' : 'q'}`}>
-                      {u.role === 'admin' ? '管理员' : '中控员工'}
+                      {u.isSuperAdmin ? '超级管理员' : u.role === 'admin' ? '管理员' : '中控员工'}
                     </span>
                   </td>
                   <td>{storeName}</td>
@@ -271,30 +271,37 @@ export function UsersView({
                   </td>
                   <td className="muted">{u.notes || '-'}</td>
                   <td>
-                    <div className="row wrap">
-                      <button
-                        className="btn"
-                        onClick={() =>
-                          setEditing({
-                            id: u.id,
-                            displayName: u.displayName,
-                            role: u.role,
-                            enabled: u.enabled,
-                            boundStoreId: u.boundStoreId || '',
-                            notes: u.notes || '',
-                            newPassword: '',
-                          })
-                        }
-                      >
-                        编辑/改密
-                      </button>
-                      <button
-                        className="btn primary"
-                        onClick={() => onOpenUserOverride(u.id)}
-                      >
-                        远程独立配置
-                      </button>
-                      {u.id !== 'user_admin' && (
+                    {u.isSuperAdmin ? (
+                      <div className="super-admin-lock">
+                        <span className="tag amber">受保护</span>
+                        <span className="muted">
+                          不可编辑、停用、重置密码或删除；本人可在右上角“修改密码”。
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="row wrap">
+                        <button
+                          className="btn"
+                          onClick={() =>
+                            setEditing({
+                              id: u.id,
+                              displayName: u.displayName,
+                              role: u.role,
+                              enabled: u.enabled,
+                              boundStoreId: u.boundStoreId || '',
+                              notes: u.notes || '',
+                              newPassword: '',
+                            })
+                          }
+                        >
+                          编辑/改密
+                        </button>
+                        <button
+                          className="btn primary"
+                          onClick={() => onOpenUserOverride(u.id)}
+                        >
+                          远程独立配置
+                        </button>
                         <button
                           className="btn danger"
                           onClick={async () => {
@@ -309,8 +316,8 @@ export function UsersView({
                         >
                           删除
                         </button>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </td>
                 </tr>
               );

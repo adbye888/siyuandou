@@ -5,6 +5,7 @@ import {
   generateId,
   getWarmupGroups,
   hasSimilarWarmup,
+  MAX_IDLE_WARMUP_SECONDS,
   matchFaqs,
   normalizeText,
   type AssistantStateBundle,
@@ -194,7 +195,10 @@ export function LiveConsoleView(props: LiveConsoleViewProps) {
 
   // ================= WARM-UP ROLE VIEW =================
   if (state.roleMode === 'warmup') {
-    const threshold = Math.max(15, state.idleWarmupConfig.idleSeconds || 60);
+    const threshold = Math.max(
+      15,
+      Math.min(MAX_IDLE_WARMUP_SECONDS, state.idleWarmupConfig.idleSeconds || 60),
+    );
     const pct = Math.min(100, Math.round((idleElapsedSec / threshold) * 100));
 
     return (
@@ -225,7 +229,7 @@ export function LiveConsoleView(props: LiveConsoleViewProps) {
               <div className="row wrap">
                 <span className="muted">冷场提醒阈值：</span>
                 <div className="chip-row">
-                  {[30, 45, 60, 90, 120].map((sec) => (
+                  {[30, 60, 120, 180, 300].map((sec) => (
                     <button
                       key={sec}
                       type="button"
@@ -246,14 +250,20 @@ export function LiveConsoleView(props: LiveConsoleViewProps) {
                   style={{ width: 65, padding: '4px 6px' }}
                   type="number"
                   min={15}
-                  max={600}
+                  max={MAX_IDLE_WARMUP_SECONDS}
                   value={state.idleWarmupConfig.idleSeconds}
                   onChange={(e) =>
                     void onSaveState({
                       ...state,
                       idleWarmupConfig: {
                         ...state.idleWarmupConfig,
-                        idleSeconds: Math.max(15, Number(e.target.value) || 60),
+                        idleSeconds: Math.max(
+                          15,
+                          Math.min(
+                            MAX_IDLE_WARMUP_SECONDS,
+                            Number(e.target.value) || 60,
+                          ),
+                        ),
                       },
                     })
                   }

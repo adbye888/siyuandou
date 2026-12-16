@@ -1,8 +1,5 @@
 import {
-  buildChatCompletionBody,
-  buildChatCompletionUrl,
-  buildLlmHeaders,
-  extractCompletionResponse,
+  buildLlmAttemptPlan,
   formatKnowledgeDocs,
   formatProductCatalog,
   generateId,
@@ -18,6 +15,7 @@ import {
   type CloudTopicInsights,
 } from '@douyin-assistant/shared';
 import { aggregateTopicInsights } from '@douyin-assistant/shared';
+import { executeCloudChatCompletion, sleep } from './llm-executor.js';
 
 function cleanString(value: unknown, max = 500): string {
   return String(value ?? '').trim().slice(0, max);
@@ -245,7 +243,15 @@ export async function analyzeScriptsWithLlm(options: {
 }): Promise<CloudAiAnalysisResult> {
   const { state } = options;
   const config = state.llmConfig;
-  if (!config.apiKey.trim()) {
+  const plan = buildLlmAttemptPlan(config, state.llmProfiles);
+  if (
+    !plan.attempts.some(
+      (item) =>
+        item.config.baseUrl.trim() &&
+        item.config.model.trim() &&
+        item.config.apiKey.trim(),
+    )
+  ) {
     throw new Error('团队 AI 接口尚未配置 API Key，请先到“远程配置与提示词下发”填写并保存');
   }
   const { insights, messages } = buildScriptAnalysisPrompt({
@@ -254,60 +260,40 @@ export async function analyzeScriptsWithLlm(options: {
     scope: options.scope,
   });
 
-  const analysisConfig = {
-    ...config,
-    thinkingEnabled: false,
-    maxTokens: Math.max(1600, Number(config.maxTokens) || 1600),
-  };
-  const url = buildChatCompletionUrl(analysisConfig);
-  if (!url) throw new Error('团队 AI 接口 Base URL 为空');
-  const headers = buildLlmHeaders(analysisConfig).allHeaders;
-  const body = buildChatCompletionBody('draft', analysisConfig, messages, { stream: false });
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 70_000);
-
-  try {
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: controller.signal,
+  let lastError = 'AI 分析失败';
+  for (let index = 0; index < plan.attempts.length; index += 1) {
+    const item = plan.attempts[index];
+    const analysisConfig = {
+      ...item.config,
+      thinkingEnabled: false,
+      maxTokens: Math.max(1600, Number(item.config.maxTokens) || 1600),
+    };
+    const result = await executeCloudChatCompletion({
+      kind: 'draft',
+      config: analysisConfig,
+      messages,
+      timeoutMs: 70_000,
     });
-    const rawText = await resp.text();
-    let payload: unknown = {};
-    try {
-      payload = JSON.parse(rawText);
-    } catch {
-      throw new Error(`AI 接口返回非 JSON 内容（HTTP ${resp.status}）`);
+    if (result.ok) {
+      const parsed = extractJsonObject(result.rawText);
+      if (parsed) {
+        return normalizeAnalysisPayload(parsed, {
+          createdBy: options.createdBy,
+          scope: options.scope,
+          startDate: options.startDate,
+          endDate: options.endDate,
+          storeId: options.storeId,
+          model: item.config.model,
+          insights,
+        });
+      }
+      lastError = 'AI 未返回可解析的分析 JSON';
+    } else {
+      lastError = result.error || `HTTP ${result.status}`;
     }
-    if (!resp.ok) {
-      const errObj = payload as { error?: { message?: string } | string; message?: string };
-      const errorMessage =
-        typeof errObj.error === 'string'
-          ? errObj.error
-          : errObj.error?.message || errObj.message || `HTTP ${resp.status}`;
-      throw new Error(`AI 分析请求失败：${errorMessage}`);
+    if (index < plan.attempts.length - 1 && plan.retryDelayMs > 0) {
+      await sleep(plan.retryDelayMs);
     }
-    const extracted = extractCompletionResponse(payload);
-    const parsed = extractJsonObject(extracted.content);
-    if (!parsed) {
-      throw new Error('AI 未返回可解析的分析 JSON，请重试或更换模型');
-    }
-    return normalizeAnalysisPayload(parsed, {
-      createdBy: options.createdBy,
-      scope: options.scope,
-      startDate: options.startDate,
-      endDate: options.endDate,
-      storeId: options.storeId,
-      model: config.model,
-      insights,
-    });
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('AI 分析超时（70秒），请稍后重试或检查模型接口');
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
   }
+  throw new Error(`AI 分析失败：${lastError}`);
 }

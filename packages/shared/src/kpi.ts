@@ -466,7 +466,11 @@ export function exportOperatorEventsToCsv(events: OperatorActionEvent[]): string
       e.operatorName,
       e.roomTitle || e.roomId,
       e.storeName || '',
-      e.roleMode === 'warmup' ? '暖场模式' : '管理员答疑',
+      e.roleMode === 'warmup'
+        ? '暖场模式'
+        : e.roleMode === 'dual'
+          ? '双模式'
+          : '管理员答疑',
       e.actionType,
       e.source || '',
       e.responseLatencyMs ?? '',

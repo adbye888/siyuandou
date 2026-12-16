@@ -135,8 +135,9 @@ export function ExtensionCenterView({
             >
               <option value="">请选择员工</option>
               {users.map((u) => (
-                <option key={u.id} value={u.id} disabled={!u.enabled}>
-                  {u.displayName} ({u.username}) {!u.enabled ? '· 已停用' : ''}
+                <option key={u.id} value={u.id} disabled={!u.enabled || u.isSuperAdmin}>
+                  {u.displayName} ({u.username})
+                  {u.isSuperAdmin ? ' · 超级管理员不可打包' : !u.enabled ? ' · 已停用' : ''}
                 </option>
               ))}
             </select>

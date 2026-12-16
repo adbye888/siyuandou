@@ -1,5 +1,6 @@
 import { matchFaqs } from './matcher.js';
 import {
+  applyLlmProfileToConfig,
   DEFAULT_PROMPT_VARIABLES,
   DEFAULT_SYSTEM_PROMPT,
   DEFAULT_USER_PROMPT_TEMPLATE,
@@ -13,10 +14,91 @@ import type {
   LlmConfig,
   LlmLogEntry,
   LlmMetricsSummary,
+  LlmProfile,
   ProductItem,
   PromptVariableKey,
   UserContextTurn,
 } from './types.js';
+
+export interface LlmAttemptPlanItem {
+  channel: 'primary' | 'fallback';
+  attempt: number;
+  profileId: string;
+  label: string;
+  config: LlmConfig;
+}
+
+function isSameLlmTarget(a: LlmConfig, b: LlmConfig): boolean {
+  return (
+    a.baseUrl.trim().replace(/\/+$/, '') === b.baseUrl.trim().replace(/\/+$/, '') &&
+    (a.chatPath || '/chat/completions') === (b.chatPath || '/chat/completions') &&
+    a.model.trim() === b.model.trim() &&
+    a.apiKey.trim() === b.apiKey.trim()
+  );
+}
+
+export function resolveFallbackLlmConfig(
+  primary: LlmConfig,
+  profiles: LlmProfile[],
+): { config: LlmConfig; profile: LlmProfile } | null {
+  const profileId = (primary.fallbackProfileId || '').trim();
+  if (!profileId) return null;
+  const profile = profiles.find((item) => item.id === profileId);
+  if (!profile) return null;
+  const config: LlmConfig = {
+    ...applyLlmProfileToConfig(profile, primary),
+    fallbackEnabled: false,
+    retryCount: 0,
+    retryDelayMs: 0,
+  };
+  if (isSameLlmTarget(primary, config)) return null;
+  return { config, profile };
+}
+
+export function buildLlmAttemptPlan(
+  primary: LlmConfig,
+  profiles: LlmProfile[],
+): { attempts: LlmAttemptPlanItem[]; retryDelayMs: number } {
+  const retryCount = Math.max(0, Math.min(5, Math.round(Number(primary.retryCount) || 0)));
+  const retryDelayMs = Math.max(
+    0,
+    Math.min(10_000, Math.round(Number(primary.retryDelayMs) || 0)),
+  );
+  const activeProfile = profiles.find(
+    (item) =>
+      item.baseUrl.trim().replace(/\/+$/, '') === primary.baseUrl.trim().replace(/\/+$/, '') &&
+      item.model.trim() === primary.model.trim() &&
+      item.preset === primary.preset,
+  );
+  const attempts: LlmAttemptPlanItem[] = [];
+
+  for (let attempt = 1; attempt <= retryCount + 1; attempt += 1) {
+    attempts.push({
+      channel: 'primary',
+      attempt,
+      profileId: activeProfile?.id || 'primary',
+      label: activeProfile?.label || primary.model || '默认通道',
+      config: primary,
+    });
+  }
+
+  if (primary.fallbackEnabled) {
+    const fallback = resolveFallbackLlmConfig(primary, profiles);
+    if (fallback) {
+      for (let attempt = 1; attempt <= retryCount + 1; attempt += 1) {
+        attempts.push({
+          channel: 'fallback',
+          attempt,
+          profileId: fallback.profile.id,
+          label: fallback.profile.label,
+          config: fallback.config,
+        });
+      }
+    }
+  }
+
+  return { attempts, retryDelayMs };
+}
 
 export const FORBIDDEN_BROWSER_HEADERS = new Set([
   'user-agent',

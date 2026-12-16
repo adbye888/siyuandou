@@ -31,6 +31,7 @@ import {
   type ConfigBundleSectionKey,
   type ExtensionPreconfig,
   type KpiTargetsConfig,
+  type LlmBenchmarkMode,
   type OperatorActionEvent,
   type RemoteNoticeDisplayMode,
 } from '@douyin-assistant/shared';
@@ -42,7 +43,8 @@ import {
   verifyDeployWebhookSecret,
 } from './deploy.js';
 import { buildPreconfiguredExtensionZip } from './extension-package.js';
-import { CloudDataStore, toPublicUser } from './store.js';
+import { benchmarkLlmChannels } from './llm-benchmark.js';
+import { CloudDataStore, SUPER_ADMIN_ID, toPublicUser } from './store.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '../../..');
@@ -660,6 +662,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
         const userId = decodeURIComponent(userMatch[1]);
+        if (userId === SUPER_ADMIN_ID) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '超级管理员账号受系统保护，不能在用户管理中修改或重置密码',
+          });
+          return;
+        }
         const body = await readJsonBody<{
           displayName?: string;
           role?: CloudUserRole;
@@ -677,6 +686,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
         const userId = decodeURIComponent(userMatch[1]);
+        if (userId === SUPER_ADMIN_ID) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '超级管理员账号受系统保护，不能删除',
+          });
+          return;
+        }
         if (userId === auth.claims.sub) {
           sendJson(res, 400, { ok: false, error: '不能删除当前正在登录的管理员账号' });
           return;
@@ -701,6 +717,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
         const userId = decodeURIComponent(overrideMatch[1]);
+        if (userId === SUPER_ADMIN_ID) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '超级管理员账号受系统保护，不能设置远程独立覆盖',
+          });
+          return;
+        }
         if (!store.findUserById(userId)) {
           sendJson(res, 404, { ok: false, error: '员工不存在' });
           return;
@@ -824,6 +847,26 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         });
         store.saveAiAnalysis(analysis);
         sendJson(res, 200, { ok: true, analysis });
+        return;
+      }
+
+      if (pathname === '/api/admin/ai/benchmark' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          mode?: LlmBenchmarkMode;
+          runs?: number;
+        }>(req);
+        const mode: LlmBenchmarkMode =
+          body.mode === 'primary' || body.mode === 'fallback' || body.mode === 'both'
+            ? body.mode
+            : 'both';
+        const benchmark = await benchmarkLlmChannels(
+          store.getTeamRawState().state,
+          mode,
+          Number(body.runs) || 3,
+        );
+        sendJson(res, 200, { ok: true, benchmark });
         return;
       }
 

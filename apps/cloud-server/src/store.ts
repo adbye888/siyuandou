@@ -36,6 +36,8 @@ import {
 } from '@douyin-assistant/shared';
 import { hashPassword } from './auth.js';
 
+export const SUPER_ADMIN_ID = 'user_admin';
+
 export interface CloudUserRecord extends CloudUserPublic {
   passwordHash: string;
 }
@@ -79,6 +81,7 @@ export function toPublicUser(u: CloudUserRecord): CloudUserPublic {
     username: u.username,
     displayName: u.displayName,
     role: u.role,
+    isSuperAdmin: u.id === SUPER_ADMIN_ID,
     enabled: u.enabled,
     boundStoreId: u.boundStoreId,
     notes: u.notes,
@@ -162,7 +165,10 @@ export class CloudDataStore {
   private loadOrInitUsers(defaultAdminPassword?: string): void {
     const loaded = readJsonOrNull<CloudUserRecord[]>(this.usersPath);
     if (Array.isArray(loaded) && loaded.length > 0) {
-      this.users = loaded;
+      this.users = loaded.map((user) => ({
+        ...user,
+        isSuperAdmin: user.id === SUPER_ADMIN_ID,
+      }));
       return;
     }
 
@@ -170,10 +176,11 @@ export class CloudDataStore {
     const adminPass = (defaultAdminPassword || 'jjzl123456').trim() || 'jjzl123456';
     this.users = [
       {
-        id: 'user_admin',
+        id: SUPER_ADMIN_ID,
         username: adminUsername,
         displayName: '系统管理员(老板)',
         role: 'admin',
+        isSuperAdmin: true,
         enabled: true,
         mustChangePassword: true,
         notes: '默认超级管理员账号，首次登录后建议立即修改密码',
@@ -298,6 +305,7 @@ export class CloudDataStore {
       username,
       displayName,
       role: input.role === 'admin' ? 'admin' : 'operator',
+      isSuperAdmin: false,
       enabled: input.enabled ?? true,
       boundStoreId: input.boundStoreId,
       notes: input.notes?.trim() || '',
@@ -347,6 +355,9 @@ export class CloudDataStore {
   deleteUser(id: string): { ok: boolean; error?: string } {
     const target = this.findUserById(id);
     if (!target) return { ok: false, error: '用户不存在' };
+    if (target.id === SUPER_ADMIN_ID) {
+      return { ok: false, error: '超级管理员账号受系统保护，不能删除' };
+    }
     if (target.role === 'admin') {
       const adminCount = this.users.filter((u) => u.role === 'admin').length;
       if (adminCount <= 1) {
@@ -588,6 +599,9 @@ export class CloudDataStore {
   ): { ok: true; package: CloudExtensionPackage; activationKey: string } | { ok: false; error: string } {
     const user = this.findUserById(input.userId);
     if (!user) return { ok: false, error: '目标员工账号不存在' };
+    if (user.id === SUPER_ADMIN_ID) {
+      return { ok: false, error: '超级管理员账号不能生成预登录插件包' };
+    }
     if (!user.enabled) return { ok: false, error: '目标员工账号已停用，无法生成插件包' };
 
     const store = input.storeId

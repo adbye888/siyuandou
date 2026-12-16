@@ -182,6 +182,10 @@ export function extractProvidersPayload(
     thinkingParamStyle: state.llmConfig.thinkingParamStyle,
     maxTokens: state.llmConfig.maxTokens,
     enableStream: state.llmConfig.enableStream,
+    fallbackEnabled: state.llmConfig.fallbackEnabled,
+    fallbackProfileId: state.llmConfig.fallbackProfileId,
+    retryCount: state.llmConfig.retryCount,
+    retryDelayMs: state.llmConfig.retryDelayMs,
   };
   return {
     activeLlmProfileId: state.activeLlmProfileId,
@@ -627,6 +631,18 @@ function mergeProvidersPayload(
       : {}),
     ...(typeof incomingCfg.enableStream === 'boolean'
       ? { enableStream: incomingCfg.enableStream }
+      : {}),
+    ...(typeof incomingCfg.fallbackEnabled === 'boolean'
+      ? { fallbackEnabled: incomingCfg.fallbackEnabled }
+      : {}),
+    ...(typeof incomingCfg.fallbackProfileId === 'string'
+      ? { fallbackProfileId: incomingCfg.fallbackProfileId }
+      : {}),
+    ...(typeof incomingCfg.retryCount === 'number'
+      ? { retryCount: Math.max(0, Math.min(5, Math.round(incomingCfg.retryCount))) }
+      : {}),
+    ...(typeof incomingCfg.retryDelayMs === 'number'
+      ? { retryDelayMs: Math.max(0, Math.min(10_000, Math.round(incomingCfg.retryDelayMs))) }
       : {}),
     apiKey: keepTopKey
       ? activeProfile?.apiKey || current.llmConfig.apiKey

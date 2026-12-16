@@ -35,6 +35,7 @@ import {
   type FaqItem,
   type KnowledgeDocItem,
   type LlmConfig,
+  type LlmProfile,
   type OperatorActionEvent,
   type OperatorActionType,
   type ProductItem,
@@ -694,9 +695,10 @@ export function createAppServer(options: ServerOptions = {}) {
       }
 
       if (pathname === '/api/llm/test' && req.method === 'POST') {
-        const body = await readJsonBody<{ llmConfig?: LlmConfig }>(req);
-        const cfg = body.llmConfig || storage.loadState().llmConfig;
-        const result = await llmClient.testConnection(cfg);
+        const body = await readJsonBody<{ llmConfig?: LlmConfig; llmProfiles?: LlmProfile[] }>(req);
+        const st = storage.loadState();
+        const cfg = body.llmConfig || st.llmConfig;
+        const result = await llmClient.testConnection(cfg, body.llmProfiles || st.llmProfiles);
         if (result.logEntry) {
           broadcastTo(workbenchSockets, { type: 'LLM_LOG_NEW', payload: result.logEntry });
         }
@@ -711,6 +713,7 @@ export function createAppServer(options: ServerOptions = {}) {
           products?: ProductItem[];
           knowledgeDocs?: KnowledgeDocItem[];
           llmConfig?: LlmConfig;
+          llmProfiles?: LlmProfile[];
           userContext?: UserContextTurn[];
         }>(req);
         if (!body.comment?.text) {
@@ -734,6 +737,7 @@ export function createAppServer(options: ServerOptions = {}) {
           llmCfg,
           derivedContext,
           body.knowledgeDocs || st.knowledgeDocs,
+          body.llmProfiles || st.llmProfiles,
         );
         if (result.ok && result.replies.length > 0 && body.comment.id) {
           const updated = storage.updateTopicRecordAcrossRecentDates(body.comment.id, {
@@ -767,6 +771,7 @@ export function createAppServer(options: ServerOptions = {}) {
           recentWarmups?: string[];
           recentViewerTopics?: string[];
           llmConfig?: LlmConfig;
+          llmProfiles?: LlmProfile[];
         }>(req);
         const st = storage.loadState();
         const result = await llmClient.draftWarmups(
@@ -776,6 +781,7 @@ export function createAppServer(options: ServerOptions = {}) {
           body.recentViewerTopics || [],
           body.llmConfig || st.llmConfig,
           body.knowledgeDocs || st.knowledgeDocs,
+          body.llmProfiles || st.llmProfiles,
         );
         if (result.logEntry) {
           broadcastTo(workbenchSockets, { type: 'LLM_LOG_NEW', payload: result.logEntry });
