@@ -6,11 +6,13 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import {
   ALL_BUNDLE_SECTION_KEYS,
+  APP_SEMVER,
   applyConfigBundleImport,
   applyStoreToState,
   createDefaultKpiTargets,
@@ -27,6 +29,7 @@ import {
   type CloudInspectPolicy,
   type CloudLiveMetricsRecord,
   type CloudLiveProductRecord,
+  type CloudStorageSummary,
   type CloudTopicRecord,
   type CloudTeamConfig,
   type CloudUserOverride,
@@ -42,6 +45,7 @@ import {
   type OperatorActionEvent,
 } from '@douyin-assistant/shared';
 import { hashPassword } from './auth.js';
+import { createZip, type ZipEntryInput } from './zip.js';
 
 export const SUPER_ADMIN_ID = 'user_admin';
 
@@ -117,6 +121,8 @@ export class CloudDataStore {
   private extensionPackages: StoredExtensionPackage[] = [];
   private extensionBuilds: ExtensionBuildRecord[] = [];
   private aiAnalyses: CloudAiAnalysisResult[] = [];
+  private lastLiveMetricByDateScope = new Map<string, CloudLiveMetricsRecord>();
+  private liveMetricsLoadedDates = new Set<string>();
   private inspectPolicy: CloudInspectPolicy = {
     douyinOnly: true,
     updatedAt: Date.now(),
@@ -220,9 +226,19 @@ export class CloudDataStore {
     return resolve(this.liveProductsDir, `live-products-${safe}.json`);
   }
 
-  private liveMetricsFilePath(date: string): string {
+  private liveProductsHistoryFilePath(date: string): string {
+    const safe = isValidDateKey(date) ? date : formatDateKey();
+    return resolve(this.liveProductsDir, `live-products-history-${safe}.jsonl`);
+  }
+
+  private liveMetricsLegacyFilePath(date: string): string {
     const safe = isValidDateKey(date) ? date : formatDateKey();
     return resolve(this.liveMetricsDir, `live-metrics-${safe}.json`);
+  }
+
+  private liveMetricsJsonlFilePath(date: string): string {
+    const safe = isValidDateKey(date) ? date : formatDateKey();
+    return resolve(this.liveMetricsDir, `live-metrics-${safe}.jsonl`);
   }
 
   private loadOrInitSecret(envSecret?: string): string {
@@ -868,10 +884,7 @@ export class CloudDataStore {
   }
 
   saveAiAnalysis(result: CloudAiAnalysisResult): CloudAiAnalysisResult {
-    this.aiAnalyses = [result, ...this.aiAnalyses.filter((item) => item.id !== result.id)].slice(
-      0,
-      40,
-    );
+    this.aiAnalyses = [result, ...this.aiAnalyses.filter((item) => item.id !== result.id)];
     this.saveAiAnalyses();
     return result;
   }
@@ -1074,17 +1087,164 @@ export class CloudDataStore {
     let totalForDate = 0;
     for (const [date, items] of grouped.entries()) {
       const fp = this.liveProductsFilePath(date);
+      const historyFp = this.liveProductsHistoryFilePath(date);
       const existing = readJsonOrNull<CloudLiveProductRecord[]>(fp) || [];
       const byKey = new Map<string, CloudLiveProductRecord>();
       for (const cur of existing) {
         if (!cur?.productId) continue;
         byKey.set(`${cur.storeId || cur.roomId}::${cur.productId}`, cur);
       }
+
       for (const item of items) {
         const key = `${item.storeId || item.roomId}::${item.productId}`;
-        byKey.set(key, item);
+        const prev = byKey.get(key);
+        const inRawGmv = Number(item.payOrderGmvYuan) || 0;
+        const inRawOrders = Number(item.payOrderNum) || 0;
+        const inRawExposure =
+          item.exposureUcnt !== undefined ? Number(item.exposureUcnt) || 0 : undefined;
+        const inRawClick = item.clickUcnt !== undefined ? Number(item.clickUcnt) || 0 : undefined;
+        const inRawCreate = item.createUcnt !== undefined ? Number(item.createUcnt) || 0 : undefined;
+        const inRawPay = item.payUcnt !== undefined ? Number(item.payUcnt) || 0 : undefined;
+
+        if (!prev) {
+          byKey.set(key, {
+            ...item,
+            payOrderGmvYuan: Number(inRawGmv.toFixed(2)),
+            payOrderNum: inRawOrders,
+            currentSessionRawGmvYuan: inRawGmv,
+            currentSessionRawOrderNum: inRawOrders,
+            ...(inRawExposure !== undefined ? { currentSessionRawExposure: inRawExposure } : {}),
+            ...(inRawClick !== undefined ? { currentSessionRawClick: inRawClick } : {}),
+            ...(inRawCreate !== undefined ? { currentSessionRawCreate: inRawCreate } : {}),
+            ...(inRawPay !== undefined ? { currentSessionRawPay: inRawPay } : {}),
+            sessionCount: 1,
+          });
+          upsertedCount += 1;
+          continue;
+        }
+
+        const prevRawGmv = prev.currentSessionRawGmvYuan ?? (Number(prev.payOrderGmvYuan) || 0);
+        const prevRawOrders = prev.currentSessionRawOrderNum ?? (Number(prev.payOrderNum) || 0);
+        const prevRawExposure =
+          prev.currentSessionRawExposure ?? (Number(prev.exposureUcnt) || 0);
+        const prevRawClick = prev.currentSessionRawClick ?? (Number(prev.clickUcnt) || 0);
+        const prevRawCreate = prev.currentSessionRawCreate ?? (Number(prev.createUcnt) || 0);
+        const prevRawPay = prev.currentSessionRawPay ?? (Number(prev.payUcnt) || 0);
+
+        const timeDiff = (item.syncedAt || Date.now()) - (prev.syncedAt || 0);
+        const exposureStayedSameSession =
+          prevRawExposure >= 20 &&
+          inRawExposure !== undefined &&
+          inRawExposure >= prevRawExposure * 0.8;
+        const roomChangedWithDrop =
+          Boolean(prev.roomId && item.roomId && prev.roomId !== item.roomId) &&
+          (inRawGmv < prevRawGmv || inRawOrders < prevRawOrders);
+        const isSessionReset =
+          roomChangedWithDrop ||
+          (timeDiff >= 60_000 &&
+            !exposureStayedSameSession &&
+            ((prevRawOrders >= 1 && inRawOrders === 0 && inRawGmv === 0) ||
+              (prevRawGmv >= 100 &&
+                inRawGmv <= prevRawGmv * 0.4 &&
+                inRawOrders <= Math.floor(prevRawOrders * 0.5))));
+
+        let priorGmv = prev.priorSessionsGmvYuan || 0;
+        let priorOrders = prev.priorSessionsOrderNum || 0;
+        let priorExposure = prev.priorSessionsExposure || 0;
+        let priorClick = prev.priorSessionsClick || 0;
+        let priorCreate = prev.priorSessionsCreate || 0;
+        let priorPay = prev.priorSessionsPay || 0;
+        let sessionCount = prev.sessionCount || 1;
+
+        if (isSessionReset) {
+          mkdirSync(dirname(historyFp), { recursive: true });
+          appendFileSync(
+            historyFp,
+            `${JSON.stringify({
+              archivedAt: Date.now(),
+              reason: 'session_reset',
+              sessionIndex: sessionCount,
+              record: prev,
+            })}\n`,
+            'utf8',
+          );
+          priorGmv = Number((priorGmv + prevRawGmv).toFixed(2));
+          priorOrders += prevRawOrders;
+          priorExposure += prevRawExposure;
+          priorClick += prevRawClick;
+          priorCreate += prevRawCreate;
+          priorPay += prevRawPay;
+          sessionCount += 1;
+        }
+
+        const hasPrior =
+          sessionCount > 1 ||
+          priorGmv > 0 ||
+          priorOrders > 0 ||
+          priorExposure > 0 ||
+          priorClick > 0 ||
+          priorCreate > 0 ||
+          priorPay > 0;
+
+        const merged: CloudLiveProductRecord = {
+          ...item,
+          payOrderGmvYuan: Number((priorGmv + inRawGmv).toFixed(2)),
+          payOrderNum: priorOrders + inRawOrders,
+          exposureUcnt:
+            inRawExposure !== undefined || priorExposure > 0
+              ? priorExposure + (inRawExposure || 0)
+              : prev.exposureUcnt,
+          clickUcnt:
+            inRawClick !== undefined || priorClick > 0
+              ? priorClick + (inRawClick || 0)
+              : prev.clickUcnt,
+          createUcnt:
+            inRawCreate !== undefined || priorCreate > 0
+              ? priorCreate + (inRawCreate || 0)
+              : prev.createUcnt,
+          payUcnt:
+            inRawPay !== undefined || priorPay > 0
+              ? priorPay + (inRawPay || 0)
+              : prev.payUcnt,
+          ...(hasPrior
+            ? {
+                priorSessionsGmvYuan: priorGmv,
+                priorSessionsOrderNum: priorOrders,
+                priorSessionsExposure: priorExposure,
+                priorSessionsClick: priorClick,
+                priorSessionsCreate: priorCreate,
+                priorSessionsPay: priorPay,
+              }
+            : {}),
+          currentSessionRawGmvYuan: inRawGmv,
+          currentSessionRawOrderNum: inRawOrders,
+          ...(inRawExposure !== undefined ? { currentSessionRawExposure: inRawExposure } : {}),
+          ...(inRawClick !== undefined ? { currentSessionRawClick: inRawClick } : {}),
+          ...(inRawCreate !== undefined ? { currentSessionRawCreate: inRawCreate } : {}),
+          ...(inRawPay !== undefined ? { currentSessionRawPay: inRawPay } : {}),
+          sessionCount,
+        };
+
+        if (!isSessionReset && (inRawOrders > prevRawOrders || inRawGmv > prevRawGmv + 0.01)) {
+          mkdirSync(dirname(historyFp), { recursive: true });
+          appendFileSync(
+            historyFp,
+            `${JSON.stringify({
+              archivedAt: Date.now(),
+              reason: 'order_delta',
+              sessionIndex: sessionCount,
+              deltaOrders: Math.max(0, inRawOrders - prevRawOrders),
+              deltaGmvYuan: Number(Math.max(0, inRawGmv - prevRawGmv).toFixed(2)),
+              record: merged,
+            })}\n`,
+            'utf8',
+          );
+        }
+
+        byKey.set(key, merged);
         upsertedCount += 1;
       }
+
       const next = [...byKey.values()].sort(
         (a, b) => a.linkIndex - b.linkIndex || b.syncedAt - a.syncedAt,
       );
@@ -1123,7 +1283,43 @@ export class CloudDataStore {
       .sort((a, b) => a.linkIndex - b.linkIndex);
   }
 
-  // --- Live Control Cumulative Metrics Timeline Storage ---
+  // --- Live Control Cumulative Metrics Timeline Storage (Append-Only JSONL + Legacy JSON Compat) ---
+  private readLiveMetricsForDate(date: string): CloudLiveMetricsRecord[] {
+    const byId = new Map<string, CloudLiveMetricsRecord>();
+    const legacyFp = this.liveMetricsLegacyFilePath(date);
+    if (existsSync(legacyFp)) {
+      const legacy = readJsonOrNull<CloudLiveMetricsRecord[]>(legacyFp);
+      if (Array.isArray(legacy)) {
+        for (const rec of legacy) {
+          if (!rec || typeof rec.timestamp !== 'number') continue;
+          const key = rec.id || `${rec.timestamp}::${rec.storeId || ''}::${rec.roomId || ''}`;
+          byId.set(key, rec);
+        }
+      }
+    }
+
+    const jsonlFp = this.liveMetricsJsonlFilePath(date);
+    if (existsSync(jsonlFp)) {
+      try {
+        const lines = readFileSync(jsonlFp, 'utf8').split(/\r?\n/);
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const rec = JSON.parse(line) as CloudLiveMetricsRecord;
+            if (!rec || typeof rec.timestamp !== 'number') continue;
+            const key = rec.id || `${rec.timestamp}::${rec.storeId || ''}::${rec.roomId || ''}`;
+            byId.set(key, rec);
+          } catch {
+            // ignore malformed line
+          }
+        }
+      } catch {
+        // ignore unreadable date file
+      }
+    }
+    return [...byId.values()].sort((a, b) => a.timestamp - b.timestamp);
+  }
+
   appendLiveMetricsSnapshot(record: CloudLiveMetricsRecord): {
     accepted: boolean;
     record: CloudLiveMetricsRecord;
@@ -1131,21 +1327,19 @@ export class CloudDataStore {
     const date = isValidDateKey(record.date)
       ? record.date
       : formatDateKey(record.timestamp || Date.now());
-    const fp = this.liveMetricsFilePath(date);
-    const list = readJsonOrNull<CloudLiveMetricsRecord[]>(fp) || [];
     const scopeKey = (item: CloudLiveMetricsRecord) =>
       `${item.storeId || ''}::${item.roomId || ''}`;
-    const targetScope = scopeKey(record);
 
-    let lastIdx = -1;
-    for (let i = list.length - 1; i >= 0; i -= 1) {
-      if (scopeKey(list[i]) === targetScope) {
-        lastIdx = i;
-        break;
+    if (!this.liveMetricsLoadedDates.has(date)) {
+      const existing = this.readLiveMetricsForDate(date);
+      for (const item of existing) {
+        this.lastLiveMetricByDateScope.set(`${date}::${scopeKey(item)}`, item);
       }
+      this.liveMetricsLoadedDates.add(date);
     }
 
-    const prev = lastIdx >= 0 ? list[lastIdx] : undefined;
+    const cacheKey = `${date}::${scopeKey(record)}`;
+    const prev = this.lastLiveMetricByDateScope.get(cacheKey);
     let clean: CloudLiveMetricsRecord = { ...record, date };
 
     // Infer delta if board GMV increased since prev cumulative snapshot and no explicit product delta was attached
@@ -1164,27 +1358,28 @@ export class CloudDataStore {
     }
 
     const hasOrderChange = Boolean((clean.deltaOrders || 0) > 0 || (clean.deltaGmvYuan || 0) > 0.01);
+    const jsonlFp = this.liveMetricsJsonlFilePath(date);
+    mkdirSync(dirname(jsonlFp), { recursive: true });
+
     if (prev && !hasOrderChange && clean.timestamp - prev.timestamp < 40_000) {
-      list[lastIdx] = {
+      const updated: CloudLiveMetricsRecord = {
         ...clean,
         id: prev.id,
       };
-      writeJsonAtomic(fp, list);
-      return { accepted: false, record: list[lastIdx] };
+      this.lastLiveMetricByDateScope.set(cacheKey, updated);
+      appendFileSync(jsonlFp, `${JSON.stringify(updated)}\n`, 'utf8');
+      return { accepted: false, record: updated };
     }
 
-    list.push(clean);
-    if (list.length > 4000) {
-      list.splice(0, list.length - 4000);
-    }
-    writeJsonAtomic(fp, list);
+    this.lastLiveMetricByDateScope.set(cacheKey, clean);
+    appendFileSync(jsonlFp, `${JSON.stringify(clean)}\n`, 'utf8');
     return { accepted: true, record: clean };
   }
 
   listLiveMetricsDates(): string[] {
     const dates = new Set<string>([formatDateKey()]);
     for (const name of readdirSync(this.liveMetricsDir)) {
-      const m = name.match(/^live-metrics-(\d{4}-\d{2}-\d{2})\.json$/);
+      const m = name.match(/^live-metrics-(\d{4}-\d{2}-\d{2})\.(?:jsonl|json)$/);
       if (m) dates.add(m[1]);
     }
     return [...dates].sort((a, b) => b.localeCompare(a));
@@ -1194,7 +1389,7 @@ export class CloudDataStore {
     options: { date?: string; storeId?: string; roomId?: string } = {},
   ): CloudLiveMetricsRecord[] {
     const date = options.date && isValidDateKey(options.date) ? options.date : formatDateKey();
-    const list = readJsonOrNull<CloudLiveMetricsRecord[]>(this.liveMetricsFilePath(date)) || [];
+    const list = this.readLiveMetricsForDate(date);
     return list
       .filter((item) => {
         if (options.storeId && item.storeId !== options.storeId) return false;
@@ -1202,5 +1397,128 @@ export class CloudDataStore {
         return true;
       })
       .sort((a, b) => a.timestamp - b.timestamp);
+  }
+
+  // --- Permanent Storage Summary & Full Archive ZIP ---
+  private walkBackupFiles(
+    dir: string,
+    out: Array<{ fullPath: string; relPath: string; size: number }>,
+  ): void {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'secret.key' || entry.name.includes('.tmp-')) continue;
+      const fullPath = resolve(dir, entry.name);
+      if (entry.isDirectory()) {
+        this.walkBackupFiles(fullPath, out);
+      } else if (entry.isFile()) {
+        out.push({
+          fullPath,
+          relPath: relative(this.dataDir, fullPath).replace(/\\/g, '/'),
+          size: statSync(fullPath).size,
+        });
+      }
+    }
+  }
+
+  private collectDateMatches(dir: string, pattern: RegExp): string[] {
+    if (!existsSync(dir)) return [];
+    const dates = new Set<string>();
+    for (const name of readdirSync(dir)) {
+      const m = name.match(pattern);
+      if (m) dates.add(m[1]);
+    }
+    return [...dates].sort((a, b) => b.localeCompare(a));
+  }
+
+  getStorageSummary(): CloudStorageSummary {
+    const files: Array<{ fullPath: string; relPath: string; size: number }> = [];
+    this.walkBackupFiles(this.dataDir, files);
+    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+
+    const topicsDates = this.collectDateMatches(
+      this.topicsDir,
+      /^topics-(\d{4}-\d{2}-\d{2})\.jsonl$/,
+    );
+    const eventsDates = this.collectDateMatches(
+      this.eventsDir,
+      /^events-(\d{4}-\d{2}-\d{2})\.jsonl$/,
+    );
+    const liveProductsDates = this.collectDateMatches(
+      this.liveProductsDir,
+      /^live-products-(\d{4}-\d{2}-\d{2})\.json$/,
+    );
+    const liveProductHistoryDates = this.collectDateMatches(
+      this.liveProductsDir,
+      /^live-products-history-(\d{4}-\d{2}-\d{2})\.jsonl$/,
+    );
+    const liveMetricsDates = this.collectDateMatches(
+      this.liveMetricsDir,
+      /^live-metrics-(\d{4}-\d{2}-\d{2})\.(?:jsonl|json)$/,
+    );
+
+    return {
+      dataDir: this.dataDir,
+      generatedAt: Date.now(),
+      totalFiles: files.length,
+      totalBytes,
+      topicsDays: topicsDates.length,
+      topicsDates,
+      eventsDays: eventsDates.length,
+      eventsDates,
+      liveProductsDays: liveProductsDates.length,
+      liveProductsDates,
+      liveProductHistoryDays: liveProductHistoryDates.length,
+      liveMetricsDays: liveMetricsDates.length,
+      liveMetricsDates,
+      aiAnalysesCount: this.aiAnalyses.length,
+      usersCount: this.users.length,
+      configVersion: this.teamConfig.configVersion,
+    };
+  }
+
+  buildDataBackupZip(): {
+    buffer: Buffer;
+    filename: string;
+    fileCount: number;
+    totalBytes: number;
+  } {
+    const files: Array<{ fullPath: string; relPath: string; size: number }> = [];
+    this.walkBackupFiles(this.dataDir, files);
+    files.sort((a, b) => a.relPath.localeCompare(b.relPath));
+
+    const summary = this.getStorageSummary();
+    const readme = [
+      '敬杰振林抖音直播中控辅助助手 · 服务器全量数据备份归档',
+      `导出时间: ${new Date(summary.generatedAt).toLocaleString('zh-CN')}`,
+      `服务端版本: v${APP_SEMVER}`,
+      `数据目录: ${summary.dataDir}`,
+      `归档文件数: ${summary.totalFiles} 个（总大小 ${summary.totalBytes} 字节）`,
+      `弹幕问答归档天数: ${summary.topicsDays} 天`,
+      `中控操作考核天数: ${summary.eventsDays} 天`,
+      `直播商品成交天数: ${summary.liveProductsDays} 天（多场次历史档案 ${summary.liveProductHistoryDays} 天）`,
+      `运营大屏指标天数: ${summary.liveMetricsDays} 天`,
+      `AI 话术分析记录: ${summary.aiAnalysesCount} 条`,
+      `账号数量: ${summary.usersCount} 个 · 当前团队配置版本: v${summary.configVersion}`,
+      '',
+      '安全说明: 本备份包已自动排除 secret.key（JWT 签名密钥）及 *.tmp-* 临时文件。',
+      '恢复方法: 将本压缩包内的 cloud-data/ 目录解压覆盖至服务器数据目录（保留原 secret.key 或由服务重建）后重启云端服务即可。',
+      '',
+    ].join('\n');
+
+    const entries: ZipEntryInput[] = [
+      { path: 'BACKUP_README.txt', data: readme },
+      ...files.map((f) => ({
+        path: `cloud-data/${f.relPath}`,
+        data: readFileSync(f.fullPath),
+      })),
+    ];
+
+    const buffer = createZip(entries);
+    return {
+      buffer,
+      filename: `siyuandou-cloud-data-${formatDateKey()}.zip`,
+      fileCount: files.length,
+      totalBytes: summary.totalBytes,
+    };
   }
 }

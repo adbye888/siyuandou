@@ -10,6 +10,7 @@ import type {
   CloudLiveProductSummary,
   CloudLiveTimelineAnalytics,
   CloudOnlineOperator,
+  CloudStorageSummary,
   CloudTopicInsights,
   CloudTopicRecord,
   CloudUserOverride,
@@ -493,6 +494,14 @@ export const cloudAdminApi = {
       branch: string;
       status: CloudDeployStatus;
     }>('/api/admin/deploy/status'),
+
+  getBackupSummary: () =>
+    apiFetch<{ ok: boolean; summary?: CloudStorageSummary; error?: string }>(
+      '/api/admin/backup/summary',
+    ),
+
+  getBackupDownloadUrl: () =>
+    `/api/admin/backup/download?token=${encodeURIComponent(getStoredToken())}`,
 
   getInspectPolicy: () =>
     apiFetch<{ ok: boolean; policy: CloudInspectPolicy; error?: string }>(

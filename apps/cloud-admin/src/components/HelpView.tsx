@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import type { CloudDeployStatus } from '@douyin-assistant/shared';
+import type { CloudDeployStatus, CloudStorageSummary } from '@douyin-assistant/shared';
 import { cloudAdminApi } from '../api';
 
 const STATUS_LABEL: Record<CloudDeployStatus['status'], string> = {
@@ -20,11 +20,52 @@ const SERVER_COMMAND = [
   'pm2 restart jjzl-douyin-cloud --update-env',
 ].join('\n');
 
+const BACKUP_CRON_COMMAND = [
+  'mkdir -p /www/backup/siyuandou',
+  'tar -czf /www/backup/siyuandou/cloud-data-$(date +%F).tar.gz -C /www/wwwroot/siyuandou cloud-data',
+  'find /www/backup/siyuandou -name "cloud-data-*.tar.gz" -mtime +30 -delete',
+].join('\n');
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatDateSpan(dates: string[]): string {
+  if (dates.length === 0) return '暂无归档记录';
+  if (dates.length === 1) return dates[0];
+  return `${dates[dates.length - 1]} ~ ${dates[0]}`;
+}
+
 export function HelpView() {
   const [status, setStatus] = useState<CloudDeployStatus>({ status: 'idle' });
   const [webhookEnabled, setWebhookEnabled] = useState(false);
   const [branch, setBranch] = useState('main');
   const [loading, setLoading] = useState(false);
+  const [backupSummary, setBackupSummary] = useState<CloudStorageSummary | null>(null);
+  const [backupLoading, setBackupLoading] = useState(false);
+  const [backupError, setBackupError] = useState('');
+  const [copiedCron, setCopiedCron] = useState(false);
+
+  const loadBackupSummary = useCallback(async () => {
+    setBackupLoading(true);
+    setBackupError('');
+    try {
+      const res = await cloudAdminApi.getBackupSummary();
+      if (res.ok && res.summary) {
+        setBackupSummary(res.summary);
+      } else {
+        setBackupError(res.error || '读取服务器存储统计失败');
+      }
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : '读取服务器存储统计失败');
+    } finally {
+      setBackupLoading(false);
+    }
+  }, []);
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
@@ -42,7 +83,17 @@ export function HelpView() {
 
   useEffect(() => {
     void loadStatus();
-  }, [loadStatus]);
+    void loadBackupSummary();
+  }, [loadStatus, loadBackupSummary]);
+
+  const handleCopyCron = () => {
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(BACKUP_CRON_COMMAND).then(() => {
+        setCopiedCron(true);
+        window.setTimeout(() => setCopiedCron(false), 2000);
+      });
+    }
+  };
 
   useEffect(() => {
     if (status.status !== 'running') return;
@@ -219,12 +270,101 @@ export function HelpView() {
       </div>
 
       <div className="card">
-        <strong>四、建议的安全与备份设置</strong>
+        <div className="between" style={{ flexWrap: 'wrap' }}>
+          <div>
+            <strong>四、服务器永久数据归档监控与一键全量备份</strong>
+            <div className="muted">
+              弹幕问答、商品成交（含同日多场次累加历史）、运营大屏指标（无限追加 JSONL）、AI 话术分析及团队配置均永久留存在服务器，不再做数量裁剪。
+            </div>
+          </div>
+          <div className="row wrap">
+            <button
+              className="btn"
+              onClick={() => void loadBackupSummary()}
+              disabled={backupLoading}
+            >
+              {backupLoading ? '刷新中...' : '刷新统计'}
+            </button>
+            <a className="btn primary" href={cloudAdminApi.getBackupDownloadUrl()} download>
+              一键下载全量数据备份 (.zip)
+            </a>
+          </div>
+        </div>
+
+        {backupError && (
+          <div className="subbox" style={{ borderColor: 'var(--tag-danger-border)' }}>
+            <span style={{ color: 'var(--tag-danger-fg)' }}>{backupError}</span>
+          </div>
+        )}
+
+        {backupSummary && (
+          <>
+            <div className="kpi-grid">
+              <div className="kpi-card">
+                <div className="kpi-num">{backupSummary.totalFiles}</div>
+                <div>总归档文件数</div>
+                <div className="muted">磁盘占用 {formatBytes(backupSummary.totalBytes)}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-num">{backupSummary.topicsDays} 天</div>
+                <div>弹幕与问答归档</div>
+                <div className="muted">{formatDateSpan(backupSummary.topicsDates)}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-num">{backupSummary.liveProductsDays} 天</div>
+                <div>商品成交归档</div>
+                <div className="muted">
+                  多场次累加历史 {backupSummary.liveProductHistoryDays} 天 · {formatDateSpan(backupSummary.liveProductsDates)}
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-num">{backupSummary.liveMetricsDays} 天</div>
+                <div>运营大屏指标归档</div>
+                <div className="muted">JSONL 无限追加 · {formatDateSpan(backupSummary.liveMetricsDates)}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-num">{backupSummary.eventsDays} 天</div>
+                <div>中控考核流水</div>
+                <div className="muted">{formatDateSpan(backupSummary.eventsDates)}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-num">{backupSummary.aiAnalysesCount} 份</div>
+                <div>AI 分析报告</div>
+                <div className="muted">永久保存 · 支持全量展开</div>
+              </div>
+            </div>
+
+            <div className="subbox">
+              <div className="between" style={{ flexWrap: 'wrap' }}>
+                <span>
+                  服务器数据目录：<code>{backupSummary.dataDir}</code>
+                </span>
+                <span className="muted">
+                  账号 {backupSummary.usersCount} 个 · 团队配置版本 v{backupSummary.configVersion}
+                </span>
+              </div>
+              <div className="muted">
+                一键下载的 ZIP 备份包已自动排除 <code>secret.key</code>（JWT 签名密钥）与{' '}
+                <code>*.tmp-*</code> 临时写入文件，包含完整恢复说明 <code>BACKUP_README.txt</code>。
+              </div>
+            </div>
+          </>
+        )}
+
+        <div className="subbox">
+          <div className="between" style={{ flexWrap: 'wrap' }}>
+            <strong>宝塔计划任务每日自动备份脚本（建议每日凌晨 03:30 执行，保留近 30 天）</strong>
+            <button className="btn" onClick={handleCopyCron}>
+              {copiedCron ? '已复制' : '复制脚本'}
+            </button>
+          </div>
+          <pre className="code-block">{BACKUP_CRON_COMMAND}</pre>
+        </div>
+
         <div className="help-step">
           <b>1</b>
           <span>
-            定期备份服务器目录 <code>cloud-data/</code>，其中包含员工账号、团队配置、问题数据、AI
-            分析、插件包激活信息和中控操作流水。
+            定期下载全量备份 ZIP 或配合宝塔定时任务把 <code>cloud-data/</code> 归档到对象存储/异地磁盘。
           </span>
         </div>
         <div className="help-step">

@@ -1835,6 +1835,31 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         return;
       }
 
+      if (pathname === '/api/admin/backup/summary' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        sendJson(res, 200, {
+          ok: true,
+          summary: store.getStorageSummary(),
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/backup/download' && req.method === 'GET') {
+        const urlToken = reqUrl.searchParams.get('token');
+        const auth = authenticateRequest(req, res, true, urlToken);
+        if (!auth) return;
+        const { buffer, filename } = store.buildDataBackupZip();
+        res.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Length': String(buffer.length),
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(buffer);
+        return;
+      }
+
       // --- KPI Reports & Exports ---
       if (pathname === '/api/admin/reports/kpi' && req.method === 'GET') {
         const auth = authenticateRequest(req, res, true);

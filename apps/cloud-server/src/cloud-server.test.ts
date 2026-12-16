@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { formatDateKey, type CloudTopicRecord, type ConfigBundlePackage } from '@douyin-assistant/shared';
 import { createCloudServer } from './index.js';
+import { CloudDataStore } from './store.js';
 
 const cleanupDirs: string[] = [];
 
@@ -898,6 +899,295 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(fallbackRes.ok).toBe(true);
       expect(fallbackRes.date).toBe(today);
       expect(fallbackRes.summary.items.some((i) => i.productId === 'prod_998877')).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('retains unlimited AI analyses, unlimited append-only JSONL live metrics with legacy compat, and multi-session product totals', () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-durability-test-'));
+    cleanupDirs.push(tempRoot);
+    const dataDir = resolve(tempRoot, 'cloud-data');
+
+    // Pre-seed legacy live-metrics JSON array before constructing store
+    const legacyDate = '2026-12-10';
+    mkdirSync(resolve(dataDir, 'live-metrics'), { recursive: true });
+    writeFileSync(
+      resolve(dataDir, 'live-metrics', `live-metrics-${legacyDate}.json`),
+      JSON.stringify([
+        {
+          id: 'lm_legacy_1',
+          date: legacyDate,
+          timestamp: 1797000000000,
+          roomId: 'room_legacy',
+          roomTitle: '历史兼容直播间',
+          storeId: 'store_legacy',
+          granularity: 'cumulative',
+          cumulativeGmvYuan: 5000,
+          onlineUserCount: 25,
+          watchPayRatePct: 0.65,
+          uvValueYuan: 6.2,
+          newFansCount: 10,
+          avgWatchDurationSec: 95,
+        },
+      ]),
+    );
+
+    const store = new CloudDataStore(dataDir, {
+      jwtSecret: 'test-secret-that-is-long-enough-111111',
+      adminPassword: 'admin-test-pass',
+    });
+
+    // 1. Save 45 AI analyses — none should be dropped
+    for (let i = 1; i <= 45; i += 1) {
+      store.saveAiAnalysis({
+        id: `ai_${i}`,
+        createdAt: 1797000000000 + i * 1000,
+        createdBy: 'admin',
+        model: 'test-model',
+        scope: 'both',
+        sourceRecordCount: 100 + i,
+        sourceQuestionCount: 50 + i,
+        summary: `分析摘要 ${i}`,
+        buyerPainPoints: [],
+        suggestedFaqs: [],
+        suggestedWarmups: [],
+        improvedReplies: [],
+      });
+    }
+    expect(store.listAiAnalyses()).toHaveLength(45);
+
+    const reloadedStore = new CloudDataStore(dataDir, {
+      jwtSecret: 'test-secret-that-is-long-enough-111111',
+      adminPassword: 'admin-test-pass',
+    });
+    expect(reloadedStore.listAiAnalyses()).toHaveLength(45);
+
+    // 2. Append live-metrics alongside legacy date and verify >4000 records retained in JSONL
+    const appendedLegacy = reloadedStore.appendLiveMetricsSnapshot({
+      id: 'lm_new_on_legacy_date',
+      date: legacyDate,
+      timestamp: 1797000120000,
+      roomId: 'room_legacy',
+      roomTitle: '历史兼容直播间',
+      storeId: 'store_legacy',
+      granularity: 'cumulative',
+      cumulativeGmvYuan: 6500,
+      onlineUserCount: 30,
+      watchPayRatePct: 0.8,
+      uvValueYuan: 7.4,
+      newFansCount: 14,
+      avgWatchDurationSec: 110,
+    });
+    expect(appendedLegacy.accepted).toBe(true);
+    expect(appendedLegacy.record.deltaGmvYuan).toBe(1500);
+    expect(reloadedStore.listLiveMetricsDates()).toContain(legacyDate);
+    const mergedLegacy = reloadedStore.queryLiveMetrics({ date: legacyDate });
+    expect(mergedLegacy).toHaveLength(2);
+    expect(mergedLegacy.map((m) => m.id)).toEqual(['lm_legacy_1', 'lm_new_on_legacy_date']);
+
+    const bulkDate = '2026-12-11';
+    for (let i = 0; i < 4005; i += 1) {
+      reloadedStore.appendLiveMetricsSnapshot({
+        id: `lm_bulk_${i}`,
+        date: bulkDate,
+        timestamp: 1797100000000 + i * 60_000,
+        roomId: 'room_bulk',
+        roomTitle: '全天不裁剪直播间',
+        storeId: 'store_bulk',
+        granularity: 'cumulative',
+        cumulativeGmvYuan: 100 + i,
+        onlineUserCount: 20,
+        watchPayRatePct: 0.5,
+        uvValueYuan: 5,
+        newFansCount: i,
+        avgWatchDurationSec: 60,
+      });
+    }
+    const bulkQueried = reloadedStore.queryLiveMetrics({ date: bulkDate });
+    expect(bulkQueried).toHaveLength(4005);
+
+    // 3. Same-day multi-session product reset accumulation without refund double-counting
+    const t0 = 1797500000000;
+    const prodDate = formatDateKey(t0);
+    const baseProd = {
+      id: 'prod_multi_1',
+      date: prodDate,
+      linkIndex: 1,
+      linkNo: '1号链接',
+      productId: 'p_1001',
+      title: '实木餐边柜1号',
+      thumbnailUrl: 'https://img.example.com/1.jpg',
+      minPriceYuan: 1460,
+      roomId: 'room_a',
+      roomTitle: '敬杰直播间',
+      storeId: 'store_jj',
+      storeName: '敬杰家具旗舰店',
+      updatedAt: t0,
+    };
+
+    // Session 1: 3 orders, ¥4380
+    reloadedStore.upsertLiveProducts([
+      {
+        ...baseProd,
+        payOrderNum: 3,
+        payOrderGmvYuan: 4380,
+        exposureUcnt: 500,
+        syncedAt: t0,
+      },
+    ]);
+    // Same-session refund (exposure continues 500 -> 520): should drop to 2 orders / ¥2920 without reset
+    reloadedStore.upsertLiveProducts([
+      {
+        ...baseProd,
+        payOrderNum: 2,
+        payOrderGmvYuan: 2920,
+        exposureUcnt: 520,
+        syncedAt: t0 + 120_000,
+      },
+    ]);
+    let dayProds = reloadedStore.queryLiveProducts({ date: prodDate, storeId: 'store_jj' });
+    expect(dayProds[0].sessionCount).toBe(1);
+    expect(dayProds[0].payOrderGmvYuan).toBe(2920);
+    expect(dayProds[0].payOrderNum).toBe(2);
+
+    // Session 2 restart 5 min later: platform counters reset to 0
+    reloadedStore.upsertLiveProducts([
+      {
+        ...baseProd,
+        payOrderNum: 0,
+        payOrderGmvYuan: 0,
+        exposureUcnt: 5,
+        syncedAt: t0 + 420_000,
+      },
+    ]);
+    dayProds = reloadedStore.queryLiveProducts({ date: prodDate, storeId: 'store_jj' });
+    expect(dayProds[0].sessionCount).toBe(2);
+    expect(dayProds[0].priorSessionsGmvYuan).toBe(2920);
+    expect(dayProds[0].payOrderGmvYuan).toBe(2920);
+    expect(dayProds[0].payOrderNum).toBe(2);
+
+    // Session 2 sells 1 new order: total should accumulate to 3 orders / ¥4380
+    reloadedStore.upsertLiveProducts([
+      {
+        ...baseProd,
+        payOrderNum: 1,
+        payOrderGmvYuan: 1460,
+        exposureUcnt: 100,
+        syncedAt: t0 + 480_000,
+      },
+    ]);
+    dayProds = reloadedStore.queryLiveProducts({ date: prodDate, storeId: 'store_jj' });
+    expect(dayProds[0].sessionCount).toBe(2);
+    expect(dayProds[0].priorSessionsGmvYuan).toBe(2920);
+    expect(dayProds[0].currentSessionRawGmvYuan).toBe(1460);
+    expect(dayProds[0].payOrderGmvYuan).toBe(4380);
+    expect(dayProds[0].payOrderNum).toBe(3);
+
+    const historyPath = resolve(dataDir, 'live-products', `live-products-history-${prodDate}.jsonl`);
+    const historyLines = readFileSync(historyPath, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line) as { reason: string });
+    expect(historyLines.some((entry) => entry.reason === 'session_reset')).toBe(true);
+    expect(historyLines.some((entry) => entry.reason === 'order_delta')).toBe(true);
+  });
+
+  it('exposes storage summary and full backup zip download to admins while excluding secret.key', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-backup-test-'));
+    cleanupDirs.push(tempRoot);
+    const dataDir = resolve(tempRoot, 'cloud-data');
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      // Plant a transient tmp file to confirm exclusion alongside secret.key
+      writeFileSync(resolve(dataDir, 'users.json.tmp-999-1'), 'temp-ignored');
+
+      const unauthSummary = await fetch(`${base}/api/admin/backup/summary`);
+      expect(unauthSummary.status).toBe(401);
+
+      const adminLogin = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      const adminToken = adminLogin.token;
+
+      // Create an operator account and confirm operator receives 403
+      const createdOp = await jsonRequest<{ ok: boolean }>(`${base}/api/admin/users`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          username: 'op_backup_test',
+          password: 'op-pass-1234',
+          displayName: '测试员工',
+          role: 'operator',
+        }),
+      });
+      expect(createdOp.ok).toBe(true);
+      const opLogin = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'op_backup_test', password: 'op-pass-1234' }),
+      });
+      const opForbidden = await fetch(`${base}/api/admin/backup/summary`, {
+        headers: { Authorization: `Bearer ${opLogin.token}` },
+      });
+      expect(opForbidden.status).toBe(403);
+      const opDownloadForbidden = await fetch(
+        `${base}/api/admin/backup/download?token=${encodeURIComponent(opLogin.token)}`,
+      );
+      expect(opDownloadForbidden.status).toBe(403);
+
+      const summaryRes = await jsonRequest<{
+        ok: boolean;
+        summary: {
+          totalFiles: number;
+          totalBytes: number;
+          aiAnalysesCount: number;
+          usersCount: number;
+        };
+      }>(`${base}/api/admin/backup/summary`, { token: adminToken });
+      expect(summaryRes.ok).toBe(true);
+      expect(summaryRes.summary.totalFiles).toBeGreaterThanOrEqual(2);
+      expect(summaryRes.summary.totalBytes).toBeGreaterThan(0);
+      expect(summaryRes.summary.usersCount).toBe(2);
+
+      // Test Bearer header download and ?token= query download
+      for (const resp of [
+        await fetch(`${base}/api/admin/backup/download`, {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        await fetch(
+          `${base}/api/admin/backup/download?token=${encodeURIComponent(adminToken)}`,
+        ),
+      ]) {
+        expect(resp.status).toBe(200);
+        expect(resp.headers.get('content-type')).toContain('application/zip');
+        const zipBuf = Buffer.from(await resp.arrayBuffer());
+        expect(zipBuf.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+
+        const entryNames: string[] = [];
+        let pos = 0;
+        while (pos + 30 <= zipBuf.length && zipBuf.readUInt32LE(pos) === 0x04034b50) {
+          const compressedSize = zipBuf.readUInt32LE(pos + 18);
+          const nameLen = zipBuf.readUInt16LE(pos + 26);
+          const extraLen = zipBuf.readUInt16LE(pos + 28);
+          const name = zipBuf.subarray(pos + 30, pos + 30 + nameLen).toString('utf8');
+          entryNames.push(name);
+          pos += 30 + nameLen + extraLen + compressedSize;
+        }
+        expect(entryNames).toContain('BACKUP_README.txt');
+        expect(entryNames).toContain('cloud-data/users.json');
+        expect(entryNames.some((n) => n.endsWith('secret.key'))).toBe(false);
+        expect(entryNames.some((n) => n.includes('.tmp-'))).toBe(false);
+      }
     } finally {
       await app.close();
     }

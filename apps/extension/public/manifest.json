@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "敬杰振林抖音直播中控辅助助手 v1.1.9",
-  "version": "1.1.9",
+  "name": "敬杰振林抖音直播中控辅助助手 v1.1.10",
+  "version": "1.1.10",
   "description": "适用于 douyin.com 直播间与抖店/百应直播中控台（fxg/buyin.jinritemai.com）的公屏监听、买家标签识别、FAQ秒级匹配、AI起草、直播商品/经营指标分析与人工确认填入插件。",
   "icons": {
     "16": "icons/icon-16.png",
@@ -9,7 +9,7 @@
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "打开 敬杰振林抖音直播中控辅助助手 v1.1.9",
+    "default_title": "打开 敬杰振林抖音直播中控辅助助手 v1.1.10",
     "default_icon": {
       "16": "icons/icon-16.png",
       "48": "icons/icon-48.png",

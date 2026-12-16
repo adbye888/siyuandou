@@ -111,6 +111,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
   const [analysisStartedAt, setAnalysisStartedAt] = useState<number | null>(null);
   const [analysisElapsed, setAnalysisElapsed] = useState(0);
   const [applying, setApplying] = useState(false);
+  const [showAllAnalyses, setShowAllAnalyses] = useState(false);
   const [faqDraft, setFaqDraft] = useState<FaqDraft | null>(null);
   const [teamStateCache, setTeamStateCache] = useState<AssistantStateBundle | null>(null);
   const [forbiddenPhrases, setForbiddenPhrases] = useState<string[]>([]);
@@ -1242,7 +1243,14 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
       )}
 
       <div className="card">
-        <strong>AI 分析历史 ({analyses.length})</strong>
+        <div className="between" style={{ marginBottom: 8, flexWrap: 'wrap' }}>
+          <strong>AI 分析历史 ({analyses.length} · 永久留存)</strong>
+          {analyses.length > 20 && (
+            <button className="btn" onClick={() => setShowAllAnalyses((prev) => !prev)}>
+              {showAllAnalyses ? '收起至最近 20 条' : `展开全部 ${analyses.length} 条历史`}
+            </button>
+          )}
+        </div>
         <table className="tbl">
           <thead>
             <tr>
@@ -1255,7 +1263,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
             </tr>
           </thead>
           <tbody>
-            {analyses.slice(0, 12).map((item) => (
+            {(showAllAnalyses ? analyses : analyses.slice(0, 20)).map((item) => (
               <tr key={item.id}>
                 <td className="muted">{new Date(item.createdAt).toLocaleString('zh-CN')}</td>
                 <td>

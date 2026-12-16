@@ -1246,6 +1246,19 @@ export interface CloudLiveProductRecord extends LiveConsoleProductItem {
   operatorId?: string;
   operatorName?: string;
   syncedAt: number;
+  priorSessionsGmvYuan?: number;
+  priorSessionsOrderNum?: number;
+  priorSessionsExposure?: number;
+  priorSessionsClick?: number;
+  priorSessionsCreate?: number;
+  priorSessionsPay?: number;
+  currentSessionRawGmvYuan?: number;
+  currentSessionRawOrderNum?: number;
+  currentSessionRawExposure?: number;
+  currentSessionRawClick?: number;
+  currentSessionRawCreate?: number;
+  currentSessionRawPay?: number;
+  sessionCount?: number;
 }
 
 export type LiveProductHeatLevel = 'hot' | 'potential' | 'rising' | 'normal';
@@ -1500,4 +1513,23 @@ export interface CloudLiveTimelineAnalytics {
   diagnostics: LiveDiagnosticInsight[];
   buckets: LiveTimelineBucket[];
   orderSpikes: LiveOrderSpikeEvent[];
+}
+
+export interface CloudStorageSummary {
+  dataDir: string;
+  generatedAt: number;
+  totalFiles: number;
+  totalBytes: number;
+  topicsDays: number;
+  topicsDates: string[];
+  eventsDays: number;
+  eventsDates: string[];
+  liveProductsDays: number;
+  liveProductsDates: string[];
+  liveProductHistoryDays: number;
+  liveMetricsDays: number;
+  liveMetricsDates: string[];
+  aiAnalysesCount: number;
+  usersCount: number;
+  configVersion: number;
 }
