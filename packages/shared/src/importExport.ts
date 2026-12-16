@@ -1,6 +1,13 @@
 import { formatDateKey, generateId } from './presets.js';
 import { normalizeText } from './matcher.js';
-import type { FaqItem, TopicRecord, TopicSummary, WarmupTopicItem } from './types.js';
+import { classifyTopicMessage } from './insights.js';
+import type {
+  CloudTopicRecord,
+  FaqItem,
+  TopicRecord,
+  TopicSummary,
+  WarmupTopicItem,
+} from './types.js';
 
 export function parseCsvRows(csvText: string): string[][] {
   const clean = csvText.replace(/^\uFEFF/, '');
@@ -387,6 +394,62 @@ export function exportTopicsToCsv(records: TopicRecord[]): string {
       .map(escapeCsvCell)
       .join(','),
   );
+
+  return `\uFEFF${[header, ...lines].join('\r\n')}`;
+}
+
+export function exportCloudTopicsToCsv(records: CloudTopicRecord[]): string {
+  const header = [
+    '时间',
+    '直播间ID',
+    '直播间',
+    '店铺',
+    '中控管理员',
+    '发言身份',
+    '消息分类',
+    '昵称',
+    '弹幕内容',
+    '识别话题',
+    '命中FAQ',
+    'AI起草',
+    '已填入回复',
+  ]
+    .map(escapeCsvCell)
+    .join(',');
+
+  const kindLabels: Record<string, string> = {
+    question: '正常问题',
+    lucky_bag_spam: '福袋/刷屏',
+    chat: '正常互动',
+    anchor: '主播/管理员',
+    system: '系统消息',
+  };
+
+  const lines = records.map((record) => {
+    const kind = record.messageKind || classifyTopicMessage(record);
+    const sender = record.isSystem
+      ? '系统消息'
+      : record.isAnchor
+        ? '主播/管理员'
+        : '普通买家';
+    return [
+      formatTime(record.timestamp),
+      record.roomId,
+      record.roomTitle,
+      record.storeName || '',
+      record.operatorName || '',
+      sender,
+      kindLabels[kind] || kind,
+      record.author,
+      record.text,
+      record.topics.join('|'),
+      record.matchedFaqQuestion || '',
+      (record.aiDrafts || []).join(' / '),
+      record.filledText || '',
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+  });
 
   return `\uFEFF${[header, ...lines].join('\r\n')}`;
 }

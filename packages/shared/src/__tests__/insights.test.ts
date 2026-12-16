@@ -41,9 +41,18 @@ describe('aggregateTopicInsights', () => {
         isQuestion: false,
         topics: [],
       }),
+      makeRecord({
+        id: 't5',
+        text: '扣1福袋冲冲冲',
+        isQuestion: false,
+        topics: ['福袋互动'],
+      }),
     ]);
 
-    expect(insights.totalMessages).toBe(4);
+    expect(insights.totalMessages).toBe(5);
+    expect(insights.normalBuyerMessageCount).toBe(5);
+    expect(insights.luckyBagSpamCount).toBe(1);
+    expect(insights.normalChatCount).toBe(1);
     expect(insights.totalQuestions).toBe(3);
     expect(insights.faqHitCount).toBe(1);
     expect(insights.unmatchedQuestionCount).toBe(2);

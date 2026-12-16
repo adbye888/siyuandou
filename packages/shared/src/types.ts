@@ -695,6 +695,11 @@ export interface CloudQuestionInsight {
 export interface CloudTopicInsights {
   totalMessages: number;
   totalQuestions: number;
+  normalBuyerMessageCount: number;
+  luckyBagSpamCount: number;
+  normalChatCount: number;
+  anchorMessageCount: number;
+  systemMessageCount: number;
   answeredQuestions: number;
   faqHitCount: number;
   unmatchedQuestionCount: number;
@@ -716,6 +721,8 @@ export interface CloudTopicInsights {
     unmatchedCount: number;
   }>;
 }
+
+export type TopicMessageKind = 'question' | 'lucky_bag_spam' | 'chat' | 'anchor' | 'system';
 
 export type AiAnalysisScope = 'faqs' | 'warmups' | 'both';
 
@@ -895,6 +902,9 @@ export interface TopicRecord {
   author: string;
   text: string;
   isQuestion: boolean;
+  isAnchor?: boolean;
+  isSystem?: boolean;
+  messageKind?: TopicMessageKind;
   topics: string[];
   matchedFaqId?: string;
   matchedFaqQuestion?: string;

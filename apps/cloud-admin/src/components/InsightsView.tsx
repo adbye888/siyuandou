@@ -11,6 +11,7 @@ import {
   type CloudTopicRecord,
   type CloudUserPublic,
   type StoreProfile,
+  type TopicMessageKind,
 } from '@douyin-assistant/shared';
 import { cloudAdminApi, getStoredToken } from '../api';
 
@@ -30,6 +31,11 @@ interface FaqDraft {
 const EMPTY_INSIGHTS: CloudTopicInsights = {
   totalMessages: 0,
   totalQuestions: 0,
+  normalBuyerMessageCount: 0,
+  luckyBagSpamCount: 0,
+  normalChatCount: 0,
+  anchorMessageCount: 0,
+  systemMessageCount: 0,
   answeredQuestions: 0,
   faqHitCount: 0,
   unmatchedQuestionCount: 0,
@@ -46,12 +52,38 @@ function normalizeKey(text: string): string {
   return text.trim().toLowerCase().replace(/\s+/g, '');
 }
 
+function formatDateTime(timestamp: number): string {
+  return new Date(timestamp).toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+const MESSAGE_KIND_META: Record<TopicMessageKind, { label: string; className: string }> = {
+  question: { label: '正常问题', className: 'q' },
+  lucky_bag_spam: { label: '福袋刷屏', className: 'danger' },
+  chat: { label: '正常互动', className: 'ok' },
+  anchor: { label: '主播/管理员', className: 'amber' },
+  system: { label: '系统消息', className: '' },
+};
+
 export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
   const [date, setDate] = useState(formatDateKey);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [startTime, setStartTime] = useState('');
+  const [endTime, setEndTime] = useState('');
   const [storeId, setStoreId] = useState('');
   const [operatorId, setOperatorId] = useState('');
+  const [senderType, setSenderType] = useState('all');
+  const [messageKind, setMessageKind] = useState('all');
+  const [keywordInput, setKeywordInput] = useState('');
+  const [appliedKeyword, setAppliedKeyword] = useState('');
   const [dates, setDates] = useState<string[]>([formatDateKey()]);
   const [insights, setInsights] = useState<CloudTopicInsights>(EMPTY_INSIGHTS);
   const [records, setRecords] = useState<CloudTopicRecord[]>([]);
@@ -64,20 +96,51 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
   const [faqDraft, setFaqDraft] = useState<FaqDraft | null>(null);
 
   const rangeParams = useMemo(
-    () =>
-      startDate || endDate
+    () => {
+      const startTimeMs = startTime ? new Date(startTime).getTime() : undefined;
+      const endTimeMs = endTime ? new Date(endTime).getTime() : undefined;
+      if (startTimeMs || endTimeMs) {
+        return {
+          startTime: startTimeMs,
+          endTime: endTimeMs,
+          storeId: storeId || undefined,
+          operatorId: operatorId || undefined,
+          senderType,
+          messageKind,
+          keyword: appliedKeyword || undefined,
+        };
+      }
+      return startDate || endDate
         ? {
             startDate: startDate || undefined,
             endDate: endDate || undefined,
             storeId: storeId || undefined,
             operatorId: operatorId || undefined,
+            senderType,
+            messageKind,
+            keyword: appliedKeyword || undefined,
           }
         : {
             date,
             storeId: storeId || undefined,
             operatorId: operatorId || undefined,
-          },
-    [date, startDate, endDate, storeId, operatorId],
+            senderType,
+            messageKind,
+            keyword: appliedKeyword || undefined,
+          };
+    },
+    [
+      date,
+      startDate,
+      endDate,
+      startTime,
+      endTime,
+      storeId,
+      operatorId,
+      senderType,
+      messageKind,
+      appliedKeyword,
+    ],
   );
 
   const loadData = useCallback(async () => {
@@ -106,16 +169,11 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
 
   const exportUrl = useMemo(() => {
     const q = new URLSearchParams({ token: getStoredToken() });
-    if (startDate || endDate) {
-      if (startDate) q.set('startDate', startDate);
-      if (endDate) q.set('endDate', endDate);
-    } else {
-      q.set('date', date);
+    for (const [key, value] of Object.entries(rangeParams)) {
+      if (value !== undefined && value !== '') q.set(key, String(value));
     }
-    if (storeId) q.set('storeId', storeId);
-    if (operatorId) q.set('operatorId', operatorId);
     return `/api/admin/topics/export?${q.toString()}`;
-  }, [date, startDate, endDate, storeId, operatorId]);
+  }, [rangeParams]);
 
   const runAnalysis = async () => {
     setAnalyzing(true);
@@ -312,8 +370,22 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
           <div className="muted">同步弹幕总数</div>
         </div>
         <div className="kpi-card">
+          <div className="kpi-num">{insights.normalBuyerMessageCount}</div>
+          <div className="muted">正常买家弹幕</div>
+        </div>
+        <div className="kpi-card">
           <div className="kpi-num">{insights.totalQuestions}</div>
-          <div className="muted">买家提问数</div>
+          <div className="muted">自动识别正常问题</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num" style={{ color: '#f87171' }}>
+            {insights.luckyBagSpamCount}
+          </div>
+          <div className="muted">福袋 / 刷屏互动</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-num">{insights.normalChatCount}</div>
+          <div className="muted">正常非提问互动</div>
         </div>
         <div className="kpi-card">
           <div className="kpi-num" style={{ color: '#4ade80' }}>
@@ -328,10 +400,6 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
           <div className="muted">未命中 / 待补话术</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-num">{insights.answeredQuestions}</div>
-          <div className="muted">已填入回复</div>
-        </div>
-        <div className="kpi-card">
           <div className="kpi-num">{insights.aiAssistedCount}</div>
           <div className="muted">AI 辅助处理</div>
         </div>
@@ -339,7 +407,7 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
 
       <div className="card">
         <div className="between" style={{ flexWrap: 'wrap' }}>
-          <strong>同步问题筛选（中控插件/工作台自动上报）</strong>
+          <strong>弹幕与问题筛选（中控插件/工作台自动上报）</strong>
           <div className="row wrap">
             <select
               className="select"
@@ -349,6 +417,8 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
                 setDate(e.target.value);
                 setStartDate('');
                 setEndDate('');
+                setStartTime('');
+                setEndTime('');
               }}
             >
               {dates.map((d) => (
@@ -374,6 +444,25 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
               onChange={(e) => setEndDate(e.target.value)}
               title="结束日期"
             />
+            <input
+              className="input"
+              style={{ width: 190 }}
+              type="datetime-local"
+              value={startTime}
+              onChange={(e) => setStartTime(e.target.value)}
+              title="精确开始时间（优先于日期范围）"
+            />
+            <span className="muted">至</span>
+            <input
+              className="input"
+              style={{ width: 190 }}
+              type="datetime-local"
+              value={endTime}
+              onChange={(e) => setEndTime(e.target.value)}
+              title="精确结束时间（优先于日期范围）"
+            />
+          </div>
+          <div className="row wrap">
             <select
               className="select"
               style={{ width: 170 }}
@@ -393,23 +482,65 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
               value={operatorId}
               onChange={(e) => setOperatorId(e.target.value)}
             >
-              <option value="">全部中控</option>
+              <option value="">全部中控管理员</option>
               {users.map((u) => (
                 <option key={u.id} value={u.id}>
                   {u.displayName}
                 </option>
               ))}
             </select>
-            <button className="btn" onClick={() => void loadData()} disabled={loading}>
-              {loading ? '同步中...' : '刷新同步数据'}
+            <select
+              className="select"
+              style={{ width: 145 }}
+              value={senderType}
+              onChange={(e) => setSenderType(e.target.value)}
+            >
+              <option value="all">全部发言身份</option>
+              <option value="buyer">普通买家</option>
+              <option value="staff">主播 / 管理员</option>
+              <option value="system">系统消息</option>
+            </select>
+            <select
+              className="select"
+              style={{ width: 155 }}
+              value={messageKind}
+              onChange={(e) => setMessageKind(e.target.value)}
+            >
+              <option value="all">全部分类</option>
+              <option value="question">正常问题</option>
+              <option value="lucky_bag_spam">福袋 / 刷屏</option>
+              <option value="chat">正常互动</option>
+              <option value="anchor">主播 / 管理员</option>
+              <option value="system">系统消息</option>
+            </select>
+            <input
+              className="input"
+              style={{ width: 210 }}
+              placeholder="搜索弹幕、昵称、直播间、店铺..."
+              value={keywordInput}
+              onChange={(e) => setKeywordInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') setAppliedKeyword(keywordInput.trim());
+              }}
+            />
+            <button
+              className="btn primary"
+              disabled={loading}
+              onClick={() => {
+                const nextKeyword = keywordInput.trim();
+                if (nextKeyword === appliedKeyword) void loadData();
+                else setAppliedKeyword(nextKeyword);
+              }}
+            >
+              {loading ? '查询中...' : '查询筛选'}
             </button>
             <a className="btn" href={exportUrl} download>
-              导出问题 CSV
+              导出当前筛选 CSV
             </a>
           </div>
         </div>
         <div className="muted">
-          已同步 {records.length} 条记录。插件与工作台会把观众弹幕、提问、FAQ 命中和已填回复自动上传到此处。
+          当前筛选共 {records.length} 条记录。已设置精确时间段时优先按时间段查询；插件会同步采集到的全部弹幕，不只同步提问。
         </div>
       </div>
 
@@ -457,6 +588,90 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
           </div>
         </div>
       )}
+
+      <div className="card">
+        <div className="between" style={{ flexWrap: 'wrap' }}>
+          <div>
+            <strong>全部同步弹幕明细 ({records.length} 条)</strong>
+            <div className="muted">
+              显示精确时间、直播间、店铺、中控管理员、发言身份和自动分类；最多展示前 300 条，完整数据可导出 CSV。
+            </div>
+          </div>
+          <span className="tag q">
+            当前显示 {Math.min(records.length, 300)} 条
+          </span>
+        </div>
+        <div style={{ maxHeight: 520, overflow: 'auto' }}>
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>直播间</th>
+                <th>店铺</th>
+                <th>中控管理员</th>
+                <th>发言身份</th>
+                <th>自动分类</th>
+                <th>弹幕内容</th>
+                <th>FAQ 匹配</th>
+                <th>处理结果</th>
+              </tr>
+            </thead>
+            <tbody>
+              {records.slice(0, 300).map((record) => {
+                const kind = record.messageKind || 'chat';
+                const kindMeta = MESSAGE_KIND_META[kind];
+                const senderIdentity = record.isSystem
+                  ? '系统消息'
+                  : record.isAnchor
+                    ? '主播 / 管理员'
+                    : '普通买家';
+                return (
+                  <tr key={`${record.operatorId}_${record.id}_${record.timestamp}`}>
+                    <td className="muted" style={{ whiteSpace: 'nowrap' }}>
+                      {formatDateTime(record.timestamp)}
+                    </td>
+                    <td>
+                      <div>{record.roomTitle || '未知直播间'}</div>
+                      <div className="muted">ID: {record.roomId || '-'}</div>
+                    </td>
+                    <td>{record.storeName || '未绑定店铺'}</td>
+                    <td>{record.operatorName || '-'}</td>
+                    <td>
+                      <span
+                        className={`tag ${
+                          record.isSystem ? '' : record.isAnchor ? 'amber' : 'q'
+                        }`}
+                      >
+                        {senderIdentity}
+                      </span>
+                    </td>
+                    <td>
+                      <span className={`tag ${kindMeta.className}`}>{kindMeta.label}</span>
+                    </td>
+                    <td style={{ minWidth: 240 }}>
+                      <div>{record.text}</div>
+                      <div className="muted">{record.author || '匿名观众'}</div>
+                    </td>
+                    <td className="muted" style={{ minWidth: 150 }}>
+                      {record.matchedFaqQuestion || '未命中 FAQ'}
+                    </td>
+                    <td className="muted" style={{ minWidth: 160 }}>
+                      {record.filledText ? `已填入：${record.filledText}` : '未回复'}
+                    </td>
+                  </tr>
+                );
+              })}
+              {records.length === 0 && (
+                <tr>
+                  <td colSpan={9} className="muted">
+                    当前筛选条件下暂无同步弹幕。请确认中控已在 douyin.com 页面登录插件并开始直播。
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       <div className="grid-2">
         <div className="card">

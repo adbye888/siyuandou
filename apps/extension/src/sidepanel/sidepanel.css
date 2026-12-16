@@ -107,6 +107,14 @@ body {
   gap: 9px;
 }
 
+.sp-comment-text {
+  font-size: 15.5px;
+  line-height: 1.55;
+  font-weight: 500;
+  color: #f8fafc;
+  word-break: break-word;
+}
+
 .sp-footer {
   padding: 9px 10px;
   background: var(--panel);

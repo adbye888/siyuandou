@@ -8,11 +8,13 @@ import {
   APP_FULL_TITLE,
   APP_SEMVER,
   aggregateTopicInsights,
+  classifyTopicMessage,
   computeOperatorKpi,
   exportConfigBundle,
+  exportCloudTopicsToCsv,
   exportOperatorEventsToCsv,
   exportOperatorKpiToCsv,
-  exportTopicsToCsv,
+  filterTopicRecordsBySender,
   formatDateKey,
   generateId,
   isActiveOperatorAction,
@@ -199,6 +201,62 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       'Cache-Control': 'no-store',
     });
     res.end(zip);
+  };
+
+  const queryTopicRecordsForAdmin = (params: URLSearchParams) => {
+    const dateParam = params.get('date') || '';
+    const startDate = params.get('startDate') || undefined;
+    const endDate = params.get('endDate') || undefined;
+    const startTimeRaw = Number(params.get('startTime') || 0);
+    const endTimeRaw = Number(params.get('endTime') || 0);
+    const startTime = Number.isFinite(startTimeRaw) && startTimeRaw > 0 ? startTimeRaw : undefined;
+    const endTime = Number.isFinite(endTimeRaw) && endTimeRaw > 0 ? endTimeRaw : undefined;
+    const operatorId = params.get('operatorId') || undefined;
+    const storeId = params.get('storeId') || undefined;
+    const senderType = params.get('senderType') || 'all';
+    const messageKind = params.get('messageKind') || 'all';
+    const keyword = (params.get('keyword') || '').trim().toLowerCase();
+    const hasRange = Boolean(startDate || endDate || startTime || endTime);
+    const derivedStartDate = startTime ? formatDateKey(startTime) : startDate;
+    const derivedEndDate = endTime ? formatDateKey(endTime) : endDate;
+    const date = hasRange ? undefined : dateParam || formatDateKey();
+
+    let records = store.queryTopicRecords({
+      date,
+      startDate: hasRange ? derivedStartDate : undefined,
+      endDate: hasRange ? derivedEndDate : undefined,
+      operatorId,
+      storeId,
+    });
+    records = records.map((record) => ({
+      ...record,
+      messageKind: classifyTopicMessage(record),
+    }));
+    if (startTime) records = records.filter((record) => record.timestamp >= startTime);
+    if (endTime) records = records.filter((record) => record.timestamp <= endTime);
+    records = filterTopicRecordsBySender(records, senderType);
+    if (messageKind !== 'all') {
+      records = records.filter((record) => record.messageKind === messageKind);
+    }
+    if (keyword) {
+      records = records.filter((record) =>
+        [
+          record.text,
+          record.author,
+          record.roomTitle,
+          record.storeName,
+          record.operatorName,
+          record.matchedFaqQuestion,
+        ]
+          .filter(Boolean)
+          .some((value) => String(value).toLowerCase().includes(keyword)),
+      );
+    }
+    return {
+      date: date || formatDateKey(),
+      dates: store.listTopicDates(),
+      records,
+    };
   };
 
   const operatorClients = new Map<WebSocket, ConnectedOperatorClient>();
@@ -641,15 +699,27 @@ export function createCloudServer(options: CloudServerOptions = {}) {
               effectiveStores.find((s) => s.id === fallbackStoreId) ||
               undefined;
             const timestamp = Number(raw.timestamp) || Date.now();
-            return {
+            const text = String(raw.text || '').slice(0, 1000);
+            const isQuestion = Boolean(raw.isQuestion);
+            const isAnchor = Boolean(raw.isAnchor);
+            const isSystem = Boolean(raw.isSystem);
+            const record: CloudTopicRecord = {
               id: String(raw.id),
               date: typeof raw.date === 'string' ? raw.date : formatDateKey(timestamp),
               timestamp,
               roomId: String(raw.roomId || ''),
               roomTitle: String(raw.roomTitle || ''),
               author: String(raw.author || '匿名观众'),
-              text: String(raw.text || '').slice(0, 1000),
-              isQuestion: Boolean(raw.isQuestion),
+              text,
+              isQuestion,
+              isAnchor,
+              isSystem,
+              messageKind: classifyTopicMessage({
+                text,
+                isQuestion,
+                isAnchor,
+                isSystem,
+              }),
               topics: Array.isArray(raw.topics) ? raw.topics.map(String).slice(0, 12) : [],
               matchedFaqId:
                 typeof raw.matchedFaqId === 'string' ? raw.matchedFaqId : undefined,
@@ -669,6 +739,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
               storeName: resolvedStore?.name || '未绑定店铺',
               clientType: body.clientType === 'extension' ? 'extension' : 'workbench',
             };
+            return record;
           });
         const result = store.appendTopicRecords(records);
         sendJson(res, 200, { ok: true, acceptedCount: result.acceptedCount });
@@ -869,27 +940,14 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       if (pathname === '/api/admin/topics/insights' && req.method === 'GET') {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
-        const dateParam = reqUrl.searchParams.get('date') || '';
-        const startDate = reqUrl.searchParams.get('startDate') || undefined;
-        const endDate = reqUrl.searchParams.get('endDate') || undefined;
-        const operatorId = reqUrl.searchParams.get('operatorId') || undefined;
-        const storeId = reqUrl.searchParams.get('storeId') || undefined;
-        const useRange = Boolean(startDate || endDate);
-        const date = useRange ? undefined : dateParam || formatDateKey();
-        const records = store.queryTopicRecords({
-          date,
-          startDate,
-          endDate,
-          operatorId,
-          storeId,
-        });
+        const { records, date, dates } = queryTopicRecordsForAdmin(reqUrl.searchParams);
         const insights = aggregateTopicInsights(records);
         sendJson(res, 200, {
           ok: true,
-          date: date || formatDateKey(),
-          dates: store.listTopicDates(),
+          date,
+          dates,
           insights,
-          records: records.slice(0, 300),
+          records: records.slice(0, 1000),
         });
         return;
       }
@@ -898,22 +956,9 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const urlToken = reqUrl.searchParams.get('token');
         const auth = authenticateRequest(req, res, true, urlToken);
         if (!auth) return;
-        const dateParam = reqUrl.searchParams.get('date') || '';
-        const startDate = reqUrl.searchParams.get('startDate') || undefined;
-        const endDate = reqUrl.searchParams.get('endDate') || undefined;
-        const operatorId = reqUrl.searchParams.get('operatorId') || undefined;
-        const storeId = reqUrl.searchParams.get('storeId') || undefined;
-        const useRange = Boolean(startDate || endDate);
-        const date = useRange ? undefined : dateParam || formatDateKey();
-        const records = store.queryTopicRecords({
-          date,
-          startDate,
-          endDate,
-          operatorId,
-          storeId,
-        });
-        const csv = exportTopicsToCsv(records);
-        const filename = `buyer-questions-${date || `${startDate || 'start'}_${endDate || 'end'}`}.csv`;
+        const { records, date } = queryTopicRecordsForAdmin(reqUrl.searchParams);
+        const csv = exportCloudTopicsToCsv(records);
+        const filename = `buyer-questions-${date}.csv`;
         res.writeHead(200, {
           'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': `attachment; filename="${filename}"`,
@@ -941,23 +986,47 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           date?: string;
           startDate?: string;
           endDate?: string;
+          startTime?: number;
+          endTime?: number;
           storeId?: string;
           scope?: AiAnalysisScope;
         }>(req);
-        const useRange = Boolean(body.startDate || body.endDate);
-        const records = store.queryTopicRecords({
+        const startTime =
+          typeof body.startTime === 'number' && body.startTime > 0 ? body.startTime : undefined;
+        const endTime =
+          typeof body.endTime === 'number' && body.endTime > 0 ? body.endTime : undefined;
+        const useRange = Boolean(body.startDate || body.endDate || startTime || endTime);
+        let records = store.queryTopicRecords({
           date: useRange ? undefined : body.date || formatDateKey(),
-          startDate: useRange ? body.startDate : undefined,
-          endDate: useRange ? body.endDate : undefined,
+          startDate: useRange
+            ? startTime
+              ? formatDateKey(startTime)
+              : body.startDate
+            : undefined,
+          endDate: useRange
+            ? endTime
+              ? formatDateKey(endTime)
+              : body.endDate
+            : undefined,
           storeId: body.storeId || undefined,
         });
+        if (startTime) records = records.filter((record) => record.timestamp >= startTime);
+        if (endTime) records = records.filter((record) => record.timestamp <= endTime);
         const analysis = await analyzeScriptsWithLlm({
           records,
           state: store.getTeamRawState().state,
           scope: body.scope || 'both',
           createdBy: auth.claims.displayName,
-          startDate: useRange ? body.startDate : body.date || formatDateKey(),
-          endDate: useRange ? body.endDate : body.date || formatDateKey(),
+          startDate: useRange
+            ? startTime
+              ? formatDateKey(startTime)
+              : body.startDate
+            : body.date || formatDateKey(),
+          endDate: useRange
+            ? endTime
+              ? formatDateKey(endTime)
+              : body.endDate
+            : body.date || formatDateKey(),
           storeId: body.storeId || undefined,
         });
         store.saveAiAnalysis(analysis);

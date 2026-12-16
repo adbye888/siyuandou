@@ -773,7 +773,7 @@ export function LiveConsoleView(props: LiveConsoleViewProps) {
                       <span className="muted">{formatTime(c.timestamp)}</span>
                     </div>
                   </div>
-                  <div style={{ fontSize: 13.5, lineHeight: 1.45 }}>{c.text}</div>
+                  <div style={{ fontSize: 15.5, lineHeight: 1.55 }}>{c.text}</div>
                 </div>
               );
             })}
@@ -832,7 +832,9 @@ export function LiveConsoleView(props: LiveConsoleViewProps) {
                       <span className="muted">{formatTime(selectedComment.timestamp)}</span>
                     </div>
                   </div>
-                  <div style={{ fontSize: 15, fontWeight: 600 }}>{selectedComment.text}</div>
+                  <div style={{ fontSize: 17, lineHeight: 1.5, fontWeight: 600 }}>
+                    {selectedComment.text}
+                  </div>
 
                   {selectedUserContext.length > 0 && (
                     <div className="ctx-thread">

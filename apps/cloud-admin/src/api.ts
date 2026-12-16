@@ -264,15 +264,25 @@ export const cloudAdminApi = {
     date?: string;
     startDate?: string;
     endDate?: string;
+    startTime?: number;
+    endTime?: number;
     operatorId?: string;
     storeId?: string;
+    senderType?: string;
+    messageKind?: string;
+    keyword?: string;
   }) => {
     const q = new URLSearchParams();
     if (params.date) q.set('date', params.date);
     if (params.startDate) q.set('startDate', params.startDate);
     if (params.endDate) q.set('endDate', params.endDate);
+    if (params.startTime) q.set('startTime', String(params.startTime));
+    if (params.endTime) q.set('endTime', String(params.endTime));
     if (params.operatorId) q.set('operatorId', params.operatorId);
     if (params.storeId) q.set('storeId', params.storeId);
+    if (params.senderType) q.set('senderType', params.senderType);
+    if (params.messageKind) q.set('messageKind', params.messageKind);
+    if (params.keyword) q.set('keyword', params.keyword);
     return apiFetch<{
       ok: boolean;
       date: string;
@@ -291,6 +301,8 @@ export const cloudAdminApi = {
     date?: string;
     startDate?: string;
     endDate?: string;
+    startTime?: number;
+    endTime?: number;
     storeId?: string;
     scope: AiAnalysisScope;
   }) =>

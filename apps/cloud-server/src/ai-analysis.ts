@@ -99,7 +99,7 @@ export function buildScriptAnalysisPrompt(options: {
   ].join('\n');
 
   const user = [
-    `【观众数据概况】总弹幕 ${insights.totalMessages} 条，提问 ${insights.totalQuestions} 条，FAQ命中率 ${Math.round(insights.faqHitRate * 100)}%，未命中问题 ${insights.unmatchedQuestionCount} 条。`,
+    `【观众数据概况】总弹幕 ${insights.totalMessages} 条，正常买家弹幕 ${insights.normalBuyerMessageCount} 条，正常问题 ${insights.totalQuestions} 条，福袋/刷屏 ${insights.luckyBagSpamCount} 条（已从问题分析中排除），正常非提问互动 ${insights.normalChatCount} 条，FAQ命中率 ${Math.round(insights.faqHitRate * 100)}%，未命中问题 ${insights.unmatchedQuestionCount} 条。`,
     `【高频话题】${insights.topTopics
       .slice(0, 15)
       .map((t) => `${t.topic}(${t.count})`)

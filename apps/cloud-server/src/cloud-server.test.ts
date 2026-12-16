@@ -187,6 +187,61 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(insight.insights.totalQuestions).toBe(1);
       expect(insight.insights.topQuestions[0].text).toBe('马鞍皮会掉皮吗');
 
+      const extraTopics = await jsonRequest<{ ok: boolean; acceptedCount: number }>(
+        `${base}/api/client/topics`,
+        {
+          method: 'POST',
+          token: activated.token,
+          body: JSON.stringify({
+            records: [
+              {
+                ...topic,
+                id: 'ext_topic_spam',
+                text: '扣1福袋冲冲冲',
+                isQuestion: false,
+                topics: ['福袋互动'],
+              },
+              {
+                ...topic,
+                id: 'ext_topic_anchor',
+                text: '主播正在讲解材质',
+                isQuestion: false,
+                isAnchor: true,
+                topics: [],
+              },
+            ],
+            clientType: 'extension',
+          }),
+        },
+      );
+      expect(extraTopics.acceptedCount).toBe(2);
+
+      const spamOnly = await jsonRequest<{
+        ok: boolean;
+        insights: { luckyBagSpamCount: number; totalMessages: number };
+        records: Array<{ text: string; messageKind: string }>;
+      }>(
+        `${base}/api/admin/topics/insights?date=2026-12-16&messageKind=lucky_bag_spam`,
+        { token: adminToken },
+      );
+      expect(spamOnly.ok).toBe(true);
+      expect(spamOnly.insights.totalMessages).toBe(1);
+      expect(spamOnly.insights.luckyBagSpamCount).toBe(1);
+      expect(spamOnly.records[0]).toMatchObject({
+        text: '扣1福袋冲冲冲',
+        messageKind: 'lucky_bag_spam',
+      });
+
+      const staffOnly = await jsonRequest<{
+        ok: boolean;
+        records: Array<{ isAnchor: boolean; text: string }>;
+      }>(`${base}/api/admin/topics/insights?date=2026-12-16&senderType=staff`, {
+        token: adminToken,
+      });
+      expect(staffOnly.ok).toBe(true);
+      expect(staffOnly.records).toHaveLength(1);
+      expect(staffOnly.records[0].isAnchor).toBe(true);
+
       const ws = new WebSocket(
         `${base.replace(/^http/, 'ws')}/ws/cloud?clientType=extension&token=${encodeURIComponent(activated.token)}`,
       );

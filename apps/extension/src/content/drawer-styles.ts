@@ -458,8 +458,8 @@ export const DRAWER_CSS = `
 }
 
 .comment-text {
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 15.5px;
+  line-height: 1.55;
   color: #f8fafc;
   word-break: break-word;
 }
@@ -636,7 +636,7 @@ pre.diag {
   top: 8px;
   left: 100%;
   white-space: nowrap;
-  font-size: 18px;
+  font-size: 22px;
   font-weight: 800;
   letter-spacing: 0;
   color: #fde68a;

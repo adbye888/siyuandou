@@ -3,6 +3,7 @@ import type {
   CloudQuestionInsight,
   CloudTopicInsights,
   CloudTopicRecord,
+  TopicMessageKind,
 } from './types.js';
 
 interface QuestionBucket {
@@ -35,8 +36,44 @@ function toInsight(bucket: QuestionBucket): CloudQuestionInsight {
   };
 }
 
+export function classifyTopicMessage(
+  record: Pick<CloudTopicRecord, 'text' | 'isQuestion' | 'isAnchor' | 'isSystem'>,
+): TopicMessageKind {
+  if (record.isSystem) return 'system';
+  if (record.isAnchor) return 'anchor';
+  const compact = (record.text || '').toLowerCase().replace(/\s+/g, '');
+  if (!compact) return 'chat';
+  const pureSpam = /^(扣[0-9一二三四五六七八九十]+|666+|打卡|来了|来啦|支持|想要|已拍|已下单|拍了|冲|冲冲冲|福袋|抽奖|中奖|求中|参与|抢|111+)$/.test(
+    compact,
+  );
+  const luckyBagPhrase =
+    /(福袋|抽奖|中奖|必中|来福袋|抢福袋|抽我|扣1|扣2|扣3|已拍|已下单|666|主播大气|冲冲冲)/.test(
+      compact,
+    );
+  if (pureSpam || (luckyBagPhrase && !record.isQuestion)) return 'lucky_bag_spam';
+  return record.isQuestion ? 'question' : 'chat';
+}
+
+export function filterTopicRecordsBySender(
+  records: CloudTopicRecord[],
+  senderType?: string,
+): CloudTopicRecord[] {
+  if (!senderType || senderType === 'all') return records;
+  return records.filter((record) => {
+    if (senderType === 'buyer') return !record.isAnchor && !record.isSystem;
+    if (senderType === 'staff') return Boolean(record.isAnchor);
+    if (senderType === 'system') return Boolean(record.isSystem);
+    return true;
+  });
+}
+
 export function aggregateTopicInsights(records: CloudTopicRecord[]): CloudTopicInsights {
   let totalQuestions = 0;
+  let normalBuyerMessageCount = 0;
+  let luckyBagSpamCount = 0;
+  let normalChatCount = 0;
+  let anchorMessageCount = 0;
+  let systemMessageCount = 0;
   let answeredQuestions = 0;
   let faqHitCount = 0;
   let unmatchedQuestionCount = 0;
@@ -70,6 +107,15 @@ export function aggregateTopicInsights(records: CloudTopicRecord[]): CloudTopicI
     };
     storeStat.totalMessages += 1;
 
+    const kind = classifyTopicMessage(rec);
+    if (kind === 'system') systemMessageCount += 1;
+    else if (kind === 'anchor') anchorMessageCount += 1;
+    else {
+      normalBuyerMessageCount += 1;
+      if (kind === 'lucky_bag_spam') luckyBagSpamCount += 1;
+      else if (kind === 'chat') normalChatCount += 1;
+    }
+
     if (rec.aiDrafts?.length) aiAssistedCount += 1;
     if (rec.filledAt) answeredQuestions += 1;
 
@@ -78,8 +124,8 @@ export function aggregateTopicInsights(records: CloudTopicRecord[]): CloudTopicI
       topicMap.set(topic, (topicMap.get(topic) || 0) + 1);
     }
 
-    if (rec.isQuestion || rec.aiDrafts?.length || rec.matchedFaqId) {
-      const isQuestion = rec.isQuestion || Boolean(rec.aiDrafts?.length);
+    if (kind === 'question') {
+      const isQuestion = true;
       if (isQuestion) {
         totalQuestions += 1;
         dateStat.questionCount += 1;
@@ -147,6 +193,11 @@ export function aggregateTopicInsights(records: CloudTopicRecord[]): CloudTopicI
   return {
     totalMessages: records.length,
     totalQuestions,
+    normalBuyerMessageCount,
+    luckyBagSpamCount,
+    normalChatCount,
+    anchorMessageCount,
+    systemMessageCount,
     answeredQuestions,
     faqHitCount,
     unmatchedQuestionCount,

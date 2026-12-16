@@ -219,6 +219,8 @@ export function buildTopicRecordFromComment(
     author: comment.author,
     text: comment.text,
     isQuestion: comment.isQuestion,
+    isAnchor: comment.isAnchor,
+    isSystem: comment.isSystem,
     topics,
     matchedFaqId: topMatch?.faq.id,
     matchedFaqQuestion: topMatch?.faq.question,

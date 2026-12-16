@@ -927,7 +927,7 @@ function SidePanelApp() {
                     </div>
                     <span className="sp-muted">{formatClock(c.timestamp)}</span>
                   </div>
-                  <div>{c.text}</div>
+                  <div className="sp-comment-text">{c.text}</div>
 
                   {ctx.length > 0 && (
                     <div className="sp-ctx">
