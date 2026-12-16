@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDefaultStateBundle } from '@douyin-assistant/shared';
-import { analyzeScriptsWithLlm, parseAnalysisJson } from './ai-analysis.js';
+import { createDefaultStateBundle, type CloudTopicRecord } from '@douyin-assistant/shared';
+import {
+  analyzeScriptsWithLlm,
+  buildScriptAnalysisPrompt,
+  parseAnalysisJson,
+} from './ai-analysis.js';
 
 describe('parseAnalysisJson', () => {
   it('parses fenced JSON and repairs trailing commas and unescaped newlines', () => {
@@ -21,6 +25,49 @@ describe('parseAnalysisJson', () => {
     expect(parsed).not.toBeNull();
     expect(String(parsed?.summary)).toContain('买家关注尺寸');
     expect(Array.isArray(parsed?.buyerPainPoints)).toBe(true);
+  });
+
+  it('includes buyer contextual exchanges and operator/anchor replies in prompt', () => {
+    const state = createDefaultStateBundle();
+    const baseTs = 1_700_000_300_000;
+    const records: CloudTopicRecord[] = [
+      {
+        id: 'q1',
+        date: '2026-12-16',
+        timestamp: baseTs,
+        roomId: 'room_1',
+        roomTitle: '振林家具旗舰店的抖音直播间',
+        author: '好*****',
+        authorKey: 'uid:buyer_good',
+        text: '二号一米的优惠完多少钱',
+        isQuestion: true,
+        topics: ['尺寸规格', '价格优惠'],
+        filledText: '亲，2号1米券后以小黄车为准',
+        operatorId: 'emp_1',
+        operatorName: '小李',
+        storeName: '振林家具旗舰店',
+      },
+      {
+        id: 'a1',
+        date: '2026-12-16',
+        timestamp: baseTs + 5000,
+        roomId: 'room_1',
+        roomTitle: '振林家具旗舰店的抖音直播间',
+        author: '振*****',
+        text: '@好*** 今天拍124免费升级1.2公分黑金岩板',
+        isQuestion: false,
+        isAnchor: true,
+        topics: ['价格优惠'],
+        operatorId: 'emp_1',
+        operatorName: '小李',
+        storeName: '振林家具旗舰店',
+      },
+    ];
+
+    const built = buildScriptAnalysisPrompt({ records, state, scope: 'both' });
+    expect(built.messages[1].content).toContain('买家上下文对话与管理员/店铺真实回复样本');
+    expect(built.messages[1].content).toContain('亲，2号1米券后以小黄车为准');
+    expect(built.messages[1].content).toContain('@好*** 今天拍124免费升级1.2公分黑金岩板');
   });
 });
 

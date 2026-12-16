@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { aggregateTopicInsights, inferStoreAnchorRecords } from '../insights.js';
+import {
+  aggregateTopicInsights,
+  extractAnchorReplySamples,
+  extractContextualQaExchanges,
+  inferStoreAnchorRecords,
+} from '../insights.js';
 import type { CloudTopicRecord } from '../types.js';
 
 function makeRecord(patch: Partial<CloudTopicRecord>): CloudTopicRecord {
@@ -125,5 +130,65 @@ describe('aggregateTopicInsights', () => {
     expect(processed[2].messageKind).toBe('anchor');
     expect(processed[3].isAnchor).toBe(false);
     expect(processed[3].messageKind).toBe('question');
+  });
+
+  it('extracts contextual buyer follow-ups alongside operator and anchor replies', () => {
+    const baseTs = 1_700_000_200_000;
+    const records: CloudTopicRecord[] = [
+      makeRecord({
+        id: 'c1',
+        roomId: 'room_ctx',
+        storeName: '振林家具旗舰店',
+        author: '好*****',
+        authorKey: 'uid:buyer1',
+        text: '已经入住，只能选白色',
+        isQuestion: true,
+        timestamp: baseTs,
+      }),
+      makeRecord({
+        id: 'c2',
+        roomId: 'room_ctx',
+        storeName: '振林家具旗舰店',
+        author: '好*****',
+        authorKey: 'uid:buyer1',
+        text: '二号一米的优惠完多少钱',
+        isQuestion: true,
+        filledText: '亲，2号链接1米奶油白券后价以小黄车结算页为准，今天拍还享免费升级岩板',
+        timestamp: baseTs + 8_000,
+      }),
+      makeRecord({
+        id: 'c3',
+        roomId: 'room_ctx',
+        storeName: '振林家具旗舰店',
+        author: '振*****',
+        text: '@好*** 店铺大额补贴，今天拍下1 2 4还免费升级3号的加厚1.2公分黑金岩板和电力滑轨',
+        isQuestion: false,
+        isAnchor: true,
+        timestamp: baseTs + 15_000,
+      }),
+      makeRecord({
+        id: 'c4',
+        roomId: 'room_ctx',
+        storeName: '振林家具旗舰店',
+        author: '好*****',
+        authorKey: 'uid:buyer1',
+        text: '那什么时候发货？',
+        isQuestion: true,
+        timestamp: baseTs + 22_000,
+      }),
+    ];
+
+    const exchanges = extractContextualQaExchanges(records, 10);
+    expect(exchanges.length).toBeGreaterThan(0);
+    const main = exchanges.find((x) => x.questionText === '二号一米的优惠完多少钱');
+    expect(main).toBeDefined();
+    expect(main?.priorContext).toContain('已经入住，只能选白色');
+    expect(main?.followUpContext).toContain('那什么时候发货？');
+    expect(main?.operatorReply).toContain('2号链接1米奶油白');
+    expect(main?.anchorReplies[0]).toContain('@好***');
+
+    const anchorSamples = extractAnchorReplySamples(records, 10);
+    expect(anchorSamples).toHaveLength(1);
+    expect(anchorSamples[0].isDirectMention).toBe(true);
   });
 });

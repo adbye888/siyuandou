@@ -799,6 +799,123 @@ table.tbl tbody tr:hover td {
   background: rgba(255, 255, 255, 0.018);
 }
 
+table.tbl.insights-records-table {
+  table-layout: fixed;
+  min-width: 1120px;
+}
+
+table.tbl.insights-records-table th,
+table.tbl.insights-records-table td {
+  overflow: hidden;
+  word-break: break-word;
+}
+
+table.tbl.insights-records-table .col-time {
+  width: 138px;
+  white-space: nowrap;
+}
+
+table.tbl.insights-records-table .col-room {
+  width: 176px;
+}
+
+table.tbl.insights-records-table .col-store {
+  width: 126px;
+}
+
+table.tbl.insights-records-table .col-operator {
+  width: 88px;
+  white-space: nowrap;
+}
+
+table.tbl.insights-records-table .col-role {
+  width: 98px;
+  white-space: nowrap;
+}
+
+table.tbl.insights-records-table .col-kind {
+  width: 92px;
+  white-space: nowrap;
+}
+
+table.tbl.insights-records-table .col-content {
+  width: auto;
+}
+
+table.tbl.insights-records-table .col-faq {
+  width: 150px;
+}
+
+table.tbl.insights-records-table .col-result {
+  width: 150px;
+}
+
+.cell-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modal-card.inspect-modal {
+  width: min(920px, 100%);
+}
+
+.inspect-screenshot-wrap {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: #060a0f;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inspect-screenshot-img {
+  width: 100%;
+  max-height: 440px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #04070b;
+}
+
+.sidebar-nav-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.sidebar-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.store-picker-bar {
+  padding: 12px 14px;
+  border: 1px solid var(--primary-border);
+  border-radius: 8px;
+  background: rgba(79, 140, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.field-with-preset {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field-with-preset .select {
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  color: #b4ceff;
+}
+
 table.tbl tr:last-child td {
   border-bottom: 0;
 }

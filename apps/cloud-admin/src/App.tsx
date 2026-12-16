@@ -14,10 +14,13 @@ import {
   BrainCircuit,
   KeyRound,
   LayoutDashboard,
+  LibraryBig,
   LogOut,
   PackageOpen,
   Radio,
-  SlidersHorizontal,
+  Send,
+  Sparkles,
+  Store,
   UsersRound,
   Wifi,
   WifiOff,
@@ -30,13 +33,25 @@ import { ExtensionCenterView } from './components/ExtensionCenterView';
 import { HelpView } from './components/HelpView';
 import { InsightsView } from './components/InsightsView';
 import { LoginView } from './components/LoginView';
-import { RemoteControlView } from './components/RemoteControlView';
+import { RemoteControlView, type RemoteConfigSection } from './components/RemoteControlView';
 import { UsersView } from './components/UsersView';
 
-type TabKey = 'dashboard' | 'users' | 'remote' | 'insights' | 'plugins' | 'help';
+type TabKey =
+  | 'dashboard'
+  | 'users'
+  | 'insights'
+  | 'knowledge'
+  | 'stores'
+  | 'ai_config'
+  | 'remote_dispatch'
+  | 'plugins'
+  | 'help';
+
+type NavGroupKey = 'monitor' | 'library' | 'system';
 
 interface NavItem {
   key: TabKey;
+  group: NavGroupKey;
   label: string;
   shortLabel: string;
   title: string;
@@ -44,17 +59,25 @@ interface NavItem {
   icon: LucideIcon;
 }
 
+const NAV_GROUPS: Array<{ key: NavGroupKey; label: string }> = [
+  { key: 'monitor', label: '监控与洞察' },
+  { key: 'library', label: '店铺与知识库' },
+  { key: 'system', label: 'AI 与系统配置' },
+];
+
 const NAV_ITEMS: NavItem[] = [
   {
     key: 'dashboard',
+    group: 'monitor',
     label: '实时监控与考核',
     shortLabel: '监控',
     title: '实时监控与考核',
-    description: '在线中控、操作流水与团队绩效一屏掌握',
+    description: '在线中控、浏览器画面/标签巡检与团队绩效一屏掌握',
     icon: LayoutDashboard,
   },
   {
     key: 'users',
+    group: 'monitor',
     label: '员工账号管理',
     shortLabel: '员工',
     title: '员工账号管理',
@@ -62,31 +85,62 @@ const NAV_ITEMS: NavItem[] = [
     icon: UsersRound,
   },
   {
-    key: 'remote',
-    label: '远程配置与提示词',
-    shortLabel: '配置',
-    title: '远程配置与提示词',
-    description: '统一管理 AI 接口、提示词、话术库与多店配置',
-    icon: SlidersHorizontal,
-  },
-  {
     key: 'insights',
+    group: 'monitor',
     label: '问题分析与 AI 优化',
     shortLabel: '洞察',
     title: '问题分析与 AI 优化',
-    description: '聚合真实买家问题，生成并下发话术优化方案',
+    description: '聚合真实买家问题与上下文追问，生成并下发话术优化方案',
     icon: BrainCircuit,
   },
   {
+    key: 'knowledge',
+    group: 'library',
+    label: '知识库与商品链接',
+    shortLabel: '知识库',
+    title: '知识库与商品链接管理',
+    description: '先选择店铺，再用快捷下拉与模板录入商品链接、知识库、FAQ 与暖场',
+    icon: LibraryBig,
+  },
+  {
+    key: 'stores',
+    group: 'library',
+    label: '多店铺与跨店复制',
+    shortLabel: '店铺',
+    title: '多店铺与跨店复制',
+    description: '配置直播间自动识别规则与跨店一键复制话术/题库',
+    icon: Store,
+  },
+  {
+    key: 'ai_config',
+    group: 'system',
+    label: 'AI 模型与提示词',
+    shortLabel: 'AI配置',
+    title: 'AI 模型与提示词管理',
+    description: '配置团队主/兜底模型通道、提示词模板、变量开关与测速',
+    icon: Sparkles,
+  },
+  {
+    key: 'remote_dispatch',
+    group: 'system',
+    label: '远程下发与员工覆盖',
+    shortLabel: '下发',
+    title: '远程下发与员工覆盖',
+    description: '配置模块下发、绩效考核门槛、员工专属配置与配置包导入导出',
+    icon: Send,
+  },
+  {
     key: 'plugins',
+    group: 'system',
     label: '预配置插件包',
     shortLabel: '插件',
     title: '预配置插件包',
-    description: '一键打包插件、登录凭证、店铺与团队配置',
+    description: '一键打包插件、登录凭证、店铺与团队配置，比对员工版本',
     icon: PackageOpen,
   },
   {
     key: 'help',
+    group: 'system',
     label: '使用说明与部署',
     shortLabel: '说明',
     title: '使用说明与自动部署',
@@ -94,6 +148,15 @@ const NAV_ITEMS: NavItem[] = [
     icon: BookOpenText,
   },
 ];
+
+function isRemoteConfigTab(tab: TabKey): tab is RemoteConfigSection {
+  return (
+    tab === 'knowledge' ||
+    tab === 'stores' ||
+    tab === 'ai_config' ||
+    tab === 'remote_dispatch'
+  );
+}
 
 export function App() {
   const [user, setUser] = useState<CloudUserPublic | null>(null);
@@ -118,7 +181,7 @@ export function App() {
   }, []);
 
   const selectTab = useCallback((next: TabKey) => {
-    if (next === 'remote') setFocusUserId(undefined);
+    if (next !== 'remote_dispatch') setFocusUserId(undefined);
     setTab(next);
     window.requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'smooth' }));
   }, []);
@@ -250,30 +313,46 @@ export function App() {
       }).isOutdated,
   ).length;
 
-  const renderNavItems = (mobile = false) =>
-    NAV_ITEMS.map((item) => {
-      const Icon = item.icon;
-      const badge =
-        item.key === 'users'
-          ? users.length
-          : item.key === 'dashboard' && onlineOperators.length > 0
-            ? onlineOperators.length
+  const renderSingleNavItem = (item: NavItem, mobile = false) => {
+    const Icon = item.icon;
+    const badge =
+      item.key === 'users'
+        ? users.length
+        : item.key === 'dashboard' && onlineOperators.length > 0
+          ? onlineOperators.length
+          : item.key === 'plugins' && outdatedOnlineCount > 0
+            ? outdatedOnlineCount
             : undefined;
-      return (
-        <button
-          key={item.key}
-          type="button"
-          className={`${mobile ? 'mobile-nav-btn' : 'nav-btn'} ${tab === item.key ? 'active' : ''}`}
-          onClick={() => selectTab(item.key)}
-          aria-current={tab === item.key ? 'page' : undefined}
-          title={item.title}
-        >
-          <Icon size={mobile ? 18 : 17} strokeWidth={1.8} />
-          <span>{mobile ? item.shortLabel : item.label}</span>
-          {badge !== undefined && <span className="nav-badge">{badge}</span>}
-        </button>
-      );
-    });
+    return (
+      <button
+        key={item.key}
+        type="button"
+        className={`${mobile ? 'mobile-nav-btn' : 'nav-btn'} ${tab === item.key ? 'active' : ''}`}
+        onClick={() => selectTab(item.key)}
+        aria-current={tab === item.key ? 'page' : undefined}
+        title={item.title}
+      >
+        <Icon size={mobile ? 18 : 17} strokeWidth={1.8} />
+        <span>{mobile ? item.shortLabel : item.label}</span>
+        {badge !== undefined && <span className="nav-badge">{badge}</span>}
+      </button>
+    );
+  };
+
+  const renderDesktopNavGroups = () =>
+    NAV_GROUPS.map((group) => (
+      <div key={group.key} className="sidebar-group">
+        <div className="sidebar-section">{group.label}</div>
+        <div className="nav-tabs">
+          {NAV_ITEMS.filter((item) => item.group === group.key).map((item) =>
+            renderSingleNavItem(item, false),
+          )}
+        </div>
+      </div>
+    ));
+
+  const renderMobileNavItems = () =>
+    NAV_ITEMS.map((item) => renderSingleNavItem(item, true));
 
   return (
     <div className="app-shell">
@@ -288,9 +367,8 @@ export function App() {
           </div>
         </div>
 
-        <div className="sidebar-section">工作台</div>
-        <nav className="nav-tabs" aria-label="后台主导航">
-          {renderNavItems(false)}
+        <nav className="sidebar-nav-groups" aria-label="后台主导航">
+          {renderDesktopNavGroups()}
         </nav>
 
         <div className="sidebar-footer">
@@ -427,7 +505,7 @@ export function App() {
               latestExtension={latestExtension}
               onOpenUserOverride={(uid) => {
                 setFocusUserId(uid);
-                setTab('remote');
+                setTab('remote_dispatch');
                 window.requestAnimationFrame(() => window.scrollTo({ top: 0 }));
               }}
               onNotify={notify}
@@ -443,18 +521,20 @@ export function App() {
               onRefresh={loadMetadata}
               onOpenUserOverride={(uid) => {
                 setFocusUserId(uid);
-                setTab('remote');
+                setTab('remote_dispatch');
                 window.requestAnimationFrame(() => window.scrollTo({ top: 0 }));
               }}
               onNotify={notify}
             />
           )}
 
-          {tab === 'remote' && (
+          {isRemoteConfigTab(tab) && (
             <RemoteControlView
+              section={tab}
               users={users}
               focusUserId={focusUserId}
               onClearFocusUser={() => setFocusUserId(undefined)}
+              onStoresUpdated={setStores}
               onNotify={notify}
             />
           )}
@@ -477,7 +557,7 @@ export function App() {
         </main>
 
         <nav className="mobile-nav" aria-label="移动端主导航">
-          {renderNavItems(true)}
+          {renderMobileNavItems()}
         </nav>
       </div>
 

@@ -1,5 +1,8 @@
 import {
+  aggregateTopicInsights,
   buildLlmAttemptPlan,
+  extractAnchorReplySamples,
+  extractContextualQaExchanges,
   formatKnowledgeDocs,
   formatProductCatalog,
   generateId,
@@ -8,13 +11,14 @@ import {
   type AiPainPoint,
   type AiReplySuggestion,
   type AiWarmupSuggestion,
+  type AnchorReplySample,
   type AssistantStateBundle,
   type CloudAiAnalysisResult,
   type CloudQuestionInsight,
   type CloudTopicRecord,
   type CloudTopicInsights,
+  type ContextualQaExchange,
 } from '@douyin-assistant/shared';
-import { aggregateTopicInsights } from '@douyin-assistant/shared';
 import { executeCloudChatCompletion, sleep } from './llm-executor.js';
 
 function cleanString(value: unknown, max = 500): string {
@@ -101,6 +105,41 @@ function formatQuestionList(items: CloudQuestionInsight[], limit = 24): string {
     .join('\n');
 }
 
+function formatContextualExchanges(items: ContextualQaExchange[]): string {
+  if (items.length === 0) return '（暂无带上下文追问或真实回复的对话样本）';
+  return items
+    .map((item, idx) => {
+      const lines = [`${idx + 1}. [${item.storeName}] 买家问：${item.questionText}`];
+      if (item.priorContext.length > 0) {
+        lines.push(`   前置追问：${item.priorContext.join(' -> ')}`);
+      }
+      if (item.followUpContext.length > 0) {
+        lines.push(`   后续追问：${item.followUpContext.join(' -> ')}`);
+      }
+      if (item.operatorReply) {
+        lines.push(`   中控已答：${item.operatorReply}`);
+      }
+      if (item.anchorReplies.length > 0) {
+        lines.push(`   主播/店铺回复：${item.anchorReplies.join(' | ')}`);
+      }
+      if (item.matchedFaqQuestion) {
+        lines.push(`   当前命中FAQ：${item.matchedFaqQuestion}`);
+      }
+      return lines.join('\n');
+    })
+    .join('\n');
+}
+
+function formatAnchorReplySamples(items: AnchorReplySample[]): string {
+  if (items.length === 0) return '（暂无同步到的主播/店铺回复口径）';
+  return items
+    .map(
+      (item, idx) =>
+        `${idx + 1}. [${item.storeName}]${item.isDirectMention ? '[定向答复]' : ''} ${item.text}（出现${item.count}次）`,
+    )
+    .join('\n');
+}
+
 export function buildScriptAnalysisPrompt(options: {
   records: CloudTopicRecord[];
   state: AssistantStateBundle;
@@ -110,6 +149,8 @@ export function buildScriptAnalysisPrompt(options: {
   messages: Array<{ role: 'system' | 'user'; content: string }>;
 } {
   const insights = aggregateTopicInsights(options.records);
+  const contextualExchanges = extractContextualQaExchanges(options.records, 18);
+  const anchorSamples = extractAnchorReplySamples(options.records, 15);
   const { state, scope } = options;
   const faqText = state.faqs
     .slice(0, 35)
@@ -128,8 +169,9 @@ export function buildScriptAnalysisPrompt(options: {
     .join('\n');
 
   const system = [
-    '你是抖音直播间话术运营分析专家，擅长根据真实观众提问、FAQ、快捷话术与暖场话术，发现高客单商品直播中的转化阻碍并给出可落地的话术优化。',
-    '必须只依据输入中的事实，不得编造商品参数、价格、物流承诺；资料没写的，应建议话术引导观众看详情页或主播实拍，而不是自行承诺。',
+    '你是抖音直播间话术运营分析专家，擅长根据真实观众提问与上下文追问、管理员/中控已答话术、主播/店铺公屏回复口径、FAQ、快捷话术与暖场话术，发现高客单商品直播中的转化阻碍并给出可落地的话术优化。',
+    '请特别关注【买家上下文对话与管理员/店铺真实回复样本】与【主播/店铺近期公屏高频口径参考】：结合买家的前置与后续追问理解真实需求（如指代哪号链接、颜色、尺寸或价格），把主播/管理员行之有效的回复沉淀为标准 FAQ，把口语冗长、不够清晰或有遗漏的回复优化为可直接发送的高转化话术放入 improvedReplies。',
+    '必须只依据输入中的事实（含商品资料、知识库、主播/店铺明确给出的活动口径），不得擅自编造未提及的参数、底价或物流承诺；资料没写的，应建议话术引导观众看详情页或主播实拍，而不是自行承诺。',
     '输出必须是严格合法的 JSON 对象，不要 Markdown 代码块，不要解释；JSON 字符串内禁止出现未转义的双引号或直接换行符。',
     'JSON 结构：',
     '{"summary":"总体结论","buyerPainPoints":[{"topic":"痛点主题","insight":"买家真实顾虑","evidence":["证据1"]}],"suggestedFaqs":[{"category":"分类","question":"建议FAQ问题","keywords":["词1","词2"],"answer":"可直接使用的话术","reason":"为什么这样改"}],"suggestedWarmups":[{"category":"暖场分组","text":"可直接用于公屏的暖场问题","reason":"为什么能带动互动"}],"improvedReplies":[{"faqId":"可对应已有FAQ id，没有则留空","question":"对应问题","originalAnswer":"原有话术","improvedAnswer":"优化后话术","reason":"优化理由"}]}',
@@ -152,6 +194,12 @@ export function buildScriptAnalysisPrompt(options: {
     '',
     '【未命中FAQ的问题（重点补充）】',
     formatQuestionList(insights.unmatchedQuestions, 18),
+    '',
+    '【买家上下文对话与管理员/店铺真实回复样本（重点结合优化）】',
+    formatContextualExchanges(contextualExchanges),
+    '',
+    '【主播/店铺近期公屏高频口径参考】',
+    formatAnchorReplySamples(anchorSamples),
     '',
     '【当前FAQ库】',
     faqText || '（暂无FAQ）',

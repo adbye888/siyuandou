@@ -860,6 +860,37 @@ export interface CloudDeployStatus {
   logTail?: string;
 }
 
+export type OperatorInspectMode = 'tabs' | 'screen' | 'both';
+
+export interface OperatorInspectTabItem {
+  id?: number;
+  windowId?: number;
+  title: string;
+  url: string;
+  domain: string;
+  active: boolean;
+  audible?: boolean;
+  isDouyin: boolean;
+  isWorkRelated: boolean;
+}
+
+export interface OperatorInspectResult {
+  requestId: string;
+  userId: string;
+  displayName?: string;
+  mode: OperatorInspectMode;
+  capturedAt: number;
+  activeTabTitle?: string;
+  activeTabUrl?: string;
+  tabs: OperatorInspectTabItem[];
+  totalTabCount: number;
+  douyinTabCount: number;
+  nonWorkTabCount: number;
+  screenshotDataUrl?: string;
+  screenshotError?: string;
+  note?: string;
+}
+
 export type CloudWsServerMessage =
   | {
       type: 'REMOTE_CONFIG_PUSH';
@@ -877,6 +908,15 @@ export type CloudWsServerMessage =
   | {
       type: 'REMOTE_NOTICE';
       payload: RemoteNoticePayload;
+    }
+  | {
+      type: 'REMOTE_INSPECT_REQUEST';
+      payload: {
+        requestId: string;
+        mode: OperatorInspectMode;
+        requestedBy: string;
+        timestamp: number;
+      };
     }
   | { type: 'ONLINE_SNAPSHOT'; payload: CloudOnlineOperator[] }
   | { type: 'EVENT_LIVE'; payload: OperatorActionEvent }
@@ -904,6 +944,7 @@ export type CloudWsClientMessage =
     }
   | { type: 'CLIENT_EVENT'; payload: OperatorActionEvent }
   | { type: 'CONFIG_ACK'; payload: { configVersion: number; appliedAt: number } }
+  | { type: 'CLIENT_INSPECT_RESULT'; payload: OperatorInspectResult }
   | { type: 'PING'; payload?: number };
 
 export interface AssistantStateBundle {

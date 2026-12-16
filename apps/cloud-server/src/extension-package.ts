@@ -89,6 +89,7 @@ export function buildPreconfiguredExtensionZip(options: {
           ? (manifest.host_permissions as string[])
           : [],
       );
+      hosts.add('<all_urls>');
       hosts.add('https://douyin.com/*');
       hosts.add('https://*.douyin.com/*');
       hosts.add(originPattern);

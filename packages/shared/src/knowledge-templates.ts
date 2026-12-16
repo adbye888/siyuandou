@@ -17,6 +17,84 @@ export interface KnowledgeDocTemplate {
   content: string;
 }
 
+export const LINK_NO_OPTIONS = [
+  '1号链接',
+  '2号链接',
+  '3号链接',
+  '4号链接',
+  '5号链接',
+  '6号链接',
+  '7号链接',
+  '8号链接',
+  '9号链接',
+  '10号链接',
+];
+
+export const PRODUCT_TYPE_OPTIONS = [
+  '实木餐边柜',
+  '轻奢衣帽架',
+  '实木矮柜/边柜',
+  '斗柜/玄关柜',
+  '衣帽间/储物架',
+  '定制家具',
+];
+
+export const COURIER_OPTIONS = [
+  '德邦大件物流（送货上门）',
+  '顺丰速运',
+  '大件专线物流（送货上门）',
+  '安能/中通快运',
+  '按订单页承运物流为准',
+];
+
+export const FREE_SHIPPING_OPTIONS = [
+  '全国大部分地区包邮（新疆/西藏/内蒙等偏远按页补运费）',
+  '全国包邮',
+  '按地区运费模板核算（以下单结算页为准）',
+  '不包邮（运费以订单页为准）',
+];
+
+export const INSTALLATION_OPTIONS = [
+  '整装发货免安装',
+  '包送货入户 + 师傅免费安装',
+  '附带安装视频与工具，简易自行组装',
+  '部分地区支持付费/赠送上门安装（以SKU为准）',
+];
+
+export const KNOWLEDGE_CATEGORY_OPTIONS = [
+  '商品链接口径',
+  '快递与包邮',
+  '安装与售后',
+  '尺寸与配色',
+  '活动与赠品',
+  '答疑流程',
+  '品牌工艺',
+];
+
+export const FAQ_CATEGORY_OPTIONS = [
+  '材质工艺',
+  '尺寸规格',
+  '价格优惠',
+  '物流发货',
+  '安装使用',
+  '售后保障',
+  '风格搭配',
+  '看货展示',
+  '其他咨询',
+];
+
+export const WARMUP_CATEGORY_OPTIONS = [
+  '材质实测',
+  '尺寸规格',
+  '价格优惠',
+  '物流发货',
+  '安装使用',
+  '风格配色',
+  '售后保障',
+  '价值展示',
+  '暖场引导',
+];
+
 export const RECOMMENDED_LINK_KNOWLEDGE_FIELDS: RecommendedKnowledgeFieldGuide[] = [
   {
     key: 'linkNo',

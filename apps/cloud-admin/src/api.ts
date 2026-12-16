@@ -20,6 +20,8 @@ import type {
   LlmBenchmarkMode,
   LlmBenchmarkResponse,
   OperatorActionEvent,
+  OperatorInspectMode,
+  OperatorInspectResult,
   OperatorKpiSummary,
   RemoteNoticeDisplayMode,
 } from '@douyin-assistant/shared';
@@ -264,6 +266,15 @@ export const cloudAdminApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  inspectOnlineOperator: (userId: string, mode: OperatorInspectMode = 'both') =>
+    apiFetch<{ ok: boolean; result?: OperatorInspectResult; error?: string }>(
+      `/api/admin/online/${encodeURIComponent(userId)}/inspect`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ mode }),
+      },
+    ),
 
   getTopicInsights: (params: {
     date?: string;

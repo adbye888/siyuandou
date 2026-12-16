@@ -271,6 +271,59 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(notice.type).toBe('REMOTE_NOTICE');
       expect(notice.payload.message).toBe('马上检查公屏暖场');
       expect(notice.payload.displayMode).toBe('fullscreen_danmaku');
+
+      // Remote inspect roundtrip: admin requests tabs+screen -> extension responds with CLIENT_INSPECT_RESULT
+      ws.on('message', (raw) => {
+        const frame = JSON.parse(String(raw)) as {
+          type: string;
+          payload?: { requestId?: string; mode?: string };
+        };
+        if (frame.type === 'REMOTE_INSPECT_REQUEST' && frame.payload?.requestId) {
+          ws.send(
+            JSON.stringify({
+              type: 'CLIENT_INSPECT_RESULT',
+              payload: {
+                requestId: frame.payload.requestId,
+                userId: createdUser.user.id,
+                mode: frame.payload.mode || 'both',
+                capturedAt: Date.now(),
+                activeTabTitle: '振林家具旗舰店的抖音直播间',
+                activeTabUrl: 'https://live.douyin.com/941236185866',
+                tabs: [
+                  {
+                    title: '振林家具旗舰店的抖音直播间',
+                    url: 'https://live.douyin.com/941236185866',
+                    domain: 'live.douyin.com',
+                    active: true,
+                    isDouyin: true,
+                    isWorkRelated: true,
+                  },
+                ],
+                totalTabCount: 1,
+                douyinTabCount: 1,
+                nonWorkTabCount: 0,
+              },
+            }),
+          );
+        }
+      });
+
+      const inspected = await jsonRequest<{
+        ok: boolean;
+        result: {
+          userId: string;
+          totalTabCount: number;
+          tabs: Array<{ domain: string }>;
+        };
+      }>(`${base}/api/admin/online/${encodeURIComponent(createdUser.user.id)}/inspect`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({ mode: 'tabs' }),
+      });
+      expect(inspected.ok).toBe(true);
+      expect(inspected.result.userId).toBe(createdUser.user.id);
+      expect(inspected.result.totalTabCount).toBe(1);
+      expect(inspected.result.tabs[0].domain).toBe('live.douyin.com');
       ws.close();
 
       const overview = await jsonRequest<{

@@ -22,23 +22,30 @@ import {
   type LlmBenchmarkResponse,
   type PromptVariableKey,
   type StoreLibrarySectionKey,
+  type StoreProfile,
   type WorkspaceRoleMode,
   PROMPT_VARIABLES,
 } from '@douyin-assistant/shared';
 import { cloudAdminApi } from '../api';
 import { KnowledgeLibraryEditor } from './KnowledgeLibraryEditor';
 
+export type RemoteConfigSection = 'knowledge' | 'stores' | 'ai_config' | 'remote_dispatch';
+
 interface RemoteControlViewProps {
+  section: RemoteConfigSection;
   users: CloudUserPublic[];
   focusUserId?: string;
   onClearFocusUser: () => void;
+  onStoresUpdated?: (stores: StoreProfile[]) => void;
   onNotify: (msg: string, err?: boolean) => void;
 }
 
 export function RemoteControlView({
+  section,
   users,
   focusUserId,
   onClearFocusUser,
+  onStoresUpdated,
   onNotify,
 }: RemoteControlViewProps) {
   const [subTab, setSubTab] = useState<'global' | 'per_user' | 'bundle'>('global');
@@ -57,9 +64,7 @@ export function RemoteControlView({
   const [benchmarking, setBenchmarking] = useState(false);
   const [benchmarkResult, setBenchmarkResult] = useState<LlmBenchmarkResponse | null>(null);
 
-  // Quick add warmup in global config
-  const [newWarmupCat, setNewWarmupCat] = useState('材质实测');
-  const [newWarmupText, setNewWarmupText] = useState('');
+  // Multi-store form state
   const [newStoreName, setNewStoreName] = useState('');
   const [newStoreRoomIds, setNewStoreRoomIds] = useState('');
   const [newStoreTitleKeywords, setNewStoreTitleKeywords] = useState('');
@@ -192,6 +197,7 @@ export function RemoteControlView({
     if (res.ok) {
       setConfigVersion(res.configVersion);
       setState(res.state);
+      onStoresUpdated?.(res.state.stores || []);
       onNotify(
         pushImmediately
           ? `已保存团队配置 v${res.configVersion} 并实时推送至 ${res.pushedClients} 个在线客户端`
@@ -316,30 +322,39 @@ export function RemoteControlView({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div className="between" style={{ flexWrap: 'wrap' }}>
         <div className="row wrap">
-          <button
-            className={`btn ${subTab === 'global' ? 'primary' : ''}`}
-            onClick={() => {
-              onClearFocusUser();
-              setSubTab('global');
-            }}
-          >
-            团队全局配置 & 远程下发 (v{configVersion})
-          </button>
-          <button
-            className={`btn ${subTab === 'per_user' ? 'primary' : ''}`}
-            onClick={() => setSubTab('per_user')}
-          >
-            按员工单独远程控制
-          </button>
-          <button
-            className={`btn ${subTab === 'bundle' ? 'primary' : ''}`}
-            onClick={() => setSubTab('bundle')}
-          >
-            团队配置包导入 / 导出
-          </button>
+          <span className="tag q">团队云端配置 v{configVersion}</span>
+          <span className="tag ok">
+            当前激活店铺：
+            {state.stores.find((store) => store.id === state.activeStoreId)?.name || '默认店铺'}
+          </span>
+          {section === 'remote_dispatch' && (
+            <>
+              <button
+                className={`btn ${subTab === 'global' ? 'primary' : ''}`}
+                onClick={() => {
+                  onClearFocusUser();
+                  setSubTab('global');
+                }}
+              >
+                全局下发与考核门槛
+              </button>
+              <button
+                className={`btn ${subTab === 'per_user' ? 'primary' : ''}`}
+                onClick={() => setSubTab('per_user')}
+              >
+                按员工单独远程控制
+              </button>
+              <button
+                className={`btn ${subTab === 'bundle' ? 'primary' : ''}`}
+                onClick={() => setSubTab('bundle')}
+              >
+                团队配置包导入 / 导出
+              </button>
+            </>
+          )}
         </div>
 
-        {subTab === 'global' && (
+        {(section !== 'remote_dispatch' || subTab === 'global') && (
           <div className="row wrap">
             <button
               className="btn"
@@ -359,78 +374,12 @@ export function RemoteControlView({
         )}
       </div>
 
-      {subTab === 'global' && (
+      {section === 'knowledge' && (
+        <KnowledgeLibraryEditor state={state} onChangeState={setState} onNotify={onNotify} />
+      )}
+
+      {section === 'ai_config' && (
         <>
-          {/* Push Options */}
-          <div className="card">
-            <strong>远程下发选项（仅推送勾选模块给指定或全体在线中控）</strong>
-            <div className="row wrap">
-              <select
-                className="select"
-                style={{ width: 170 }}
-                value={pushMode}
-                onChange={(e) => setPushMode(e.target.value as ConfigBundleImportMode)}
-              >
-                <option value="merge">增量合并 (保留本地自有)</option>
-                <option value="overwrite">全量覆盖所选模块</option>
-              </select>
-              <input
-                className="input"
-                style={{ flex: 1, minWidth: 220 }}
-                placeholder="下发通知语（员工端弹窗展示，如：今日新增2号链接顺丰物流口径）"
-                value={noticeText}
-                onChange={(e) => setNoticeText(e.target.value)}
-              />
-            </div>
-
-            <div className="chip-row">
-              {CONFIG_BUNDLE_SECTIONS.map((sec) => {
-                const checked = pushSections.includes(sec.key);
-                return (
-                  <button
-                    key={sec.key}
-                    type="button"
-                    className={`chip ${checked ? 'active' : ''}`}
-                    onClick={() =>
-                      setPushSections(
-                        checked
-                          ? pushSections.filter((x) => x !== sec.key)
-                          : [...pushSections, sec.key],
-                      )
-                    }
-                  >
-                    {checked ? '✓ ' : ''}
-                    {sec.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="row wrap">
-              <span className="muted">推送目标员工（不选则默认发给全部员工）：</span>
-              {users
-                .filter((u) => u.role === 'operator')
-                .map((u) => {
-                  const sel = targetUserIds.includes(u.id);
-                  return (
-                    <label key={u.id} className="chip" style={{ display: 'inline-flex', gap: 5 }}>
-                      <input
-                        type="checkbox"
-                        checked={sel}
-                        onChange={(e) =>
-                          setTargetUserIds(
-                            e.target.checked
-                              ? [...targetUserIds, u.id]
-                              : targetUserIds.filter((id) => id !== u.id),
-                          )
-                        }
-                      />
-                      <span>{u.displayName}</span>
-                    </label>
-                  );
-                })}
-            </div>
-          </div>
 
           <div className="grid-2">
             {/* AI Providers & Interface */}
@@ -724,89 +673,11 @@ export function RemoteControlView({
               </div>
             )}
           </div>
+        </>
+      )}
 
-          {/* Quick Add Knowledge & Link Templates + Warmups & KPI Thresholds */}
-          <KnowledgeLibraryEditor state={state} onChangeState={setState} onNotify={onNotify} />
-
-          <div className="grid-2">
-            <div className="card">
-              <strong>远程新增暖场话术 (当前暖场 {state.warmups.length} 条)</strong>
-              <div className="row wrap">
-                <input
-                  className="input"
-                  style={{ width: 120 }}
-                  placeholder="暖场分组"
-                  value={newWarmupCat}
-                  onChange={(e) => setNewWarmupCat(e.target.value)}
-                />
-                <input
-                  className="input"
-                  style={{ flex: 1 }}
-                  placeholder="新增分组暖场话术..."
-                  value={newWarmupText}
-                  onChange={(e) => setNewWarmupText(e.target.value)}
-                />
-                <button
-                  className="btn amber"
-                  onClick={() => {
-                    if (!newWarmupText.trim()) return;
-                    setState({
-                      ...state,
-                      warmups: [
-                        {
-                          id: generateId('warmup'),
-                          category: newWarmupCat.trim() || '暖场引导',
-                          text: newWarmupText.trim(),
-                          enabled: true,
-                        },
-                        ...state.warmups,
-                      ],
-                    });
-                    setNewWarmupText('');
-                    onNotify('已添加暖场话术至团队草稿');
-                  }}
-                >
-                  +暖场
-                </button>
-              </div>
-            </div>
-
-            <div className="card">
-              <strong>中控绩效考核与偷懒预警门槛设置</strong>
-              <div className="grid-2">
-                <div>
-                  <span className="muted">每小时达标操作次数</span>
-                  <input
-                    className="input"
-                    type="number"
-                    min={1}
-                    value={kpiTargets.minOpsPerHour}
-                    onChange={(e) =>
-                      setKpiTargets({
-                        ...kpiTargets,
-                        minOpsPerHour: Math.max(1, Number(e.target.value) || 20),
-                      })
-                    }
-                  />
-                </div>
-                <div>
-                  <span className="muted">连续无操作偷懒预警(分钟)</span>
-                  <input
-                    className="input"
-                    type="number"
-                    min={2}
-                    value={kpiTargets.slackingIdleMinutes}
-                    onChange={(e) =>
-                      setKpiTargets({
-                        ...kpiTargets,
-                        slackingIdleMinutes: Math.max(2, Number(e.target.value) || 10),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-            </div>
-          </div>
+      {section === 'stores' && (
+        <>
 
           <div className="card">
             <div className="row wrap">
@@ -1072,7 +943,117 @@ export function RemoteControlView({
         </>
       )}
 
-      {subTab === 'per_user' && (
+      {section === 'remote_dispatch' && subTab === 'global' && (
+        <>
+          <div className="card">
+            <strong>远程下发选项（仅推送勾选模块给指定或全体在线中控）</strong>
+            <div className="row wrap">
+              <select
+                className="select"
+                style={{ width: 170 }}
+                value={pushMode}
+                onChange={(e) => setPushMode(e.target.value as ConfigBundleImportMode)}
+              >
+                <option value="merge">增量合并 (保留本地自有)</option>
+                <option value="overwrite">全量覆盖所选模块</option>
+              </select>
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 220 }}
+                placeholder="下发通知语（员工端弹窗展示，如：今日新增2号链接顺丰物流口径）"
+                value={noticeText}
+                onChange={(e) => setNoticeText(e.target.value)}
+              />
+            </div>
+
+            <div className="chip-row">
+              {CONFIG_BUNDLE_SECTIONS.map((sec) => {
+                const checked = pushSections.includes(sec.key);
+                return (
+                  <button
+                    key={sec.key}
+                    type="button"
+                    className={`chip ${checked ? 'active' : ''}`}
+                    onClick={() =>
+                      setPushSections(
+                        checked
+                          ? pushSections.filter((x) => x !== sec.key)
+                          : [...pushSections, sec.key],
+                      )
+                    }
+                  >
+                    {checked ? '✓ ' : ''}
+                    {sec.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="row wrap">
+              <span className="muted">推送目标员工（不选则默认发给全部员工）：</span>
+              {users
+                .filter((u) => u.role === 'operator')
+                .map((u) => {
+                  const sel = targetUserIds.includes(u.id);
+                  return (
+                    <label key={u.id} className="chip" style={{ display: 'inline-flex', gap: 5 }}>
+                      <input
+                        type="checkbox"
+                        checked={sel}
+                        onChange={(e) =>
+                          setTargetUserIds(
+                            e.target.checked
+                              ? [...targetUserIds, u.id]
+                              : targetUserIds.filter((id) => id !== u.id),
+                          )
+                        }
+                      />
+                      <span>{u.displayName}</span>
+                    </label>
+                  );
+                })}
+            </div>
+          </div>
+
+          <div className="card">
+            <strong>中控绩效考核与偷懒预警门槛设置</strong>
+            <div className="grid-2">
+              <div>
+                <span className="muted">每小时达标操作次数</span>
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  value={kpiTargets.minOpsPerHour}
+                  onChange={(e) =>
+                    setKpiTargets({
+                      ...kpiTargets,
+                      minOpsPerHour: Math.max(1, Number(e.target.value) || 20),
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <span className="muted">连续无操作偷懒预警(分钟)</span>
+                <input
+                  className="input"
+                  type="number"
+                  min={2}
+                  value={kpiTargets.slackingIdleMinutes}
+                  onChange={(e) =>
+                    setKpiTargets({
+                      ...kpiTargets,
+                      slackingIdleMinutes: Math.max(2, Number(e.target.value) || 10),
+                    })
+                  }
+                />
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+
+      {section === 'remote_dispatch' && subTab === 'per_user' && (
         <div className="card">
           <strong>针对单个员工的独立远程控制（修改某员工的提示词、AI 接口、强制工作模式）</strong>
           <div className="row wrap">
@@ -1210,7 +1191,7 @@ export function RemoteControlView({
         </div>
       )}
 
-      {subTab === 'bundle' && (
+      {section === 'remote_dispatch' && subTab === 'bundle' && (
         <div className="grid-2">
           <div className="card">
             <strong>导出团队配置包（可发给本地工作台/插件直接增量导入）</strong>

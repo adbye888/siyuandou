@@ -1,17 +1,28 @@
 import React, { useState } from 'react';
 import {
+  applyStoreToState,
   buildBlankProductLinkTemplate,
+  COURIER_OPTIONS,
   duplicateProductForNextLink,
+  FAQ_CATEGORY_OPTIONS,
   formatProductAsTemplateText,
+  FREE_SHIPPING_OPTIONS,
   generateId,
   getProductMissingRecommendedFields,
+  INSTALLATION_OPTIONS,
+  KNOWLEDGE_CATEGORY_OPTIONS,
   KNOWLEDGE_DOC_TEMPLATES,
+  LINK_NO_OPTIONS,
   parseProductLinkTemplates,
+  PRODUCT_TYPE_OPTIONS,
   RECOMMENDED_LINK_KNOWLEDGE_FIELDS,
   suggestNextLinkNo,
+  WARMUP_CATEGORY_OPTIONS,
   type AssistantStateBundle,
+  type FaqItem,
   type KnowledgeDocItem,
   type ProductItem,
+  type WarmupTopicItem,
 } from '@douyin-assistant/shared';
 
 interface KnowledgeLibraryEditorProps {
@@ -19,6 +30,8 @@ interface KnowledgeLibraryEditorProps {
   onChangeState: (next: AssistantStateBundle) => void;
   onNotify: (msg: string, err?: boolean) => void;
 }
+
+type LibrarySubTab = 'products' | 'knowledge' | 'faqs' | 'warmups';
 
 function emptyProductDraft(linkNo = '1号链接'): Omit<ProductItem, 'id' | 'enabled'> {
   return {
@@ -71,6 +84,7 @@ export function KnowledgeLibraryEditor({
   onChangeState,
   onNotify,
 }: KnowledgeLibraryEditorProps) {
+  const [subTab, setSubTab] = useState<LibrarySubTab>('products');
   const [newProd, setNewProd] = useState<Omit<ProductItem, 'id' | 'enabled'>>(() =>
     emptyProductDraft(suggestNextLinkNo(state.products)),
   );
@@ -78,7 +92,8 @@ export function KnowledgeLibraryEditor({
   const [showImportPanel, setShowImportPanel] = useState(false);
   const [templatePasteText, setTemplatePasteText] = useState('');
 
-  const [newDocCat, setNewDocCat] = useState('商品链接口径');
+  // Knowledge Docs
+  const [newDocCat, setNewDocCat] = useState(KNOWLEDGE_CATEGORY_OPTIONS[0]);
   const [newDocTitle, setNewDocTitle] = useState('');
   const [newDocTags, setNewDocTags] = useState('');
   const [newDocContent, setNewDocContent] = useState('');
@@ -90,48 +105,105 @@ export function KnowledgeLibraryEditor({
     content: string;
   } | null>(null);
 
-  const activeStoreName =
-    state.stores.find((s) => s.id === state.activeStoreId)?.name || '默认店铺';
+  // FAQs
+  const [newFaqCat, setNewFaqCat] = useState(FAQ_CATEGORY_OPTIONS[0]);
+  const [newFaqQ, setNewFaqQ] = useState('');
+  const [newFaqKw, setNewFaqKw] = useState('');
+  const [newFaqA, setNewFaqA] = useState('');
+  const [editingFaq, setEditingFaq] = useState<{
+    id: string;
+    category: string;
+    question: string;
+    keywordsStr: string;
+    answer: string;
+  } | null>(null);
+
+  // Warmups
+  const [newWarmupCat, setNewWarmupCat] = useState(WARMUP_CATEGORY_OPTIONS[0]);
+  const [newWarmupText, setNewWarmupText] = useState('');
+  const [editingWarmup, setEditingWarmup] = useState<WarmupTopicItem | null>(null);
+
+  const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
+  const activeStoreName = activeStore?.name || '默认店铺';
+
+  const handleStoreChange = (targetStoreId: string) => {
+    if (!targetStoreId || targetStoreId === state.activeStoreId) return;
+    const nextState = applyStoreToState(state, targetStoreId);
+    setEditingProd(null);
+    setEditingDoc(null);
+    setEditingFaq(null);
+    setEditingWarmup(null);
+    setNewProd(emptyProductDraft(suggestNextLinkNo(nextState.products)));
+    onChangeState(nextState);
+    const targetName = nextState.stores.find((s) => s.id === targetStoreId)?.name || '目标店铺';
+    onNotify(`已切换到店铺「${targetName}」，下方展示该店独立知识库与问答`);
+  };
 
   const handleCopyText = async (text: string, label: string) => {
     const ok = await copyTextWithFallback(text);
     onNotify(ok ? `已复制「${label}」到剪贴板` : '浏览器未授权剪贴板，请手动选中复制', !ok);
   };
 
+  const renderPresetInput = (options: {
+    value: string;
+    placeholder: string;
+    presets: string[];
+    presetLabel: string;
+    onChange: (val: string) => void;
+  }) => (
+    <div className="field-with-preset">
+      <select
+        className="select"
+        value={options.presets.includes(options.value) ? options.value : ''}
+        onChange={(e) => {
+          if (e.target.value) options.onChange(e.target.value);
+        }}
+      >
+        <option value="">快捷选择：{options.presetLabel}</option>
+        {options.presets.map((item) => (
+          <option key={item} value={item}>
+            {item}
+          </option>
+        ))}
+      </select>
+      <input
+        className="input"
+        placeholder={options.placeholder}
+        value={options.value}
+        onChange={(e) => options.onChange(e.target.value)}
+      />
+    </div>
+  );
+
   const renderProductFields = (
     val: Omit<ProductItem, 'id' | 'enabled'>,
     onChange: (patch: Partial<ProductItem>) => void,
   ) => (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <div className="row wrap">
-        <input
-          className="input"
-          style={{ width: 120 }}
-          placeholder="链接号（如 1号链接）"
-          value={val.linkNo}
-          onChange={(e) => onChange({ linkNo: e.target.value })}
-        />
-        <input
-          className="input"
-          style={{ flex: 1, minWidth: 200 }}
-          placeholder="产品名称（如 实木餐边柜 / 轻奢衣帽架）"
-          value={val.name}
-          onChange={(e) => onChange({ name: e.target.value })}
-        />
-        <input
-          className="input"
-          style={{ width: 170 }}
-          placeholder="产品品类（如 餐边柜 / 矮柜）"
-          value={val.productType || ''}
-          onChange={(e) => onChange({ productType: e.target.value })}
-        />
-        <input
-          className="input"
-          style={{ width: 220 }}
-          placeholder="价格活动（如 券后以小黄车为准）"
-          value={val.priceInfo}
-          onChange={(e) => onChange({ priceInfo: e.target.value })}
-        />
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div className="grid-3">
+        {renderPresetInput({
+          value: val.linkNo,
+          placeholder: '链接号（如 1号链接）',
+          presets: LINK_NO_OPTIONS,
+          presetLabel: '选几号链接',
+          onChange: (linkNo) => onChange({ linkNo }),
+        })}
+        <div className="field-with-preset">
+          <span className="muted">产品名称 *</span>
+          <input
+            className="input"
+            placeholder="如：实木餐边柜 / 轻奢落地衣帽架"
+            value={val.name}
+            onChange={(e) => onChange({ name: e.target.value })}
+          />
+        </div>
+        {renderPresetInput({
+          value: val.productType || '',
+          placeholder: '产品品类（如 餐边柜 / 矮柜）',
+          presets: PRODUCT_TYPE_OPTIONS,
+          presetLabel: '选产品品类',
+          onChange: (productType) => onChange({ productType }),
+        })}
       </div>
 
       <div className="grid-3">
@@ -153,12 +225,33 @@ export function KnowledgeLibraryEditor({
           value={val.colors || ''}
           onChange={(e) => onChange({ colors: e.target.value })}
         />
-        <input
-          className="input"
-          placeholder="发货快递（如 顺丰/德邦/大件物流送货上门）"
-          value={val.courier || ''}
-          onChange={(e) => onChange({ courier: e.target.value })}
-        />
+      </div>
+
+      <div className="grid-3">
+        {renderPresetInput({
+          value: val.courier || '',
+          placeholder: '发货快递（如 顺丰/德邦/大件物流）',
+          presets: COURIER_OPTIONS,
+          presetLabel: '选快递方式',
+          onChange: (courier) => onChange({ courier }),
+        })}
+        {renderPresetInput({
+          value: val.freeShipping || '',
+          placeholder: '是否包邮（如 全国大部分包邮，偏远补差）',
+          presets: FREE_SHIPPING_OPTIONS,
+          presetLabel: '选是否包邮口径',
+          onChange: (freeShipping) => onChange({ freeShipping }),
+        })}
+        {renderPresetInput({
+          value: val.installationInfo || '',
+          placeholder: '是否包安装（如 整装免安装 / 包安装）',
+          presets: INSTALLATION_OPTIONS,
+          presetLabel: '选是否包安装口径',
+          onChange: (installationInfo) => onChange({ installationInfo }),
+        })}
+      </div>
+
+      <div className="grid-3">
         <input
           className="input"
           placeholder="发货地（如 广东佛山仓现货直发）"
@@ -173,25 +266,19 @@ export function KnowledgeLibraryEditor({
         />
         <input
           className="input"
-          placeholder="是否包邮（如 全国大部分包邮，新疆西藏内蒙按页补差）"
-          value={val.freeShipping || ''}
-          onChange={(e) => onChange({ freeShipping: e.target.value })}
+          placeholder="价格活动（如 券后以小黄车为准）"
+          value={val.priceInfo}
+          onChange={(e) => onChange({ priceInfo: e.target.value })}
         />
-        <input
-          className="input"
-          placeholder="是否包安装（如 整装免安装 / 包送货入户+安装）"
-          value={val.installationInfo || ''}
-          onChange={(e) => onChange({ installationInfo: e.target.value })}
-        />
+      </div>
+
+      <div className="grid-3">
         <input
           className="input"
           placeholder="售后质保（如 签收破损免费补发）"
           value={val.afterSales || ''}
           onChange={(e) => onChange({ afterSales: e.target.value })}
         />
-      </div>
-
-      <div className="grid-2">
         <input
           className="input"
           placeholder="核心卖点（如 带灯带、触摸开关、洞洞板收纳）"
@@ -200,17 +287,11 @@ export function KnowledgeLibraryEditor({
         />
         <input
           className="input"
-          placeholder="承重 / 综合规格补充"
-          value={val.weightCapacity || val.specs}
-          onChange={(e) => onChange({ weightCapacity: e.target.value, specs: e.target.value })}
+          placeholder="承重 / 物流上楼补充说明"
+          value={val.shippingInfo || val.weightCapacity || ''}
+          onChange={(e) => onChange({ shippingInfo: e.target.value, weightCapacity: e.target.value })}
         />
       </div>
-      <input
-        className="input"
-        placeholder="物流 / 送货上楼补充说明"
-        value={val.shippingInfo}
-        onChange={(e) => onChange({ shippingInfo: e.target.value })}
-      />
     </div>
   );
 
@@ -248,543 +329,950 @@ export function KnowledgeLibraryEditor({
     setTemplatePasteText('');
     setShowImportPanel(false);
     onNotify(
-      `已解析导入：新增 ${added} 个链接、更新 ${updated} 个链接。请点击右上角「保存并立即远程下发给员工」`,
+      `已解析导入到「${activeStoreName}」：新增 ${added} 个、更新 ${updated} 个链接。请点击右上角保存并下发`,
     );
   };
 
   return (
-    <div className="card">
-      <div className="between" style={{ flexWrap: 'wrap' }}>
-        <div>
-          <strong>
-            知识库与链接参数模板管理（当前编辑：{activeStoreName} · 商品 {state.products.length} 个 ·
-            知识 {state.knowledgeDocs.length} 条）
-          </strong>
-          <div className="muted">
-            每个链接填写越完整，AI 答疑与暖场就越精准，不会乱编价格、尺寸、快递、是否包邮或安装政策。修改后记得点右上角「保存并立即远程下发给员工」。
-          </div>
-        </div>
-        <div className="row wrap">
-          <button
-            type="button"
-            className="btn"
-            onClick={() =>
-              void handleCopyText(
-                buildBlankProductLinkTemplate(suggestNextLinkNo(state.products)),
-                '空白链接参数模板',
-              )
-            }
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {/* Step 1: Store Picker Bar */}
+      <div className="store-picker-bar">
+        <div className="row wrap" style={{ gap: 10 }}>
+          <strong>第一步 · 选择要编辑的店铺：</strong>
+          <select
+            className="select"
+            style={{ width: 240, fontWeight: 600 }}
+            value={state.activeStoreId}
+            onChange={(e) => handleStoreChange(e.target.value)}
           >
-            复制空白模板
-          </button>
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => setShowImportPanel((prev) => !prev)}
-          >
-            {showImportPanel ? '收起批量导入' : '粘贴模板批量导入'}
-          </button>
-        </div>
-      </div>
-
-      {/* Suggested Fields Checklist */}
-      <div className="subbox">
-        <strong>建议每个商品链接都填齐的 10 项核心信息（AI 回答精准度关键依据）</strong>
-        <div className="chip-row">
-          {RECOMMENDED_LINK_KNOWLEDGE_FIELDS.map((field) => (
-            <span
-              key={field.key}
-              className="tag q"
-              title={`示例：${field.example}\n说明：${field.tip}`}
-            >
-              {field.label}：{field.example}
-            </span>
-          ))}
-        </div>
-      </div>
-
-      {/* Paste & Parse Multi-link Template */}
-      {showImportPanel && (
-        <div className="subbox" style={{ borderLeftColor: '#2ebd74' }}>
-          <div className="between" style={{ flexWrap: 'wrap' }}>
-            <strong>粘贴填好的 1号 / 2号 / 3号链接模板文本（多个链接用 --- 分隔即可一次导入）</strong>
-            <button
-              type="button"
-              className="btn"
-              onClick={() =>
-                setTemplatePasteText(
-                  [
-                    buildBlankProductLinkTemplate('1号链接'),
-                    '---',
-                    buildBlankProductLinkTemplate('2号链接'),
-                  ].join('\n'),
-                )
-              }
-            >
-              填入 1号+2号示例框架
-            </button>
-          </div>
-          <textarea
-            className="textarea"
-            style={{ minHeight: 170 }}
-            value={templatePasteText}
-            onChange={(e) => setTemplatePasteText(e.target.value)}
-            placeholder="点击上方「复制空白模板」或「填入 1号+2号示例框架」，填好每个链接的产品、尺寸、材质、颜色、快递、发货地、是否包邮、是否包安装后点击识别导入..."
-          />
-          <div className="row" style={{ justifyContent: 'flex-end' }}>
-            <button type="button" className="btn success" onClick={handleImportTemplateText}>
-              识别并导入到商品链接库
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Quick Link No & Add Product Form */}
-      <div className="subbox">
-        <div className="between" style={{ flexWrap: 'wrap' }}>
-          <strong>按链接号新增商品参数（1号 / 2号 / 3号等）</strong>
-          <div className="row wrap">
-            {['1号链接', '2号链接', '3号链接', '4号链接'].map((linkLabel) => (
-              <button
-                key={linkLabel}
-                type="button"
-                className={`chip ${newProd.linkNo === linkLabel ? 'active' : ''}`}
-                onClick={() => setNewProd((prev) => ({ ...prev, linkNo: linkLabel }))}
-              >
-                + {linkLabel}
-              </button>
+            {state.stores.map((store) => (
+              <option key={store.id} value={store.id}>
+                {store.name}
+                {store.isDefault ? '（默认店铺）' : ''}
+              </option>
             ))}
+          </select>
+          <span className="tag ok">当前：{activeStoreName}</span>
+          <span className="tag">
+            链接 {state.products.length} · 知识 {state.knowledgeDocs.length} · FAQ{' '}
+            {state.faqs.length} · 暖场 {state.warmups.length}
+          </span>
+        </div>
+        <span className="muted">切换店铺即切换下方全部内容，编辑完请点右上角「保存并立即远程下发给员工」</span>
+      </div>
+
+      {/* Step 2: Library Section Switcher */}
+      <div className="card">
+        <div className="between" style={{ flexWrap: 'wrap' }}>
+          <div className="row wrap">
             <button
               type="button"
-              className="chip"
-              onClick={() =>
-                setNewProd((prev) => ({
-                  ...prev,
-                  linkNo: suggestNextLinkNo(state.products),
-                }))
-              }
+              className={`btn ${subTab === 'products' ? 'primary' : ''}`}
+              onClick={() => setSubTab('products')}
             >
-              自动顺延 ({suggestNextLinkNo(state.products)})
+              1. 商品链接参数 ({state.products.length})
+            </button>
+            <button
+              type="button"
+              className={`btn ${subTab === 'knowledge' ? 'primary' : ''}`}
+              onClick={() => setSubTab('knowledge')}
+            >
+              2. 通用知识库 ({state.knowledgeDocs.length})
+            </button>
+            <button
+              type="button"
+              className={`btn ${subTab === 'faqs' ? 'primary' : ''}`}
+              onClick={() => setSubTab('faqs')}
+            >
+              3. FAQ 问答库 ({state.faqs.length})
+            </button>
+            <button
+              type="button"
+              className={`btn ${subTab === 'warmups' ? 'primary' : ''}`}
+              onClick={() => setSubTab('warmups')}
+            >
+              4. 暖场话术库 ({state.warmups.length})
             </button>
           </div>
-        </div>
-
-        {renderProductFields(newProd, (patch) => setNewProd((prev) => ({ ...prev, ...patch })))}
-
-        <div className="row" style={{ justifyContent: 'flex-end' }}>
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => {
-              if (!newProd.name.trim()) {
-                onNotify('请先填写产品名称', true);
-                return;
-              }
-              const item: ProductItem = {
-                ...newProd,
-                id: generateId('prod'),
-                linkNo: newProd.linkNo.trim() || suggestNextLinkNo(state.products),
-                name: newProd.name.trim(),
-                priceInfo: newProd.priceInfo.trim() || '以小黄车实际到手价为准',
-                enabled: true,
-              };
-              const nextProducts = [item, ...state.products];
-              onChangeState({ ...state, products: nextProducts });
-              setNewProd(emptyProductDraft(suggestNextLinkNo(nextProducts)));
-              onNotify(`已添加「${item.linkNo} · ${item.name}」，点击右上角保存并下发`);
-            }}
-          >
-            + 添加到商品链接库
-          </button>
-        </div>
-      </div>
-
-      {/* Existing Product Link List */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {state.products.map((prod) => {
-          const missing = getProductMissingRecommendedFields(prod);
-          if (editingProd?.id === prod.id) {
-            return (
-              <div key={prod.id} className="subbox" style={{ borderLeftColor: '#f59e0b' }}>
-                <div className="between" style={{ flexWrap: 'wrap' }}>
-                  <strong>
-                    正在编辑：[{prod.linkNo}] {prod.name}
-                  </strong>
-                  <div className="row">
-                    <button
-                      type="button"
-                      className="btn primary"
-                      onClick={() => {
-                        onChangeState({
-                          ...state,
-                          products: state.products.map((x) => (x.id === prod.id ? editingProd : x)),
-                        });
-                        setEditingProd(null);
-                        onNotify('已更新商品参数草稿，记得点右上角保存并下发');
-                      }}
-                    >
-                      完成编辑
-                    </button>
-                    <button type="button" className="btn" onClick={() => setEditingProd(null)}>
-                      取消
-                    </button>
-                  </div>
-                </div>
-                {renderProductFields(editingProd, (patch) =>
-                  setEditingProd({ ...editingProd, ...patch }),
-                )}
-              </div>
-            );
-          }
-
-          return (
-            <div key={prod.id} className="subbox">
-              <div className="between" style={{ flexWrap: 'wrap' }}>
-                <div className="row wrap">
-                  <input
-                    type="checkbox"
-                    checked={prod.enabled}
-                    onChange={(e) =>
-                      onChangeState({
-                        ...state,
-                        products: state.products.map((x) =>
-                          x.id === prod.id ? { ...x, enabled: e.target.checked } : x,
-                        ),
-                      })
-                    }
-                  />
-                  <span className="tag q">{prod.linkNo || '未设链接'}</span>
-                  <strong>{prod.name}</strong>
-                  {prod.productType && <span className="tag">{prod.productType}</span>}
-                  {missing.length === 0 ? (
-                    <span className="tag ok">核心字段已齐全</span>
-                  ) : (
-                    <span className="tag amber" title={`建议补充：${missing.join('、')}`}>
-                      建议补充：{missing.join(' / ')}
-                    </span>
-                  )}
-                </div>
-                <div className="row wrap">
-                  <button
-                    type="button"
-                    className="btn"
-                    title="带入物流/材质/颜色等共享信息，快速复制为下一个链接"
-                    onClick={() => {
-                      const draft = duplicateProductForNextLink(prod, state.products);
-                      const created: ProductItem = {
-                        ...draft,
-                        id: generateId('prod'),
-                        enabled: true,
-                      };
-                      onChangeState({ ...state, products: [created, ...state.products] });
-                      setEditingProd(created);
-                      onNotify(`已复制为「${created.linkNo}」，可直接修改差异参数`);
-                    }}
-                  >
-                    复制为下一链接
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() =>
-                      void handleCopyText(
-                        formatProductAsTemplateText(prod),
-                        `${prod.linkNo} 参数模板`,
-                      )
-                    }
-                  >
-                    复制模板
-                  </button>
-                  <button type="button" className="btn" onClick={() => setEditingProd({ ...prod })}>
-                    编辑
-                  </button>
-                  <button
-                    type="button"
-                    className="btn danger"
-                    onClick={() =>
-                      onChangeState({
-                        ...state,
-                        products: state.products.filter((x) => x.id !== prod.id),
-                      })
-                    }
-                  >
-                    删除
-                  </button>
-                </div>
-              </div>
-              <div className="grid-3">
-                <div className="muted">
-                  <strong>尺寸：</strong>
-                  {prod.dimensions || prod.specs || '未填'}
-                </div>
-                <div className="muted">
-                  <strong>材质：</strong>
-                  {prod.material || '未填'}
-                </div>
-                <div className="muted">
-                  <strong>颜色：</strong>
-                  {prod.colors || '未填'}
-                </div>
-                <div className="muted">
-                  <strong>快递：</strong>
-                  {prod.courier || '未填'}
-                </div>
-                <div className="muted">
-                  <strong>发货地：</strong>
-                  {prod.shipFrom || '未填'} {prod.shipTime ? `(${prod.shipTime})` : ''}
-                </div>
-                <div className="muted">
-                  <strong>包邮 / 安装：</strong>
-                  {prod.freeShipping || '包邮未填'} / {prod.installationInfo || '安装未填'}
-                </div>
-              </div>
-              {(prod.priceInfo || prod.afterSales || prod.sellingPoints) && (
-                <div className="muted">
-                  {prod.priceInfo ? `价格：${prod.priceInfo} ` : ''}
-                  {prod.afterSales ? `｜售后：${prod.afterSales} ` : ''}
-                  {prod.sellingPoints ? `｜卖点：${prod.sellingPoints}` : ''}
-                </div>
-              )}
-            </div>
-          );
-        })}
-        {state.products.length === 0 && (
-          <div className="muted">
-            当前店铺暂无商品链接参数。建议点击上方「+ 1号链接」「复制空白模板」逐个补齐。
-          </div>
-        )}
-      </div>
-
-      {/* Knowledge Docs + Quick Templates */}
-      <div className="subbox">
-        <div className="between" style={{ flexWrap: 'wrap' }}>
-          <strong>通用知识库与直播口径文档 ({state.knowledgeDocs.length} 条)</strong>
-          <span className="muted">一键套用下方模板，或复制模板发给运营/客服填写后粘回</span>
-        </div>
-
-        <div className="chip-row">
-          {KNOWLEDGE_DOC_TEMPLATES.map((tpl) => (
-            <div key={tpl.id} className="row" style={{ gap: 4 }}>
+          {subTab === 'products' && (
+            <div className="row wrap">
               <button
                 type="button"
-                className="chip active"
-                title={tpl.description}
-                onClick={() => {
-                  setNewDocCat(tpl.category);
-                  setNewDocTitle(tpl.title);
-                  setNewDocTags(tpl.tags.join(' | '));
-                  setNewDocContent(tpl.content);
-                  onNotify(`已把模板「${tpl.name}」填入下方输入框，请按实际修改后点添加`);
-                }}
-              >
-                套用：{tpl.name}
-              </button>
-              <button
-                type="button"
-                className="chip"
+                className="btn"
                 onClick={() =>
                   void handleCopyText(
-                    `标题：${tpl.title}\n分类：${tpl.category}\n标签：${tpl.tags.join('|')}\n内容：\n${tpl.content}`,
-                    tpl.name,
+                    buildBlankProductLinkTemplate(suggestNextLinkNo(state.products)),
+                    '空白链接参数模板',
                   )
                 }
               >
-                复制
+                复制空白模板
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => setShowImportPanel((prev) => !prev)}
+              >
+                {showImportPanel ? '收起批量导入' : '粘贴模板批量导入'}
               </button>
             </div>
-          ))}
+          )}
         </div>
 
-        <div className="row wrap">
-          <input
-            className="input"
-            style={{ width: 150 }}
-            placeholder="知识分类"
-            value={newDocCat}
-            onChange={(e) => setNewDocCat(e.target.value)}
-          />
-          <input
-            className="input"
-            style={{ flex: 1, minWidth: 220 }}
-            placeholder="知识标题（如：1/2/3号链接区别与包邮安装规则）"
-            value={newDocTitle}
-            onChange={(e) => setNewDocTitle(e.target.value)}
-          />
-          <input
-            className="input"
-            style={{ width: 220 }}
-            placeholder="匹配标签（用 | 或空格分隔）"
-            value={newDocTags}
-            onChange={(e) => setNewDocTags(e.target.value)}
-          />
-        </div>
-        <textarea
-          className="textarea"
-          placeholder="知识详情内容（AI 将严格依据这里和上方商品链接参数作答）..."
-          value={newDocContent}
-          onChange={(e) => setNewDocContent(e.target.value)}
-        />
-        <div className="row" style={{ justifyContent: 'flex-end' }}>
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => {
-              if (!newDocTitle.trim() || !newDocContent.trim()) {
-                onNotify('请填写知识标题和详情内容', true);
-                return;
+        {/* SubTab 1: Products */}
+        {subTab === 'products' && (
+          <>
+            <details className="subbox">
+              <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                查看建议每个商品链接填齐的 10 项核心信息（展开/收起示例）
+              </summary>
+              <div className="chip-row" style={{ marginTop: 8 }}>
+                {RECOMMENDED_LINK_KNOWLEDGE_FIELDS.map((field) => (
+                  <span
+                    key={field.key}
+                    className="tag q"
+                    title={`示例：${field.example}\n说明：${field.tip}`}
+                  >
+                    {field.label}：{field.example}
+                  </span>
+                ))}
+              </div>
+            </details>
+
+            {showImportPanel && (
+              <div className="subbox" style={{ borderLeftColor: '#2ebd74' }}>
+                <div className="between" style={{ flexWrap: 'wrap' }}>
+                  <strong>
+                    粘贴填好的 1号 / 2号 / 3号链接模板文本（多个链接用 --- 分隔即可一次导入）
+                  </strong>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() =>
+                      setTemplatePasteText(
+                        [
+                          buildBlankProductLinkTemplate('1号链接'),
+                          '---',
+                          buildBlankProductLinkTemplate('2号链接'),
+                        ].join('\n'),
+                      )
+                    }
+                  >
+                    填入 1号+2号示例框架
+                  </button>
+                </div>
+                <textarea
+                  className="textarea"
+                  style={{ minHeight: 160 }}
+                  value={templatePasteText}
+                  onChange={(e) => setTemplatePasteText(e.target.value)}
+                  placeholder="粘贴填好产品、尺寸、材质、颜色、快递、发货地、是否包邮、是否包安装的模板文本..."
+                />
+                <div className="row" style={{ justifyContent: 'flex-end' }}>
+                  <button type="button" className="btn success" onClick={handleImportTemplateText}>
+                    识别并导入到「{activeStoreName}」
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="subbox">
+              <div className="between" style={{ flexWrap: 'wrap' }}>
+                <strong>为「{activeStoreName}」新增商品链接参数</strong>
+                <div className="row wrap">
+                  {['1号链接', '2号链接', '3号链接', '4号链接'].map((linkLabel) => (
+                    <button
+                      key={linkLabel}
+                      type="button"
+                      className={`chip ${newProd.linkNo === linkLabel ? 'active' : ''}`}
+                      onClick={() => setNewProd((prev) => ({ ...prev, linkNo: linkLabel }))}
+                    >
+                      + {linkLabel}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="chip"
+                    onClick={() =>
+                      setNewProd((prev) => ({
+                        ...prev,
+                        linkNo: suggestNextLinkNo(state.products),
+                      }))
+                    }
+                  >
+                    自动顺延 ({suggestNextLinkNo(state.products)})
+                  </button>
+                </div>
+              </div>
+
+              {renderProductFields(newProd, (patch) =>
+                setNewProd((prev) => ({ ...prev, ...patch })),
+              )}
+
+              <div className="row" style={{ justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => {
+                    if (!newProd.name.trim()) {
+                      onNotify('请先填写产品名称', true);
+                      return;
+                    }
+                    const item: ProductItem = {
+                      ...newProd,
+                      id: generateId('prod'),
+                      linkNo: newProd.linkNo.trim() || suggestNextLinkNo(state.products),
+                      name: newProd.name.trim(),
+                      priceInfo: newProd.priceInfo.trim() || '以小黄车实际到手价为准',
+                      enabled: true,
+                    };
+                    const nextProducts = [item, ...state.products];
+                    onChangeState({ ...state, products: nextProducts });
+                    setNewProd(emptyProductDraft(suggestNextLinkNo(nextProducts)));
+                    onNotify(`已添加到「${activeStoreName}」：${item.linkNo} · ${item.name}`);
+                  }}
+                >
+                  + 添加到「{activeStoreName}」商品库
+                </button>
+              </div>
+            </div>
+
+            {state.products.map((prod) => {
+              const missing = getProductMissingRecommendedFields(prod);
+              if (editingProd?.id === prod.id) {
+                return (
+                  <div key={prod.id} className="subbox" style={{ borderLeftColor: '#f59e0b' }}>
+                    <div className="between" style={{ flexWrap: 'wrap' }}>
+                      <strong>
+                        正在编辑：[{prod.linkNo}] {prod.name}
+                      </strong>
+                      <div className="row">
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={() => {
+                            onChangeState({
+                              ...state,
+                              products: state.products.map((x) =>
+                                x.id === prod.id ? editingProd : x,
+                              ),
+                            });
+                            setEditingProd(null);
+                            onNotify('已更新商品参数草稿，记得点右上角保存并下发');
+                          }}
+                        >
+                          完成编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setEditingProd(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                    {renderProductFields(editingProd, (patch) =>
+                      setEditingProd({ ...editingProd, ...patch }),
+                    )}
+                  </div>
+                );
               }
-              const doc: KnowledgeDocItem = {
-                id: generateId('doc'),
-                category: newDocCat.trim() || '远程下发知识',
-                title: newDocTitle.trim(),
-                tags: newDocTags
-                  .split(/[|｜,，、\s]+/)
-                  .map((x) => x.trim())
-                  .filter(Boolean),
-                content: newDocContent.trim(),
-                enabled: true,
-              };
-              onChangeState({
-                ...state,
-                knowledgeDocs: [doc, ...state.knowledgeDocs],
-              });
-              setNewDocTitle('');
-              setNewDocTags('');
-              setNewDocContent('');
-              onNotify('已添加至团队草稿，点击右上角「保存并立即远程下发给员工」即可生效');
-            }}
-          >
-            + 添加知识库条目
-          </button>
-        </div>
 
-        {state.knowledgeDocs.map((doc) =>
-          editingDoc?.id === doc.id ? (
-            <div key={doc.id} className="subbox" style={{ borderLeftColor: '#f59e0b' }}>
+              return (
+                <div key={prod.id} className="subbox">
+                  <div className="between" style={{ flexWrap: 'wrap' }}>
+                    <div className="row wrap">
+                      <input
+                        type="checkbox"
+                        checked={prod.enabled}
+                        onChange={(e) =>
+                          onChangeState({
+                            ...state,
+                            products: state.products.map((x) =>
+                              x.id === prod.id ? { ...x, enabled: e.target.checked } : x,
+                            ),
+                          })
+                        }
+                      />
+                      <span className="tag q">{prod.linkNo || '未设链接'}</span>
+                      <strong>{prod.name}</strong>
+                      {prod.productType && <span className="tag">{prod.productType}</span>}
+                      {missing.length === 0 ? (
+                        <span className="tag ok">核心字段齐全</span>
+                      ) : (
+                        <span className="tag amber" title={`建议补充：${missing.join('、')}`}>
+                          待补：{missing.join(' / ')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="row wrap">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          const draft = duplicateProductForNextLink(prod, state.products);
+                          const created: ProductItem = {
+                            ...draft,
+                            id: generateId('prod'),
+                            enabled: true,
+                          };
+                          onChangeState({ ...state, products: [created, ...state.products] });
+                          setEditingProd(created);
+                          onNotify(`已复制为「${created.linkNo}」，可直接修改差异参数`);
+                        }}
+                      >
+                        复制为下一链接
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          void handleCopyText(
+                            formatProductAsTemplateText(prod),
+                            `${prod.linkNo} 参数模板`,
+                          )
+                        }
+                      >
+                        复制模板
+                      </button>
+                      <button type="button" className="btn" onClick={() => setEditingProd({ ...prod })}>
+                        编辑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger"
+                        onClick={() =>
+                          onChangeState({
+                            ...state,
+                            products: state.products.filter((x) => x.id !== prod.id),
+                          })
+                        }
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid-3">
+                    <div className="muted">
+                      <strong>尺寸：</strong>
+                      {prod.dimensions || prod.specs || '未填'}
+                    </div>
+                    <div className="muted">
+                      <strong>材质：</strong>
+                      {prod.material || '未填'}
+                    </div>
+                    <div className="muted">
+                      <strong>颜色：</strong>
+                      {prod.colors || '未填'}
+                    </div>
+                    <div className="muted">
+                      <strong>快递：</strong>
+                      {prod.courier || '未填'}
+                    </div>
+                    <div className="muted">
+                      <strong>发货地：</strong>
+                      {prod.shipFrom || '未填'} {prod.shipTime ? `(${prod.shipTime})` : ''}
+                    </div>
+                    <div className="muted">
+                      <strong>包邮 / 安装：</strong>
+                      {prod.freeShipping || '包邮未填'} / {prod.installationInfo || '安装未填'}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+            {state.products.length === 0 && (
+              <div className="muted">「{activeStoreName}」暂无商品链接参数。</div>
+            )}
+          </>
+        )}
+
+        {/* SubTab 2: Knowledge Docs */}
+        {subTab === 'knowledge' && (
+          <>
+            <div className="subbox">
+              <div className="between" style={{ flexWrap: 'wrap' }}>
+                <strong>新增「{activeStoreName}」知识库条目（一键套用模板或快捷选分类）</strong>
+                <div className="row wrap">
+                  <select
+                    className="select"
+                    style={{ width: 220 }}
+                    value=""
+                    onChange={(e) => {
+                      const tpl = KNOWLEDGE_DOC_TEMPLATES.find((t) => t.id === e.target.value);
+                      if (!tpl) return;
+                      setNewDocCat(tpl.category);
+                      setNewDocTitle(tpl.title);
+                      setNewDocTags(tpl.tags.join(' | '));
+                      setNewDocContent(tpl.content);
+                      onNotify(`已套用模板「${tpl.name}」`);
+                    }}
+                  >
+                    <option value="">快捷套用知识库模板...</option>
+                    {KNOWLEDGE_DOC_TEMPLATES.map((tpl) => (
+                      <option key={tpl.id} value={tpl.id}>
+                        {tpl.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
               <div className="row wrap">
+                <select
+                  className="select"
+                  style={{ width: 160 }}
+                  value={KNOWLEDGE_CATEGORY_OPTIONS.includes(newDocCat) ? newDocCat : ''}
+                  onChange={(e) => {
+                    if (e.target.value) setNewDocCat(e.target.value);
+                  }}
+                >
+                  <option value="">快捷选分类...</option>
+                  {KNOWLEDGE_CATEGORY_OPTIONS.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
                 <input
                   className="input"
                   style={{ width: 140 }}
-                  value={editingDoc.category}
-                  onChange={(e) => setEditingDoc({ ...editingDoc, category: e.target.value })}
+                  placeholder="知识分类"
+                  value={newDocCat}
+                  onChange={(e) => setNewDocCat(e.target.value)}
                 />
                 <input
                   className="input"
-                  style={{ flex: 1 }}
-                  value={editingDoc.title}
-                  onChange={(e) => setEditingDoc({ ...editingDoc, title: e.target.value })}
+                  style={{ flex: 1, minWidth: 200 }}
+                  placeholder="知识标题（如：1/2/3号链接区别与包邮安装规则）"
+                  value={newDocTitle}
+                  onChange={(e) => setNewDocTitle(e.target.value)}
                 />
                 <input
                   className="input"
-                  style={{ width: 220 }}
-                  value={editingDoc.tagsStr}
-                  onChange={(e) => setEditingDoc({ ...editingDoc, tagsStr: e.target.value })}
+                  style={{ width: 200 }}
+                  placeholder="标签（| 或空格分隔）"
+                  value={newDocTags}
+                  onChange={(e) => setNewDocTags(e.target.value)}
                 />
               </div>
               <textarea
                 className="textarea"
-                value={editingDoc.content}
-                onChange={(e) => setEditingDoc({ ...editingDoc, content: e.target.value })}
+                placeholder="知识详情内容（AI 将严格依据这里和商品链接参数作答）..."
+                value={newDocContent}
+                onChange={(e) => setNewDocContent(e.target.value)}
               />
               <div className="row" style={{ justifyContent: 'flex-end' }}>
                 <button
                   type="button"
                   className="btn primary"
                   onClick={() => {
+                    if (!newDocTitle.trim() || !newDocContent.trim()) {
+                      onNotify('请填写知识标题和详情内容', true);
+                      return;
+                    }
+                    const doc: KnowledgeDocItem = {
+                      id: generateId('doc'),
+                      category: newDocCat.trim() || '商品链接口径',
+                      title: newDocTitle.trim(),
+                      tags: newDocTags
+                        .split(/[|｜,，、\s]+/)
+                        .map((x) => x.trim())
+                        .filter(Boolean),
+                      content: newDocContent.trim(),
+                      enabled: true,
+                    };
                     onChangeState({
                       ...state,
-                      knowledgeDocs: state.knowledgeDocs.map((d) =>
-                        d.id === doc.id
-                          ? {
-                              ...d,
-                              category: editingDoc.category.trim() || '远程下发知识',
-                              title: editingDoc.title.trim(),
-                              tags: editingDoc.tagsStr
-                                .split(/[|｜,，、\s]+/)
-                                .map((x) => x.trim())
-                                .filter(Boolean),
-                              content: editingDoc.content.trim(),
-                            }
-                          : d,
-                      ),
+                      knowledgeDocs: [doc, ...state.knowledgeDocs],
                     });
-                    setEditingDoc(null);
-                    onNotify('已更新知识库草稿，记得点右上角保存并下发');
+                    setNewDocTitle('');
+                    setNewDocTags('');
+                    setNewDocContent('');
+                    onNotify(`已添加知识到「${activeStoreName}」，记得点右上角保存并下发`);
                   }}
                 >
-                  完成编辑
-                </button>
-                <button type="button" className="btn" onClick={() => setEditingDoc(null)}>
-                  取消
+                  + 添加到「{activeStoreName}」知识库
                 </button>
               </div>
             </div>
-          ) : (
-            <div key={doc.id} className="suggest-card">
-              <div className="between" style={{ flexWrap: 'wrap' }}>
-                <div className="row wrap">
-                  <input
-                    type="checkbox"
-                    checked={doc.enabled}
-                    onChange={(e) =>
-                      onChangeState({
-                        ...state,
-                        knowledgeDocs: state.knowledgeDocs.map((d) =>
-                          d.id === doc.id ? { ...d, enabled: e.target.checked } : d,
-                        ),
-                      })
-                    }
+
+            {state.knowledgeDocs.map((doc) =>
+              editingDoc?.id === doc.id ? (
+                <div key={doc.id} className="subbox" style={{ borderLeftColor: '#f59e0b' }}>
+                  <div className="row wrap">
+                    <input
+                      className="input"
+                      style={{ width: 140 }}
+                      value={editingDoc.category}
+                      onChange={(e) => setEditingDoc({ ...editingDoc, category: e.target.value })}
+                    />
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      value={editingDoc.title}
+                      onChange={(e) => setEditingDoc({ ...editingDoc, title: e.target.value })}
+                    />
+                    <input
+                      className="input"
+                      style={{ width: 200 }}
+                      value={editingDoc.tagsStr}
+                      onChange={(e) => setEditingDoc({ ...editingDoc, tagsStr: e.target.value })}
+                    />
+                  </div>
+                  <textarea
+                    className="textarea"
+                    value={editingDoc.content}
+                    onChange={(e) => setEditingDoc({ ...editingDoc, content: e.target.value })}
                   />
-                  <span className="tag q">{doc.category}</span>
-                  <strong>{doc.title}</strong>
-                  {doc.tags.map((t) => (
-                    <span key={t} className="tag">
-                      {t}
-                    </span>
+                  <div className="row" style={{ justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => {
+                        onChangeState({
+                          ...state,
+                          knowledgeDocs: state.knowledgeDocs.map((d) =>
+                            d.id === doc.id
+                              ? {
+                                  ...d,
+                                  category: editingDoc.category.trim() || '商品链接口径',
+                                  title: editingDoc.title.trim(),
+                                  tags: editingDoc.tagsStr
+                                    .split(/[|｜,，、\s]+/)
+                                    .map((x) => x.trim())
+                                    .filter(Boolean),
+                                  content: editingDoc.content.trim(),
+                                }
+                              : d,
+                          ),
+                        });
+                        setEditingDoc(null);
+                        onNotify('已更新知识库草稿，记得点右上角保存并下发');
+                      }}
+                    >
+                      完成编辑
+                    </button>
+                    <button type="button" className="btn" onClick={() => setEditingDoc(null)}>
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div key={doc.id} className="suggest-card">
+                  <div className="between" style={{ flexWrap: 'wrap' }}>
+                    <div className="row wrap">
+                      <input
+                        type="checkbox"
+                        checked={doc.enabled}
+                        onChange={(e) =>
+                          onChangeState({
+                            ...state,
+                            knowledgeDocs: state.knowledgeDocs.map((d) =>
+                              d.id === doc.id ? { ...d, enabled: e.target.checked } : d,
+                            ),
+                          })
+                        }
+                      />
+                      <span className="tag q">{doc.category}</span>
+                      <strong>{doc.title}</strong>
+                      {doc.tags.map((t) => (
+                        <span key={t} className="tag">
+                          {t}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="row wrap">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handleCopyText(doc.content, doc.title)}
+                      >
+                        复制内容
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          setEditingDoc({
+                            id: doc.id,
+                            category: doc.category,
+                            title: doc.title,
+                            tagsStr: doc.tags.join(' | '),
+                            content: doc.content,
+                          })
+                        }
+                      >
+                        编辑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger"
+                        onClick={() =>
+                          onChangeState({
+                            ...state,
+                            knowledgeDocs: state.knowledgeDocs.filter((d) => d.id !== doc.id),
+                          })
+                        }
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                  <div className="muted" style={{ whiteSpace: 'pre-wrap' }}>
+                    {doc.content}
+                  </div>
+                </div>
+              ),
+            )}
+          </>
+        )}
+
+        {/* SubTab 3: FAQs */}
+        {subTab === 'faqs' && (
+          <>
+            <div className="subbox">
+              <strong>为「{activeStoreName}」新增 FAQ 问答</strong>
+              <div className="row wrap">
+                <select
+                  className="select"
+                  style={{ width: 150 }}
+                  value={FAQ_CATEGORY_OPTIONS.includes(newFaqCat) ? newFaqCat : ''}
+                  onChange={(e) => {
+                    if (e.target.value) setNewFaqCat(e.target.value);
+                  }}
+                >
+                  <option value="">快捷选分类...</option>
+                  {FAQ_CATEGORY_OPTIONS.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
                   ))}
-                </div>
-                <div className="row wrap">
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handleCopyText(doc.content, doc.title)}
-                  >
-                    复制内容
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() =>
-                      setEditingDoc({
-                        id: doc.id,
-                        category: doc.category,
-                        title: doc.title,
-                        tagsStr: doc.tags.join(' | '),
-                        content: doc.content,
-                      })
-                    }
-                  >
-                    编辑
-                  </button>
-                  <button
-                    type="button"
-                    className="btn danger"
-                    onClick={() =>
-                      onChangeState({
-                        ...state,
-                        knowledgeDocs: state.knowledgeDocs.filter((d) => d.id !== doc.id),
-                      })
-                    }
-                  >
-                    删除
-                  </button>
-                </div>
+                </select>
+                <input
+                  className="input"
+                  style={{ width: 130 }}
+                  placeholder="分类"
+                  value={newFaqCat}
+                  onChange={(e) => setNewFaqCat(e.target.value)}
+                />
+                <input
+                  className="input"
+                  style={{ flex: 1, minWidth: 200 }}
+                  placeholder="常见问题（如：矮柜在几号链接？）"
+                  value={newFaqQ}
+                  onChange={(e) => setNewFaqQ(e.target.value)}
+                />
+                <input
+                  className="input"
+                  style={{ width: 200 }}
+                  placeholder="关键词（空格或 | 分隔）"
+                  value={newFaqKw}
+                  onChange={(e) => setNewFaqKw(e.target.value)}
+                />
               </div>
-              <div className="muted" style={{ whiteSpace: 'pre-wrap' }}>
-                {doc.content}
+              <textarea
+                className="textarea"
+                placeholder="标准答复话术（建议 45 字以内）..."
+                value={newFaqA}
+                onChange={(e) => setNewFaqA(e.target.value)}
+              />
+              <div className="row" style={{ justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => {
+                    if (!newFaqQ.trim() || !newFaqA.trim()) {
+                      onNotify('请填写问题与标准答复', true);
+                      return;
+                    }
+                    const faq: FaqItem = {
+                      id: generateId('faq'),
+                      category: newFaqCat.trim() || '常见问题',
+                      question: newFaqQ.trim(),
+                      keywords: newFaqKw
+                        .split(/[|｜,，、\s]+/)
+                        .map((x) => x.trim())
+                        .filter(Boolean),
+                      answer: newFaqA.trim(),
+                      enabled: true,
+                    };
+                    if (faq.keywords.length === 0) faq.keywords = [faq.question];
+                    onChangeState({ ...state, faqs: [faq, ...state.faqs] });
+                    setNewFaqQ('');
+                    setNewFaqKw('');
+                    setNewFaqA('');
+                    onNotify(`已添加 FAQ 到「${activeStoreName}」草稿`);
+                  }}
+                >
+                  + 添加到「{activeStoreName}」FAQ
+                </button>
               </div>
             </div>
-          ),
+
+            {state.faqs.map((faq) =>
+              editingFaq?.id === faq.id ? (
+                <div key={faq.id} className="subbox" style={{ borderLeftColor: '#f59e0b' }}>
+                  <div className="row wrap">
+                    <input
+                      className="input"
+                      style={{ width: 130 }}
+                      value={editingFaq.category}
+                      onChange={(e) => setEditingFaq({ ...editingFaq, category: e.target.value })}
+                    />
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      value={editingFaq.question}
+                      onChange={(e) => setEditingFaq({ ...editingFaq, question: e.target.value })}
+                    />
+                    <input
+                      className="input"
+                      style={{ width: 200 }}
+                      value={editingFaq.keywordsStr}
+                      onChange={(e) =>
+                        setEditingFaq({ ...editingFaq, keywordsStr: e.target.value })
+                      }
+                    />
+                  </div>
+                  <textarea
+                    className="textarea"
+                    value={editingFaq.answer}
+                    onChange={(e) => setEditingFaq({ ...editingFaq, answer: e.target.value })}
+                  />
+                  <div className="row" style={{ justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => {
+                        onChangeState({
+                          ...state,
+                          faqs: state.faqs.map((f) =>
+                            f.id === faq.id
+                              ? {
+                                  ...f,
+                                  category: editingFaq.category.trim() || '常见问题',
+                                  question: editingFaq.question.trim(),
+                                  keywords: editingFaq.keywordsStr
+                                    .split(/[|｜,，、\s]+/)
+                                    .map((x) => x.trim())
+                                    .filter(Boolean),
+                                  answer: editingFaq.answer.trim(),
+                                }
+                              : f,
+                          ),
+                        });
+                        setEditingFaq(null);
+                      }}
+                    >
+                      完成编辑
+                    </button>
+                    <button type="button" className="btn" onClick={() => setEditingFaq(null)}>
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div key={faq.id} className="suggest-card">
+                  <div className="between" style={{ flexWrap: 'wrap' }}>
+                    <div className="row wrap">
+                      <input
+                        type="checkbox"
+                        checked={faq.enabled}
+                        onChange={(e) =>
+                          onChangeState({
+                            ...state,
+                            faqs: state.faqs.map((f) =>
+                              f.id === faq.id ? { ...f, enabled: e.target.checked } : f,
+                            ),
+                          })
+                        }
+                      />
+                      <span className="tag q">{faq.category}</span>
+                      <strong>{faq.question}</strong>
+                    </div>
+                    <div className="row wrap">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          setEditingFaq({
+                            id: faq.id,
+                            category: faq.category,
+                            question: faq.question,
+                            keywordsStr: faq.keywords.join(' | '),
+                            answer: faq.answer,
+                          })
+                        }
+                      >
+                        编辑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger"
+                        onClick={() =>
+                          onChangeState({
+                            ...state,
+                            faqs: state.faqs.filter((f) => f.id !== faq.id),
+                          })
+                        }
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                  <div className="muted">关键词：{faq.keywords.join(' | ')}</div>
+                  <div>{faq.answer}</div>
+                </div>
+              ),
+            )}
+          </>
+        )}
+
+        {/* SubTab 4: Warmups */}
+        {subTab === 'warmups' && (
+          <>
+            <div className="subbox">
+              <strong>为「{activeStoreName}」新增暖场话术</strong>
+              <div className="row wrap">
+                <select
+                  className="select"
+                  style={{ width: 150 }}
+                  value={WARMUP_CATEGORY_OPTIONS.includes(newWarmupCat) ? newWarmupCat : ''}
+                  onChange={(e) => {
+                    if (e.target.value) setNewWarmupCat(e.target.value);
+                  }}
+                >
+                  <option value="">快捷选分组...</option>
+                  {WARMUP_CATEGORY_OPTIONS.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className="input"
+                  style={{ width: 130 }}
+                  placeholder="暖场分组"
+                  value={newWarmupCat}
+                  onChange={(e) => setNewWarmupCat(e.target.value)}
+                />
+                <input
+                  className="input"
+                  style={{ flex: 1, minWidth: 220 }}
+                  placeholder="输入可发公屏的暖场提问或引导话术..."
+                  value={newWarmupText}
+                  onChange={(e) => setNewWarmupText(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn amber"
+                  onClick={() => {
+                    if (!newWarmupText.trim()) return;
+                    const item: WarmupTopicItem = {
+                      id: generateId('warmup'),
+                      category: newWarmupCat.trim() || '暖场引导',
+                      text: newWarmupText.trim(),
+                      enabled: true,
+                    };
+                    onChangeState({ ...state, warmups: [item, ...state.warmups] });
+                    setNewWarmupText('');
+                    onNotify(`已添加暖场话术到「${activeStoreName}」草稿`);
+                  }}
+                >
+                  + 添加暖场
+                </button>
+              </div>
+            </div>
+
+            {state.warmups.map((w) =>
+              editingWarmup?.id === w.id ? (
+                <div key={w.id} className="subbox" style={{ borderLeftColor: '#f59e0b' }}>
+                  <div className="row wrap">
+                    <input
+                      className="input"
+                      style={{ width: 140 }}
+                      value={editingWarmup.category}
+                      onChange={(e) =>
+                        setEditingWarmup({ ...editingWarmup, category: e.target.value })
+                      }
+                    />
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      value={editingWarmup.text}
+                      onChange={(e) =>
+                        setEditingWarmup({ ...editingWarmup, text: e.target.value })
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => {
+                        onChangeState({
+                          ...state,
+                          warmups: state.warmups.map((x) => (x.id === w.id ? editingWarmup : x)),
+                        });
+                        setEditingWarmup(null);
+                      }}
+                    >
+                      完成
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setEditingWarmup(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div key={w.id} className="suggest-card">
+                  <div className="between" style={{ flexWrap: 'wrap' }}>
+                    <div className="row wrap">
+                      <input
+                        type="checkbox"
+                        checked={w.enabled}
+                        onChange={(e) =>
+                          onChangeState({
+                            ...state,
+                            warmups: state.warmups.map((x) =>
+                              x.id === w.id ? { ...x, enabled: e.target.checked } : x,
+                            ),
+                          })
+                        }
+                      />
+                      <span className="tag amber">{w.category}</span>
+                      <span>{w.text}</span>
+                    </div>
+                    <div className="row wrap">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => setEditingWarmup({ ...w })}
+                      >
+                        编辑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger"
+                        onClick={() =>
+                          onChangeState({
+                            ...state,
+                            warmups: state.warmups.filter((x) => x.id !== w.id),
+                          })
+                        }
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ),
+            )}
+          </>
         )}
       </div>
     </div>

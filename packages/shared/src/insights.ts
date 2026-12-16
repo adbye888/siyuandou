@@ -312,3 +312,220 @@ export function aggregateTopicInsights(rawRecords: CloudTopicRecord[]): CloudTop
       .sort((a, b) => b.totalMessages - a.totalMessages),
   };
 }
+
+export interface ContextualQaExchange {
+  roomId: string;
+  storeName: string;
+  author: string;
+  questionText: string;
+  priorContext: string[];
+  followUpContext: string[];
+  operatorReply?: string;
+  anchorReplies: string[];
+  matchedFaqQuestion?: string;
+  timestamp: number;
+}
+
+export interface AnchorReplySample {
+  text: string;
+  count: number;
+  storeName: string;
+  isDirectMention: boolean;
+}
+
+function isSameBuyerRecord(a: CloudTopicRecord, b: CloudTopicRecord): boolean {
+  if (a.authorKey && b.authorKey) return a.authorKey === b.authorKey;
+  const authorA = String(a.author || '').trim();
+  const authorB = String(b.author || '').trim();
+  if (!authorA || !authorB) return false;
+  if (authorA === '观众' || authorA === '匿名观众') return false;
+  return authorA === authorB;
+}
+
+function anchorMentionsBuyer(anchorText: string, buyerAuthor: string): boolean {
+  const author = String(buyerAuthor || '').trim();
+  if (!author || author === '观众' || author === '匿名观众') return false;
+  const firstChar = author.charAt(0);
+  const mentionMatch = anchorText.trim().match(/^@([^\s:：]+)/);
+  if (!mentionMatch) return false;
+  return mentionMatch[1].charAt(0) === firstChar;
+}
+
+function sharesTopicOrKeyword(a: CloudTopicRecord, b: CloudTopicRecord): boolean {
+  const topicsA = new Set((a.topics || []).filter(Boolean));
+  for (const t of b.topics || []) {
+    if (t && topicsA.has(t) && t !== '其他咨询' && t !== '系统动态') return true;
+  }
+  const textA = String(a.text || '');
+  const textB = String(b.text || '');
+  const linkA = textA.match(/([1-9一二三四五六七八九十]+)\s*号/);
+  const linkB = textB.match(/([1-9一二三四五六七八九十]+)\s*号/);
+  if (linkA && linkB && linkA[1] === linkB[1]) return true;
+  return false;
+}
+
+export function extractContextualQaExchanges(
+  rawRecords: CloudTopicRecord[],
+  limit = 18,
+): ContextualQaExchange[] {
+  const records = inferStoreAnchorRecords(rawRecords);
+  const byRoom = new Map<string, CloudTopicRecord[]>();
+  for (const rec of records) {
+    const key = rec.roomId || 'default';
+    const list = byRoom.get(key) || [];
+    list.push(rec);
+    byRoom.set(key, list);
+  }
+
+  const collected: ContextualQaExchange[] = [];
+  for (const [roomId, roomRecords] of byRoom.entries()) {
+    roomRecords.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+    for (let i = 0; i < roomRecords.length; i += 1) {
+      const current = roomRecords[i];
+      if (current.messageKind !== 'question') continue;
+
+      const priorContext: string[] = [];
+      for (let j = i - 1; j >= 0 && priorContext.length < 2; j -= 1) {
+        const prev = roomRecords[j];
+        if ((current.timestamp || 0) - (prev.timestamp || 0) > 180_000) break;
+        if (prev.isSystem || prev.isAnchor) continue;
+        if (isSameBuyerRecord(current, prev)) {
+          const t = String(prev.text || '').trim();
+          if (t && t !== current.text.trim()) {
+            priorContext.unshift(t);
+          }
+        }
+      }
+
+      const followUpContext: string[] = [];
+      const anchorReplies: string[] = [];
+      const seenAnchorNorm = new Set<string>();
+
+      for (let k = i + 1; k < roomRecords.length; k += 1) {
+        const next = roomRecords[k];
+        const delta = (next.timestamp || 0) - (current.timestamp || 0);
+        if (delta > 180_000) break;
+        if (next.isSystem) continue;
+
+        if (!next.isAnchor) {
+          if (followUpContext.length < 2 && isSameBuyerRecord(current, next)) {
+            const t = String(next.text || '').trim();
+            if (t && t !== current.text.trim()) {
+              followUpContext.push(t);
+            }
+          }
+          continue;
+        }
+
+        if (anchorReplies.length < 2 && delta <= 90_000) {
+          const anchorText = String(next.text || '').trim();
+          const norm = normalizeText(anchorText) || anchorText;
+          if (!anchorText || seenAnchorNorm.has(norm)) continue;
+          const isMention = anchorMentionsBuyer(anchorText, current.author);
+          if (isMention || (delta <= 45_000 && sharesTopicOrKeyword(current, next))) {
+            seenAnchorNorm.add(norm);
+            anchorReplies.push(anchorText);
+          }
+        }
+      }
+
+      const operatorReply = current.filledText?.trim() || undefined;
+      const hasContextOrReply =
+        priorContext.length > 0 ||
+        followUpContext.length > 0 ||
+        Boolean(operatorReply) ||
+        anchorReplies.length > 0;
+      if (!hasContextOrReply) continue;
+
+      collected.push({
+        roomId,
+        storeName: current.storeName || '未绑定店铺',
+        author: current.author || '匿名观众',
+        questionText: current.text.trim(),
+        priorContext,
+        followUpContext,
+        operatorReply,
+        anchorReplies,
+        matchedFaqQuestion: current.matchedFaqQuestion,
+        timestamp: current.timestamp || 0,
+      });
+    }
+  }
+
+  const deduped = new Map<string, ContextualQaExchange>();
+  for (const item of collected) {
+    const key = `${normalizeText(item.questionText)}::${normalizeText(
+      item.operatorReply || item.anchorReplies[0] || '',
+    )}`;
+    const prev = deduped.get(key);
+    const curScore =
+      (item.operatorReply ? 3 : 0) +
+      item.anchorReplies.length * 2 +
+      item.priorContext.length +
+      item.followUpContext.length;
+    const prevScore = prev
+      ? (prev.operatorReply ? 3 : 0) +
+        prev.anchorReplies.length * 2 +
+        prev.priorContext.length +
+        prev.followUpContext.length
+      : -1;
+    if (!prev || curScore > prevScore || (curScore === prevScore && item.timestamp > prev.timestamp)) {
+      deduped.set(key, item);
+    }
+  }
+
+  return [...deduped.values()]
+    .sort((a, b) => {
+      const scoreA =
+        (a.operatorReply ? 4 : 0) +
+        a.anchorReplies.length * 3 +
+        a.priorContext.length +
+        a.followUpContext.length;
+      const scoreB =
+        (b.operatorReply ? 4 : 0) +
+        b.anchorReplies.length * 3 +
+        b.priorContext.length +
+        b.followUpContext.length;
+      return scoreB - scoreA || b.timestamp - a.timestamp;
+    })
+    .slice(0, limit);
+}
+
+export function extractAnchorReplySamples(
+  rawRecords: CloudTopicRecord[],
+  limit = 15,
+): AnchorReplySample[] {
+  const records = inferStoreAnchorRecords(rawRecords);
+  const map = new Map<
+    string,
+    { text: string; count: number; storeName: string; isDirectMention: boolean }
+  >();
+  for (const rec of records) {
+    if (!rec.isAnchor) continue;
+    const text = String(rec.text || '').trim();
+    if (text.length < 6) continue;
+    const norm = normalizeText(text) || text;
+    const existing = map.get(norm);
+    const isDirectMention = /^@\S+/.test(text);
+    if (existing) {
+      existing.count += 1;
+      if (isDirectMention) existing.isDirectMention = true;
+    } else {
+      map.set(norm, {
+        text,
+        count: 1,
+        storeName: rec.storeName || '默认店铺',
+        isDirectMention,
+      });
+    }
+  }
+  return [...map.values()]
+    .sort(
+      (a, b) =>
+        Number(b.isDirectMention) - Number(a.isDirectMention) ||
+        b.count - a.count ||
+        b.text.length - a.text.length,
+    )
+    .slice(0, limit);
+}

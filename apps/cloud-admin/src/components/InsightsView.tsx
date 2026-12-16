@@ -66,6 +66,13 @@ function formatDateTime(timestamp: number): string {
   });
 }
 
+function formatShortRoomId(roomId?: string): string {
+  const raw = String(roomId || '').trim();
+  if (!raw) return '-';
+  if (raw.length <= 24) return raw;
+  return `${raw.slice(0, 18)}…${raw.slice(-5)}`;
+}
+
 const MESSAGE_KIND_META: Record<TopicMessageKind, { label: string; className: string }> = {
   question: { label: '正常问题', className: 'q' },
   lucky_bag_spam: { label: '福袋刷屏', className: 'danger' },
@@ -694,18 +701,18 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
           </span>
         </div>
         <div style={{ maxHeight: 520, overflow: 'auto' }}>
-          <table className="tbl">
+          <table className="tbl insights-records-table">
             <thead>
               <tr>
-                <th>时间</th>
-                <th>直播间</th>
-                <th>店铺</th>
-                <th>中控管理员</th>
-                <th>发言身份</th>
-                <th>自动分类</th>
-                <th>弹幕内容</th>
-                <th>FAQ 匹配</th>
-                <th>处理结果</th>
+                <th className="col-time">时间</th>
+                <th className="col-room">直播间</th>
+                <th className="col-store">店铺</th>
+                <th className="col-operator">中控管理员</th>
+                <th className="col-role">发言身份</th>
+                <th className="col-kind">自动分类</th>
+                <th className="col-content">弹幕内容</th>
+                <th className="col-faq">FAQ 匹配</th>
+                <th className="col-result">处理结果</th>
               </tr>
             </thead>
             <tbody>
@@ -719,16 +726,22 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
                     : '普通买家';
                 return (
                   <tr key={`${record.operatorId}_${record.id}_${record.timestamp}`}>
-                    <td className="muted" style={{ whiteSpace: 'nowrap' }}>
+                    <td className="muted col-time">
                       {formatDateTime(record.timestamp)}
                     </td>
-                    <td>
-                      <div>{record.roomTitle || '未知直播间'}</div>
-                      <div className="muted">ID: {record.roomId || '-'}</div>
+                    <td className="col-room">
+                      <div className="cell-ellipsis" title={record.roomTitle || '未知直播间'}>
+                        {record.roomTitle || '未知直播间'}
+                      </div>
+                      <div className="muted cell-ellipsis" title={record.roomId || '-'}>
+                        ID: {formatShortRoomId(record.roomId)}
+                      </div>
                     </td>
-                    <td>{record.storeName || '未绑定店铺'}</td>
-                    <td>{record.operatorName || '-'}</td>
-                    <td>
+                    <td className="col-store" title={record.storeName || '未绑定店铺'}>
+                      <div className="cell-ellipsis">{record.storeName || '未绑定店铺'}</div>
+                    </td>
+                    <td className="col-operator">{record.operatorName || '-'}</td>
+                    <td className="col-role">
                       <span
                         className={`tag ${
                           record.isSystem ? '' : record.isAnchor ? 'amber' : 'q'
@@ -737,17 +750,17 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
                         {senderIdentity}
                       </span>
                     </td>
-                    <td>
+                    <td className="col-kind">
                       <span className={`tag ${kindMeta.className}`}>{kindMeta.label}</span>
                     </td>
-                    <td style={{ minWidth: 240 }}>
+                    <td className="col-content">
                       <div>{record.text}</div>
                       <div className="muted">{record.author || '匿名观众'}</div>
                     </td>
-                    <td className="muted" style={{ minWidth: 150 }}>
+                    <td className="muted col-faq">
                       {record.matchedFaqQuestion || '未命中 FAQ'}
                     </td>
-                    <td className="muted" style={{ minWidth: 160 }}>
+                    <td className="muted col-result">
                       {record.filledText ? `已填入：${record.filledText}` : '未回复'}
                     </td>
                   </tr>
@@ -875,7 +888,7 @@ export function InsightsView({ users, stores, onNotify }: InsightsViewProps) {
           <div>
             <strong>AI 自动分析话术与暖场优化</strong>
             <div className="muted">
-              使用后台已配置的团队 AI 接口，分析同步问题、现有 FAQ、快捷话术与暖场库，输出可直接入库的建议。
+              使用后台已配置的团队 AI 接口，结合买家上下文追问、中控已填回复、主播/店铺公屏回复口径以及现有 FAQ 与暖场库，输出可直接入库的优化建议。
             </div>
           </div>
           <div className="row wrap">

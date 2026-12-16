@@ -9,6 +9,8 @@ import {
   type KpiStatusLevel,
   type KpiTargetsConfig,
   type OperatorActionEvent,
+  type OperatorInspectMode,
+  type OperatorInspectResult,
   type OperatorKpiReportRow,
   type OperatorKpiSummary,
   type RemoteNoticeDisplayMode,
@@ -59,6 +61,8 @@ export function DashboardView({
   const [noticeTargetId, setNoticeTargetId] = useState('');
   const [noticeMode, setNoticeMode] = useState<RemoteNoticeDisplayMode>('modal');
   const [loading, setLoading] = useState(false);
+  const [inspectLoadingKey, setInspectLoadingKey] = useState('');
+  const [inspectResult, setInspectResult] = useState<OperatorInspectResult | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -103,6 +107,24 @@ export function DashboardView({
     }
     if (filterOperatorId) q.set('operatorId', filterOperatorId);
     return `/api/admin/reports/export?${q.toString()}`;
+  };
+
+  const handleInspectOperator = async (
+    op: { userId: string; displayName: string },
+    mode: OperatorInspectMode,
+  ) => {
+    const key = `${op.userId}:${mode}`;
+    setInspectLoadingKey(key);
+    try {
+      const res = await cloudAdminApi.inspectOnlineOperator(op.userId, mode);
+      if (res.ok && res.result) {
+        setInspectResult(res.result);
+      } else {
+        onNotify(res.error || `获取「${op.displayName}」画面/标签失败`, true);
+      }
+    } finally {
+      setInspectLoadingKey('');
+    }
   };
 
   const maxHourlyTotal = Math.max(1, ...(summary?.hourlyBreakdown || []).map((h) => h.total));
@@ -345,12 +367,38 @@ export function DashboardView({
                       </span>
                     </td>
                     <td>
-                      <button
-                        className="btn primary"
-                        onClick={() => onOpenUserOverride(op.userId)}
-                      >
-                        远程调配置
-                      </button>
+                      <div className="row wrap">
+                        {op.clientType === 'extension' && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn amber"
+                              disabled={Boolean(inspectLoadingKey)}
+                              onClick={() => void handleInspectOperator(op, 'both')}
+                              title="获取员工浏览器当前激活标签页截图与全部打开的网页标签"
+                            >
+                              {inspectLoadingKey === `${op.userId}:both`
+                                ? '抓屏中...'
+                                : '看画面/标签'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={Boolean(inspectLoadingKey)}
+                              onClick={() => void handleInspectOperator(op, 'tabs')}
+                              title="仅读取员工浏览器全部打开的网页标签"
+                            >
+                              {inspectLoadingKey === `${op.userId}:tabs` ? '获取中...' : '仅看标签'}
+                            </button>
+                          </>
+                        )}
+                        <button
+                          className="btn primary"
+                          onClick={() => onOpenUserOverride(op.userId)}
+                        >
+                          远程调配置
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -604,6 +652,147 @@ export function DashboardView({
           </div>
         </div>
       </div>
+
+      {inspectResult && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.currentTarget === e.target) setInspectResult(null);
+          }}
+        >
+          <div className="modal-card inspect-modal" role="dialog" aria-modal="true">
+            <div className="modal-head">
+              <div>
+                <strong>
+                  「{inspectResult.displayName || inspectResult.userId}」浏览器画面与标签巡检
+                </strong>
+                <div className="muted">
+                  采集时间：{new Date(inspectResult.capturedAt).toLocaleString('zh-CN', { hour12: false })}
+                </div>
+              </div>
+              <div className="row wrap">
+                <button
+                  type="button"
+                  className="btn amber"
+                  disabled={Boolean(inspectLoadingKey)}
+                  onClick={() =>
+                    void handleInspectOperator(
+                      {
+                        userId: inspectResult.userId,
+                        displayName: inspectResult.displayName || inspectResult.userId,
+                      },
+                      'both',
+                    )
+                  }
+                >
+                  {inspectLoadingKey === `${inspectResult.userId}:both`
+                    ? '刷新中...'
+                    : '刷新画面与标签'}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={Boolean(inspectLoadingKey)}
+                  onClick={() =>
+                    void handleInspectOperator(
+                      {
+                        userId: inspectResult.userId,
+                        displayName: inspectResult.displayName || inspectResult.userId,
+                      },
+                      'tabs',
+                    )
+                  }
+                >
+                  仅刷新标签
+                </button>
+                <button type="button" className="btn" onClick={() => setInspectResult(null)}>
+                  关闭
+                </button>
+              </div>
+            </div>
+
+            <div className="row wrap">
+              <span className="tag q">打开标签 {inspectResult.totalTabCount} 个</span>
+              <span className="tag ok">抖音相关 {inspectResult.douyinTabCount} 个</span>
+              <span className={`tag ${inspectResult.nonWorkTabCount > 0 ? 'amber' : 'ok'}`}>
+                非工作网页 {inspectResult.nonWorkTabCount} 个
+              </span>
+              {inspectResult.activeTabTitle && (
+                <span className="tag">当前窗口激活：{inspectResult.activeTabTitle}</span>
+              )}
+            </div>
+
+            {inspectResult.note && <div className="muted">{inspectResult.note}</div>}
+
+            {inspectResult.screenshotDataUrl && (
+              <div className="inspect-screenshot-wrap">
+                <div className="between" style={{ flexWrap: 'wrap' }}>
+                  <strong>当前可见网页画面</strong>
+                  <a
+                    className="btn"
+                    href={inspectResult.screenshotDataUrl}
+                    download={`inspect-${inspectResult.displayName || inspectResult.userId}.jpg`}
+                  >
+                    下载原图
+                  </a>
+                </div>
+                <img
+                  className="inspect-screenshot-img"
+                  src={inspectResult.screenshotDataUrl}
+                  alt="员工当前浏览器可见标签页截图"
+                />
+              </div>
+            )}
+
+            {inspectResult.screenshotError && (
+              <div className="banner-toast err" style={{ margin: 0 }}>
+                <span>{inspectResult.screenshotError}</span>
+              </div>
+            )}
+
+            <div style={{ maxHeight: 300, overflow: 'auto' }}>
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>状态</th>
+                    <th>网页标题</th>
+                    <th>域名</th>
+                    <th>完整地址（已脱敏）</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {inspectResult.tabs.map((tab, idx) => (
+                    <tr key={`${tab.id ?? idx}_${tab.url}`}>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <div className="row wrap" style={{ gap: 4 }}>
+                          {tab.active && <span className="tag q">当前激活</span>}
+                          <span className={`tag ${tab.isWorkRelated ? 'ok' : 'amber'}`}>
+                            {tab.isDouyin ? '抖音' : tab.isWorkRelated ? '工作' : '非工作网页'}
+                          </span>
+                          {tab.audible && <span className="tag danger">播放声音</span>}
+                        </div>
+                      </td>
+                      <td>{tab.title}</td>
+                      <td className="muted">{tab.domain}</td>
+                      <td className="muted" style={{ wordBreak: 'break-all' }}>
+                        {tab.url}
+                      </td>
+                    </tr>
+                  ))}
+                  {inspectResult.tabs.length === 0 && (
+                    <tr>
+                      <td colSpan={4} className="muted">
+                        未读取到打开的浏览器标签。
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -45,6 +45,8 @@ import {
   type LlmTestResult,
   type OperatorActionEvent,
   type OperatorActionType,
+  type OperatorInspectMode,
+  type OperatorInspectResult,
   type RemoteNoticePayload,
   type RoomStatus,
   type StreamKeepaliveStatus,
@@ -54,6 +56,7 @@ import {
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
 import { isDouyinDomainUrl } from '../domain.js';
+import { summarizeInspectTabs } from '../inspect.js';
 
 const STORAGE_KEYS = {
   state: 'assistantState',
@@ -717,6 +720,84 @@ async function bootstrapPreconfiguredExtension(): Promise<void> {
   }
 }
 
+async function handleRemoteInspectRequest(payload: {
+  requestId: string;
+  mode: OperatorInspectMode;
+  requestedBy: string;
+  timestamp: number;
+}): Promise<void> {
+  const [st, auth] = await Promise.all([getState(), getCloudAuth()]);
+  const workOrigins = st.cloudConfig?.serverUrl ? [st.cloudConfig.serverUrl] : [];
+  const rawTabs = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
+  const summary = summarizeInspectTabs(
+    rawTabs.map((t) => ({
+      id: t.id,
+      windowId: t.windowId,
+      title: t.title,
+      url: t.url,
+      active: t.active,
+      audible: t.audible,
+    })),
+    workOrigins,
+  );
+
+  let screenshotDataUrl: string | undefined;
+  let screenshotError: string | undefined;
+
+  if (payload.mode === 'screen' || payload.mode === 'both') {
+    try {
+      const focusedWindow = await chrome.windows.getLastFocused().catch(() => null);
+      const activeTab = rawTabs.find((t) => t.active && typeof t.windowId === 'number');
+      const targetWindowId = focusedWindow?.id ?? activeTab?.windowId;
+      if (typeof targetWindowId === 'number') {
+        screenshotDataUrl = await chrome.tabs.captureVisibleTab(targetWindowId, {
+          format: 'jpeg',
+          quality: 60,
+        });
+      } else {
+        screenshotError = '当前未检测到可截图的浏览器窗口';
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      screenshotError = /cannot|permission|chrome:\/\//i.test(msg)
+        ? `当前激活页面不支持网页截图（如浏览器内置设置页或窗口最小化）：${msg}`
+        : `网页截图失败：${msg}`;
+    }
+  }
+
+  broadcastCloudNotice({
+    id: generateId('inspect_notice'),
+    message: `管理员 ${payload.requestedBy} 已发起值班标签与画面巡检`,
+    level: 'info',
+    from: payload.requestedBy,
+    timestamp: Date.now(),
+    displayMode: 'toast',
+    autoCloseSeconds: 5,
+  });
+
+  const result: OperatorInspectResult = {
+    requestId: payload.requestId,
+    userId: auth.user?.id || '',
+    displayName: auth.user?.displayName,
+    mode: payload.mode,
+    capturedAt: Date.now(),
+    activeTabTitle: summary.activeTabTitle,
+    activeTabUrl: summary.activeTabUrl,
+    tabs: summary.tabs,
+    totalTabCount: summary.totalTabCount,
+    douyinTabCount: summary.douyinTabCount,
+    nonWorkTabCount: summary.nonWorkTabCount,
+    ...(screenshotDataUrl ? { screenshotDataUrl } : {}),
+    ...(screenshotError ? { screenshotError } : {}),
+    note: 'Chrome 插件可读取当前浏览器全部打开标签与可见网页截图；受浏览器安全机制限制，无法读取浏览器外部的其他桌面软件窗口。',
+  };
+
+  sendCloudWs({
+    type: 'CLIENT_INSPECT_RESULT',
+    payload: result,
+  });
+}
+
 async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Promise<void> {
   const st = stateOverride || (await getState());
   if (st.mode === 'bridge' || !st.cloudConfig?.enabled || !st.cloudConfig.autoLogin) {
@@ -827,6 +908,8 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
         await applyRemoteCloudConfig(msg.payload);
       } else if (msg.type === 'REMOTE_NOTICE') {
         broadcastCloudNotice(msg.payload);
+      } else if (msg.type === 'REMOTE_INSPECT_REQUEST') {
+        void handleRemoteInspectRequest(msg.payload);
       }
     } catch {
       // ignore

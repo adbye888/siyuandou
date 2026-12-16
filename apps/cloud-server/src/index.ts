@@ -40,6 +40,8 @@ import {
   type KpiTargetsConfig,
   type LlmBenchmarkMode,
   type OperatorActionEvent,
+  type OperatorInspectMode,
+  type OperatorInspectResult,
   type RemoteNoticeDisplayMode,
 } from '@douyin-assistant/shared';
 import { analyzeScriptsWithLlm } from './ai-analysis.js';
@@ -333,6 +335,14 @@ export function createCloudServer(options: CloudServerOptions = {}) {
 
   const operatorClients = new Map<WebSocket, ConnectedOperatorClient>();
   const adminSockets = new Set<WebSocket>();
+  const pendingInspectRequests = new Map<
+    string,
+    {
+      resolve: (res: OperatorInspectResult) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   const getOnlineOperators = (): CloudOnlineOperator[] => {
     const now = Date.now();
@@ -1595,6 +1605,92 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         return;
       }
 
+      const inspectOnlineMatch = pathname.match(/^\/api\/admin\/online\/([^/]+)\/inspect$/);
+      if (inspectOnlineMatch && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const targetUserId = decodeURIComponent(inspectOnlineMatch[1]);
+        const body = await readJsonBody<{ mode?: OperatorInspectMode }>(req);
+        const mode: OperatorInspectMode =
+          body.mode === 'tabs' || body.mode === 'screen' || body.mode === 'both'
+            ? body.mode
+            : 'both';
+
+        let targetClient: ConnectedOperatorClient | null = null;
+        let hasWorkbenchOnly = false;
+        for (const client of operatorClients.values()) {
+          if (client.userId !== targetUserId || client.socket.readyState !== client.socket.OPEN) {
+            continue;
+          }
+          if (client.online.clientType === 'extension') {
+            if (
+              !targetClient ||
+              client.online.lastHeartbeatAt > targetClient.online.lastHeartbeatAt
+            ) {
+              targetClient = client;
+            }
+          } else {
+            hasWorkbenchOnly = true;
+          }
+        }
+
+        if (!targetClient) {
+          if (hasWorkbenchOnly) {
+            sendJson(res, 400, {
+              ok: false,
+              error: '该员工当前使用的是本地工作台，仅 Chrome 插件支持远程巡检浏览器标签与画面',
+            });
+          } else {
+            sendJson(res, 404, { ok: false, error: '该员工当前不在线或连接已断开' });
+          }
+          return;
+        }
+
+        const requestId = generateId('inspect');
+        try {
+          const inspectResult = await new Promise<OperatorInspectResult>((resolveInspect, rejectInspect) => {
+            const timer = setTimeout(() => {
+              pendingInspectRequests.delete(requestId);
+              rejectInspect(
+                new Error(
+                  '员工端未在 12 秒内响应巡检请求（可能正在使用旧版插件，请让员工更新并重新加载最新版插件）',
+                ),
+              );
+            }, 12_000);
+            pendingInspectRequests.set(requestId, {
+              resolve: resolveInspect,
+              reject: rejectInspect,
+              timer,
+            });
+            targetClient!.socket.send(
+              JSON.stringify({
+                type: 'REMOTE_INSPECT_REQUEST',
+                payload: {
+                  requestId,
+                  mode,
+                  requestedBy: auth.claims.displayName,
+                  timestamp: Date.now(),
+                },
+              } satisfies CloudWsServerMessage),
+            );
+          });
+          sendJson(res, 200, {
+            ok: true,
+            result: {
+              ...inspectResult,
+              userId: targetClient.userId,
+              displayName: targetClient.displayName,
+            },
+          });
+        } catch (err) {
+          sendJson(res, 504, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
       // --- Static Cloud Admin Web UI ---
       if (req.method === 'GET' && !pathname.startsWith('/api/') && !pathname.startsWith('/ws/')) {
         const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
@@ -1778,6 +1874,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         } else if (msg.type === 'CONFIG_ACK') {
           clientInfo.online.configVersion = msg.payload.configVersion;
           broadcastOnlineSnapshot();
+        } else if (msg.type === 'CLIENT_INSPECT_RESULT') {
+          const pending = pendingInspectRequests.get(msg.payload.requestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            pendingInspectRequests.delete(msg.payload.requestId);
+            pending.resolve(msg.payload);
+          }
         }
       } catch {
         // ignore invalid WS payload
@@ -1805,6 +1908,11 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     close: () =>
       new Promise<void>((resolveClose) => {
         clearInterval(wsHeartbeatTimer);
+        for (const pending of pendingInspectRequests.values()) {
+          clearTimeout(pending.timer);
+          pending.reject(new Error('服务已关闭'));
+        }
+        pendingInspectRequests.clear();
         for (const client of wss.clients) {
           client.terminate();
         }
