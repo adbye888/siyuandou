@@ -305,7 +305,17 @@ function SidePanelApp() {
       port = chrome.runtime.connect({ name: 'sidepanel' });
       port.onMessage.addListener((msg: { type: string; payload?: unknown }) => {
         if (msg.type === 'STATE_CHANGED') {
-          setState(msg.payload as AssistantStateBundle);
+          const next = msg.payload as AssistantStateBundle;
+          setState(next);
+          setWarmupList(
+            pickWarmupSuggestions(
+              next.warmups,
+              next.faqs,
+              [],
+              3,
+              next.idleWarmupConfig.activeWarmupGroup,
+            ),
+          );
         } else if (msg.type === 'ROOM_STATUS') {
           const rs = msg.payload as RoomStatus;
           setRoomStatus(rs);
@@ -1656,7 +1666,7 @@ function SidePanelApp() {
                 </button>
               </div>
 
-              {filteredWarmups.slice(0, 20).map((w) =>
+              {filteredWarmups.map((w) =>
                 editingWarmup?.id === w.id ? (
                   <div key={w.id} className="sp-subbox">
                     <div className="sp-row">
@@ -2576,7 +2586,18 @@ function SidePanelApp() {
                         }>('CLOUD_SYNC_NOW');
                         if (res?.ok) {
                           if (res.status) setCloudStatus(res.status);
-                          if (res.state) setState(res.state);
+                          if (res.state) {
+                            setState(res.state);
+                            setWarmupList(
+                              pickWarmupSuggestions(
+                                res.state.warmups,
+                                res.state.faqs,
+                                [],
+                                3,
+                                res.state.idleWarmupConfig.activeWarmupGroup,
+                              ),
+                            );
+                          }
                           notify('已同步云端最新提示词与配置');
                         } else {
                           notify(res?.error || '同步失败', true);

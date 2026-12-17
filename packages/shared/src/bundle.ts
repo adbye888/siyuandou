@@ -1,5 +1,6 @@
 import { normalizeText } from './matcher.js';
 import {
+  applyStoreToState,
   DEFAULT_PROMPT_VARIABLES,
   generateId,
   mergeKeepalivePromptKeywords,
@@ -199,6 +200,18 @@ export function extractProvidersPayload(
   };
 }
 
+const STORE_SCOPED_SECTIONS = new Set<ConfigBundleSectionKey>([
+  'faqs',
+  'products',
+  'knowledgeDocs',
+  'warmups',
+  'scripts',
+  'reminders',
+  'filterConfig',
+  'idleWarmupConfig',
+  'streamKeepaliveConfig',
+]);
+
 export function exportConfigBundle(
   state: AssistantStateBundle,
   options: {
@@ -260,6 +273,12 @@ export function exportConfigBundle(
   }
 
   const activeStore = normalized.stores.find((s) => s.id === normalized.activeStoreId);
+  if (
+    activeStore &&
+    (selected.includes('stores') || selected.some((sec) => STORE_SCOPED_SECTIONS.has(sec)))
+  ) {
+    data.activeStoreId = activeStore.id;
+  }
 
   return {
     bundleFormat: 'jjzl-douyin-assistant-bundle',
@@ -767,6 +786,26 @@ export function applyConfigBundleImport(
   let totalAdded = 0;
   let totalUpdated = 0;
 
+  // When a partial-section push (without 'stores') targets a specific store, apply edits to that store
+  // rather than corrupting whichever sibling store the operator currently has selected.
+  const includesStores = selected.includes('stores');
+  const hasScopedSection = selected.some((sec) => STORE_SCOPED_SECTIONS.has(sec));
+  const prevActiveStoreId = base.activeStoreId;
+  let switchedTargetStore = false;
+  if (!includesStores && hasScopedSection && base.stores.length > 0) {
+    const sourceNameNorm = bundle.sourceStoreName ? normalizeText(bundle.sourceStoreName) : '';
+    const targetStore =
+      (bundle.data.activeStoreId &&
+        base.stores.find((s) => s.id === bundle.data.activeStoreId)) ||
+      (sourceNameNorm
+        ? base.stores.find((s) => normalizeText(s.name) === sourceNameNorm)
+        : undefined);
+    if (targetStore && targetStore.id !== base.activeStoreId) {
+      Object.assign(base, applyStoreToState(base, targetStore.id));
+      switchedTargetStore = true;
+    }
+  }
+
   for (const section of selected) {
     const label = getSectionLabel(section);
     switch (section) {
@@ -1114,8 +1153,20 @@ export function applyConfigBundleImport(
         const incStores = bundle.data.stores || [];
         const existingCount = base.stores.length;
         if (mode === 'overwrite') {
+          const prevActive = base.stores.find((s) => s.id === base.activeStoreId);
           base.stores = cloneJson(incStores);
-          if (bundle.data.activeStoreId && base.stores.some((s) => s.id === bundle.data.activeStoreId)) {
+          const preserved =
+            (prevActive && base.stores.find((s) => s.id === prevActive.id)) ||
+            (prevActive &&
+              base.stores.find(
+                (s) => normalizeText(s.name) === normalizeText(prevActive.name),
+              ));
+          if (preserved) {
+            base.activeStoreId = preserved.id;
+          } else if (
+            bundle.data.activeStoreId &&
+            base.stores.some((s) => s.id === bundle.data.activeStoreId)
+          ) {
             base.activeStoreId = bundle.data.activeStoreId;
           } else if (base.stores[0]) {
             base.activeStoreId = base.stores[0].id;
@@ -1188,7 +1239,14 @@ export function applyConfigBundleImport(
     }
   }
 
-  const nextState = normalizeStateBundle(base);
+  let nextState = normalizeStateBundle(base);
+  if (
+    switchedTargetStore &&
+    prevActiveStoreId &&
+    nextState.stores.some((s) => s.id === prevActiveStoreId)
+  ) {
+    nextState = applyStoreToState(nextState, prevActiveStoreId);
+  }
   return {
     nextState,
     summary: {

@@ -60,7 +60,7 @@ export function RemoteControlView({
   const [state, setState] = useState<AssistantStateBundle | null>(null);
   const [kpiTargets, setKpiTargets] = useState<KpiTargetsConfig>(DEFAULT_KPI_TARGETS);
   const [noticeText, setNoticeText] = useState('');
-  const [pushMode, setPushMode] = useState<ConfigBundleImportMode>('merge');
+  const [pushMode, setPushMode] = useState<ConfigBundleImportMode>('overwrite');
   const [pushSections, setPushSections] = useState<ConfigBundleSectionKey[]>(
     ALL_BUNDLE_SECTION_KEYS,
   );
@@ -104,6 +104,7 @@ export function RemoteControlView({
       setState(res.state);
       setKpiTargets(res.kpiTargets || DEFAULT_KPI_TARGETS);
       setConfigVersion(res.configVersion);
+      if (res.lastPushMode) setPushMode(res.lastPushMode);
     }
   };
 
@@ -293,12 +294,18 @@ export function RemoteControlView({
 
   const handleSaveGlobal = async (pushImmediately: boolean) => {
     setSaving(true);
+    const effectivePushSections =
+      section === 'remote_dispatch'
+        ? pushSections.length
+          ? pushSections
+          : ALL_BUNDLE_SECTION_KEYS
+        : ALL_BUNDLE_SECTION_KEYS;
     const res = await cloudAdminApi.saveTeamConfig({
       state,
       kpiTargets,
       notice: noticeText.trim() || undefined,
       pushImmediately,
-      pushSections: pushSections.length ? pushSections : ALL_BUNDLE_SECTION_KEYS,
+      pushSections: effectivePushSections,
       pushMode,
       targetUserIds: targetUserIds.length ? targetUserIds : undefined,
     });
@@ -465,6 +472,16 @@ export function RemoteControlView({
 
         {(section !== 'remote_dispatch' || subTab === 'global') && (
           <div className="row wrap">
+            <select
+              className="select"
+              style={{ width: 185 }}
+              title="选择下发给员工客户端时的同步方式"
+              value={pushMode}
+              onChange={(e) => setPushMode(e.target.value as ConfigBundleImportMode)}
+            >
+              <option value="overwrite">精准同步 (与后台完全一致)</option>
+              <option value="merge">增量合并 (保留客户端旧条)</option>
+            </select>
             <button
               className="btn"
               disabled={saving}
@@ -1253,12 +1270,12 @@ export function RemoteControlView({
             <div className="row wrap">
               <select
                 className="select"
-                style={{ width: 170 }}
+                style={{ width: 185 }}
                 value={pushMode}
                 onChange={(e) => setPushMode(e.target.value as ConfigBundleImportMode)}
               >
-                <option value="merge">增量合并 (保留本地自有)</option>
-                <option value="overwrite">全量覆盖所选模块</option>
+                <option value="overwrite">精准同步 (与后台完全一致)</option>
+                <option value="merge">增量合并 (保留客户端旧条)</option>
               </select>
               <input
                 className="input"

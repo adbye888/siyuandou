@@ -177,6 +177,7 @@ export const cloudAdminApi = {
       updatedAt: number;
       updatedBy: string;
       notice?: string;
+      lastPushMode?: ConfigBundleImportMode;
       state: AssistantStateBundle;
       kpiTargets: KpiTargetsConfig;
     }>('/api/admin/config'),

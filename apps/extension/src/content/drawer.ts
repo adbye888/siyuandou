@@ -325,6 +325,7 @@ export class AssistantDrawer {
     this.renderHeader();
     this.renderStoreSelect();
     this.renderRoleSwitch();
+    this.refreshWarmupPool(false);
     this.renderPage();
   }
 
@@ -2052,7 +2053,7 @@ export class AssistantDrawer {
     wRow.append(wCatIn, wIn, wBtn);
     wCard.appendChild(wRow);
 
-    for (const w of this.state.warmups.slice(0, 15)) {
+    for (const w of this.state.warmups) {
       const box = el('div', 'reply-pill');
       if (this.editingWarmupId === w.id) {
         const editCat = el('input') as HTMLInputElement;

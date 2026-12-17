@@ -1,7 +1,7 @@
 {
   "name": "douyin-live-assistant",
   "private": true,
-  "version": "1.1.12",
+  "version": "1.1.13",
   "description": "抖音直播间中控辅助助手（纯 MV3 插件 + 本地双屏工作台双方案）",
   "scripts": {
     "sync:version": "node scripts/sync-version.mjs",

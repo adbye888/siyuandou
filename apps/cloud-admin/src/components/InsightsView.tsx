@@ -468,13 +468,13 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
       const sections = [
         ...(addedFaqs > 0 || improvedReplies > 0 ? (['faqs'] as const) : []),
         ...(addedWarmups > 0 ? (['warmups'] as const) : []),
-        ...(sourceAnalysis.storeId ? (['stores'] as const) : []),
+        'stores' as const,
       ];
       const saved = await cloudAdminApi.saveTeamConfig({
         state: nextState,
         pushImmediately: true,
         pushSections: [...sections],
-        pushMode: 'merge',
+        pushMode: 'overwrite',
       });
       if (!saved.ok) {
         onNotify(saved.error || '应用建议失败', true);
@@ -493,30 +493,43 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
   const addQuestionToWarmup = async (text: string, topics: string[]) => {
     const cfg = await cloudAdminApi.getTeamConfig();
     if (!cfg.ok || !cfg.state) return;
-    const exists = cfg.state.warmups.some((w) => normalizeKey(w.text) === normalizeKey(text));
+    let nextState = JSON.parse(JSON.stringify(cfg.state)) as typeof cfg.state;
+    const originalActiveStoreId = nextState.activeStoreId;
+    if (
+      storeId &&
+      nextState.stores.some((s) => s.id === storeId) &&
+      nextState.activeStoreId !== storeId
+    ) {
+      nextState = applyStoreToState(nextState, storeId);
+    }
+    const exists = nextState.warmups.some((w) => normalizeKey(w.text) === normalizeKey(text));
     if (exists) {
-      onNotify('暖场库已存在相似问题');
+      onNotify('当前店铺暖场库已存在相似问题');
       return;
     }
+    nextState = {
+      ...nextState,
+      warmups: [
+        {
+          id: generateId('warmup'),
+          category: topics[0] || '高频问题暖场',
+          text,
+          enabled: true,
+        },
+        ...nextState.warmups,
+      ],
+    };
+    if (originalActiveStoreId && nextState.activeStoreId !== originalActiveStoreId) {
+      nextState = applyStoreToState(nextState, originalActiveStoreId);
+    }
     const saved = await cloudAdminApi.saveTeamConfig({
-      state: {
-        ...cfg.state,
-        warmups: [
-          {
-            id: generateId('warmup'),
-            category: topics[0] || '高频问题暖场',
-            text,
-            enabled: true,
-          },
-          ...cfg.state.warmups,
-        ],
-      },
+      state: nextState,
       pushImmediately: true,
-      pushSections: ['warmups'],
-      pushMode: 'merge',
+      pushSections: ['warmups', 'stores'],
+      pushMode: 'overwrite',
     });
     if (saved.ok) {
-      onNotify(`已把高频问题加入暖场库并推送到 ${saved.pushedClients} 个在线中控`);
+      onNotify(`已把高频问题加入暖场库并精准推送到 ${saved.pushedClients} 个在线中控`);
     } else {
       onNotify(saved.error || '加入失败', true);
     }
@@ -529,36 +542,49 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
     }
     const cfg = await cloudAdminApi.getTeamConfig();
     if (!cfg.ok || !cfg.state) return;
-    if (cfg.state.faqs.some((f) => normalizeKey(f.question) === normalizeKey(faqDraft.question))) {
-      onNotify('FAQ 库已有相同问题');
+    let nextState = JSON.parse(JSON.stringify(cfg.state)) as typeof cfg.state;
+    const originalActiveStoreId = nextState.activeStoreId;
+    if (
+      storeId &&
+      nextState.stores.some((s) => s.id === storeId) &&
+      nextState.activeStoreId !== storeId
+    ) {
+      nextState = applyStoreToState(nextState, storeId);
+    }
+    if (nextState.faqs.some((f) => normalizeKey(f.question) === normalizeKey(faqDraft.question))) {
+      onNotify('当前店铺 FAQ 库已有相同问题');
       return;
     }
     const keywords = faqDraft.keywords
       .split(/[|｜,，、\s]+/)
       .map((x) => x.trim())
       .filter(Boolean);
+    nextState = {
+      ...nextState,
+      faqs: [
+        {
+          id: generateId('faq'),
+          category: faqDraft.category.trim() || '常见问题',
+          question: faqDraft.question.trim(),
+          keywords: keywords.length > 0 ? keywords : [faqDraft.question.trim()],
+          answer: faqDraft.answer.trim(),
+          enabled: true,
+        },
+        ...nextState.faqs,
+      ],
+    };
+    if (originalActiveStoreId && nextState.activeStoreId !== originalActiveStoreId) {
+      nextState = applyStoreToState(nextState, originalActiveStoreId);
+    }
     const saved = await cloudAdminApi.saveTeamConfig({
-      state: {
-        ...cfg.state,
-        faqs: [
-          {
-            id: generateId('faq'),
-            category: faqDraft.category.trim() || '常见问题',
-            question: faqDraft.question.trim(),
-            keywords: keywords.length > 0 ? keywords : [faqDraft.question.trim()],
-            answer: faqDraft.answer.trim(),
-            enabled: true,
-          },
-          ...cfg.state.faqs,
-        ],
-      },
+      state: nextState,
       pushImmediately: true,
-      pushSections: ['faqs'],
-      pushMode: 'merge',
+      pushSections: ['faqs', 'stores'],
+      pushMode: 'overwrite',
     });
     if (saved.ok) {
       setFaqDraft(null);
-      onNotify(`FAQ 已加入团队话术库并推送到 ${saved.pushedClients} 个在线中控`);
+      onNotify(`FAQ 已加入团队话术库并精准推送到 ${saved.pushedClients} 个在线中控`);
     } else {
       onNotify(saved.error || '保存 FAQ 失败', true);
     }

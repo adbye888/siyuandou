@@ -1733,4 +1733,68 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(migrated.streamKeepaliveConfig.promptKeywords).toContain('检测到您长时间未操作');
     expect(migrated.streamKeepaliveConfig.promptKeywords).toContain('自动唤起保护机制');
   });
+
+  it('preserves client active store on stores overwrite and routes partial warmup push to target store', () => {
+    const mkWarmups = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `${prefix}_w_${idx + 1}`,
+        category: '尺寸对比',
+        text: `${prefix} 暖场话术 ${idx + 1}`,
+        enabled: true,
+      }));
+
+    // Build client state with two stores: store_jingjie (active, 10 old warmups) and store_zhenlin (8 old warmups)
+    let client = createDefaultStateBundle();
+    const storeJingjie = createStoreProfile({ id: 'store_jingjie', name: '敬杰家具旗舰店', isDefault: true });
+    storeJingjie.warmups = mkWarmups('敬杰旧', 10);
+    const storeZhenlin = createStoreProfile({ id: 'store_zhenlin', name: '振林家具旗舰店' });
+    storeZhenlin.warmups = mkWarmups('振林旧', 8);
+    client = normalizeStateBundle({
+      ...client,
+      stores: [storeJingjie, storeZhenlin],
+      activeStoreId: 'store_jingjie',
+      warmups: storeJingjie.warmups,
+    });
+
+    // Server edits store_jingjie down to 4 warmups while server happens to sit on store_zhenlin
+    let server = normalizeStateBundle({
+      ...client,
+      stores: [
+        { ...storeJingjie, warmups: mkWarmups('敬杰新', 4) },
+        { ...storeZhenlin, warmups: mkWarmups('振林新', 3) },
+      ],
+      activeStoreId: 'store_zhenlin',
+      warmups: mkWarmups('振林新', 3),
+    });
+
+    const fullPushBundle = exportConfigBundle(server, { sections: ['warmups', 'stores'] });
+    const fullApplied = applyConfigBundleImport(client, fullPushBundle, { mode: 'overwrite' });
+    expect(fullApplied.nextState.activeStoreId).toBe('store_jingjie');
+    expect(fullApplied.nextState.warmups).toHaveLength(4);
+    expect(fullApplied.nextState.warmups[0].text).toBe('敬杰新 暖场话术 1');
+    expect(
+      fullApplied.nextState.stores.find((s) => s.id === 'store_zhenlin')?.warmups,
+    ).toHaveLength(3);
+
+    // Partial-section push ('warmups' ONLY, without 'stores') exported while server active store is store_zhenlin
+    server = {
+      ...server,
+      activeStoreId: 'store_zhenlin',
+      warmups: mkWarmups('振林局部更新', 2),
+    };
+    const partialBundle = exportConfigBundle(normalizeStateBundle(server), {
+      sections: ['warmups'],
+    });
+    expect(partialBundle.data.activeStoreId).toBe('store_zhenlin');
+
+    const partialApplied = applyConfigBundleImport(fullApplied.nextState, partialBundle, {
+      mode: 'overwrite',
+    });
+    // Client remains on store_jingjie with its 4 warmups, while store_zhenlin's warmups cleanly update to 2
+    expect(partialApplied.nextState.activeStoreId).toBe('store_jingjie');
+    expect(partialApplied.nextState.warmups).toHaveLength(4);
+    const updatedZhenlin = partialApplied.nextState.stores.find((s) => s.id === 'store_zhenlin');
+    expect(updatedZhenlin?.warmups).toHaveLength(2);
+    expect(updatedZhenlin?.warmups[0].text).toBe('振林局部更新 暖场话术 1');
+  });
 });

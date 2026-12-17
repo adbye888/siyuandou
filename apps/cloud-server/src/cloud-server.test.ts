@@ -1192,4 +1192,129 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       await app.close();
     }
   });
+
+  it('persists lastPushMode in bootstrap and auto-pushes missed overwrite updates on outdated WS heartbeat', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-sync-catchup-test-'));
+    cleanupDirs.push(tempRoot);
+    const dataDir = resolve(tempRoot, 'data');
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-777888',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const adminLogin = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      const adminToken = adminLogin.token;
+
+      await jsonRequest(`${base}/api/admin/users`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          username: 'op_sync_test',
+          password: 'op-pass-1234',
+          displayName: '同步员工',
+          role: 'operator',
+        }),
+      });
+      const opLogin = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'op_sync_test', password: 'op-pass-1234' }),
+      });
+
+      const cfgRes = await jsonRequest<{ ok: boolean; state: Record<string, unknown> }>(
+        `${base}/api/admin/config`,
+        { token: adminToken },
+      );
+      expect(cfgRes.ok).toBe(true);
+
+      const newWarmups = [
+        { id: 'w_sync_1', category: '尺寸对比', text: '精准下发暖场1号', enabled: true },
+        { id: 'w_sync_2', category: '材质工艺', text: '精准下发暖场2号', enabled: true },
+      ];
+      const saveRes = await jsonRequest<{ ok: boolean; configVersion: number }>(
+        `${base}/api/admin/config`,
+        {
+          method: 'PUT',
+          token: adminToken,
+          body: JSON.stringify({
+            state: { ...cfgRes.state, warmups: newWarmups },
+            pushImmediately: true,
+            pushSections: ['warmups', 'stores'],
+            pushMode: 'overwrite',
+          }),
+        },
+      );
+      expect(saveRes.ok).toBe(true);
+      expect(saveRes.configVersion).toBeGreaterThanOrEqual(2);
+
+      const bootRes = await jsonRequest<{
+        ok: boolean;
+        configVersion: number;
+        mode?: string;
+        bundle: ConfigBundlePackage;
+      }>(`${base}/api/client/bootstrap`, { token: opLogin.token });
+      expect(bootRes.ok).toBe(true);
+      expect(bootRes.mode).toBe('overwrite');
+      expect(bootRes.bundle.data.warmups).toHaveLength(2);
+
+      // Connect WS and send outdated heartbeat configVersion -> expect automatic REMOTE_CONFIG_PUSH catch-up
+      const ws = new WebSocket(
+        `${base.replace(/^http/, 'ws')}/ws/cloud?clientType=extension&token=${encodeURIComponent(opLogin.token)}`,
+      );
+      await new Promise<void>((resolveOpen, rejectOpen) => {
+        ws.once('open', () => resolveOpen());
+        ws.once('error', rejectOpen);
+      });
+      const pushPromise = new Promise<{
+        type: string;
+        payload: { configVersion: number; mode: string; bundle: ConfigBundlePackage };
+      }>((resolvePush) => {
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(String(raw)) as {
+            type: string;
+            payload: { configVersion: number; mode: string; bundle: ConfigBundlePackage };
+          };
+          if (msg.type === 'REMOTE_CONFIG_PUSH') {
+            resolvePush(msg);
+          }
+        });
+      });
+
+      ws.send(
+        JSON.stringify({
+          type: 'CLIENT_HEARTBEAT',
+          payload: {
+            clientType: 'extension',
+            roomId: 'room_1',
+            roomTitle: '测试直播间',
+            storeName: '敬杰家具旗舰店',
+            roleMode: 'dual',
+            idleSeconds: 5,
+            configVersion: 1,
+            sessionOps: 0,
+            sessionWarmups: 0,
+            sessionReplies: 0,
+          },
+        }),
+      );
+
+      const catchup = await pushPromise;
+      expect(catchup.type).toBe('REMOTE_CONFIG_PUSH');
+      expect(catchup.payload.mode).toBe('overwrite');
+      expect(catchup.payload.configVersion).toBe(bootRes.configVersion);
+      expect(catchup.payload.bundle.data.warmups).toHaveLength(2);
+      ws.close();
+    } finally {
+      await app.close();
+    }
+  });
 });

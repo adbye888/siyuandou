@@ -62,6 +62,7 @@ interface StoredTeamConfig {
   updatedAt: number;
   updatedBy: string;
   notice?: string;
+  lastPushMode?: ConfigBundleImportMode;
   state: AssistantStateBundle;
   kpiTargets: KpiTargetsConfig;
 }
@@ -493,11 +494,16 @@ export class CloudDataStore {
   }
 
   // --- Team Config & Remote Overrides ---
+  getLastPushMode(): ConfigBundleImportMode {
+    return this.teamConfig.lastPushMode || 'overwrite';
+  }
+
   getTeamRawState(): {
     configVersion: number;
     updatedAt: number;
     updatedBy: string;
     notice?: string;
+    lastPushMode?: ConfigBundleImportMode;
     state: AssistantStateBundle;
     kpiTargets: KpiTargetsConfig;
   } {
@@ -524,6 +530,7 @@ export class CloudDataStore {
       state?: Partial<AssistantStateBundle>;
       kpiTargets?: Partial<KpiTargetsConfig>;
       notice?: string;
+      pushMode?: ConfigBundleImportMode;
     },
     updatedBy: string,
   ): StoredTeamConfig {
@@ -558,6 +565,7 @@ export class CloudDataStore {
       updatedAt: Date.now(),
       updatedBy,
       notice: patch.notice !== undefined ? patch.notice : this.teamConfig.notice,
+      lastPushMode: patch.pushMode || this.teamConfig.lastPushMode || 'overwrite',
       state: nextState,
       kpiTargets: nextKpiTargets,
     };
@@ -590,6 +598,7 @@ export class CloudDataStore {
       updatedAt: Date.now(),
       updatedBy: options.updatedBy,
       notice: options.notice ?? this.teamConfig.notice,
+      lastPushMode: options.mode || this.teamConfig.lastPushMode || 'overwrite',
       state: applied.nextState,
       kpiTargets: nextKpiTargets,
     };

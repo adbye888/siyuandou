@@ -146,6 +146,7 @@ interface ConnectedOperatorClient {
   username: string;
   displayName: string;
   online: CloudOnlineOperator;
+  lastAutoPushAt?: number;
 }
 
 export function createCloudServer(options: CloudServerOptions = {}) {
@@ -647,6 +648,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           user: toPublicUser(user),
           ...(auth.freshToken ? { token: auth.freshToken } : {}),
           configVersion: effective.configVersion,
+          mode: store.getLastPushMode(),
           bundle: effective.bundle,
           forceRoleMode: effective.forceRoleMode,
           assignedStoreId: effective.assignedStoreId,
@@ -1967,7 +1969,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           pushedClients = pushConfigToConnectedUsers({
             targetUserIds: body.targetUserIds,
             sections: body.pushSections,
-            mode: body.pushMode || 'merge',
+            mode: body.pushMode || 'overwrite',
             pushedBy: auth.claims.displayName,
             notice: body.notice || '管理员远程更新了团队配置并已下发',
           });
@@ -2418,6 +2420,34 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             ...(p.lastActionText ? { lastActionText: p.lastActionText } : {}),
           };
           broadcastOnlineSnapshot();
+
+          const effective = store.buildEffectiveBundleForUser(user.id, {
+            sections: ALL_BUNDLE_SECTION_KEYS,
+            includeApiKeys: true,
+          });
+          const clientVer = Number(p.configVersion || 0);
+          const nowTs = Date.now();
+          if (
+            clientVer !== effective.configVersion &&
+            nowTs - (clientInfo.lastAutoPushAt || 0) >= 15_000 &&
+            socket.readyState === socket.OPEN
+          ) {
+            clientInfo.lastAutoPushAt = nowTs;
+            const catchupMsg: CloudWsServerMessage = {
+              type: 'REMOTE_CONFIG_PUSH',
+              payload: {
+                configVersion: effective.configVersion,
+                mode: store.getLastPushMode(),
+                bundle: effective.bundle,
+                forceRoleMode: effective.forceRoleMode,
+                assignedStoreId: effective.assignedStoreId,
+                kpiTargets: effective.kpiTargets,
+                pushedBy: '云端自动补同步',
+                notice: `检测到配置已更新至 v${effective.configVersion}，已自动同步最新话术与暖场库`,
+              },
+            };
+            socket.send(JSON.stringify(catchupMsg));
+          }
         } else if (msg.type === 'CLIENT_EVENT') {
           const ev: OperatorActionEvent = {
             ...msg.payload,

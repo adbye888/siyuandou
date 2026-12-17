@@ -304,7 +304,16 @@ async function saveState(next: AssistantStateBundle): Promise<AssistantStateBund
   await chrome.storage.local.set({ [STORAGE_KEYS.state]: normalized });
   await syncDnrRules(normalized);
   broadcastToUi({ type: 'STATE_CHANGED', payload: normalized });
-  if (activeLiveTabPort) {
+  const notifiedPorts = new Set<chrome.runtime.Port>();
+  for (const [tabId, tabPort] of liveTabPorts.entries()) {
+    notifiedPorts.add(tabPort);
+    try {
+      tabPort.postMessage({ type: 'STATE_CHANGED', payload: normalized });
+    } catch {
+      liveTabPorts.delete(tabId);
+    }
+  }
+  if (activeLiveTabPort && !notifiedPorts.has(activeLiveTabPort)) {
     try {
       activeLiveTabPort.postMessage({ type: 'STATE_CHANGED', payload: normalized });
     } catch {
@@ -448,7 +457,7 @@ async function applyRemoteCloudConfig(payload: {
     cur = applyStoreToState(cur, payload.assignedStoreId);
   }
   const res = applyConfigBundleImport(cur, payload.bundle, {
-    mode: payload.mode || 'merge',
+    mode: payload.mode || 'overwrite',
     preserveLocalApiKeys: true,
   });
   let next = res.nextState;
@@ -484,9 +493,11 @@ async function applyRemoteCloudConfig(payload: {
     payload: { configVersion: payload.configVersion, appliedAt: Date.now() },
   });
   if (payload.notice) {
+    const activeStoreName =
+      saved.stores.find((s) => s.id === saved.activeStoreId)?.name || '默认店铺';
     broadcastCloudNotice({
       id: generateId('notice'),
-      message: payload.notice,
+      message: `${payload.notice}（当前「${activeStoreName}」：暖场 ${saved.warmups.length} 条 · FAQ ${saved.faqs.length} 条）`,
       level: 'info',
       from: payload.pushedBy || '管理员',
       timestamp: Date.now(),
@@ -672,6 +683,7 @@ async function syncFromCloud(forceApply = false): Promise<{ ok: boolean; error?:
       user?: CloudUserPublic;
       token?: string;
       configVersion?: number;
+      mode?: ConfigBundleImportMode;
       bundle?: Parameters<typeof applyConfigBundleImport>[1];
       forceRoleMode?: WorkspaceRoleMode;
       assignedStoreId?: string;
@@ -690,7 +702,7 @@ async function syncFromCloud(forceApply = false): Promise<{ ok: boolean; error?:
     if (forceApply || serverVer !== localVer) {
       const saved = await applyRemoteCloudConfig({
         configVersion: serverVer,
-        mode: 'merge',
+        mode: data.mode || 'overwrite',
         bundle: data.bundle,
         forceRoleMode: data.forceRoleMode,
         assignedStoreId: data.assignedStoreId,
@@ -1108,6 +1120,10 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
   sock.addEventListener('open', async () => {
     cloudWsConnected = true;
     cloudLastError = '';
+    const latestState = await getState();
+    if (latestState.cloudConfig?.autoSyncConfig !== false) {
+      void syncFromCloud(false);
+    }
     void sendExtHeartbeat();
     void flushCloudPendingEvents();
     void flushCloudPendingTopics();
