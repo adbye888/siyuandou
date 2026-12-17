@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ALL_BUNDLE_SECTION_KEYS,
   APP_SEMVER,
@@ -66,6 +66,10 @@ export function RemoteControlView({
   );
   const [targetUserIds, setTargetUserIds] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
+  const [autoSaving, setAutoSaving] = useState(false);
+  const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
+  const latestStateRef = useRef<AssistantStateBundle | null>(null);
+  const saveQueueRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const [benchmarkMode, setBenchmarkMode] = useState<LlmBenchmarkMode>('primary');
   const [benchmarkRuns, setBenchmarkRuns] = useState(3);
   const [benchmarking, setBenchmarking] = useState(false);
@@ -101,12 +105,17 @@ export function RemoteControlView({
   const loadConfig = async () => {
     const res = await cloudAdminApi.getTeamConfig();
     if (res.ok && res.state) {
+      latestStateRef.current = res.state;
       setState(res.state);
       setKpiTargets(res.kpiTargets || DEFAULT_KPI_TARGETS);
       setConfigVersion(res.configVersion);
       if (res.lastPushMode) setPushMode(res.lastPushMode);
     }
   };
+
+  useEffect(() => {
+    latestStateRef.current = state;
+  }, [state]);
 
   useEffect(() => {
     void loadConfig();
@@ -292,36 +301,81 @@ export function RemoteControlView({
     }
   };
 
-  const handleSaveGlobal = async (pushImmediately: boolean) => {
-    setSaving(true);
+  const handleCommitState = async (
+    nextState: AssistantStateBundle,
+    options: { pushImmediately?: boolean; successMessage?: string } = {},
+  ): Promise<boolean> => {
+    latestStateRef.current = nextState;
+    setState(nextState);
+    setAutoSaving(true);
+    const pushNow = Boolean(options.pushImmediately);
     const effectivePushSections =
       section === 'remote_dispatch'
         ? pushSections.length
           ? pushSections
           : ALL_BUNDLE_SECTION_KEYS
         : ALL_BUNDLE_SECTION_KEYS;
-    const res = await cloudAdminApi.saveTeamConfig({
-      state,
-      kpiTargets,
-      notice: noticeText.trim() || undefined,
+
+    const runSave = async (): Promise<boolean> => {
+      try {
+        const res = await cloudAdminApi.saveTeamConfig({
+          state: nextState,
+          kpiTargets,
+          notice: noticeText.trim() || undefined,
+          pushImmediately: pushNow,
+          pushSections: effectivePushSections,
+          pushMode,
+          targetUserIds: targetUserIds.length ? targetUserIds : undefined,
+        });
+        if (res.ok) {
+          setConfigVersion(res.configVersion);
+          setLastSavedAt(Date.now());
+          onStoresUpdated?.(res.state.stores || []);
+          if (latestStateRef.current === nextState) {
+            latestStateRef.current = res.state;
+            setState(res.state);
+          }
+          if (options.successMessage) {
+            onNotify(
+              pushNow
+                ? `${options.successMessage}（已保存 v${res.configVersion} 并实时推送至 ${res.pushedClients} 个在线客户端）`
+                : `${options.successMessage}（已自动保存到服务器 v${res.configVersion}）`,
+            );
+          }
+          return true;
+        }
+        onNotify(res.error || '自动保存到服务器失败，请点击右上角手动保存', true);
+        return false;
+      } catch (err) {
+        onNotify(
+          `自动保存失败：${err instanceof Error ? err.message : String(err)}，请点击右上角重试保存`,
+          true,
+        );
+        return false;
+      }
+    };
+
+    const queued = saveQueueRef.current.then(runSave, runSave);
+    saveQueueRef.current = queued;
+    const ok = await queued;
+    if (saveQueueRef.current === queued) {
+      setAutoSaving(false);
+    }
+    return ok;
+  };
+
+  const handleSaveGlobal = async (pushImmediately: boolean) => {
+    setSaving(true);
+    const targetState = latestStateRef.current || state;
+    if (!targetState) {
+      setSaving(false);
+      return;
+    }
+    await handleCommitState(targetState, {
       pushImmediately,
-      pushSections: effectivePushSections,
-      pushMode,
-      targetUserIds: targetUserIds.length ? targetUserIds : undefined,
+      successMessage: pushImmediately ? '已保存团队配置并远程下发' : '已保存团队配置',
     });
     setSaving(false);
-    if (res.ok) {
-      setConfigVersion(res.configVersion);
-      setState(res.state);
-      onStoresUpdated?.(res.state.stores || []);
-      onNotify(
-        pushImmediately
-          ? `已保存团队配置 v${res.configVersion} 并实时推送至 ${res.pushedClients} 个在线客户端`
-          : `已保存团队配置 v${res.configVersion}`,
-      );
-    } else {
-      onNotify(res.error || '保存失败', true);
-    }
   };
 
   const handleSaveUserOverride = async () => {
@@ -472,6 +526,11 @@ export function RemoteControlView({
 
         {(section !== 'remote_dispatch' || subTab === 'global') && (
           <div className="row wrap">
+            {autoSaving ? (
+              <span className="tag amber">正在自动保存...</span>
+            ) : lastSavedAt ? (
+              <span className="tag ok">✓ 已自动保存到服务器</span>
+            ) : null}
             <select
               className="select"
               style={{ width: 185 }}
@@ -484,14 +543,14 @@ export function RemoteControlView({
             </select>
             <button
               className="btn"
-              disabled={saving}
+              disabled={saving || autoSaving}
               onClick={() => void handleSaveGlobal(false)}
             >
               仅保存团队配置
             </button>
             <button
               className="btn success"
-              disabled={saving}
+              disabled={saving || autoSaving}
               onClick={() => void handleSaveGlobal(true)}
             >
               {saving ? '处理中...' : '保存并立即远程下发给员工'}
@@ -501,7 +560,13 @@ export function RemoteControlView({
       </div>
 
       {section === 'knowledge' && (
-        <KnowledgeLibraryEditor state={state} onChangeState={setState} onNotify={onNotify} />
+        <KnowledgeLibraryEditor
+          state={state}
+          onChangeState={setState}
+          onCommitState={handleCommitState}
+          saving={saving || autoSaving}
+          onNotify={onNotify}
+        />
       )}
 
       {section === 'ai_config' && (

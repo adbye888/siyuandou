@@ -43,6 +43,11 @@ import { cloudAdminApi } from '../api';
 interface KnowledgeLibraryEditorProps {
   state: AssistantStateBundle;
   onChangeState: (next: AssistantStateBundle) => void;
+  onCommitState?: (
+    next: AssistantStateBundle,
+    options?: { pushImmediately?: boolean; successMessage?: string },
+  ) => Promise<boolean>;
+  saving?: boolean;
   onNotify: (msg: string, err?: boolean) => void;
 }
 
@@ -214,6 +219,8 @@ async function copyTextWithFallback(text: string): Promise<boolean> {
 export function KnowledgeLibraryEditor({
   state,
   onChangeState,
+  onCommitState,
+  saving = false,
   onNotify,
 }: KnowledgeLibraryEditorProps) {
   const [subTab, setSubTab] = useState<LibrarySubTab>('products');
@@ -264,6 +271,31 @@ export function KnowledgeLibraryEditor({
   const [newWarmupCat, setNewWarmupCat] = useState(WARMUP_CATEGORY_OPTIONS[0]);
   const [newWarmupText, setNewWarmupText] = useState('');
   const [editingWarmup, setEditingWarmup] = useState<WarmupTopicItem | null>(null);
+
+  const commitState = async (
+    nextState: AssistantStateBundle,
+    options: { pushImmediately?: boolean; successMessage?: string } = {},
+  ): Promise<boolean> => {
+    if (onCommitState) {
+      return onCommitState(nextState, options);
+    }
+    onChangeState(nextState);
+    if (options.successMessage) {
+      onNotify(options.successMessage);
+    }
+    return true;
+  };
+
+  useEffect(() => {
+    const hasUnsavedInlineEditor = Boolean(editingProd || editingDoc || editingFaq || editingWarmup);
+    if (!hasUnsavedInlineEditor && !saving) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [editingProd, editingDoc, editingFaq, editingWarmup, saving]);
 
   const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
   const activeStoreName = activeStore?.name || '默认店铺';
@@ -362,11 +394,13 @@ export function KnowledgeLibraryEditor({
     const draft = inferProductDraftFromLiveItem(item);
     if (existing) {
       const merged = convertLiveProductToKnowledgeItem(item, existing);
-      onChangeState({
-        ...state,
-        products: state.products.map((p) => (p.id === existing.id ? merged : p)),
-      });
-      onNotify(`已将「${item.linkNo}」最新图片、商品 ID 与价格同步到现有参数条目`);
+      void commitState(
+        {
+          ...state,
+          products: state.products.map((p) => (p.id === existing.id ? merged : p)),
+        },
+        { successMessage: `已同步「${item.linkNo}」最新主图、商品 ID 与到手价` },
+      );
       return;
     }
     const created: ProductItem = {
@@ -374,8 +408,10 @@ export function KnowledgeLibraryEditor({
       id: generateId('prod'),
       enabled: true,
     };
-    onChangeState({ ...state, products: [created, ...state.products] });
-    onNotify(`已一键入库「${created.linkNo} · ${created.name.slice(0, 16)}」，点右上角即可保存下发`);
+    void commitState(
+      { ...state, products: [created, ...state.products] },
+      { successMessage: `已一键入库「${created.linkNo} · ${created.name.slice(0, 16)}」` },
+    );
   };
 
   const handleBatchImportMissingLive = () => {
@@ -389,11 +425,13 @@ export function KnowledgeLibraryEditor({
       id: generateId('prod'),
       enabled: true,
     }));
-    onChangeState({
-      ...state,
-      products: [...createdItems, ...state.products],
-    });
-    onNotify(`已批量导入 ${createdItems.length} 款直播商品到「${activeStoreName}」，点击右上角保存并下发生效`);
+    void commitState(
+      {
+        ...state,
+        products: [...createdItems, ...state.products],
+      },
+      { successMessage: `已批量导入 ${createdItems.length} 款直播商品到「${activeStoreName}」` },
+    );
   };
 
   const handleStoreChange = (targetStoreId: string) => {
@@ -424,8 +462,9 @@ export function KnowledgeLibraryEditor({
     setEditingFaq(null);
     setEditingWarmup(null);
     setNewProd(emptyProductDraft(suggestNextLinkNo(nextState.products)));
-    onChangeState(nextState);
-    onNotify(`已将「${preset.label}」套用到当前店铺「${activeStoreName}」，请点击右上角「保存并立即远程下发给员工」`);
+    void commitState(nextState, {
+      successMessage: `已将「${preset.label}」套用到当前店铺「${activeStoreName}」`,
+    });
   };
 
   const handleCopyText = async (text: string, label: string) => {
@@ -614,11 +653,11 @@ export function KnowledgeLibraryEditor({
         added += 1;
       }
     }
-    onChangeState({ ...state, products: nextProducts });
     setTemplatePasteText('');
     setShowImportPanel(false);
-    onNotify(
-      `已解析导入到「${activeStoreName}」：新增 ${added} 个、更新 ${updated} 个链接。请点击右上角保存并下发`,
+    void commitState(
+      { ...state, products: nextProducts },
+      { successMessage: `已解析导入到「${activeStoreName}」：新增 ${added} 个、更新 ${updated} 个链接` },
     );
   };
 
@@ -669,7 +708,9 @@ export function KnowledgeLibraryEditor({
           >
             一键套用专属话术库
           </button>
-          <span className="muted">切换店铺即切换下方全部内容，编辑完请点右上角「保存并立即远程下发给员工」</span>
+          <span className="muted">
+            每条修改或新增点「完成并保存」即自动存入服务器（刷新不丢失）；需要立刻同步给在线员工可点「保存并下发」
+          </span>
         </div>
       </div>
 
@@ -1052,10 +1093,12 @@ export function KnowledgeLibraryEditor({
                       enabled: true,
                     };
                     const nextProducts = [item, ...state.products];
-                    onChangeState({ ...state, products: nextProducts });
                     setSelectedLivePreview(null);
                     setNewProd(emptyProductDraft(suggestNextLinkNo(nextProducts)));
-                    onNotify(`已添加到「${activeStoreName}」：${item.linkNo} · ${item.name}`);
+                    void commitState(
+                      { ...state, products: nextProducts },
+                      { successMessage: `已添加到「${activeStoreName}」：${item.linkNo} · ${item.name}` },
+                    );
                   }}
                 >
                   + 添加到「{activeStoreName}」商品库
@@ -1082,18 +1125,46 @@ export function KnowledgeLibraryEditor({
                         <button
                           type="button"
                           className="btn primary"
-                          onClick={() => {
-                            onChangeState({
-                              ...state,
-                              products: state.products.map((x) =>
-                                x.id === prod.id ? editingProd : x,
-                              ),
-                            });
-                            setEditingProd(null);
-                            onNotify('已更新商品参数草稿，记得点右上角保存并下发');
+                          disabled={saving}
+                          onClick={async () => {
+                            const ok = await commitState(
+                              {
+                                ...state,
+                                products: state.products.map((x) =>
+                                  x.id === prod.id ? editingProd : x,
+                                ),
+                              },
+                              {
+                                pushImmediately: false,
+                                successMessage: `已保存「${editingProd.linkNo || prod.linkNo}」参数`,
+                              },
+                            );
+                            if (ok) setEditingProd(null);
                           }}
                         >
-                          完成编辑
+                          {saving ? '保存中...' : '完成并保存'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn success"
+                          disabled={saving}
+                          onClick={async () => {
+                            const ok = await commitState(
+                              {
+                                ...state,
+                                products: state.products.map((x) =>
+                                  x.id === prod.id ? editingProd : x,
+                                ),
+                              },
+                              {
+                                pushImmediately: true,
+                                successMessage: `已保存「${editingProd.linkNo || prod.linkNo}」参数`,
+                              },
+                            );
+                            if (ok) setEditingProd(null);
+                          }}
+                        >
+                          保存并下发
                         </button>
                         <button
                           type="button"
@@ -1119,7 +1190,7 @@ export function KnowledgeLibraryEditor({
                         type="checkbox"
                         checked={prod.enabled}
                         onChange={(e) =>
-                          onChangeState({
+                          void commitState({
                             ...state,
                             products: state.products.map((x) =>
                               x.id === prod.id ? { ...x, enabled: e.target.checked } : x,
@@ -1174,9 +1245,11 @@ export function KnowledgeLibraryEditor({
                             id: generateId('prod'),
                             enabled: true,
                           };
-                          onChangeState({ ...state, products: [created, ...state.products] });
                           setEditingProd(created);
-                          onNotify(`已复制为「${created.linkNo}」，可直接修改差异参数`);
+                          void commitState(
+                            { ...state, products: [created, ...state.products] },
+                            { successMessage: `已复制为「${created.linkNo}」，可直接修改差异参数` },
+                          );
                         }}
                       >
                         复制为下一链接
@@ -1200,10 +1273,13 @@ export function KnowledgeLibraryEditor({
                         type="button"
                         className="btn danger"
                         onClick={() =>
-                          onChangeState({
-                            ...state,
-                            products: state.products.filter((x) => x.id !== prod.id),
-                          })
+                          void commitState(
+                            {
+                              ...state,
+                              products: state.products.filter((x) => x.id !== prod.id),
+                            },
+                            { successMessage: `已删除「${prod.linkNo || prod.name}」` },
+                          )
                         }
                       >
                         删除
@@ -1340,14 +1416,16 @@ export function KnowledgeLibraryEditor({
                       content: newDocContent.trim(),
                       enabled: true,
                     };
-                    onChangeState({
-                      ...state,
-                      knowledgeDocs: [doc, ...state.knowledgeDocs],
-                    });
                     setNewDocTitle('');
                     setNewDocTags('');
                     setNewDocContent('');
-                    onNotify(`已添加知识到「${activeStoreName}」，记得点右上角保存并下发`);
+                    void commitState(
+                      {
+                        ...state,
+                        knowledgeDocs: [doc, ...state.knowledgeDocs],
+                      },
+                      { successMessage: `已添加知识到「${activeStoreName}」` },
+                    );
                   }}
                 >
                   + 添加到「{activeStoreName}」知识库
@@ -1387,29 +1465,68 @@ export function KnowledgeLibraryEditor({
                     <button
                       type="button"
                       className="btn primary"
-                      onClick={() => {
-                        onChangeState({
-                          ...state,
-                          knowledgeDocs: state.knowledgeDocs.map((d) =>
-                            d.id === doc.id
-                              ? {
-                                  ...d,
-                                  category: editingDoc.category.trim() || '商品链接口径',
-                                  title: editingDoc.title.trim(),
-                                  tags: editingDoc.tagsStr
-                                    .split(/[|｜,，、\s]+/)
-                                    .map((x) => x.trim())
-                                    .filter(Boolean),
-                                  content: editingDoc.content.trim(),
-                                }
-                              : d,
-                          ),
-                        });
-                        setEditingDoc(null);
-                        onNotify('已更新知识库草稿，记得点右上角保存并下发');
+                      disabled={saving}
+                      onClick={async () => {
+                        const ok = await commitState(
+                          {
+                            ...state,
+                            knowledgeDocs: state.knowledgeDocs.map((d) =>
+                              d.id === doc.id
+                                ? {
+                                    ...d,
+                                    category: editingDoc.category.trim() || '商品链接口径',
+                                    title: editingDoc.title.trim(),
+                                    tags: editingDoc.tagsStr
+                                      .split(/[|｜,，、\s]+/)
+                                      .map((x) => x.trim())
+                                      .filter(Boolean),
+                                    content: editingDoc.content.trim(),
+                                  }
+                                : d,
+                            ),
+                          },
+                          {
+                            pushImmediately: false,
+                            successMessage: `已保存知识「${editingDoc.title.trim()}」`,
+                          },
+                        );
+                        if (ok) setEditingDoc(null);
                       }}
                     >
-                      完成编辑
+                      {saving ? '保存中...' : '完成并保存'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn success"
+                      disabled={saving}
+                      onClick={async () => {
+                        const ok = await commitState(
+                          {
+                            ...state,
+                            knowledgeDocs: state.knowledgeDocs.map((d) =>
+                              d.id === doc.id
+                                ? {
+                                    ...d,
+                                    category: editingDoc.category.trim() || '商品链接口径',
+                                    title: editingDoc.title.trim(),
+                                    tags: editingDoc.tagsStr
+                                      .split(/[|｜,，、\s]+/)
+                                      .map((x) => x.trim())
+                                      .filter(Boolean),
+                                    content: editingDoc.content.trim(),
+                                  }
+                                : d,
+                            ),
+                          },
+                          {
+                            pushImmediately: true,
+                            successMessage: `已保存知识「${editingDoc.title.trim()}」`,
+                          },
+                        );
+                        if (ok) setEditingDoc(null);
+                      }}
+                    >
+                      保存并下发
                     </button>
                     <button type="button" className="btn" onClick={() => setEditingDoc(null)}>
                       取消
@@ -1424,7 +1541,7 @@ export function KnowledgeLibraryEditor({
                         type="checkbox"
                         checked={doc.enabled}
                         onChange={(e) =>
-                          onChangeState({
+                          void commitState({
                             ...state,
                             knowledgeDocs: state.knowledgeDocs.map((d) =>
                               d.id === doc.id ? { ...d, enabled: e.target.checked } : d,
@@ -1467,10 +1584,13 @@ export function KnowledgeLibraryEditor({
                         type="button"
                         className="btn danger"
                         onClick={() =>
-                          onChangeState({
-                            ...state,
-                            knowledgeDocs: state.knowledgeDocs.filter((d) => d.id !== doc.id),
-                          })
+                          void commitState(
+                            {
+                              ...state,
+                              knowledgeDocs: state.knowledgeDocs.filter((d) => d.id !== doc.id),
+                            },
+                            { successMessage: `已删除知识「${doc.title}」` },
+                          )
                         }
                       >
                         删除
@@ -1556,11 +1676,13 @@ export function KnowledgeLibraryEditor({
                       enabled: true,
                     };
                     if (faq.keywords.length === 0) faq.keywords = [faq.question];
-                    onChangeState({ ...state, faqs: [faq, ...state.faqs] });
                     setNewFaqQ('');
                     setNewFaqKw('');
                     setNewFaqA('');
-                    onNotify(`已添加 FAQ 到「${activeStoreName}」草稿`);
+                    void commitState(
+                      { ...state, faqs: [faq, ...state.faqs] },
+                      { successMessage: `已添加 FAQ 到「${activeStoreName}」` },
+                    );
                   }}
                 >
                   + 添加到「{activeStoreName}」FAQ
@@ -1602,28 +1724,68 @@ export function KnowledgeLibraryEditor({
                     <button
                       type="button"
                       className="btn primary"
-                      onClick={() => {
-                        onChangeState({
-                          ...state,
-                          faqs: state.faqs.map((f) =>
-                            f.id === faq.id
-                              ? {
-                                  ...f,
-                                  category: editingFaq.category.trim() || '常见问题',
-                                  question: editingFaq.question.trim(),
-                                  keywords: editingFaq.keywordsStr
-                                    .split(/[|｜,，、\s]+/)
-                                    .map((x) => x.trim())
-                                    .filter(Boolean),
-                                  answer: editingFaq.answer.trim(),
-                                }
-                              : f,
-                          ),
-                        });
-                        setEditingFaq(null);
+                      disabled={saving}
+                      onClick={async () => {
+                        const ok = await commitState(
+                          {
+                            ...state,
+                            faqs: state.faqs.map((f) =>
+                              f.id === faq.id
+                                ? {
+                                    ...f,
+                                    category: editingFaq.category.trim() || '常见问题',
+                                    question: editingFaq.question.trim(),
+                                    keywords: editingFaq.keywordsStr
+                                      .split(/[|｜,，、\s]+/)
+                                      .map((x) => x.trim())
+                                      .filter(Boolean),
+                                    answer: editingFaq.answer.trim(),
+                                  }
+                                : f,
+                            ),
+                          },
+                          {
+                            pushImmediately: false,
+                            successMessage: `已保存 FAQ「${editingFaq.question.trim().slice(0, 18)}」`,
+                          },
+                        );
+                        if (ok) setEditingFaq(null);
                       }}
                     >
-                      完成编辑
+                      {saving ? '保存中...' : '完成并保存'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn success"
+                      disabled={saving}
+                      onClick={async () => {
+                        const ok = await commitState(
+                          {
+                            ...state,
+                            faqs: state.faqs.map((f) =>
+                              f.id === faq.id
+                                ? {
+                                    ...f,
+                                    category: editingFaq.category.trim() || '常见问题',
+                                    question: editingFaq.question.trim(),
+                                    keywords: editingFaq.keywordsStr
+                                      .split(/[|｜,，、\s]+/)
+                                      .map((x) => x.trim())
+                                      .filter(Boolean),
+                                    answer: editingFaq.answer.trim(),
+                                  }
+                                : f,
+                            ),
+                          },
+                          {
+                            pushImmediately: true,
+                            successMessage: `已保存 FAQ「${editingFaq.question.trim().slice(0, 18)}」`,
+                          },
+                        );
+                        if (ok) setEditingFaq(null);
+                      }}
+                    >
+                      保存并下发
                     </button>
                     <button type="button" className="btn" onClick={() => setEditingFaq(null)}>
                       取消
@@ -1638,7 +1800,7 @@ export function KnowledgeLibraryEditor({
                         type="checkbox"
                         checked={faq.enabled}
                         onChange={(e) =>
-                          onChangeState({
+                          void commitState({
                             ...state,
                             faqs: state.faqs.map((f) =>
                               f.id === faq.id ? { ...f, enabled: e.target.checked } : f,
@@ -1669,10 +1831,13 @@ export function KnowledgeLibraryEditor({
                         type="button"
                         className="btn danger"
                         onClick={() =>
-                          onChangeState({
-                            ...state,
-                            faqs: state.faqs.filter((f) => f.id !== faq.id),
-                          })
+                          void commitState(
+                            {
+                              ...state,
+                              faqs: state.faqs.filter((f) => f.id !== faq.id),
+                            },
+                            { successMessage: '已删除 FAQ 条目' },
+                          )
                         }
                       >
                         删除
@@ -1733,9 +1898,11 @@ export function KnowledgeLibraryEditor({
                       text: newWarmupText.trim(),
                       enabled: true,
                     };
-                    onChangeState({ ...state, warmups: [item, ...state.warmups] });
                     setNewWarmupText('');
-                    onNotify(`已添加暖场话术到「${activeStoreName}」草稿`);
+                    void commitState(
+                      { ...state, warmups: [item, ...state.warmups] },
+                      { successMessage: `已添加暖场话术到「${activeStoreName}」` },
+                    );
                   }}
                 >
                   + 添加暖场
@@ -1766,15 +1933,42 @@ export function KnowledgeLibraryEditor({
                     <button
                       type="button"
                       className="btn primary"
-                      onClick={() => {
-                        onChangeState({
-                          ...state,
-                          warmups: state.warmups.map((x) => (x.id === w.id ? editingWarmup : x)),
-                        });
-                        setEditingWarmup(null);
+                      disabled={saving}
+                      onClick={async () => {
+                        const ok = await commitState(
+                          {
+                            ...state,
+                            warmups: state.warmups.map((x) => (x.id === w.id ? editingWarmup : x)),
+                          },
+                          {
+                            pushImmediately: false,
+                            successMessage: '已保存暖场话术',
+                          },
+                        );
+                        if (ok) setEditingWarmup(null);
                       }}
                     >
-                      完成
+                      {saving ? '保存中...' : '完成并保存'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn success"
+                      disabled={saving}
+                      onClick={async () => {
+                        const ok = await commitState(
+                          {
+                            ...state,
+                            warmups: state.warmups.map((x) => (x.id === w.id ? editingWarmup : x)),
+                          },
+                          {
+                            pushImmediately: true,
+                            successMessage: '已保存暖场话术',
+                          },
+                        );
+                        if (ok) setEditingWarmup(null);
+                      }}
+                    >
+                      保存并下发
                     </button>
                     <button
                       type="button"
@@ -1793,7 +1987,7 @@ export function KnowledgeLibraryEditor({
                         type="checkbox"
                         checked={w.enabled}
                         onChange={(e) =>
-                          onChangeState({
+                          void commitState({
                             ...state,
                             warmups: state.warmups.map((x) =>
                               x.id === w.id ? { ...x, enabled: e.target.checked } : x,
@@ -1816,10 +2010,13 @@ export function KnowledgeLibraryEditor({
                         type="button"
                         className="btn danger"
                         onClick={() =>
-                          onChangeState({
-                            ...state,
-                            warmups: state.warmups.filter((x) => x.id !== w.id),
-                          })
+                          void commitState(
+                            {
+                              ...state,
+                              warmups: state.warmups.filter((x) => x.id !== w.id),
+                            },
+                            { successMessage: '已删除暖场话术' },
+                          )
                         }
                       >
                         删除
