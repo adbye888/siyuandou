@@ -1682,6 +1682,36 @@ export interface DailyFaqCandidate {
   decidedBy?: string;
 }
 
+export interface WarmupEffectivenessItem {
+  key: string;
+  text: string;
+  sendCount: number;
+  triggeredSendCount: number;
+  triggeredBuyerCount: number;
+  triggeredQuestionCount: number;
+  triggeredOrderCount: number;
+  triggeredGmvYuan: number;
+  liftRate: number;
+  avgBuyerRepliesPerSend: number;
+  verdict: 'high_impact' | 'normal' | 'low_impact';
+  inLibraryWarmupId?: string;
+  enabledInLibrary?: boolean;
+}
+
+export interface MissingProductGapItem {
+  linkNo: string;
+  linkIndex: number;
+  productId?: string;
+  liveTitle?: string;
+  thumbnailUrl?: string;
+  priceText?: string;
+  mentionCount: number;
+  lookCount: number;
+  unmatchedSampleQuestions: string[];
+  missingFields: string[];
+  inLibraryProductId?: string;
+}
+
 export interface StoreDailyDigest {
   storeId: string;
   storeName: string;
@@ -1716,6 +1746,8 @@ export interface StoreDailyDigest {
   actionItems: string[];
   warmupCandidates: DailyWarmupCandidate[];
   faqCandidates: DailyFaqCandidate[];
+  warmupEffectiveness?: WarmupEffectivenessItem[];
+  missingProductGaps?: MissingProductGapItem[];
 }
 
 export interface DailyDigestReport {
@@ -1728,8 +1760,12 @@ export interface DailyDigestReport {
   totalBuyerQuestions: number;
   pendingWarmupCount: number;
   pendingFaqCount: number;
+  missingProductGapCount?: number;
+  lowImpactWarmupCount?: number;
   stores: StoreDailyDigest[];
 }
+
+export type DailyDigestWebhookType = 'auto' | 'feishu' | 'wecom' | 'dingtalk' | 'generic';
 
 export interface DailyDigestConfig {
   enabled: boolean;
@@ -1739,6 +1775,11 @@ export interface DailyDigestConfig {
   maxFaqCandidatesPerStore: number;
   minAskCount: number;
   autoSkipExistingWarmups: boolean;
+  notifyWebhookUrl?: string;
+  notifyWebhookType?: DailyDigestWebhookType;
+  notifyAdminBaseUrl?: string;
+  lastNotifyAt?: number;
+  lastNotifyError?: string;
   lastAutoRunDate?: string;
   updatedAt?: number;
   updatedBy?: string;

@@ -10,6 +10,7 @@ import {
   aggregateTopicInsights,
   analyzeLiveProducts,
   applyStoreToState,
+  buildDailyDigestWebhookPayload,
   buildLiveTimelineAnalytics,
   classifyTopicMessage,
   computeOperatorKpi,
@@ -51,6 +52,8 @@ import {
   type ConfigBundlePackage,
   type ConfigBundleSectionKey,
   type DailyDigestConfig,
+  type DailyDigestReport,
+  type DailyDigestWebhookType,
   type ExtensionLatestInfo,
   type ExtensionPreconfig,
   type ExtensionUpdateInfo,
@@ -472,6 +475,71 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       pushedSockets += 1;
     }
     return pushedSockets;
+  };
+
+  const sendDailyDigestWebhook = async (
+    report: DailyDigestReport,
+    config: DailyDigestConfig,
+    persistStatus = true,
+  ): Promise<{
+    ok: boolean;
+    platform: DailyDigestWebhookType;
+    status: number;
+    error?: string;
+  }> => {
+    const url = String(config.notifyWebhookUrl || '').trim();
+    if (!/^https?:\/\/\S+$/i.test(url)) {
+      return {
+        ok: false,
+        platform: config.notifyWebhookType || 'auto',
+        status: 0,
+        error: '请填写以 http:// 或 https:// 开头的飞书 / 企业微信 / 钉钉机器人 Webhook 地址',
+      };
+    }
+    const { platform, body: webhookBody } = buildDailyDigestWebhookPayload(report, config);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(webhookBody),
+        signal: controller.signal,
+      });
+      const rawText = await resp.text().catch(() => '');
+      let appError = '';
+      if (rawText) {
+        try {
+          const parsed = JSON.parse(rawText) as Record<string, unknown>;
+          const code = parsed.errcode ?? parsed.code ?? parsed.StatusCode;
+          if (typeof code === 'number' && code !== 0) {
+            appError = String(parsed.errmsg || parsed.msg || parsed.StatusMessage || `错误码 ${code}`);
+          }
+        } catch {
+          // non-JSON response body is fine when HTTP status is 2xx
+        }
+      }
+      const ok = resp.ok && !appError;
+      const error = ok ? '' : appError || `HTTP ${resp.status}${rawText ? `: ${rawText.slice(0, 140)}` : ''}`;
+      if (persistStatus) {
+        store.updateDailyDigestConfig(
+          { lastNotifyAt: Date.now(), lastNotifyError: error },
+          'webhook_notifier',
+        );
+      }
+      return { ok, platform, status: resp.status, ...(error ? { error } : {}) };
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      if (persistStatus) {
+        store.updateDailyDigestConfig(
+          { lastNotifyAt: Date.now(), lastNotifyError: error },
+          'webhook_notifier',
+        );
+      }
+      return { ok: false, platform, status: 0, error };
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   const authenticateRequest = (
@@ -1092,7 +1160,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         }
         const pushedClients = pushConfigToConnectedUsers({
           sections: ['llmPrompts', 'stores'],
-          mode: 'overwrite',
+          mode: 'merge',
           pushedBy: user.displayName || user.username,
         });
         sendJson(res, 200, { ...result, item, pushedClients });
@@ -1544,7 +1612,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         if (body.pushToClients !== false) {
           pushedClients = pushConfigToConnectedUsers({
             sections: ['filterConfig', 'stores'],
-            mode: 'overwrite',
+            mode: 'merge',
             pushedBy: auth.claims.displayName,
             notice: '管理员更新了暖场自发账号过滤名单',
           });
@@ -1723,7 +1791,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         if (body.pushToClients !== false) {
           pushedClients = pushConfigToConnectedUsers({
             sections: ['stores', 'products'],
-            mode: 'overwrite',
+            mode: 'merge',
             pushedBy: auth.claims.displayName,
             notice: `管理员从直播中控同步导入了 ${addedCount + updatedCount} 个商品到知识库`,
           });
@@ -1873,6 +1941,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             category?: string;
             keywords?: string[];
           }>;
+          disableWarmupIds?: string[];
           pushToClients?: boolean;
         }>(req);
         if (!body.date || !body.storeId) {
@@ -1885,6 +1954,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             storeId: body.storeId,
             warmupActions: Array.isArray(body.warmupActions) ? body.warmupActions : [],
             faqActions: Array.isArray(body.faqActions) ? body.faqActions : [],
+            disableWarmupIds: Array.isArray(body.disableWarmupIds) ? body.disableWarmupIds : [],
           },
           auth.claims.displayName || auth.claims.username,
         );
@@ -1894,17 +1964,20 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         }
         let pushedClients = 0;
         if (
-          (decision.addedWarmupCount > 0 || decision.addedFaqCount > 0) &&
+          (decision.addedWarmupCount > 0 ||
+            decision.addedFaqCount > 0 ||
+            decision.disabledWarmupCount > 0) &&
           body.pushToClients !== false
         ) {
           const parts: string[] = [];
           if (decision.addedWarmupCount > 0) parts.push(`暖场 +${decision.addedWarmupCount} 条`);
           if (decision.addedFaqCount > 0) parts.push(`FAQ +${decision.addedFaqCount} 条`);
+          if (decision.disabledWarmupCount > 0) parts.push(`停用低效暖场 ${decision.disabledWarmupCount} 条`);
           pushedClients = pushConfigToConnectedUsers({
             sections: ['stores', 'warmups', 'faqs'],
-            mode: 'overwrite',
+            mode: 'merge',
             pushedBy: auth.claims.displayName || auth.claims.username,
-            notice: `管理员已从每日复盘推荐入库（${parts.join('、')}）`,
+            notice: `管理员已从每日复盘增量更新话术（${parts.join('、')}）`,
           });
         }
         const counts = store.getPendingDigestCounts();
@@ -1913,6 +1986,95 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           pushedClients,
           digests: store.listDailyDigests(),
           ...counts,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/daily-digests/quick-fill-product' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          date?: string;
+          storeId?: string;
+          linkNo?: string;
+          name?: string;
+          douyinProductId?: string;
+          thumbnailUrl?: string;
+          productType?: string;
+          dimensions?: string;
+          material?: string;
+          colors?: string;
+          installationInfo?: string;
+          courier?: string;
+          shipFrom?: string;
+          shipTime?: string;
+          freeShipping?: string;
+          afterSales?: string;
+          priceInfo?: string;
+          sellingPoints?: string;
+          pushToClients?: boolean;
+        }>(req);
+        if (!body.storeId || !body.linkNo) {
+          sendJson(res, 400, { ok: false, error: '缺少 storeId 或 linkNo 参数' });
+          return;
+        }
+        const actor = auth.claims.displayName || auth.claims.username;
+        const result = store.quickFillStoreProduct(
+          { ...body, storeId: body.storeId, linkNo: body.linkNo },
+          actor,
+        );
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return;
+        }
+        let pushedClients = 0;
+        if (body.pushToClients !== false) {
+          pushedClients = pushConfigToConnectedUsers({
+            sections: ['stores', 'products'],
+            mode: 'merge',
+            pushedBy: actor,
+            notice: `管理员已快捷补齐 ${result.product?.linkNo || body.linkNo} 商品参数（增量同步）`,
+          });
+        }
+        const counts = store.getPendingDigestCounts();
+        sendJson(res, 200, {
+          ...result,
+          pushedClients,
+          digests: store.listDailyDigests(),
+          ...counts,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/daily-digests/test-notify' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          date?: string;
+          webhookUrl?: string;
+          webhookType?: DailyDigestWebhookType;
+          adminBaseUrl?: string;
+        }>(req);
+        const targetDate = body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+          ? body.date
+          : formatDateKey();
+        const actor = auth.claims.displayName || auth.claims.username;
+        const report =
+          store.getDailyDigest(targetDate) ||
+          store.listDailyDigests()[0] ||
+          store.generateDailyDigest(targetDate, actor, 'manual');
+        const currentCfg = store.getDailyDigestConfig();
+        const mergedCfg: DailyDigestConfig = {
+          ...currentCfg,
+          ...(body.webhookUrl !== undefined ? { notifyWebhookUrl: body.webhookUrl } : {}),
+          ...(body.webhookType !== undefined ? { notifyWebhookType: body.webhookType } : {}),
+          ...(body.adminBaseUrl !== undefined ? { notifyAdminBaseUrl: body.adminBaseUrl } : {}),
+        };
+        const sent = await sendDailyDigestWebhook(report, mergedCfg, true);
+        sendJson(res, sent.ok ? 200 : 502, {
+          ...sent,
+          date: report.date,
+          config: store.getDailyDigestConfig(),
         });
         return;
       }
@@ -2334,7 +2496,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           pushedClients = pushConfigToConnectedUsers({
             targetUserIds: body.targetUserIds,
             sections: body.pushSections,
-            mode: body.pushMode || 'overwrite',
+            mode: body.pushMode || 'merge',
             pushedBy: auth.claims.displayName,
             notice: body.notice || '管理员远程更新了团队配置并已下发',
           });
@@ -2472,7 +2634,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const pushedClients = pushConfigToConnectedUsers({
           targetUserIds: body.targetUserIds,
           sections: body.sections,
-          mode: body.mode || 'overwrite',
+          mode: body.mode || 'merge',
           pushedBy: auth.claims.displayName,
           notice: body.notice || '管理员远程同步了最新团队配置',
         });
@@ -2748,9 +2910,12 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           store.queryTopicRecords({ date: yesterday }).length > 0 ||
           store.queryLiveMetrics({ date: yesterday }).length > 0;
         if (hasYesterdayData) {
-          store.generateDailyDigest(yesterday, '每日自动复盘', 'auto');
+          const generated = store.generateDailyDigest(yesterday, '每日自动复盘', 'auto');
           store.updateDailyDigestConfig({ lastAutoRunDate: yesterday }, 'auto_scheduler');
           console.log(`[cloud-server] 已自动补生成昨日 (${yesterday}) 直播复盘与暖场推荐`);
+          if (cfg.notifyWebhookUrl?.trim()) {
+            void sendDailyDigestWebhook(generated, cfg, true);
+          }
         }
       }
 
@@ -2761,9 +2926,12 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           store.queryTopicRecords({ date: targetDate }).length > 0 ||
           store.queryLiveMetrics({ date: targetDate }).length > 0;
         if (hasTargetData) {
-          store.generateDailyDigest(targetDate, '每日自动复盘', 'auto');
+          const generated = store.generateDailyDigest(targetDate, '每日自动复盘', 'auto');
           store.updateDailyDigestConfig({ lastAutoRunDate: targetDate }, 'auto_scheduler');
           console.log(`[cloud-server] 已自动生成 ${targetDate} 每日直播复盘与暖场推荐`);
+          if (cfg.notifyWebhookUrl?.trim()) {
+            void sendDailyDigestWebhook(generated, cfg, true);
+          }
         }
       }
     } catch (err) {

@@ -1019,4 +1019,70 @@ pre.diag {
 .console-summary-bar.expanded {
   margin-bottom: 4px;
 }
+
+.hi-banner {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.52);
+  background: linear-gradient(90deg, rgba(180, 83, 9, 0.34), rgba(15, 23, 42, 0.94));
+  color: #fef3c7;
+  font-size: 11px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.hi-banner.hi-urgent {
+  border-color: rgba(239, 68, 68, 0.85);
+  background: linear-gradient(90deg, rgba(185, 28, 28, 0.45), rgba(24, 16, 22, 0.96));
+  color: #fee2e2;
+  animation: hiPulse 1.4s ease-in-out infinite;
+}
+
+.card.hi-priority {
+  border-color: rgba(245, 158, 11, 0.6);
+  box-shadow: inset 3px 0 0 #f59e0b;
+}
+
+.card.hi-overdue {
+  border-color: rgba(239, 68, 68, 0.85);
+  box-shadow: inset 3px 0 0 #ef4444;
+  background: rgba(127, 29, 29, 0.18);
+}
+
+.tag.hi-wait {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.42);
+}
+
+.tag.hi-wait.overdue {
+  background: rgba(239, 68, 68, 0.28);
+  color: #fecaca;
+  border-color: rgba(239, 68, 68, 0.72);
+  font-weight: 700;
+}
+
+.explaining-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(234, 88, 12, 0.22);
+  border: 1px solid rgba(251, 146, 60, 0.55);
+  color: #fed7aa;
+}
+
+@keyframes hiPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.42); }
+  50% { box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.12); }
+}
 `;

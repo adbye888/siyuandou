@@ -929,6 +929,7 @@ export function buildModeratorMessages(
   knowledgeDocs: KnowledgeDocItem[] = [],
   options: Omit<ProductSelectionOptions, 'maxProducts'> & {
     recentAnchorAnnouncements?: string[];
+    explainingSummary?: string;
   } = {},
 ): ChatMessagePayload[] {
   const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
@@ -950,6 +951,10 @@ export function buildModeratorMessages(
     anchorAnnouncements.length > 0
       ? anchorAnnouncements.map((line, i) => `${i + 1}. ${line}`).join('\n')
       : '';
+  const explainingSummary = String(options.explainingSummary || '').trim();
+  const explainingBanner = explainingSummary
+    ? `【主播当前正在讲解】${explainingSummary}（若买家问“这款/这个/镜头前/视频里”且未指定其他链接号，默认指此款）`
+    : '';
   const combinedQuery = [...userContext.map((u) => u.text), comment.text].join(' ');
 
   const selection: ProductSelectionResult = smartFilter
@@ -1012,9 +1017,13 @@ export function buildModeratorMessages(
       config.promptVariables,
     );
 
-    const user = announcementsBlock
-      ? `【本场直播间主播/公屏最新活动口播（如与常规说明冲突以本场为准）】\n${announcementsBlock}\n\n${baseUser}`
-      : baseUser;
+    const prefixBlocks = [
+      explainingBanner,
+      announcementsBlock
+        ? `【本场直播间主播/公屏最新活动口播（如与常规说明冲突以本场为准）】\n${announcementsBlock}`
+        : '',
+    ].filter(Boolean);
+    const user = prefixBlocks.length > 0 ? `${prefixBlocks.join('\n\n')}\n\n${baseUser}` : baseUser;
 
     return [
       { role: 'system', content: system },
@@ -1052,6 +1061,9 @@ export function buildModeratorMessages(
   let user: string;
   if (template === DEFAULT_USER_PROMPT_TEMPLATE) {
     const userSections: string[] = [];
+    if (explainingBanner) {
+      userSections.push(explainingBanner);
+    }
     if (enabledVariables.has('product_catalog')) {
       userSections.push(`【商品与参数库${catalogLabel}】\n${productCatalogText}`);
     }
@@ -1100,9 +1112,13 @@ export function buildModeratorMessages(
       },
       config.promptVariables,
     );
-    user = announcementsBlock
-      ? `【本场直播间主播/公屏最新活动口播（如与常规说明冲突以本场为准）】\n${announcementsBlock}\n\n${rendered}`
-      : rendered;
+    const prefixBlocks = [
+      explainingBanner,
+      announcementsBlock
+        ? `【本场直播间主播/公屏最新活动口播（如与常规说明冲突以本场为准）】\n${announcementsBlock}`
+        : '',
+    ].filter(Boolean);
+    user = prefixBlocks.length > 0 ? `${prefixBlocks.join('\n\n')}\n\n${rendered}` : rendered;
   }
 
   return [
@@ -1118,6 +1134,9 @@ export function buildWarmupMessages(
   recentViewerTopics: string[],
   config: LlmConfig,
   knowledgeDocs: KnowledgeDocItem[] = [],
+  options: Omit<ProductSelectionOptions, 'maxProducts'> & {
+    explainingSummary?: string;
+  } = {},
 ): ChatMessagePayload[] {
   const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
   const cacheOptimized = config.promptCacheOptimized !== false;
@@ -1130,9 +1149,16 @@ export function buildWarmupMessages(
       : DEFAULT_PROMPT_VARIABLES,
   );
   const forbiddenBlock = formatForbiddenPhrasesPromptBlock(config.forbiddenPhrases);
-  const query = recentViewerTopics.join(' ');
+  const explainingSummary = String(options.explainingSummary || '').trim();
+  const explainingWarmupBanner = explainingSummary
+    ? `【主播当前正在讲解】${explainingSummary}（请优先生成 2~3 条围绕该讲解款尺寸、材质、颜色、安装或活动的自然买家短问）`
+    : '';
+  const query = [explainingSummary, ...recentViewerTopics].filter(Boolean).join(' ');
   const selectedProducts = smartFilter
-    ? selectRelevantProductsForComment(products, query, { maxProducts: warmupCap }).selected
+    ? selectRelevantProductsForComment(products, query, {
+        ...options,
+        maxProducts: warmupCap,
+      }).selected
     : products.filter((p) => p.enabled);
 
   const template =
@@ -1149,7 +1175,7 @@ export function buildWarmupMessages(
       .filter(Boolean)
       .join('\n\n');
 
-    const user = renderPromptTemplate(
+    const baseWarmupUser = renderPromptTemplate(
       template,
       {
         audience_name: '',
@@ -1166,6 +1192,7 @@ export function buildWarmupMessages(
       },
       config.promptVariables,
     );
+    const user = explainingWarmupBanner ? `${explainingWarmupBanner}\n\n${baseWarmupUser}` : baseWarmupUser;
 
     return [
       { role: 'system', content: system },
@@ -1197,6 +1224,9 @@ export function buildWarmupMessages(
   let user: string;
   if (template === DEFAULT_WARMUP_USER_PROMPT_TEMPLATE) {
     const sections: string[] = [];
+    if (explainingWarmupBanner) {
+      sections.push(explainingWarmupBanner);
+    }
     if (enabledVariables.has('product_catalog')) {
       sections.push(`【商品与参数库】\n${productText}`);
     }
@@ -1211,7 +1241,7 @@ export function buildWarmupMessages(
     );
     user = sections.join('\n\n').trim();
   } else {
-    user = renderPromptTemplate(
+    const renderedWarmup = renderPromptTemplate(
       template,
       {
         audience_name: '',
@@ -1227,6 +1257,7 @@ export function buildWarmupMessages(
       },
       config.promptVariables,
     );
+    user = explainingWarmupBanner ? `${explainingWarmupBanner}\n\n${renderedWarmup}` : renderedWarmup;
   }
 
   return [

@@ -30,10 +30,14 @@ import type {
   CloudTopicRecord,
   DailyDigestConfig,
   DailyDigestReport,
+  DailyDigestWebhookType,
   DailyFaqCandidate,
   DailyWarmupCandidate,
+  MissingProductGapItem,
+  OperatorActionEvent,
   StoreDailyDigest,
   StoreProfile,
+  WarmupEffectivenessItem,
 } from './types.js';
 
 export const DEFAULT_DAILY_DIGEST_CONFIG: DailyDigestConfig = {
@@ -79,6 +83,27 @@ export function normalizeDailyDigestConfig(
       raw.autoSkipExistingWarmups !== undefined
         ? Boolean(raw.autoSkipExistingWarmups)
         : base.autoSkipExistingWarmups,
+    notifyWebhookUrl:
+      typeof raw.notifyWebhookUrl === 'string' && raw.notifyWebhookUrl.trim()
+        ? raw.notifyWebhookUrl.trim().slice(0, 500)
+        : undefined,
+    notifyWebhookType:
+      raw.notifyWebhookType === 'feishu' ||
+      raw.notifyWebhookType === 'wecom' ||
+      raw.notifyWebhookType === 'dingtalk' ||
+      raw.notifyWebhookType === 'generic' ||
+      raw.notifyWebhookType === 'auto'
+        ? raw.notifyWebhookType
+        : 'auto',
+    notifyAdminBaseUrl:
+      typeof raw.notifyAdminBaseUrl === 'string' && raw.notifyAdminBaseUrl.trim()
+        ? raw.notifyAdminBaseUrl.trim().replace(/\/+$/, '').slice(0, 200)
+        : undefined,
+    lastNotifyAt: typeof raw.lastNotifyAt === 'number' ? raw.lastNotifyAt : undefined,
+    lastNotifyError:
+      typeof raw.lastNotifyError === 'string' && raw.lastNotifyError.trim()
+        ? raw.lastNotifyError.trim().slice(0, 240)
+        : undefined,
     lastAutoRunDate:
       typeof raw.lastAutoRunDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.lastAutoRunDate)
         ? raw.lastAutoRunDate
@@ -199,6 +224,7 @@ export interface BuildDailyDigestParams {
   topics: CloudTopicRecord[];
   metricsSnapshots?: CloudLiveMetricsRecord[];
   liveProducts?: CloudLiveProductRecord[];
+  events?: OperatorActionEvent[];
   teamState: AssistantStateBundle;
   config?: Partial<DailyDigestConfig>;
   existingReport?: DailyDigestReport | null;
@@ -229,6 +255,7 @@ export function buildDailyDigestReport(params: BuildDailyDigestParams): DailyDig
     topics: CloudTopicRecord[];
     snapshots: CloudLiveMetricsRecord[];
     products: CloudLiveProductRecord[];
+    events: OperatorActionEvent[];
   };
   const storeBuckets = new Map<string, StoreBucket>();
   const ensureStoreBucket = (ref: {
@@ -247,6 +274,7 @@ export function buildDailyDigestReport(params: BuildDailyDigestParams): DailyDig
         topics: [],
         snapshots: [],
         products: [],
+        events: [],
       };
       storeBuckets.set(resolved.storeId, bucket);
     }
@@ -261,6 +289,15 @@ export function buildDailyDigestReport(params: BuildDailyDigestParams): DailyDig
   }
   for (const prod of params.liveProducts || []) {
     ensureStoreBucket(prod).products.push(prod);
+  }
+  for (const ev of params.events || []) {
+    if (ev.actionType !== 'warmup_fill' && ev.actionType !== 'ai_warmup') continue;
+    ensureStoreBucket({
+      storeId: ev.storeId,
+      storeName: ev.storeName,
+      roomId: ev.roomId,
+      roomTitle: ev.roomTitle,
+    }).events.push(ev);
   }
 
   const existingByStore = new Map<string, StoreDailyDigest>();
@@ -622,6 +659,15 @@ export function buildDailyDigestReport(params: BuildDailyDigestParams): DailyDig
       const numMatch = String(p.linkNo || p.linkIndex).match(/(\d+)/);
       if (numMatch) productTitleByLink.set(`${Number(numMatch[1])}号`, p.title);
     }
+    const productByLinkNum = new Map<number, CloudLiveProductRecord>();
+    for (const p of bucket.products) {
+      const numMatch = String(p.linkNo || p.linkIndex).match(/(\d+)/);
+      if (numMatch) {
+        const ln = Number(numMatch[1]);
+        productTitleByLink.set(`${ln}号`, p.title);
+        if (!productByLinkNum.has(ln)) productByLinkNum.set(ln, p);
+      }
+    }
     const hotMentionedLinks = [...linkMentions.values()]
       .sort((a, b) => b.mentionCount - a.mentionCount || b.lookCount - a.lookCount)
       .slice(0, 6)
@@ -629,6 +675,167 @@ export function buildDailyDigestReport(params: BuildDailyDigestParams): DailyDig
         ...item,
         title: productTitleByLink.get(item.linkNo),
       }));
+
+    // 3) Warmup lift effectiveness: correlate warmup_fill / ai_warmup events with 90s genuine buyer comments & 3m order spikes
+    const warmupSendMap = new Map<
+      string,
+      {
+        key: string;
+        text: string;
+        sendCount: number;
+        triggeredSendCount: number;
+        triggeredBuyerCount: number;
+        triggeredQuestionCount: number;
+        triggeredOrderCount: number;
+        triggeredGmvYuan: number;
+      }
+    >();
+    const sortedGenuineBuyers = [...genuineBuyerRecords].sort(
+      (a, b) => (a.timestamp || 0) - (b.timestamp || 0),
+    );
+    const orderSpikes = timeline?.orderSpikes || [];
+    for (const ev of bucket.events) {
+      const cleanPreview = cleanWarmupCandidateText(ev.textPreview || '');
+      const key = normalizeWarmupTextKey(cleanPreview);
+      if (key.length < 4) continue;
+      const t0 = ev.timestamp || 0;
+      const windowEnd = t0 + 90_000;
+      const orderEnd = t0 + 180_000;
+      let buyerHits = 0;
+      let questionHits = 0;
+      for (const b of sortedGenuineBuyers) {
+        const ts = b.timestamp || 0;
+        if (ts < t0 + 2_000) continue;
+        if (ts > windowEnd) break;
+        buyerHits += 1;
+        if (b.isQuestion) questionHits += 1;
+      }
+      let spikeOrders = 0;
+      let spikeGmv = 0;
+      for (const sp of orderSpikes) {
+        if (sp.timestamp >= t0 && sp.timestamp <= orderEnd) {
+          spikeOrders += sp.deltaOrders || 0;
+          spikeGmv += sp.deltaGmvYuan || 0;
+        }
+      }
+      const cur = warmupSendMap.get(key) || {
+        key,
+        text: cleanPreview,
+        sendCount: 0,
+        triggeredSendCount: 0,
+        triggeredBuyerCount: 0,
+        triggeredQuestionCount: 0,
+        triggeredOrderCount: 0,
+        triggeredGmvYuan: 0,
+      };
+      cur.sendCount += 1;
+      if (buyerHits > 0) cur.triggeredSendCount += 1;
+      cur.triggeredBuyerCount += buyerHits;
+      cur.triggeredQuestionCount += questionHits;
+      cur.triggeredOrderCount += spikeOrders;
+      cur.triggeredGmvYuan = Number((cur.triggeredGmvYuan + spikeGmv).toFixed(2));
+      if (cleanPreview.length > cur.text.length) cur.text = cleanPreview;
+      warmupSendMap.set(key, cur);
+    }
+
+    const warmupEffectiveness: WarmupEffectivenessItem[] = [...warmupSendMap.values()]
+      .map((item) => {
+        const liftRate = item.sendCount > 0 ? item.triggeredSendCount / item.sendCount : 0;
+        const avgBuyerRepliesPerSend =
+          item.sendCount > 0 ? Number((item.triggeredBuyerCount / item.sendCount).toFixed(2)) : 0;
+        const matchedLib = storeWarmups.find((w) => {
+          const wk = normalizeWarmupTextKey(w.text);
+          return wk === item.key || (item.key.length >= 6 && wk.startsWith(item.key));
+        });
+        const verdict: WarmupEffectivenessItem['verdict'] =
+          liftRate >= 0.5 || item.triggeredOrderCount > 0 || avgBuyerRepliesPerSend >= 2
+            ? 'high_impact'
+            : (item.sendCount >= 2 &&
+                  item.triggeredSendCount === 0 &&
+                  item.triggeredOrderCount === 0) ||
+                (item.sendCount >= 3 && liftRate <= 0.2 && item.triggeredOrderCount === 0)
+              ? 'low_impact'
+              : 'normal';
+        return {
+          ...item,
+          liftRate: Number(liftRate.toFixed(3)),
+          avgBuyerRepliesPerSend,
+          verdict,
+          inLibraryWarmupId: matchedLib?.id,
+          enabledInLibrary: matchedLib ? matchedLib.enabled !== false : undefined,
+        };
+      })
+      .sort(
+        (a, b) =>
+          b.triggeredOrderCount - a.triggeredOrderCount ||
+          b.liftRate - a.liftRate ||
+          b.sendCount - a.sendCount,
+      )
+      .slice(0, 20);
+
+    // 4) Hot mentioned links missing critical product library parameters (dimensions/material/colors/install/shipping)
+    const storeProducts = effectiveState.products || [];
+    const unmatchedByLinkNum = new Map<number, string[]>();
+    for (const rec of genuineBuyerRecords) {
+      if (!rec.isQuestion || rec.matchedFaqId) continue;
+      for (const num of extractMentionedLinkNumbers(rec.text)) {
+        const arr = unmatchedByLinkNum.get(num) || [];
+        if (arr.length < 3 && !arr.includes(rec.text.trim())) {
+          arr.push(rec.text.trim());
+        }
+        unmatchedByLinkNum.set(num, arr);
+      }
+    }
+
+    const missingProductGaps: MissingProductGapItem[] = [];
+    for (const [linkNum, stat] of linkMentions.entries()) {
+      const sampleQs = unmatchedByLinkNum.get(linkNum) || [];
+      if (stat.mentionCount < 2 && sampleQs.length === 0) continue;
+      const liveProd = productByLinkNum.get(linkNum);
+      const libProd = storeProducts.find((p) => {
+        if (liveProd?.productId && p.douyinProductId && p.douyinProductId.trim() === liveProd.productId.trim()) {
+          return true;
+        }
+        const m = String(p.linkNo || '').match(/(\d+)/);
+        return Boolean(m && Number(m[1]) === linkNum);
+      });
+      const missingFields: string[] = [];
+      if (!libProd) {
+        missingFields.push('未录入商品库', '尺寸规格', '材质工艺', '安装说明', '发货时效');
+      } else {
+        if (!String(libProd.dimensions || '').trim()) missingFields.push('尺寸规格');
+        if (!String(libProd.material || '').trim()) missingFields.push('材质工艺');
+        if (!String(libProd.colors || '').trim()) missingFields.push('可选颜色');
+        if (!String(libProd.installationInfo || '').trim()) missingFields.push('安装说明');
+        if (!String(libProd.shippingInfo || '').trim() && !String(libProd.shipFrom || '').trim()) {
+          missingFields.push('发货地/时效');
+        }
+      }
+      if (!libProd || missingFields.length >= 2) {
+        missingProductGaps.push({
+          linkNo: `${linkNum}号链接`,
+          linkIndex: linkNum,
+          productId: liveProd?.productId || libProd?.douyinProductId,
+          liveTitle: liveProd?.title || libProd?.name,
+          thumbnailUrl: liveProd?.thumbnailUrl || libProd?.thumbnailUrl,
+          priceText:
+            liveProd?.priceText ||
+            (liveProd?.minPriceYuan ? `¥${liveProd.minPriceYuan}` : libProd?.priceInfo || undefined),
+          mentionCount: stat.mentionCount,
+          lookCount: stat.lookCount,
+          unmatchedSampleQuestions: sampleQs,
+          missingFields,
+          inLibraryProductId: libProd?.id,
+        });
+      }
+    }
+    missingProductGaps.sort(
+      (a, b) => b.mentionCount - a.mentionCount || b.missingFields.length - a.missingFields.length,
+    );
+    const trimmedProductGaps = missingProductGaps.slice(0, 10);
+    const lowImpactWarmups = warmupEffectiveness.filter(
+      (w) => w.verdict === 'low_impact' && w.enabledInLibrary !== false,
+    );
 
     const faqHitRate = totalBuyerQuestions > 0 ? faqHitCount / totalBuyerQuestions : 0;
     const replyRate =
@@ -681,6 +888,16 @@ export function buildDailyDigestReport(params: BuildDailyDigestParams): DailyDig
         `有 ${pendingFaqsCount} 条未命中 FAQ 的高频疑问待补充（最高频：「${trimmedFaqs[0].question}」出现 ${trimmedFaqs[0].unmatchedCount} 次）。`,
       );
     }
+    if (trimmedProductGaps.length > 0) {
+      actionItems.push(
+        `发现 ${trimmedProductGaps.length} 个高频咨询链接缺少核心商品参数（如 ${trimmedProductGaps[0].linkNo} 缺「${trimmedProductGaps[0].missingFields.slice(0, 3).join('/')}」），建议点击快捷补齐让 AI 秒答精准。`,
+      );
+    }
+    if (lowImpactWarmups.length > 0) {
+      actionItems.push(
+        `有 ${lowImpactWarmups.length} 条暖场发过多次但 90 秒内撬动率偏低（如「${lowImpactWarmups[0].text}」），建议一键停用换新。`,
+      );
+    }
     if (highIntentBuyerCount > 0 && replyRate < 0.5) {
       actionItems.push(
         `本场含 ${highIntentBuyerCount} 条高意向买家互动但中控填回率偏低（${Math.round(replyRate * 100)}%），建议次日重点开启中控台高意向筛选。`,
@@ -716,6 +933,8 @@ export function buildDailyDigestReport(params: BuildDailyDigestParams): DailyDig
       actionItems,
       warmupCandidates: trimmedWarmups,
       faqCandidates: trimmedFaqs,
+      warmupEffectiveness,
+      missingProductGaps: trimmedProductGaps,
     });
   }
 
@@ -739,6 +958,18 @@ export function buildDailyDigestReport(params: BuildDailyDigestParams): DailyDig
     (sum, s) => sum + s.faqCandidates.filter((f) => f.status === 'pending').length,
     0,
   );
+  const missingProductGapCount = storeDigests.reduce(
+    (sum, s) => sum + (s.missingProductGaps?.length || 0),
+    0,
+  );
+  const lowImpactWarmupCount = storeDigests.reduce(
+    (sum, s) =>
+      sum +
+      (s.warmupEffectiveness || []).filter(
+        (w) => w.verdict === 'low_impact' && w.enabledInLibrary !== false,
+      ).length,
+    0,
+  );
 
   return {
     id: `digest_${date}`,
@@ -750,6 +981,119 @@ export function buildDailyDigestReport(params: BuildDailyDigestParams): DailyDig
     totalBuyerQuestions,
     pendingWarmupCount,
     pendingFaqCount,
+    missingProductGapCount,
+    lowImpactWarmupCount,
     stores: storeDigests,
   };
+}
+
+export function detectWebhookPlatform(
+  webhookUrl: string,
+  preferred?: DailyDigestWebhookType,
+): Exclude<DailyDigestWebhookType, 'auto'> {
+  if (preferred && preferred !== 'auto') return preferred;
+  const lower = String(webhookUrl || '').toLowerCase();
+  if (lower.includes('open.feishu.cn') || lower.includes('larksuite.com')) return 'feishu';
+  if (lower.includes('qyapi.weixin.qq.com')) return 'wecom';
+  if (lower.includes('oapi.dingtalk.com')) return 'dingtalk';
+  return 'generic';
+}
+
+export function buildDailyDigestWebhookPayload(
+  report: DailyDigestReport,
+  config?: Partial<DailyDigestConfig>,
+): {
+  platform: Exclude<DailyDigestWebhookType, 'auto'>;
+  title: string;
+  markdown: string;
+  body: Record<string, unknown>;
+} {
+  const platform = detectWebhookPlatform(config?.notifyWebhookUrl || '', config?.notifyWebhookType);
+  const totalGmv = report.stores.reduce((s, st) => s + (st.cumulativeGmvYuan || 0), 0);
+  const title = `📊 抖音直播每日复盘与暖场推荐（${report.date}）`;
+
+  const lines: string[] = [
+    `**${title}**`,
+    `> 真实买家提问 **${report.totalBuyerQuestions}** 条 · 已自动排除己方小号 **${report.totalExcludedWarmupMessages}** 条${totalGmv > 0 ? ` · 汇总成交 **${formatYuanShort(totalGmv)}**` : ''}`,
+    `> 待审暖场 **${report.pendingWarmupCount}** 条 · 待补 FAQ **${report.pendingFaqCount}** 条 · 热问缺参链接 **${report.missingProductGapCount || 0}** 个${(report.lowImpactWarmupCount || 0) > 0 ? ` · 低效暖场 **${report.lowImpactWarmupCount}** 条` : ''}`,
+    '',
+  ];
+
+  for (const st of report.stores.slice(0, 6)) {
+    const pendingW = st.warmupCandidates.filter((w) => w.status === 'pending');
+    const hotLinks = st.hotMentionedLinks
+      .slice(0, 3)
+      .map((l) => `${l.linkNo}(${l.mentionCount})`)
+      .join('、');
+    lines.push(
+      `**【${st.storeName}】** 提问 ${st.totalBuyerQuestions} 条 / FAQ命中 ${Math.round(st.faqHitRate * 100)}%${st.cumulativeGmvYuan > 0 ? ` / 成交 ${formatYuanShort(st.cumulativeGmvYuan)}` : ''}${hotLinks ? ` / 热问：${hotLinks}` : ''}`,
+    );
+    if (pendingW.length > 0) {
+      lines.push(
+        `  - 推荐暖场：${pendingW
+          .slice(0, 3)
+          .map((w) => `「${w.text}」(${w.askCount}次)`)
+          .join('、')}`,
+      );
+    }
+    if ((st.missingProductGaps || []).length > 0) {
+      lines.push(
+        `  - 缺参提醒：${st.missingProductGaps!
+          .slice(0, 2)
+          .map((g) => `${g.linkNo}(缺${g.missingFields.slice(0, 2).join('/')})`)
+          .join('、')}`,
+      );
+    }
+  }
+
+  if (config?.notifyAdminBaseUrl) {
+    lines.push('', `👉 后台一键审核与下发：${config.notifyAdminBaseUrl}`);
+  }
+
+  const markdown = lines.join('\n');
+  let body: Record<string, unknown>;
+  if (platform === 'feishu') {
+    body = {
+      msg_type: 'interactive',
+      card: {
+        header: {
+          title: { tag: 'plain_text', content: title },
+          template: 'blue',
+        },
+        elements: [
+          {
+            tag: 'markdown',
+            content: markdown,
+          },
+        ],
+      },
+    };
+  } else if (platform === 'wecom') {
+    body = {
+      msgtype: 'markdown',
+      markdown: { content: markdown },
+    };
+  } else if (platform === 'dingtalk') {
+    body = {
+      msgtype: 'markdown',
+      markdown: { title, text: markdown },
+    };
+  } else {
+    body = {
+      event: 'daily_digest',
+      date: report.date,
+      title,
+      markdown,
+      summary: {
+        totalBuyerQuestions: report.totalBuyerQuestions,
+        totalExcludedWarmupMessages: report.totalExcludedWarmupMessages,
+        pendingWarmupCount: report.pendingWarmupCount,
+        pendingFaqCount: report.pendingFaqCount,
+        missingProductGapCount: report.missingProductGapCount || 0,
+        lowImpactWarmupCount: report.lowImpactWarmupCount || 0,
+      },
+    };
+  }
+
+  return { platform, title, markdown, body };
 }

@@ -12,6 +12,7 @@ import {
   applyStoreToState,
   buildChatCompletionBody,
   buildChatCompletionUrl,
+  buildDailyDigestWebhookPayload,
   buildLiveTimelineAnalytics,
   buildLlmHeaders,
   buildModeratorMessages,
@@ -32,6 +33,7 @@ import {
   dedupeTopicRecords,
   detectHostVoiceWarmupReason,
   detectQuestion,
+  detectWebhookPlatform,
   estimateStorePromptTokens,
   evaluateCommentFilter,
   exportConfigBundle,
@@ -85,6 +87,8 @@ import {
   summarizeLlmMetrics,
   summarizePauseSamples,
   summarizeTopics,
+  type CloudTopicRecord,
+  type OperatorActionEvent,
 } from '../index.js';
 
 describe('matcher & question detection', () => {
@@ -2594,5 +2598,216 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(regen.stores[0].warmupCandidates[0].status).toBe('accepted');
     expect(regen.stores[0].warmupCandidates[1].status).toBe('dismissed');
     expect(regen.pendingWarmupCount).toBe(0);
+  });
+
+  it('links explaining product into user prompt (preserving system KV cache) and prioritizes matching warmups', () => {
+    const state = createDefaultStateBundle();
+    const llm = createDefaultLlmConfig();
+    const comment = {
+      id: 'c_exp_1',
+      roomId: 'room_1',
+      author: '买*****',
+      text: '镜头面前这款多大尺寸？',
+      timestamp: Date.now(),
+      isQuestion: true,
+      topics: ['尺寸规格'],
+    };
+
+    const msgsBase = buildModeratorMessages(comment, state.faqs, state.products, llm, [], state.knowledgeDocs);
+    const msgsExplaining = buildModeratorMessages(
+      comment,
+      state.faqs,
+      state.products,
+      llm,
+      [],
+      state.knowledgeDocs,
+      { explainingSummary: '3号链接 · 全实木落地衣帽架（到手价 ¥1559）' },
+    );
+    expect(msgsExplaining[0].content).toBe(msgsBase[0].content);
+    expect(msgsExplaining[1].content).toContain('【主播当前正在讲解】3号链接 · 全实木落地衣帽架');
+
+    const warmupBase = buildWarmupMessages(state.products, state.faqs, [], [], llm, state.knowledgeDocs);
+    const warmupExplaining = buildWarmupMessages(
+      state.products,
+      state.faqs,
+      [],
+      [],
+      llm,
+      state.knowledgeDocs,
+      { explainingSummary: '3号链接 · 全实木落地衣帽架（到手价 ¥1559）' },
+    );
+    expect(warmupExplaining[0].content).toBe(warmupBase[0].content);
+    expect(warmupExplaining[1].content).toContain('【主播当前正在讲解】3号链接');
+
+    const warmups = [
+      { id: 'w1', category: '尺寸', text: '1号链接高度多少？', enabled: true },
+      { id: 'w2', category: '材质', text: '5号链接什么木头？', enabled: true },
+      { id: 'w3', category: '尺寸', text: '3号链接宽度1米还是1米2？', enabled: true },
+      { id: 'w4', category: '发货', text: '一般多久发货？', enabled: true },
+    ];
+    const picked = pickWarmupSuggestions(warmups, [], [], 2, '', '3号链接');
+    expect(picked[0].id).toBe('w3');
+  });
+
+  it('computes 90s warmup effectiveness, flags missing-parameter hot links, and formats Feishu/WeCom/DingTalk payloads', () => {
+    const state = createDefaultStateBundle();
+    const storeA = state.stores[0];
+    const customWarmups = [
+      { id: 'w_good', category: '尺寸', text: '3号链接高度多少？', enabled: true },
+      { id: 'w_bad', category: '凑数', text: '主播今天几点下播？', enabled: true },
+    ];
+    state.warmups = customWarmups;
+    storeA.warmups = customWarmups;
+    state.products = [];
+    storeA.products = [];
+    state.filterConfig.warmupAccountNicknames = ['芷萱家具'];
+
+    const t0 = new Date('2026-12-17T20:00:00+08:00').getTime();
+    const topics: CloudTopicRecord[] = [
+      // Real buyer triggered within 30s after w_good
+      {
+        id: 't_real_1',
+        date: '2026-12-17',
+        timestamp: t0 + 30_000,
+        roomId: 'room_1',
+        roomTitle: `${storeA.name}直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '冰*****',
+        text: '9号链接多大尺寸什么材质',
+        topics: ['尺寸规格', '材质工艺'],
+        isQuestion: true,
+      },
+      {
+        id: 't_real_2',
+        date: '2026-12-17',
+        timestamp: t0 + 45_000,
+        roomId: 'room_1',
+        roomTitle: `${storeA.name}直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '阿*****',
+        text: '看看9号链接细节',
+        topics: ['看货展示'],
+        isQuestion: true,
+      },
+      // Own small account replies right after w_bad -> MUST NOT count as genuine buyer lift!
+      {
+        id: 't_own_alt',
+        date: '2026-12-17',
+        timestamp: t0 + 310_000,
+        roomId: 'room_1',
+        roomTitle: `${storeA.name}直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '芷萱家具',
+        text: '我也想问几点下播',
+        topics: ['其他咨询'],
+        isQuestion: true,
+      },
+    ];
+
+    const events: OperatorActionEvent[] = [
+      {
+        id: 'ev1',
+        sessionId: 'sess_1',
+        operatorId: 'op1',
+        operatorName: '运营1',
+        date: '2026-12-17',
+        timestamp: t0,
+        roomId: 'room_1',
+        roomTitle: `${storeA.name}直播间`,
+        roleMode: 'warmup',
+        storeId: storeA.id,
+        storeName: storeA.name,
+        actionType: 'warmup_fill',
+        source: 'warmup',
+        textPreview: '3号链接高度多少？',
+      },
+      {
+        id: 'ev2',
+        sessionId: 'sess_1',
+        operatorId: 'op1',
+        operatorName: '运营1',
+        date: '2026-12-17',
+        timestamp: t0 + 300_000,
+        roomId: 'room_1',
+        roomTitle: `${storeA.name}直播间`,
+        roleMode: 'warmup',
+        storeId: storeA.id,
+        storeName: storeA.name,
+        actionType: 'warmup_fill',
+        source: 'warmup',
+        textPreview: '主播今天几点下播？',
+      },
+      {
+        id: 'ev3',
+        sessionId: 'sess_1',
+        operatorId: 'op1',
+        operatorName: '运营1',
+        date: '2026-12-17',
+        timestamp: t0 + 600_000,
+        roomId: 'room_1',
+        roomTitle: `${storeA.name}直播间`,
+        roleMode: 'warmup',
+        storeId: storeA.id,
+        storeName: storeA.name,
+        actionType: 'warmup_fill',
+        source: 'warmup',
+        textPreview: '主播今天几点下播？',
+      },
+    ];
+
+    const digest = buildDailyDigestReport({
+      date: '2026-12-17',
+      topics,
+      events,
+      teamState: state,
+      generatedBy: 'tester',
+      trigger: 'manual',
+    });
+
+    const st = digest.stores[0];
+    const goodEff = st.warmupEffectiveness?.find((e) => e.inLibraryWarmupId === 'w_good');
+    const badEff = st.warmupEffectiveness?.find((e) => e.inLibraryWarmupId === 'w_bad');
+    expect(goodEff?.verdict).toBe('high_impact');
+    expect(goodEff?.triggeredBuyerCount).toBe(2);
+    expect(badEff?.verdict).toBe('low_impact');
+    expect(badEff?.triggeredBuyerCount).toBe(0);
+    expect(digest.lowImpactWarmupCount).toBe(1);
+
+    const gap9 = st.missingProductGaps?.find((g) => g.linkIndex === 9);
+    expect(gap9).toBeDefined();
+    expect(gap9?.missingFields.length).toBeGreaterThanOrEqual(4);
+    expect(digest.missingProductGapCount).toBeGreaterThanOrEqual(1);
+
+    expect(detectWebhookPlatform('https://open.feishu.cn/open-apis/bot/v2/hook/abc')).toBe('feishu');
+    expect(detectWebhookPlatform('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc')).toBe('wecom');
+    expect(detectWebhookPlatform('https://oapi.dingtalk.com/robot/send?access_token=abc')).toBe('dingtalk');
+
+    const feishuPayload = buildDailyDigestWebhookPayload(digest, {
+      notifyWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/abc',
+      notifyAdminBaseUrl: 'http://42.194.206.191:3900',
+    });
+    expect(feishuPayload.platform).toBe('feishu');
+    expect(feishuPayload.body.msg_type).toBe('interactive');
+
+    const wecomPayload = buildDailyDigestWebhookPayload(digest, {
+      notifyWebhookUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc',
+    });
+    expect(wecomPayload.platform).toBe('wecom');
+    expect(wecomPayload.body.msgtype).toBe('markdown');
+
+    const dingPayload = buildDailyDigestWebhookPayload(digest, {
+      notifyWebhookUrl: 'https://oapi.dingtalk.com/robot/send?access_token=abc',
+    });
+    expect(dingPayload.platform).toBe('dingtalk');
+    expect(dingPayload.body.msgtype).toBe('markdown');
   });
 });

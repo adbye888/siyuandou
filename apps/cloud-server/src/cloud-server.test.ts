@@ -1,5 +1,6 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -2066,6 +2067,198 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(regenStore.warmupCandidates.find((w) => w.id === acceptCand.id)?.status).toBe('accepted');
       expect(regenStore.warmupCandidates.find((w) => w.id === dismissCand.id)?.status).toBe('dismissed');
     } finally {
+      await app.close();
+    }
+  });
+
+  it('defaults push mode to incremental merge, supports disabling low-impact warmups, 10s quick-fill product, and webhook test notify', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-v1120-test-'));
+    cleanupDirs.push(tempRoot);
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-v1120',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    // Local mock webhook server to capture Feishu/DingTalk/WeCom payload
+    const receivedWebhookBodies: Array<Record<string, unknown>> = [];
+    const webhookServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        try {
+          receivedWebhookBodies.push(
+            JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
+          );
+        } catch {
+          // ignore
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, msg: 'ok' }));
+      });
+    });
+    await new Promise<void>((resolveListen) => webhookServer.listen(0, '127.0.0.1', resolveListen));
+    const webhookAddr = webhookServer.address();
+    const webhookPort = typeof webhookAddr === 'object' && webhookAddr ? webhookAddr.port : 0;
+
+    try {
+      const login = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      const token = login.token;
+
+      // 1. Verify fresh server defaults bootstrap mode to incremental 'merge'
+      const bootDefault = await jsonRequest<{ ok: boolean; mode?: string }>(
+        `${base}/api/client/bootstrap`,
+        { token },
+      );
+      expect(bootDefault.ok).toBe(true);
+      expect(bootDefault.mode).toBe('merge');
+
+      const cfgRes = await jsonRequest<{
+        ok: boolean;
+        state: {
+          stores: Array<{
+            id: string;
+            name: string;
+            warmups: Array<{ id: string; category: string; text: string; enabled: boolean }>;
+            products: Array<{ id: string; linkNo: string }>;
+          }>;
+        };
+      }>(`${base}/api/admin/config`, { token });
+      const store = cfgRes.state.stores[0];
+      const warmupToDisable = store.warmups[0];
+
+      const today = formatDateKey();
+      const baseTs = Date.now() - 120_000;
+      await jsonRequest(`${base}/api/client/topics`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          records: [
+            {
+              id: 'gap_q1',
+              date: today,
+              timestamp: baseTs,
+              roomId: 'room_gap',
+              roomTitle: `${store.name}直播间`,
+              storeId: store.id,
+              storeName: store.name,
+              author: '买*****',
+              text: '18号链接多大尺寸？什么材质？',
+              topics: ['尺寸规格', '材质工艺'],
+              isQuestion: true,
+            },
+            {
+              id: 'gap_q2',
+              date: today,
+              timestamp: baseTs + 5_000,
+              roomId: 'room_gap',
+              roomTitle: `${store.name}直播间`,
+              storeId: store.id,
+              storeName: store.name,
+              author: '客*****',
+              text: '看看18号链接细节',
+              topics: ['看货展示'],
+              isQuestion: true,
+            },
+          ],
+        }),
+      });
+
+      const genRes = await jsonRequest<{
+        ok: boolean;
+        digest: {
+          stores: Array<{
+            storeId: string;
+            missingProductGaps?: Array<{ linkNo: string; linkIndex: number }>;
+          }>;
+        };
+      }>(`${base}/api/admin/daily-digests/generate`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ date: today }),
+      });
+      expect(genRes.ok).toBe(true);
+      const digestStore = genRes.digest.stores.find((s) => s.storeId === store.id)!;
+      expect(digestStore.missingProductGaps?.some((g) => g.linkIndex === 18)).toBe(true);
+
+      // 2. Disable a warmup via daily-digests/decide
+      const disableRes = await jsonRequest<{ ok: boolean; disabledWarmupCount: number }>(
+        `${base}/api/admin/daily-digests/decide`,
+        {
+          method: 'POST',
+          token,
+          body: JSON.stringify({
+            date: today,
+            storeId: store.id,
+            disableWarmupIds: [warmupToDisable.id],
+            pushToClients: false,
+          }),
+        },
+      );
+      expect(disableRes.ok).toBe(true);
+      expect(disableRes.disabledWarmupCount).toBe(1);
+
+      // 3. 10s quick-fill product clears the gap from refreshed digest
+      const fillRes = await jsonRequest<{
+        ok: boolean;
+        created: boolean;
+        digest?: {
+          stores: Array<{
+            storeId: string;
+            missingProductGaps?: Array<{ linkIndex: number }>;
+          }>;
+        };
+      }>(`${base}/api/admin/daily-digests/quick-fill-product`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          date: today,
+          storeId: store.id,
+          linkNo: '18号链接',
+          name: '18号实木落地衣帽架',
+          dimensions: '长120cm×深40cm×高180cm',
+          material: '进口白蜡木全实木+环保水性漆',
+          colors: '胡桃色 / 原木色 / 白色',
+          installationInfo: '整装发货免安装',
+          shipFrom: '广东佛山仓直发',
+          pushToClients: false,
+        }),
+      });
+      expect(fillRes.ok).toBe(true);
+      expect(fillRes.created).toBe(true);
+      const refreshedStore = fillRes.digest?.stores.find((s) => s.storeId === store.id);
+      expect(refreshedStore?.missingProductGaps?.some((g) => g.linkIndex === 18)).toBe(false);
+
+      // 4. Test webhook notify delivers formatted payload to webhook URL
+      const notifyRes = await jsonRequest<{
+        ok: boolean;
+        platform: string;
+        config: { lastNotifyAt?: number; lastNotifyError?: string };
+      }>(`${base}/api/admin/daily-digests/test-notify`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          date: today,
+          webhookUrl: `http://127.0.0.1:${webhookPort}/hook`,
+          webhookType: 'feishu',
+          adminBaseUrl: 'http://42.194.206.191:3900',
+        }),
+      });
+      expect(notifyRes.ok).toBe(true);
+      expect(notifyRes.platform).toBe('feishu');
+      expect(notifyRes.config.lastNotifyError || '').toBe('');
+      expect(receivedWebhookBodies[0]?.msg_type).toBe('interactive');
+    } finally {
+      webhookServer.close();
       await app.close();
     }
   });

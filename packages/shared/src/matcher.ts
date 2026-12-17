@@ -172,6 +172,7 @@ export function pickWarmupSuggestions(
   recentTexts: string[],
   count = 3,
   groupFilter?: string,
+  preferredLinkNo?: string,
 ): WarmupTopicItem[] {
   const recentSet = new Set(recentTexts.map((t) => normalizeText(t)));
   const cleanGroup = (groupFilter || '').trim();
@@ -199,8 +200,22 @@ export function pickWarmupSuggestions(
     }
   }
 
+  const prefLinkNumMatch = String(preferredLinkNo || '').match(/(\d+)/);
+  const prefLinkNum = prefLinkNumMatch ? prefLinkNumMatch[1] : '';
+  const scorePreferred = (item: WarmupTopicItem): number => {
+    if (!prefLinkNum) return 0;
+    const t = item.text || '';
+    if (new RegExp(`(^|[^\\d])${prefLinkNum}\\s*号`).test(t)) return 3;
+    if (/(镜头|这款|面前|实拍|细节)/.test(t)) return 1;
+    return 0;
+  };
+
   const fresh = pool.filter((item) => !recentSet.has(normalizeText(item.text)));
   const used = pool.filter((item) => recentSet.has(normalizeText(item.text)));
+  if (prefLinkNum) {
+    fresh.sort((a, b) => scorePreferred(b) - scorePreferred(a));
+    used.sort((a, b) => scorePreferred(b) - scorePreferred(a));
+  }
   return [...fresh, ...used].slice(0, count);
 }
 

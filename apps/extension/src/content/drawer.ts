@@ -18,6 +18,7 @@ import {
   generateSessionId,
   getBuyerTagMeta,
   getWarmupGroups,
+  hasHighIntentTag,
   hasSimilarWarmup,
   KNOWN_BUYER_TAG_LABELS,
   KNOWLEDGE_DOC_TEMPLATES,
@@ -197,6 +198,23 @@ export class AssistantDrawer {
   private consoleCompactWidth = false;
   private pinAfterPublish = false;
   private publicRepliedMap = new Map<string, string>();
+  private pinHighIntent = (() => {
+    try {
+      return window.localStorage.getItem('jjzl_pin_high_intent') !== '0';
+    } catch {
+      return true;
+    }
+  })();
+  private highIntentSound = (() => {
+    try {
+      return window.localStorage.getItem('jjzl_high_intent_sound') !== '0';
+    } catch {
+      return true;
+    }
+  })();
+  private lastHighIntentChimeAt = 0;
+  private lastHighIntentRefreshAt = 0;
+  private lastExplainingLinkNo = '';
   private prevHtmlPaddingRight: string | null = null;
   private prevHtmlBoxSizing: string | null = null;
 
@@ -382,9 +400,15 @@ export class AssistantDrawer {
 
   setLiveProducts(products: LiveConsoleProductItem[]): void {
     this.liveProducts = products;
+    const nextExplaining = this.getCurrentExplainingLinkNo();
+    const explainingChanged = nextExplaining !== this.lastExplainingLinkNo;
+    if (explainingChanged) {
+      this.lastExplainingLinkNo = nextExplaining;
+      this.refreshWarmupPool(false);
+    }
     this.renderConsoleBar();
     if (this.page === 'workspace') {
-      if (this.consoleSubTab === 'products' || !this.isConsoleMode) {
+      if (this.consoleSubTab === 'products' || !this.isConsoleMode || explainingChanged) {
         this.renderPage();
       }
     }
@@ -392,7 +416,52 @@ export class AssistantDrawer {
 
   setLiveMetrics(snapshot: LiveConsoleMetricsSnapshot): void {
     this.liveMetrics = snapshot;
+    const nextExplaining = this.getCurrentExplainingLinkNo();
+    const explainingChanged = nextExplaining !== this.lastExplainingLinkNo;
+    if (explainingChanged) {
+      this.lastExplainingLinkNo = nextExplaining;
+      this.refreshWarmupPool(false);
+    }
     this.renderConsoleBar();
+    if (explainingChanged && this.page === 'workspace' && !this.isConsoleMode) {
+      this.renderPage();
+    }
+  }
+
+  private getCurrentExplainingLinkNo(): string {
+    const prod = this.liveProducts.find((p) => p.isExplaining);
+    if (prod?.linkNo) return prod.linkNo;
+    if (prod && prod.linkIndex > 0) return `${prod.linkIndex}号链接`;
+    return String(this.liveMetrics?.explainingLinkNo || '').trim();
+  }
+
+  private playHighIntentChime(): void {
+    if (!this.highIntentSound) return;
+    const now = Date.now();
+    if (now - this.lastHighIntentChimeAt < 8_000) return;
+    this.lastHighIntentChimeAt = now;
+    try {
+      const AudioCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtor) return;
+      const ctx = new AudioCtor();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(1174, ctx.currentTime + 0.14);
+      gain.gain.setValueAtTime(0.001, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.06, ctx.currentTime + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.24);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.25);
+      window.setTimeout(() => void ctx.close().catch(() => {}), 350);
+    } catch {
+      // autoplay restriction or unsupported AudioContext
+    }
   }
 
   setAutoKeepLatest(enabled: boolean): void {
@@ -728,6 +797,9 @@ export class AssistantDrawer {
       });
       if (this.collapsed && verdict.visibleInAdmin && comment.isQuestion) {
         this.unreadQuestions += 1;
+      }
+      if (verdict.visibleInAdmin && hasHighIntentTag(comment.userTags)) {
+        this.playHighIntentChime();
       }
     }
 
@@ -1215,6 +1287,30 @@ export class AssistantDrawer {
     ) {
       this.renderWarmupStatusBar();
     }
+
+    if (
+      !this.collapsed &&
+      this.page === 'workspace' &&
+      (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
+      !(this.isConsoleMode && this.consoleSubTab === 'products') &&
+      this.bodyEl.scrollTop <= 40 &&
+      now - this.lastHighIntentRefreshAt >= 5_000
+    ) {
+      const hasPendingHi = this.comments.some(
+        (c) =>
+          !c.isSystem &&
+          !c.isAnchor &&
+          !c.isWarmupAccount &&
+          now - c.timestamp <= 5 * 60_000 &&
+          hasHighIntentTag(c.userTags) &&
+          !this.filledReplies.has(c.id) &&
+          !this.publicRepliedMap.has(c.id),
+      );
+      if (hasPendingHi) {
+        this.lastHighIntentRefreshAt = now;
+        this.renderLiveCommentsOnly();
+      }
+    }
   }
 
   private refreshWarmupPool(markOldUsed: boolean): void {
@@ -1228,6 +1324,7 @@ export class AssistantDrawer {
       this.recentUsedWarmups,
       3,
       this.state.idleWarmupConfig.activeWarmupGroup,
+      this.getCurrentExplainingLinkNo(),
     );
   }
 
@@ -1553,7 +1650,38 @@ export class AssistantDrawer {
         this.renderLiveCommentsOnly();
       });
       blkWrap.append(blkCb, document.createTextNode('显屏蔽'));
-      drawerBox.append(qOnlyWrap, blkWrap);
+
+      const pinHiWrap = el('label', 'check-label');
+      const pinHiCb = document.createElement('input');
+      pinHiCb.type = 'checkbox';
+      pinHiCb.checked = this.pinHighIntent;
+      pinHiCb.addEventListener('change', () => {
+        this.pinHighIntent = pinHiCb.checked;
+        try {
+          window.localStorage.setItem('jjzl_pin_high_intent', pinHiCb.checked ? '1' : '0');
+        } catch {
+          // ignore
+        }
+        this.renderLiveCommentsOnly();
+      });
+      pinHiWrap.append(pinHiCb, document.createTextNode('高意向置顶'));
+
+      const soundWrap = el('label', 'check-label');
+      const soundCb = document.createElement('input');
+      soundCb.type = 'checkbox';
+      soundCb.checked = this.highIntentSound;
+      soundCb.addEventListener('change', () => {
+        this.highIntentSound = soundCb.checked;
+        try {
+          window.localStorage.setItem('jjzl_high_intent_sound', soundCb.checked ? '1' : '0');
+        } catch {
+          // ignore
+        }
+        if (soundCb.checked) this.playHighIntentChime();
+      });
+      soundWrap.append(soundCb, document.createTextNode('🔔 抢单音'));
+
+      drawerBox.append(qOnlyWrap, blkWrap, pinHiWrap, soundWrap);
 
       if (this.isConsoleMode) {
         const replyModeWrap = el('label', 'check-label');
@@ -1859,16 +1987,96 @@ export class AssistantDrawer {
       return;
     }
 
+    const now = Date.now();
+    const isPendingHighIntent = (c: CommentItem): boolean =>
+      !c.isSystem &&
+      !c.isAnchor &&
+      !c.isWarmupAccount &&
+      now - c.timestamp <= 5 * 60_000 &&
+      hasHighIntentTag(c.userTags) &&
+      !this.filledReplies.has(c.id) &&
+      !this.publicRepliedMap.has(c.id);
+
+    const pendingHiItems = visible.filter((item) => isPendingHighIntent(item.comment));
+    if (pendingHiItems.length > 0) {
+      const oldestWaitSec = Math.max(
+        0,
+        ...pendingHiItems.map((item) => Math.floor((now - item.comment.timestamp) / 1000)),
+      );
+      const urgent = oldestWaitSec >= 25;
+      const hiBar = el('div', `hi-banner ${urgent ? 'hi-urgent' : ''}`);
+      const hiText = el(
+        'span',
+        '',
+        `🔥 高意向待抢单 (${pendingHiItems.length}) · 最久已等 ${oldestWaitSec}s${urgent ? '（快回复！）' : ''}`,
+      );
+      const hiActions = el('div', 'row');
+      const soundBtn = el(
+        'button',
+        'btn btn-xs',
+        this.highIntentSound ? '🔊' : '🔇',
+      ) as HTMLButtonElement;
+      soundBtn.title = this.highIntentSound ? '点击关闭抢单提示音' : '点击开启抢单提示音';
+      soundBtn.addEventListener('click', () => {
+        this.highIntentSound = !this.highIntentSound;
+        try {
+          window.localStorage.setItem('jjzl_high_intent_sound', this.highIntentSound ? '1' : '0');
+        } catch {
+          // ignore
+        }
+        this.renderLiveCommentsOnly();
+      });
+      const pinBtn = el(
+        'button',
+        `btn btn-xs ${this.pinHighIntent ? 'btn-amber' : ''}`,
+        this.pinHighIntent ? '已置顶' : '置顶抢单',
+      ) as HTMLButtonElement;
+      pinBtn.addEventListener('click', () => {
+        this.pinHighIntent = !this.pinHighIntent;
+        try {
+          window.localStorage.setItem('jjzl_pin_high_intent', this.pinHighIntent ? '1' : '0');
+        } catch {
+          // ignore
+        }
+        this.renderLiveCommentsOnly();
+      });
+      hiActions.append(soundBtn, pinBtn);
+      hiBar.append(hiText, hiActions);
+      this.liveCommentsWrap.appendChild(hiBar);
+    }
+
+    const orderedVisible = this.pinHighIntent
+      ? [
+          ...visible.filter((item) => isPendingHighIntent(item.comment)),
+          ...visible.filter((item) => !isPendingHighIntent(item.comment)),
+        ]
+      : visible;
+
     const historyWithReplies = this.comments.map((item) => ({
       ...item,
       filledText: this.filledReplies.get(item.id),
     }));
 
-    for (const { comment: c, hiddenReason } of visible.slice(0, 50)) {
-      const card = el('div', `card ${c.isQuestion ? 'question' : ''}`);
+    for (const { comment: c, hiddenReason } of orderedVisible.slice(0, 50)) {
+      const pendingHi = isPendingHighIntent(c);
+      const hiWaitSec = pendingHi ? Math.max(0, Math.floor((now - c.timestamp) / 1000)) : 0;
+      const hiOverdue = pendingHi && hiWaitSec >= 25;
+      const card = el(
+        'div',
+        `card ${c.isQuestion ? 'question' : ''} ${hiOverdue ? 'hi-overdue' : pendingHi ? 'hi-priority' : ''}`,
+      );
       const head = el('div', 'card-head');
       const leftHead = el('div', 'row');
       leftHead.append(el('span', 'author', c.author));
+      if (pendingHi) {
+        leftHead.append(
+          el(
+            'span',
+            `tag hi-wait ${hiOverdue ? 'overdue' : ''}`,
+            hiOverdue ? `🔥 超时 ${hiWaitSec}s` : `🔥 抢单 ${hiWaitSec}s`,
+          ),
+        );
+      }
       if (c.userTags?.length) {
         for (const tag of c.userTags) {
           const meta = getBuyerTagMeta(tag);
@@ -2309,7 +2517,14 @@ export class AssistantDrawer {
 
     const actionRow = el('div', 'row');
     actionRow.style.justifyContent = 'space-between';
-    actionRow.append(el('span', 'section-title', `暖场话题 (${activeGroup || '全部分组'})`));
+    const titleWrap = el('div', 'row');
+    titleWrap.style.gap = '6px';
+    titleWrap.append(el('span', 'section-title', `暖场话题 (${activeGroup || '全部分组'})`));
+    const explainingLink = this.getCurrentExplainingLinkNo();
+    if (explainingLink) {
+      titleWrap.append(el('span', 'explaining-pill', `🎙️ 讲解中 ${explainingLink}`));
+    }
+    actionRow.append(titleWrap);
     const actBtns = el('div', 'row');
     const randBtn = el('button', 'btn', '🎲随机填');
     randBtn.addEventListener('click', () => {

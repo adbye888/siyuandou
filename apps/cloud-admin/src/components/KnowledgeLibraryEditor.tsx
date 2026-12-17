@@ -40,6 +40,7 @@ import {
   Tag,
 } from 'lucide-react';
 import { cloudAdminApi } from '../api';
+import { ConfirmActionModal, type ConfirmActionRequest } from './ConfirmActionModal';
 import {
   DEFAULT_PRODUCT_FIELD_QUICK_TAGS,
   DEFAULT_SHIPPING_INFO_VALUE,
@@ -583,35 +584,56 @@ export function KnowledgeLibraryEditor({
     onNotify(`已切换到店铺「${targetName}」，下方展示该店独立知识库与问答`);
   };
 
+  const [confirmModal, setConfirmModal] = useState<ConfirmActionRequest | null>(null);
+
   const handleApplyStorePreset = () => {
     const preset = BUILTIN_STORE_PRESETS.find((item) => item.key === selectedPresetKey);
     if (!preset) return;
-    const confirmed = window.confirm(
-      `确认将预设话术库「${preset.label}」一键套用到当前店铺「${activeStoreName}」？这会替换当前店铺的商品链接参数、知识库、FAQ、暖场与该店 AI 提示词（不影响其他店铺）。`,
-    );
-    if (!confirmed) return;
-    const nextState = applyBuiltinStorePresetToState(state, selectedPresetKey);
-    setEditingProd(null);
-    setEditingDoc(null);
-    setEditingFaq(null);
-    setEditingWarmup(null);
-    setNewProd(emptyProductDraft(suggestNextLinkNo(nextState.products)));
-    void commitState(nextState, {
-      successMessage: `已将「${preset.label}」套用到当前店铺「${activeStoreName}」`,
+    setConfirmModal({
+      title: `确认覆盖套用「${preset.label}」？`,
+      subtitle: '将替换当前店铺的整套资料库（不影响其他店铺）',
+      warning: `会用预设话术库「${preset.label}」直接覆盖当前店铺「${activeStoreName}」的商品链接参数、知识库、FAQ、暖场与该店 AI 提示词。`,
+      details: [
+        `目标店铺：${activeStoreName}`,
+        '受影响模块：商品链接参数、通用知识库、FAQ 问答库、暖场话术库、AI 提示词',
+        '提示：该操作只更新云端配置，默认不会自动覆盖员工本地独有条目',
+      ],
+      ackLabel: `我已知晓将覆盖「${activeStoreName}」当前资料库，确认套用`,
+      confirmLabel: '确认覆盖套用',
+      onConfirm: () => {
+        const nextState = applyBuiltinStorePresetToState(state, selectedPresetKey);
+        setEditingProd(null);
+        setEditingDoc(null);
+        setEditingFaq(null);
+        setEditingWarmup(null);
+        setNewProd(emptyProductDraft(suggestNextLinkNo(nextState.products)));
+        void commitState(nextState, {
+          successMessage: `已将「${preset.label}」套用到当前店铺「${activeStoreName}」`,
+        });
+      },
     });
   };
 
   const handleApplyShortWarmups = () => {
     const preset = BUILTIN_STORE_PRESETS.find((item) => item.key === selectedPresetKey);
     if (!preset) return;
-    const confirmed = window.confirm(
-      `确认仅将「${preset.label}」的真实买家简短暖场话术（5-16字）套用到当前店铺「${activeStoreName}」？这不会改动商品参数、知识库、FAQ 或 AI 提示词。`,
-    );
-    if (!confirmed) return;
-    const nextState = applyBuiltinWarmupsOnlyToState(state, selectedPresetKey);
-    setEditingWarmup(null);
-    void commitState(nextState, {
-      successMessage: `已为「${activeStoreName}」套用真实买家简短暖场库（共 ${nextState.warmups.length} 条）`,
+    setConfirmModal({
+      title: `确认替换「${activeStoreName}」的暖场话术库？`,
+      subtitle: '仅替换当前店铺的暖场库，不动商品/知识/FAQ/提示词',
+      warning: `将用「${preset.label}」的真实买家简短暖场话术（5-16字）覆盖替换「${activeStoreName}」现有暖场列表。`,
+      details: [
+        `目标店铺：${activeStoreName}`,
+        '受影响模块：仅暖场话术库（商品参数、知识库、FAQ、AI 提示词保持不变）',
+      ],
+      ackLabel: `我已知晓将替换「${activeStoreName}」暖场话术库，确认执行`,
+      confirmLabel: '确认替换暖场库',
+      onConfirm: () => {
+        const nextState = applyBuiltinWarmupsOnlyToState(state, selectedPresetKey);
+        setEditingWarmup(null);
+        void commitState(nextState, {
+          successMessage: `已为「${activeStoreName}」套用真实买家简短暖场库（共 ${nextState.warmups.length} 条）`,
+        });
+      },
     });
   };
 
@@ -2243,6 +2265,8 @@ export function KnowledgeLibraryEditor({
         onUpdateFieldTags={handleSaveFieldQuickTags}
         onResetTags={handleResetQuickTags}
       />
+
+      <ConfirmActionModal request={confirmModal} onClose={() => setConfirmModal(null)} />
     </div>
   );
 }

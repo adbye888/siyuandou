@@ -524,7 +524,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
         state: nextState,
         pushImmediately: true,
         pushSections: [...sections],
-        pushMode: 'overwrite',
+        pushMode: 'merge',
       });
       if (!saved.ok) {
         onNotify(saved.error || '应用建议失败', true);
@@ -576,10 +576,10 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
       state: nextState,
       pushImmediately: true,
       pushSections: ['warmups', 'stores'],
-      pushMode: 'overwrite',
+      pushMode: 'merge',
     });
     if (saved.ok) {
-      onNotify(`已把高频问题加入暖场库并精准推送到 ${saved.pushedClients} 个在线中控`);
+      onNotify(`已把高频问题加入暖场库并增量推送到 ${saved.pushedClients} 个在线中控`);
     } else {
       onNotify(saved.error || '加入失败', true);
     }
@@ -630,11 +630,11 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
       state: nextState,
       pushImmediately: true,
       pushSections: ['faqs', 'stores'],
-      pushMode: 'overwrite',
+      pushMode: 'merge',
     });
     if (saved.ok) {
       setFaqDraft(null);
-      onNotify(`FAQ 已加入团队话术库并精准推送到 ${saved.pushedClients} 个在线中控`);
+      onNotify(`FAQ 已加入团队话术库并增量推送到 ${saved.pushedClients} 个在线中控`);
     } else {
       onNotify(saved.error || '保存 FAQ 失败', true);
     }

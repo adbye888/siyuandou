@@ -22,6 +22,7 @@ import type {
   ConfigBundleSectionKey,
   DailyDigestConfig,
   DailyDigestReport,
+  DailyDigestWebhookType,
   ExtensionLatestInfo,
   KpiTargetsConfig,
   LiveConsoleProductItem,
@@ -611,6 +612,7 @@ export const cloudAdminApi = {
       category?: string;
       keywords?: string[];
     }>;
+    disableWarmupIds?: string[];
     pushToClients?: boolean;
   }) =>
     apiFetch<{
@@ -619,12 +621,67 @@ export const cloudAdminApi = {
       digests?: DailyDigestReport[];
       addedWarmupCount: number;
       addedFaqCount: number;
+      disabledWarmupCount?: number;
       skippedDuplicateCount: number;
       pushedClients?: number;
       totalPendingWarmups?: number;
       totalPendingFaqs?: number;
       error?: string;
     }>('/api/admin/daily-digests/decide', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  quickFillDailyProduct: (payload: {
+    date?: string;
+    storeId: string;
+    linkNo: string;
+    name?: string;
+    douyinProductId?: string;
+    thumbnailUrl?: string;
+    productType?: string;
+    dimensions?: string;
+    material?: string;
+    colors?: string;
+    installationInfo?: string;
+    courier?: string;
+    shipFrom?: string;
+    shipTime?: string;
+    freeShipping?: string;
+    afterSales?: string;
+    priceInfo?: string;
+    sellingPoints?: string;
+    pushToClients?: boolean;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      created?: boolean;
+      configVersion?: number;
+      pushedClients?: number;
+      digest?: DailyDigestReport;
+      digests?: DailyDigestReport[];
+      totalPendingWarmups?: number;
+      totalPendingFaqs?: number;
+      error?: string;
+    }>('/api/admin/daily-digests/quick-fill-product', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  testDailyDigestNotify: (payload: {
+    date?: string;
+    webhookUrl?: string;
+    webhookType?: DailyDigestWebhookType;
+    adminBaseUrl?: string;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      platform?: DailyDigestWebhookType;
+      status?: number;
+      date?: string;
+      config?: DailyDigestConfig;
+      error?: string;
+    }>('/api/admin/daily-digests/test-notify', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

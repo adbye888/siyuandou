@@ -53,6 +53,7 @@ import {
   type DailyDigestConfig,
   type DailyDigestReport,
   type FaqItem,
+  type ProductItem,
   type ConfigBundleImportMode,
   type ConfigBundleImportSummary,
   type ConfigBundlePackage,
@@ -412,7 +413,7 @@ export class CloudDataStore {
           updatedAt: Date.now(),
           updatedBy: 'system',
           notice: '系统已自动将旧版长暖场话术升级为真实买家简短提问',
-          lastPushMode: 'overwrite',
+          lastPushMode: 'merge',
           state: migrated.state,
           kpiTargets: { ...createDefaultKpiTargets(), ...(loaded.kpiTargets || {}) },
         };
@@ -631,7 +632,7 @@ export class CloudDataStore {
 
   // --- Team Config & Remote Overrides ---
   getLastPushMode(): ConfigBundleImportMode {
-    return this.teamConfig.lastPushMode || 'overwrite';
+    return this.teamConfig.lastPushMode || 'merge';
   }
 
   getTeamRawState(): {
@@ -701,7 +702,7 @@ export class CloudDataStore {
       updatedAt: Date.now(),
       updatedBy,
       notice: patch.notice !== undefined ? patch.notice : this.teamConfig.notice,
-      lastPushMode: patch.pushMode || this.teamConfig.lastPushMode || 'overwrite',
+      lastPushMode: patch.pushMode || 'merge',
       state: nextState,
       kpiTargets: nextKpiTargets,
     };
@@ -734,7 +735,7 @@ export class CloudDataStore {
       updatedAt: Date.now(),
       updatedBy: options.updatedBy,
       notice: options.notice ?? this.teamConfig.notice,
-      lastPushMode: options.mode || this.teamConfig.lastPushMode || 'overwrite',
+      lastPushMode: options.mode || 'merge',
       state: applied.nextState,
       kpiTargets: nextKpiTargets,
     };
@@ -1942,12 +1943,14 @@ export class CloudDataStore {
     const topics = this.queryTopicRecords({ date: safeDate });
     const metricsSnapshots = this.queryLiveMetrics({ date: safeDate });
     const liveProducts = this.queryLiveProducts({ date: safeDate });
+    const events = this.queryEvents({ date: safeDate });
     const existingReport = this.getDailyDigest(safeDate);
     const report = buildDailyDigestReport({
       date: safeDate,
       topics,
       metricsSnapshots,
       liveProducts,
+      events,
       teamState: this.getTeamRawState().state,
       config: this.dailyDigestConfig,
       existingReport,
@@ -1982,6 +1985,7 @@ export class CloudDataStore {
         category?: string;
         keywords?: string[];
       }>;
+      disableWarmupIds?: string[];
     },
     updatedBy: string,
   ): {
@@ -1989,6 +1993,7 @@ export class CloudDataStore {
     digest?: DailyDigestReport;
     addedWarmupCount: number;
     addedFaqCount: number;
+    disabledWarmupCount: number;
     skippedDuplicateCount: number;
     configVersion: number;
     error?: string;
@@ -1999,6 +2004,7 @@ export class CloudDataStore {
         ok: false,
         addedWarmupCount: 0,
         addedFaqCount: 0,
+        disabledWarmupCount: 0,
         skippedDuplicateCount: 0,
         configVersion: this.teamConfig.configVersion,
         error: `未找到 ${params.date} 的每日复盘记录`,
@@ -2011,6 +2017,7 @@ export class CloudDataStore {
         ok: false,
         addedWarmupCount: 0,
         addedFaqCount: 0,
+        disabledWarmupCount: 0,
         skippedDuplicateCount: 0,
         configVersion: this.teamConfig.configVersion,
         error: '未找到对应店铺的每日复盘记录',
@@ -2032,6 +2039,7 @@ export class CloudDataStore {
     const now = Date.now();
     let addedWarmupCount = 0;
     let addedFaqCount = 0;
+    let disabledWarmupCount = 0;
     let skippedDuplicateCount = 0;
 
     for (const act of params.warmupActions || []) {
@@ -2106,7 +2114,28 @@ export class CloudDataStore {
       cand.decidedBy = updatedBy;
     }
 
-    if (addedWarmupCount > 0 || addedFaqCount > 0) {
+    const disableIdSet = new Set(
+      (params.disableWarmupIds || []).map((id) => String(id || '').trim()).filter(Boolean),
+    );
+    if (disableIdSet.size > 0) {
+      working = {
+        ...working,
+        warmups: working.warmups.map((w) => {
+          if (disableIdSet.has(w.id) && w.enabled !== false) {
+            disabledWarmupCount += 1;
+            return { ...w, enabled: false };
+          }
+          return w;
+        }),
+      };
+      for (const eff of storeDigest.warmupEffectiveness || []) {
+        if (eff.inLibraryWarmupId && disableIdSet.has(eff.inLibraryWarmupId)) {
+          eff.enabledInLibrary = false;
+        }
+      }
+    }
+
+    if (addedWarmupCount > 0 || addedFaqCount > 0 || disabledWarmupCount > 0) {
       if (originalActiveStoreId && working.activeStoreId !== originalActiveStoreId) {
         working = applyStoreToState(working, originalActiveStoreId);
       }
@@ -2121,6 +2150,14 @@ export class CloudDataStore {
       (sum, s) => sum + s.faqCandidates.filter((f) => f.status === 'pending').length,
       0,
     );
+    digest.lowImpactWarmupCount = digest.stores.reduce(
+      (sum, s) =>
+        sum +
+        (s.warmupEffectiveness || []).filter(
+          (w) => w.verdict === 'low_impact' && w.enabledInLibrary !== false,
+        ).length,
+      0,
+    );
     this.dailyDigests[digestIdx] = digest;
     this.saveDailyDigests();
 
@@ -2129,8 +2166,154 @@ export class CloudDataStore {
       digest: JSON.parse(JSON.stringify(digest)) as DailyDigestReport,
       addedWarmupCount,
       addedFaqCount,
+      disabledWarmupCount,
       skippedDuplicateCount,
       configVersion: this.teamConfig.configVersion,
+    };
+  }
+
+  quickFillStoreProduct(
+    params: {
+      date?: string;
+      storeId: string;
+      linkNo: string;
+      name?: string;
+      douyinProductId?: string;
+      thumbnailUrl?: string;
+      productType?: string;
+      dimensions?: string;
+      material?: string;
+      colors?: string;
+      installationInfo?: string;
+      courier?: string;
+      shipFrom?: string;
+      shipTime?: string;
+      freeShipping?: string;
+      afterSales?: string;
+      priceInfo?: string;
+      sellingPoints?: string;
+    },
+    updatedBy: string,
+  ): {
+    ok: boolean;
+    product?: ProductItem;
+    created?: boolean;
+    configVersion: number;
+    digest?: DailyDigestReport;
+    error?: string;
+  } {
+    const cleanLinkNo = String(params.linkNo || '').trim();
+    if (!cleanLinkNo) {
+      return { ok: false, configVersion: this.teamConfig.configVersion, error: '缺少链接编号' };
+    }
+    const baseState = normalizeStateBundle(this.teamConfig.state);
+    const originalActiveStoreId = baseState.activeStoreId;
+    const targetStore =
+      params.storeId !== '__unassigned__'
+        ? baseState.stores.find((s) => s.id === params.storeId)
+        : baseState.stores.find((s) => s.id === originalActiveStoreId) || baseState.stores[0];
+    if (!targetStore) {
+      return { ok: false, configVersion: this.teamConfig.configVersion, error: '目标店铺不存在' };
+    }
+
+    let working =
+      originalActiveStoreId !== targetStore.id
+        ? applyStoreToState(baseState, targetStore.id)
+        : (JSON.parse(JSON.stringify(baseState)) as AssistantStateBundle);
+
+    const linkNumMatch = cleanLinkNo.match(/(\d+)/);
+    const targetNum = linkNumMatch ? Number(linkNumMatch[1]) : null;
+    const nextProducts = [...working.products];
+    const existingIdx = nextProducts.findIndex((p) => {
+      if (params.douyinProductId && p.douyinProductId && p.douyinProductId.trim() === params.douyinProductId.trim()) {
+        return true;
+      }
+      const pm = String(p.linkNo || '').match(/(\d+)/);
+      return targetNum !== null && pm !== null && Number(pm[1]) === targetNum;
+    });
+
+    const mergeField = (incoming?: string, existing?: string) => {
+      const clean = String(incoming ?? '').trim();
+      return clean || String(existing ?? '').trim();
+    };
+
+    const existing = existingIdx >= 0 ? nextProducts[existingIdx] : undefined;
+    const dimensions = mergeField(params.dimensions, existing?.dimensions);
+    const material = mergeField(params.material, existing?.material);
+    const colors = mergeField(params.colors, existing?.colors);
+    const installationInfo = mergeField(params.installationInfo, existing?.installationInfo);
+    const courier = mergeField(params.courier, existing?.courier);
+    const shipFrom = mergeField(params.shipFrom, existing?.shipFrom);
+    const shipTime = mergeField(params.shipTime, existing?.shipTime);
+    const freeShipping = mergeField(params.freeShipping, existing?.freeShipping);
+    const afterSales = mergeField(params.afterSales, existing?.afterSales);
+    const priceInfo = mergeField(params.priceInfo, existing?.priceInfo);
+    const sellingPoints = mergeField(params.sellingPoints, existing?.sellingPoints);
+    const productType = mergeField(params.productType, existing?.productType);
+    const name = mergeField(params.name, existing?.name) || `${cleanLinkNo}商品`;
+
+    const synthesizedSpecs = [dimensions, material, colors].filter(Boolean).join('；');
+    const synthesizedShipping = [shipFrom, courier, shipTime, freeShipping].filter(Boolean).join('；');
+
+    const savedProd: ProductItem = {
+      ...(existing || {
+        id: generateId('prod'),
+        linkNo: cleanLinkNo,
+        name,
+        specs: '',
+        priceInfo: '',
+        shippingInfo: '',
+        sellingPoints: '',
+        enabled: true,
+      }),
+      linkNo: existing?.linkNo || cleanLinkNo,
+      name,
+      douyinProductId: mergeField(params.douyinProductId, existing?.douyinProductId) || undefined,
+      thumbnailUrl: mergeField(params.thumbnailUrl, existing?.thumbnailUrl) || undefined,
+      productType: productType || undefined,
+      dimensions: dimensions || undefined,
+      material: material || undefined,
+      colors: colors || undefined,
+      installationInfo: installationInfo || undefined,
+      courier: courier || undefined,
+      shipFrom: shipFrom || undefined,
+      shipTime: shipTime || undefined,
+      freeShipping: freeShipping || undefined,
+      afterSales: afterSales || undefined,
+      priceInfo,
+      sellingPoints,
+      specs: synthesizedSpecs || existing?.specs || '',
+      shippingInfo: synthesizedShipping || existing?.shippingInfo || '',
+      enabled: true,
+    };
+
+    if (existingIdx >= 0) {
+      nextProducts[existingIdx] = savedProd;
+    } else {
+      nextProducts.push(savedProd);
+    }
+    nextProducts.sort((a, b) => {
+      const na = Number(a.linkNo.match(/(\d+)/)?.[1] || 999);
+      const nb = Number(b.linkNo.match(/(\d+)/)?.[1] || 999);
+      return na - nb;
+    });
+    working = { ...working, products: nextProducts };
+    if (originalActiveStoreId && working.activeStoreId !== originalActiveStoreId) {
+      working = applyStoreToState(working, originalActiveStoreId);
+    }
+    this.updateTeamRawState({ state: working }, updatedBy);
+
+    let refreshedDigest: DailyDigestReport | undefined;
+    if (params.date && this.getDailyDigest(params.date)) {
+      refreshedDigest = this.generateDailyDigest(params.date, updatedBy, 'manual');
+    }
+
+    return {
+      ok: true,
+      product: savedProd,
+      created: existingIdx < 0,
+      configVersion: this.teamConfig.configVersion,
+      digest: refreshedDigest,
     };
   }
 }

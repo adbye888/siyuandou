@@ -35,6 +35,7 @@ import {
 import { CopyCheck, RotateCcw, Sparkles, Store } from 'lucide-react';
 import { cloudAdminApi } from '../api';
 import { AiMemoryEditor } from './AiMemoryEditor';
+import { ConfirmActionModal, type ConfirmActionRequest } from './ConfirmActionModal';
 import { ForbiddenPhrasesEditor } from './ForbiddenPhrasesEditor';
 import { KnowledgeLibraryEditor } from './KnowledgeLibraryEditor';
 
@@ -64,7 +65,9 @@ export function RemoteControlView({
   const [state, setState] = useState<AssistantStateBundle | null>(null);
   const [kpiTargets, setKpiTargets] = useState<KpiTargetsConfig>(DEFAULT_KPI_TARGETS);
   const [noticeText, setNoticeText] = useState('');
-  const [pushMode, setPushMode] = useState<ConfigBundleImportMode>('overwrite');
+  const [pushMode, setPushMode] = useState<ConfigBundleImportMode>('merge');
+  const [confirmModal, setConfirmModal] = useState<ConfirmActionRequest | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [pushSections, setPushSections] = useState<ConfigBundleSectionKey[]>(
     ALL_BUNDLE_SECTION_KEYS,
   );
@@ -113,7 +116,6 @@ export function RemoteControlView({
       setState(res.state);
       setKpiTargets(res.kpiTargets || DEFAULT_KPI_TARGETS);
       setConfigVersion(res.configVersion);
-      if (res.lastPushMode) setPushMode(res.lastPushMode);
     }
   };
 
@@ -368,7 +370,7 @@ export function RemoteControlView({
     return ok;
   };
 
-  const handleSaveGlobal = async (pushImmediately: boolean) => {
+  const executeSaveGlobal = async (pushImmediately: boolean) => {
     setSaving(true);
     const targetState = latestStateRef.current || state;
     if (!targetState) {
@@ -377,16 +379,59 @@ export function RemoteControlView({
     }
     await handleCommitState(targetState, {
       pushImmediately,
-      successMessage: pushImmediately ? '已保存团队配置并远程下发' : '已保存团队配置',
+      successMessage: pushImmediately
+        ? pushMode === 'overwrite'
+          ? '已保存团队配置并全量覆盖下发'
+          : '已保存团队配置并增量合并下发'
+        : '已保存团队配置',
     });
     setSaving(false);
   };
 
-  const handleSaveUserOverride = async () => {
-    if (!selectedUserId) {
-      onNotify('请先选择目标员工', true);
+  const handleSaveGlobal = async (pushImmediately: boolean) => {
+    if (pushImmediately && pushMode === 'overwrite') {
+      const effectiveSecs =
+        section === 'remote_dispatch' && pushSections.length
+          ? pushSections
+          : ALL_BUNDLE_SECTION_KEYS;
+      const secLabels = CONFIG_BUNDLE_SECTIONS.filter((s) => effectiveSecs.includes(s.key)).map(
+        (s) => s.label,
+      );
+      const targetNames =
+        targetUserIds.length > 0
+          ? users
+              .filter((u) => targetUserIds.includes(u.id))
+              .map((u) => u.displayName)
+              .join('、')
+          : '全部在线员工';
+      setConfirmModal({
+        title: '确认全量覆盖推送给员工？',
+        subtitle: '覆盖推送将替换客户端对应模块，默认推荐使用「增量合并」',
+        warning:
+          '你当前选择了「全量覆盖」模式：下发后会直接用后台配置覆盖目标员工插件内的选中设置与资料库，员工本地独有条目将被清空。',
+        details: [
+          `影响目标：${targetNames}`,
+          `覆盖模块：${secLabels.join('、')}`,
+          '若只需补充新话术/新参数且保留员工原有设置，请取消并改选「增量合并」',
+        ],
+        ackLabel: '我已确认本次需要覆盖目标员工的设置与资料库',
+        confirmLabel: '确认覆盖并立即下发',
+        cancelLabel: '取消（建议改用增量）',
+        onConfirm: async () => {
+          setConfirmBusy(true);
+          try {
+            await executeSaveGlobal(true);
+          } finally {
+            setConfirmBusy(false);
+          }
+        },
+      });
       return;
     }
+    await executeSaveGlobal(pushImmediately);
+  };
+
+  const executeSaveUserOverride = async () => {
     const bundleData: Record<string, unknown> = {};
     const sections: ConfigBundleSectionKey[] = [];
 
@@ -456,6 +501,66 @@ export function RemoteControlView({
     }
   };
 
+  const handleSaveUserOverride = () => {
+    if (!selectedUserId) {
+      onNotify('请先选择目标员工', true);
+      return;
+    }
+    const targetUser = users.find((u) => u.id === selectedUserId);
+    const changedItems: string[] = [];
+    if (overrideRole) changedItems.push(`强制工作模式：${overrideRole}`);
+    if (overrideStoreId) {
+      const stName = state.stores.find((s) => s.id === overrideStoreId)?.name || overrideStoreId;
+      changedItems.push(`锁定店铺：${stName}`);
+    }
+    if (overrideSysPrompt.trim() || overrideWarmupPrompt.trim()) {
+      changedItems.push('覆盖独立答疑/暖场提示词');
+    }
+    if (overrideBaseUrl.trim() || overrideModel.trim() || overrideApiKey.trim() || overrideThinking !== 'inherit') {
+      changedItems.push('覆盖独立 AI 接口 / 模型 / 思考开关');
+    }
+    setConfirmModal({
+      title: `确认覆盖推送给「${targetUser?.displayName || '该员工'}」？`,
+      subtitle: '单人专属配置会立即推送并覆盖该员工对应参数',
+      warning: '提交后会立即覆盖该员工的对应远程设置并同步到其在线插件端。',
+      details: changedItems.length > 0 ? changedItems : ['同步当前单人专属配置覆盖项'],
+      ackLabel: '我已核对目标员工与覆盖项，确认立即下发',
+      confirmLabel: '确认覆盖并推送',
+      onConfirm: async () => {
+        setConfirmBusy(true);
+        try {
+          await executeSaveUserOverride();
+        } finally {
+          setConfirmBusy(false);
+        }
+      },
+    });
+  };
+
+  const executeCopyStoreLibrary = () => {
+    const targetStoreId = copyTargetStoreId || state.activeStoreId;
+    const result = copyStoreLibraryBetweenStores(state, {
+      sourceStoreId: copySourceStoreId,
+      targetStoreId,
+      sections: copySections,
+      mode: copyMode,
+    });
+    const copiedTotal = Object.values(result.copied).reduce((sum, count) => sum + count, 0);
+    const skippedTotal = Object.values(result.skipped).reduce((sum, count) => sum + count, 0);
+    if (copiedTotal === 0 && skippedTotal === 0) {
+      onNotify('没有可复制的内容');
+      return;
+    }
+    setState(result.nextState);
+    const sourceName = state.stores.find((store) => store.id === copySourceStoreId)?.name || '来源店';
+    const targetName = state.stores.find((store) => store.id === targetStoreId)?.name || '目标店';
+    onNotify(
+      `已从「${sourceName}」复制 ${copiedTotal} 条到「${targetName}」${
+        skippedTotal > 0 ? `，跳过 ${skippedTotal} 条重复内容` : ''
+      }。请点击右上角保存并下发`,
+    );
+  };
+
   const handleCopyStoreLibrary = () => {
     const targetStoreId = copyTargetStoreId || state.activeStoreId;
     if (!copySourceStoreId) {
@@ -470,26 +575,24 @@ export function RemoteControlView({
       onNotify('请至少选择一个要复制的模块', true);
       return;
     }
-    const result = copyStoreLibraryBetweenStores(state, {
-      sourceStoreId: copySourceStoreId,
-      targetStoreId,
-      sections: copySections,
-      mode: copyMode,
-    });
-    const copiedTotal = Object.values(result.copied).reduce((sum, count) => sum + count, 0);
-    const skippedTotal = Object.values(result.skipped).reduce((sum, count) => sum + count, 0);
-    if (copiedTotal === 0 && skippedTotal === 0) {
-      onNotify('没有可复制的内容', true);
+    if (copyMode === 'replace') {
+      const sourceName = state.stores.find((store) => store.id === copySourceStoreId)?.name || '来源店';
+      const targetName = state.stores.find((store) => store.id === targetStoreId)?.name || '目标店';
+      const secLabels = STORE_LIBRARY_SECTIONS.filter((s) => copySections.includes(s.key)).map(
+        (s) => s.label,
+      );
+      setConfirmModal({
+        title: `确认覆盖「${targetName}」的资料库？`,
+        subtitle: '当前选择了覆盖目标店铺模式',
+        warning: `将用「${sourceName}」的选中模块直接覆盖「${targetName}」原有内容，原有同模块条目会被替换。`,
+        details: [`来源店铺：${sourceName}`, `目标店铺：${targetName}`, `覆盖模块：${secLabels.join('、')}`],
+        ackLabel: '我已知晓将覆盖目标店铺现有资料库，确认执行',
+        confirmLabel: '确认覆盖目标店铺',
+        onConfirm: () => executeCopyStoreLibrary(),
+      });
       return;
     }
-    setState(result.nextState);
-    const sourceName = state.stores.find((store) => store.id === copySourceStoreId)?.name || '来源店';
-    const targetName = state.stores.find((store) => store.id === targetStoreId)?.name || '目标店';
-    onNotify(
-      `已从「${sourceName}」复制 ${copiedTotal} 条到「${targetName}」${
-        skippedTotal > 0 ? `，跳过 ${skippedTotal} 条重复内容` : ''
-      }。请点击右上角保存并下发`,
-    );
+    executeCopyStoreLibrary();
   };
 
   return (
@@ -537,14 +640,19 @@ export function RemoteControlView({
             ) : null}
             <select
               className="select"
-              style={{ width: 185 }}
-              title="选择下发给员工客户端时的同步方式"
+              style={{ width: 215 }}
+              title="选择下发给员工客户端时的同步方式（默认增量合并）"
               value={pushMode}
               onChange={(e) => setPushMode(e.target.value as ConfigBundleImportMode)}
             >
-              <option value="overwrite">精准同步 (与后台完全一致)</option>
-              <option value="merge">增量合并 (保留客户端旧条)</option>
+              <option value="merge">增量合并 · 保留员工自定义（默认）</option>
+              <option value="overwrite">全量覆盖 · 清空客户端差异（需确认）</option>
             </select>
+            {pushMode === 'overwrite' && (
+              <span className="tag amber" title="全量覆盖下发前会弹出二次确认窗口">
+                ⚠️ 覆盖模式
+              </span>
+            )}
             <button
               className="btn"
               disabled={saving || autoSaving}
@@ -1385,12 +1493,12 @@ export function RemoteControlView({
             <div className="row wrap">
               <select
                 className="select"
-                style={{ width: 185 }}
+                style={{ width: 215 }}
                 value={pushMode}
                 onChange={(e) => setPushMode(e.target.value as ConfigBundleImportMode)}
               >
-                <option value="overwrite">精准同步 (与后台完全一致)</option>
-                <option value="merge">增量合并 (保留客户端旧条)</option>
+                <option value="merge">增量合并 · 保留员工自定义（默认）</option>
+                <option value="overwrite">全量覆盖 · 清空客户端差异（需确认）</option>
               </select>
               <input
                 className="input"
@@ -1598,22 +1706,38 @@ export function RemoteControlView({
             {selectedUserId && (
               <button
                 className="btn danger"
-                onClick={async () => {
-                  const res = await cloudAdminApi.saveUserOverride(selectedUserId, {
-                    clear: true,
-                    pushImmediately: true,
+                onClick={() => {
+                  const targetUser = users.find((u) => u.id === selectedUserId);
+                  setConfirmModal({
+                    title: `确认恢复「${targetUser?.displayName || '该员工'}」为团队默认？`,
+                    subtitle: '将清除该员工的独立覆盖设置并推送默认配置',
+                    warning: '确认后会清除该员工的所有个人专属提示词/模型/店铺覆盖，并同步下发团队默认配置。',
+                    details: [`目标员工：${targetUser?.displayName || selectedUserId}`],
+                    ackLabel: '我已核对，确认清除该员工专属配置并恢复团队默认',
+                    confirmLabel: '确认恢复团队默认',
+                    onConfirm: async () => {
+                      setConfirmBusy(true);
+                      try {
+                        const res = await cloudAdminApi.saveUserOverride(selectedUserId, {
+                          clear: true,
+                          pushImmediately: true,
+                        });
+                        if (res.ok) {
+                          setOverrideRole('');
+                          setOverrideStoreId('');
+                          setOverrideSysPrompt('');
+                          setOverrideWarmupPrompt('');
+                          setOverrideBaseUrl('');
+                          setOverrideModel('');
+                          setOverrideApiKey('');
+                          setOverrideThinking('inherit');
+                          onNotify('已清除该员工的独立覆盖并恢复团队统一配置');
+                        }
+                      } finally {
+                        setConfirmBusy(false);
+                      }
+                    },
                   });
-                  if (res.ok) {
-                    setOverrideRole('');
-                    setOverrideStoreId('');
-                    setOverrideSysPrompt('');
-                    setOverrideWarmupPrompt('');
-                    setOverrideBaseUrl('');
-                    setOverrideModel('');
-                    setOverrideApiKey('');
-                    setOverrideThinking('inherit');
-                    onNotify('已清除该员工的独立覆盖并恢复团队统一配置');
-                  }
                 }}
               >
                 恢复团队默认
@@ -1710,23 +1834,51 @@ export function RemoteControlView({
               </label>
               <button
                 className="btn primary"
-                onClick={async () => {
-                  const res = await cloudAdminApi.importBundle({
-                    rawText: importText,
-                    mode: importMode,
-                    preserveLocalApiKeys: true,
-                    pushImmediately: importPushNow,
-                  });
-                  if (res.ok && res.state && res.summary) {
-                    setState(res.state);
-                    setConfigVersion(res.configVersion || configVersion + 1);
-                    setImportText('');
-                    onNotify(
-                      `导入成功：新增 ${res.summary.totalAdded} 项、更新 ${res.summary.totalUpdated} 项，已推送至 ${res.pushedClients ?? 0} 个在线终端`,
-                    );
-                  } else {
-                    onNotify(res.error || '导入失败', true);
+                onClick={() => {
+                  const runImport = async () => {
+                    const res = await cloudAdminApi.importBundle({
+                      rawText: importText,
+                      mode: importMode,
+                      preserveLocalApiKeys: true,
+                      pushImmediately: importPushNow,
+                    });
+                    if (res.ok && res.state && res.summary) {
+                      setState(res.state);
+                      setConfigVersion(res.configVersion || configVersion + 1);
+                      setImportText('');
+                      onNotify(
+                        `导入成功：新增 ${res.summary.totalAdded} 项、更新 ${res.summary.totalUpdated} 项，已推送至 ${res.pushedClients ?? 0} 个在线终端`,
+                      );
+                    } else {
+                      onNotify(res.error || '导入失败', true);
+                    }
+                  };
+                  if (importMode === 'overwrite') {
+                    setConfirmModal({
+                      title: '确认以「全量覆盖」模式导入配置包？',
+                      subtitle: '将覆盖后台团队资料库与选中模块（默认推荐增量合并）',
+                      warning:
+                        '你选择了「全量覆盖选中模块」导入配置包，后台原有同模块资料库将被替换为配置包内容' +
+                        (importPushNow ? '，并立即覆盖推送给在线员工客户端！' : '。'),
+                      details: [
+                        '影响范围：云端团队配置包内包含的全部模块',
+                        importPushNow ? '同步方式：导入后立即全量覆盖推送给在线员工' : '同步方式：仅更新云端团队配置，不立即推送',
+                      ],
+                      ackLabel: '我已核对配置包内容，确认执行全量覆盖导入',
+                      confirmLabel: '确认覆盖导入',
+                      cancelLabel: '取消（建议改选增量合并）',
+                      onConfirm: async () => {
+                        setConfirmBusy(true);
+                        try {
+                          await runImport();
+                        } finally {
+                          setConfirmBusy(false);
+                        }
+                      },
+                    });
+                    return;
                   }
+                  void runImport();
                 }}
               >
                 执行导入
@@ -1735,6 +1887,12 @@ export function RemoteControlView({
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        request={confirmModal}
+        busy={confirmBusy}
+        onClose={() => setConfirmModal(null)}
+      />
     </div>
   );
 }

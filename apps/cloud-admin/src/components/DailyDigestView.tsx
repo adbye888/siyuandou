@@ -4,19 +4,36 @@ import {
   type DailyCandidateStatus,
   type DailyDigestConfig,
   type DailyDigestReport,
+  type DailyDigestWebhookType,
+  type MissingProductGapItem,
   type StoreProfile,
 } from '@douyin-assistant/shared';
 import {
+  AlertTriangle,
+  BellRing,
   CalendarCheck2,
   CheckCircle2,
   Clock,
+  Flame,
+  PackagePlus,
   RefreshCw,
+  Send,
   Settings2,
   ShieldCheck,
   Sparkles,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import { cloudAdminApi } from '../api';
+import {
+  DEFAULT_PRODUCT_FIELD_QUICK_TAGS,
+  normalizeClientQuickTags,
+  PRODUCT_QUICK_TAG_FIELD_MAP,
+  type ProductFieldQuickTagsMap,
+  type ProductQuickTagFieldKey,
+} from '../productQuickTags';
+import { QuickTagFieldInput } from './QuickTagFieldInput';
+import { QuickTagManagerModal } from './QuickTagManagerModal';
 
 interface DailyDigestViewProps {
   stores: StoreProfile[];
@@ -54,7 +71,31 @@ export function DailyDigestView({
   const [generating, setGenerating] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [testingNotify, setTestingNotify] = useState(false);
   const [showConfig, setShowConfig] = useState(false);
+
+  const [quickTags, setQuickTags] = useState<ProductFieldQuickTagsMap>(() =>
+    normalizeClientQuickTags(DEFAULT_PRODUCT_FIELD_QUICK_TAGS),
+  );
+  const [tagManagerField, setTagManagerField] = useState<ProductQuickTagFieldKey | null>(null);
+  const [quickTagsBusy, setQuickTagsBusy] = useState(false);
+
+  const [editingGapLinkNo, setEditingGapLinkNo] = useState<string | null>(null);
+  const [gapSaving, setGapSaving] = useState(false);
+  const [gapDraft, setGapDraft] = useState({
+    name: '',
+    dimensions: '',
+    material: '',
+    colors: '',
+    installationInfo: '',
+    shipFrom: '',
+    shipTime: '',
+    courier: '',
+    freeShipping: '',
+    afterSales: '',
+    priceInfo: '',
+    sellingPoints: '',
+  });
 
   const [config, setConfig] = useState<DailyDigestConfig>({
     enabled: true,
@@ -102,7 +143,183 @@ export function DailyDigestView({
 
   useEffect(() => {
     void loadDigests();
+    void cloudAdminApi.getProductQuickTags().then((res) => {
+      if (res.ok && res.tags) {
+        setQuickTags(normalizeClientQuickTags(res.tags));
+      }
+    });
   }, [loadDigests]);
+
+  const handleSaveFieldQuickTags = async (fieldKey: ProductQuickTagFieldKey, nextList: string[]) => {
+    setQuickTagsBusy(true);
+    try {
+      const merged = { ...quickTags, [fieldKey]: nextList };
+      const res = await cloudAdminApi.saveProductQuickTags({ tags: merged });
+      if (res.ok && res.tags) {
+        setQuickTags(normalizeClientQuickTags(res.tags));
+        return true;
+      }
+      onNotify(res.error || '保存快捷标签失败', true);
+      return false;
+    } finally {
+      setQuickTagsBusy(false);
+    }
+  };
+
+  const handleAddQuickTag = async (fieldKey: ProductQuickTagFieldKey, tag: string) => {
+    const clean = tag.trim();
+    if (!clean) return false;
+    const current = quickTags[fieldKey] || [];
+    if (current.includes(clean)) return true;
+    return handleSaveFieldQuickTags(fieldKey, [clean, ...current]);
+  };
+
+  const handleRemoveQuickTag = async (fieldKey: ProductQuickTagFieldKey, tag: string) => {
+    const current = quickTags[fieldKey] || [];
+    return handleSaveFieldQuickTags(
+      fieldKey,
+      current.filter((item) => item !== tag),
+    );
+  };
+
+  const handleResetQuickTags = async (fieldKey?: ProductQuickTagFieldKey) => {
+    setQuickTagsBusy(true);
+    try {
+      const res = await cloudAdminApi.saveProductQuickTags(
+        fieldKey ? { resetField: fieldKey } : { reset: true },
+      );
+      if (res.ok && res.tags) {
+        setQuickTags(normalizeClientQuickTags(res.tags));
+        onNotify('已恢复默认快捷标签');
+        return true;
+      }
+      onNotify(res.error || '恢复默认快捷标签失败', true);
+      return false;
+    } finally {
+      setQuickTagsBusy(false);
+    }
+  };
+
+  const openGapQuickFill = (gap: MissingProductGapItem) => {
+    if (editingGapLinkNo === gap.linkNo) {
+      setEditingGapLinkNo(null);
+      return;
+    }
+    setEditingGapLinkNo(gap.linkNo);
+    setGapDraft({
+      name: gap.liveTitle || `${gap.linkNo}商品`,
+      dimensions: '',
+      material: '',
+      colors: '',
+      installationInfo: '',
+      shipFrom: '',
+      shipTime: '',
+      courier: '',
+      freeShipping: '',
+      afterSales: '',
+      priceInfo: gap.priceText ? `直播间到手约 ${gap.priceText}（以小黄车SKU为准）` : '',
+      sellingPoints: '',
+    });
+  };
+
+  const handleSaveGapQuickFill = async (gap: MissingProductGapItem) => {
+    if (!currentDigest || !activeStore) return;
+    const hasAnyValue = [
+      gapDraft.dimensions,
+      gapDraft.material,
+      gapDraft.colors,
+      gapDraft.installationInfo,
+      gapDraft.shipFrom,
+      gapDraft.shipTime,
+      gapDraft.courier,
+      gapDraft.freeShipping,
+      gapDraft.afterSales,
+      gapDraft.priceInfo,
+      gapDraft.sellingPoints,
+    ].some((v) => v.trim().length > 0);
+    if (!hasAnyValue) {
+      onNotify('请至少补填一项商品参数再保存', true);
+      return;
+    }
+    setGapSaving(true);
+    try {
+      const res = await cloudAdminApi.quickFillDailyProduct({
+        date: currentDigest.date,
+        storeId: activeStore.storeId,
+        linkNo: gap.linkNo,
+        douyinProductId: gap.productId,
+        thumbnailUrl: gap.thumbnailUrl,
+        ...gapDraft,
+        pushToClients,
+      });
+      if (res.ok) {
+        if (res.digests) setDigests(res.digests);
+        onPendingCountChange?.(res.totalPendingWarmups || 0);
+        setEditingGapLinkNo(null);
+        onNotify(
+          `已补齐「${activeStore.storeName}」${gap.linkNo} 参数并保存入库${
+            res.pushedClients ? `，已增量下发至 ${res.pushedClients} 台在线中控` : ''
+          }`,
+        );
+      } else {
+        onNotify(res.error || '快捷补参保存失败', true);
+      }
+    } finally {
+      setGapSaving(false);
+    }
+  };
+
+  const handleDisableWarmups = async (warmupIds: string[], label: string) => {
+    if (!currentDigest || !activeStore || warmupIds.length === 0) return;
+    setSubmitting(true);
+    try {
+      const res = await cloudAdminApi.decideDailyDigest({
+        date: currentDigest.date,
+        storeId: activeStore.storeId,
+        disableWarmupIds: warmupIds,
+        pushToClients,
+      });
+      if (res.ok) {
+        if (res.digests) setDigests(res.digests);
+        onNotify(
+          `已停用${label}（共 ${res.disabledWarmupCount ?? warmupIds.length} 条）${
+            res.pushedClients ? `，并已增量同步至 ${res.pushedClients} 台在线中控` : ''
+          }`,
+        );
+      } else {
+        onNotify(res.error || '停用暖场话术失败', true);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleTestNotify = async () => {
+    const url = (config.notifyWebhookUrl || '').trim();
+    if (!url) {
+      onNotify('请先填写飞书 / 企业微信 / 钉钉 机器人 Webhook 地址', true);
+      return;
+    }
+    setTestingNotify(true);
+    try {
+      const res = await cloudAdminApi.testDailyDigestNotify({
+        date: selectedDate,
+        webhookUrl: url,
+        webhookType: config.notifyWebhookType || 'auto',
+        adminBaseUrl:
+          (config.notifyAdminBaseUrl || '').trim() ||
+          (typeof window !== 'undefined' ? window.location.origin : ''),
+      });
+      if (res.config) setConfig(res.config);
+      if (res.ok) {
+        onNotify(`测试日报已成功推送（平台：${res.platform || 'auto'}，日期：${res.date || selectedDate}）`);
+      } else {
+        onNotify(`测试日报推送失败：${res.error || '请检查 Webhook 地址或机器人关键词安全设置'}`, true);
+      }
+    } finally {
+      setTestingNotify(false);
+    }
+  };
 
   const currentDigest = useMemo(
     () => digests.find((d) => d.date === selectedDate) || null,
@@ -287,6 +504,12 @@ export function DailyDigestView({
                   ? `每天 ${String(config.runHour).padStart(2, '0')}:${String(config.runMinute).padStart(2, '0')} 自动汇总`
                   : '自动定时已暂停'}
               </span>
+              {config.notifyWebhookUrl?.trim() && (
+                <span className={`tag ${config.lastNotifyError ? 'amber' : 'ok'}`}>
+                  <BellRing size={11} />
+                  {config.lastNotifyError ? '机器人推送异常' : '已接入机器人日报推送'}
+                </span>
+              )}
             </div>
             <div className="muted" style={{ marginTop: 4 }}>
               自动按店铺汇总当日真实买家提问与成交表现，严格剔除己方小号、主播与福袋刷屏；筛出最热真实买家短问供你审核，勾选后一键加入对应店铺暖场库并下发全员。
@@ -452,6 +675,79 @@ export function DailyDigestView({
             <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
               提示：设置为 00:00~05:59 时，会在次日凌晨自动复盘「昨日全天」直播；设置为 06:00~23:59 时，会在当日到点复盘「今日」直播。所有推荐均需后台人工勾选确认才会写入正式暖场库。
             </div>
+
+            <div
+              style={{
+                marginTop: 12,
+                paddingTop: 12,
+                borderTop: '1px solid var(--border-subtle)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div className="row wrap" style={{ gap: 6 }}>
+                  <BellRing size={14} />
+                  <strong>每日复盘自动推送到群机器人（飞书 / 企业微信 / 钉钉）</strong>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={testingNotify || !config.notifyWebhookUrl?.trim()}
+                  onClick={() => void handleTestNotify()}
+                >
+                  <Send size={13} />
+                  <span>{testingNotify ? '推送测试中...' : '发送测试日报'}</span>
+                </button>
+              </div>
+              <div className="row wrap" style={{ gap: 8 }}>
+                <select
+                  className="select"
+                  style={{ width: 145 }}
+                  value={config.notifyWebhookType || 'auto'}
+                  onChange={(e) =>
+                    setConfig((prev) => ({
+                      ...prev,
+                      notifyWebhookType: e.target.value as DailyDigestWebhookType,
+                    }))
+                  }
+                >
+                  <option value="auto">自动识别平台</option>
+                  <option value="feishu">飞书群机器人</option>
+                  <option value="wecom">企业微信机器人</option>
+                  <option value="dingtalk">钉钉群机器人</option>
+                  <option value="generic">通用 Webhook JSON</option>
+                </select>
+                <input
+                  className="input"
+                  style={{ flex: 2, minWidth: 260 }}
+                  placeholder="粘贴飞书 / 企业微信 / 钉钉群机器人 Webhook URL（留空则不推送）"
+                  value={config.notifyWebhookUrl || ''}
+                  onChange={(e) =>
+                    setConfig((prev) => ({ ...prev, notifyWebhookUrl: e.target.value }))
+                  }
+                />
+                <input
+                  className="input"
+                  style={{ flex: 1, minWidth: 180 }}
+                  placeholder={`后台直达地址（默认 ${typeof window !== 'undefined' ? window.location.origin : 'http://服务器:3900'}）`}
+                  value={config.notifyAdminBaseUrl || ''}
+                  onChange={(e) =>
+                    setConfig((prev) => ({ ...prev, notifyAdminBaseUrl: e.target.value }))
+                  }
+                />
+              </div>
+              <div className="row wrap muted" style={{ gap: 12, fontSize: 12 }}>
+                <span>每次定时自动生成复盘后自动发往老板/运营群；飞书支持卡片，企微/钉钉支持 Markdown。</span>
+                {config.lastNotifyAt ? (
+                  <span>
+                    最近推送：{formatTime(config.lastNotifyAt)}
+                    {config.lastNotifyError ? `（失败：${config.lastNotifyError}）` : '（成功）'}
+                  </span>
+                ) : null}
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -499,6 +795,18 @@ export function DailyDigestView({
               <div className="kpi-num">{currentDigest.pendingFaqCount}</div>
               <div className="muted">待补充高热 FAQ</div>
             </div>
+            {(currentDigest.missingProductGapCount || 0) > 0 && (
+              <div className="kpi-card">
+                <div className="kpi-num tone-amber">{currentDigest.missingProductGapCount}</div>
+                <div className="muted">热问缺参待补链接</div>
+              </div>
+            )}
+            {(currentDigest.lowImpactWarmupCount || 0) > 0 && (
+              <div className="kpi-card">
+                <div className="kpi-num tone-danger">{currentDigest.lowImpactWarmupCount}</div>
+                <div className="muted">低效待停用暖场</div>
+              </div>
+            )}
             {totalGmvAcrossStores > 0 && (
               <div className="kpi-card">
                 <div className="kpi-num tone-blue">{formatYuan(totalGmvAcrossStores)}</div>
@@ -620,6 +928,310 @@ export function DailyDigestView({
                       </div>
                     )}
                   </div>
+
+                  {/* Hot Mentioned Products with Missing AI Parameters (10s Quick Fill) */}
+                  {(activeStore.missingProductGaps || []).length > 0 && (
+                    <div className="card">
+                      <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                        <div>
+                          <div className="row wrap" style={{ gap: 6 }}>
+                            <AlertTriangle size={15} className="tone-amber" />
+                            <strong>
+                              热问链接参数缺失提醒 · 10 秒快捷补齐给 AI (
+                              {activeStore.missingProductGaps!.length} 款)
+                            </strong>
+                          </div>
+                          <div className="muted" style={{ marginTop: 2 }}>
+                            以下链接当日被真实买家高频提及或未命中 FAQ，但店铺商品库缺少尺寸/材质/颜色/安装/发货等关键参数；补齐后自动增量下发，AI 答疑立即可用。
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="col" style={{ gap: 10, marginTop: 12 }}>
+                        {activeStore.missingProductGaps!.map((gap) => {
+                          const isEditing = editingGapLinkNo === gap.linkNo;
+                          const renderGapQuickField = (
+                            fieldKey: ProductQuickTagFieldKey,
+                            val: string,
+                            onChange: (nextVal: string) => void,
+                          ) => {
+                            const meta = PRODUCT_QUICK_TAG_FIELD_MAP[fieldKey];
+                            return (
+                              <QuickTagFieldInput
+                                key={fieldKey}
+                                fieldKey={fieldKey}
+                                label={meta.label}
+                                value={val}
+                                placeholder={meta.placeholder}
+                                tags={quickTags[fieldKey] || []}
+                                joiner={meta.joiner}
+                                onChange={onChange}
+                                onAddTag={handleAddQuickTag}
+                                onRemoveTag={handleRemoveQuickTag}
+                                onOpenManager={(fk) => setTagManagerField(fk)}
+                              />
+                            );
+                          };
+                          return (
+                            <div key={gap.linkNo} className="subbox">
+                              <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                                <div className="row wrap" style={{ gap: 8, flex: 1, minWidth: 260 }}>
+                                  {gap.thumbnailUrl && (
+                                    <img
+                                      src={gap.thumbnailUrl}
+                                      alt={gap.linkNo}
+                                      style={{
+                                        width: 38,
+                                        height: 38,
+                                        borderRadius: 6,
+                                        objectFit: 'cover',
+                                        border: '1px solid var(--border-subtle)',
+                                      }}
+                                    />
+                                  )}
+                                  <div className="col" style={{ gap: 3 }}>
+                                    <div className="row wrap" style={{ gap: 6 }}>
+                                      <span className="tag q">{gap.linkNo}</span>
+                                      <strong>{gap.liveTitle || `${gap.linkNo}商品`}</strong>
+                                      {gap.priceText && (
+                                        <span className="tag ok">{gap.priceText}</span>
+                                      )}
+                                      <span className="tag">
+                                        提及 {gap.mentionCount} 次
+                                        {gap.lookCount > 0 ? ` · 求看 ${gap.lookCount}` : ''}
+                                      </span>
+                                    </div>
+                                    <div className="row wrap" style={{ gap: 5 }}>
+                                      <span className="muted" style={{ fontSize: 12 }}>
+                                        缺失参数：
+                                      </span>
+                                      {gap.missingFields.map((mf) => (
+                                        <span key={mf} className="tag amber">
+                                          缺 {mf}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className={`btn ${isEditing ? '' : 'primary'}`}
+                                  onClick={() => openGapQuickFill(gap)}
+                                >
+                                  <PackagePlus size={13} />
+                                  <span>{isEditing ? '收起补参' : '10秒快捷补齐'}</span>
+                                </button>
+                              </div>
+
+                              {gap.unmatchedSampleQuestions.length > 0 && (
+                                <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                                  买家真问样本：{gap.unmatchedSampleQuestions.join(' ｜ ')}
+                                </div>
+                              )}
+
+                              {isEditing && (
+                                <div
+                                  style={{
+                                    marginTop: 10,
+                                    paddingTop: 10,
+                                    borderTop: '1px solid var(--border-subtle)',
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: 10,
+                                  }}
+                                >
+                                  <div className="grid-2" style={{ gap: 10 }}>
+                                    <div>
+                                      <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
+                                        商品名称
+                                      </div>
+                                      <input
+                                        className="input"
+                                        value={gapDraft.name}
+                                        onChange={(e) =>
+                                          setGapDraft((prev) => ({ ...prev, name: e.target.value }))
+                                        }
+                                        placeholder="商品名称"
+                                      />
+                                    </div>
+                                    {renderGapQuickField('dimensions', gapDraft.dimensions, (v) =>
+                                      setGapDraft((prev) => ({ ...prev, dimensions: v })),
+                                    )}
+                                    {renderGapQuickField('material', gapDraft.material, (v) =>
+                                      setGapDraft((prev) => ({ ...prev, material: v })),
+                                    )}
+                                    {renderGapQuickField('colors', gapDraft.colors, (v) =>
+                                      setGapDraft((prev) => ({ ...prev, colors: v })),
+                                    )}
+                                    {renderGapQuickField(
+                                      'installationInfo',
+                                      gapDraft.installationInfo,
+                                      (v) =>
+                                        setGapDraft((prev) => ({ ...prev, installationInfo: v })),
+                                    )}
+                                    {renderGapQuickField('shipFrom', gapDraft.shipFrom, (v) =>
+                                      setGapDraft((prev) => ({ ...prev, shipFrom: v })),
+                                    )}
+                                    {renderGapQuickField('shipTime', gapDraft.shipTime, (v) =>
+                                      setGapDraft((prev) => ({ ...prev, shipTime: v })),
+                                    )}
+                                    {renderGapQuickField('courier', gapDraft.courier, (v) =>
+                                      setGapDraft((prev) => ({ ...prev, courier: v })),
+                                    )}
+                                    {renderGapQuickField('freeShipping', gapDraft.freeShipping, (v) =>
+                                      setGapDraft((prev) => ({ ...prev, freeShipping: v })),
+                                    )}
+                                    {renderGapQuickField('afterSales', gapDraft.afterSales, (v) =>
+                                      setGapDraft((prev) => ({ ...prev, afterSales: v })),
+                                    )}
+                                  </div>
+                                  <div className="row wrap" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      disabled={gapSaving}
+                                      onClick={() => setEditingGapLinkNo(null)}
+                                    >
+                                      取消
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn primary"
+                                      disabled={gapSaving}
+                                      onClick={() => void handleSaveGapQuickFill(gap)}
+                                    >
+                                      {gapSaving
+                                        ? '保存下发中...'
+                                        : pushToClients
+                                          ? '保存入库并增量下发全员'
+                                          : '保存到店铺商品库'}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Warmup 90s Trigger Effectiveness & Low-Impact Cleanup */}
+                  {(activeStore.warmupEffectiveness || []).length > 0 && (() => {
+                    const effList = activeStore.warmupEffectiveness || [];
+                    const lowImpactDisableIds = effList
+                      .filter(
+                        (e) =>
+                          e.verdict === 'low_impact' &&
+                          e.inLibraryWarmupId &&
+                          e.enabledInLibrary !== false,
+                      )
+                      .map((e) => e.inLibraryWarmupId as string);
+                    return (
+                      <div className="card">
+                        <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                          <div>
+                            <div className="row wrap" style={{ gap: 6 }}>
+                              <Flame size={15} className="tone-amber" />
+                              <strong>
+                                暖场话术「90 秒撬动效果榜」&amp; 低效一键停用 ({effList.length} 条)
+                              </strong>
+                            </div>
+                            <div className="muted" style={{ marginTop: 2 }}>
+                              统计每条暖场发出后 90 秒内是否成功引发真实买家互动（已严格排除己方小号/主播/福袋）及 180 秒内出单波动；连发无效的暖场可直接一键停用。
+                            </div>
+                          </div>
+                          {lowImpactDisableIds.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn danger"
+                              disabled={submitting}
+                              onClick={() =>
+                                void handleDisableWarmups(
+                                  lowImpactDisableIds,
+                                  `全部低效暖场`,
+                                )
+                              }
+                            >
+                              <Trash2 size={13} />
+                              <span>一键停用全部低效暖场 ({lowImpactDisableIds.length})</span>
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="col" style={{ gap: 8, marginTop: 12 }}>
+                          {effList.map((eff) => {
+                            const canDisable =
+                              Boolean(eff.inLibraryWarmupId) && eff.enabledInLibrary !== false;
+                            return (
+                              <div key={eff.key} className="subbox">
+                                <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                                  <div className="col" style={{ gap: 4, flex: 1, minWidth: 260 }}>
+                                    <div className="row wrap" style={{ gap: 6 }}>
+                                      <span
+                                        className={`tag ${
+                                          eff.verdict === 'high_impact'
+                                            ? 'ok'
+                                            : eff.verdict === 'low_impact'
+                                              ? 'danger'
+                                              : 'q'
+                                        }`}
+                                      >
+                                        {eff.verdict === 'high_impact'
+                                          ? '🔥 高效撬动'
+                                          : eff.verdict === 'low_impact'
+                                            ? '低效建议停用'
+                                            : '效果正常'}
+                                      </span>
+                                      <strong>{eff.text}</strong>
+                                      {eff.enabledInLibrary === false && (
+                                        <span className="tag">已在库中停用</span>
+                                      )}
+                                    </div>
+                                    <div className="row wrap muted" style={{ gap: 8, fontSize: 12 }}>
+                                      <span>发出 {eff.sendCount} 次</span>
+                                      <span>
+                                        90秒撬动率{' '}
+                                        <strong>{Math.round(eff.liftRate * 100)}%</strong> (
+                                        {eff.triggeredSendCount}/{eff.sendCount})
+                                      </span>
+                                      <span>
+                                        均引真客 {eff.avgBuyerRepliesPerSend.toFixed(1)} 条（含提问{' '}
+                                        {eff.triggeredQuestionCount}）
+                                      </span>
+                                      {eff.triggeredOrderCount > 0 && (
+                                        <span className="tag ok">
+                                          180秒出单 +{eff.triggeredOrderCount} 单
+                                          {eff.triggeredGmvYuan > 0
+                                            ? ` · ${formatYuan(eff.triggeredGmvYuan)}`
+                                            : ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {canDisable && eff.verdict === 'low_impact' && (
+                                    <button
+                                      type="button"
+                                      className="btn danger"
+                                      disabled={submitting}
+                                      onClick={() =>
+                                        void handleDisableWarmups(
+                                          [eff.inLibraryWarmupId as string],
+                                          `低效暖场「${eff.text.slice(0, 14)}」`,
+                                        )
+                                      }
+                                    >
+                                      停用该暖场
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Warmup Recommendations Approval Pool */}
                   <div className="card">
@@ -1024,6 +1636,15 @@ export function DailyDigestView({
           )}
         </>
       )}
+      <QuickTagManagerModal
+        open={tagManagerField !== null}
+        initialFieldKey={tagManagerField || 'shipFrom'}
+        quickTags={quickTags}
+        saving={quickTagsBusy}
+        onClose={() => setTagManagerField(null)}
+        onUpdateFieldTags={handleSaveFieldQuickTags}
+        onResetTags={handleResetQuickTags}
+      />
     </div>
   );
 }

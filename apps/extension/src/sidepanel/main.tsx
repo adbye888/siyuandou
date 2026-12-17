@@ -24,6 +24,7 @@ import {
   generateSessionId,
   getBuyerTagMeta,
   getWarmupGroups,
+  hasHighIntentTag,
   hasSimilarWarmup,
   KNOWN_BUYER_TAG_LABELS,
   KNOWLEDGE_DOC_TEMPLATES,
@@ -216,6 +217,59 @@ function SidePanelApp() {
     preferredAnswer: string;
   } | null>(null);
   const [backfillBusy, setBackfillBusy] = useState(false);
+  const [pinHighIntent, setPinHighIntent] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('jjzl_pin_high_intent') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [highIntentSound, setHighIntentSound] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('jjzl_high_intent_sound') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const highIntentSoundRef = useRef(highIntentSound);
+  highIntentSoundRef.current = highIntentSound;
+  const lastChimeAtRef = useRef(0);
+
+  const playHighIntentChime = () => {
+    if (!highIntentSoundRef.current) return;
+    const now = Date.now();
+    if (now - lastChimeAtRef.current < 8_000) return;
+    lastChimeAtRef.current = now;
+    try {
+      const AudioCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtor) return;
+      const ctx = new AudioCtor();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(1174, ctx.currentTime + 0.14);
+      gain.gain.setValueAtTime(0.001, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.06, ctx.currentTime + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.24);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.25);
+      window.setTimeout(() => void ctx.close().catch(() => {}), 350);
+    } catch {
+      // autoplay restriction
+    }
+  };
+
+  const explainingLinkNo = useMemo(() => {
+    const prod = liveProducts.find((p) => p.isExplaining);
+    if (prod?.linkNo) return prod.linkNo;
+    if (prod && prod.linkIndex > 0) return `${prod.linkIndex}号链接`;
+    return String(liveMetrics?.explainingLinkNo || '').trim();
+  }, [liveProducts, liveMetrics]);
 
   const notify = (msg: string, err = false) => setToast({ msg, err });
 
@@ -404,6 +458,9 @@ function SidePanelApp() {
           setTopicRecords((prev) => [record, ...prev].slice(0, 3000));
           if (!comment.isSystem && !comment.isAnchor && !comment.isWarmupAccount) {
             setLastInteractionAt(Date.now());
+            if (hasHighIntentTag(comment.userTags)) {
+              playHighIntentChime();
+            }
           }
         }
       });
@@ -436,6 +493,7 @@ function SidePanelApp() {
         recentWarmups,
         3,
         state.idleWarmupConfig.activeWarmupGroup,
+        explainingLinkNo,
       ),
     );
   }, [
@@ -445,7 +503,22 @@ function SidePanelApp() {
     state.warmups,
     state.faqs,
     recentWarmups,
+    explainingLinkNo,
   ]);
+
+  useEffect(() => {
+    if (!explainingLinkNo) return;
+    setWarmupList(
+      pickWarmupSuggestions(
+        state.warmups,
+        state.faqs,
+        recentWarmups,
+        3,
+        state.idleWarmupConfig.activeWarmupGroup,
+        explainingLinkNo,
+      ),
+    );
+  }, [explainingLinkNo]);
 
   const persistState = async (next: AssistantStateBundle, showMsg?: string) => {
     setState(next);
@@ -819,6 +892,36 @@ function SidePanelApp() {
     }
     return { filteredComments: list, noiseFilteredCount: noiseCount, verdictsById: map };
   }, [comments, state.filterConfig, showBlocked, isConsoleMode, selectedTagFilter]);
+
+  const isPendingHighIntentComment = (c: CommentItem): boolean =>
+    !c.isSystem &&
+    !c.isAnchor &&
+    !c.isWarmupAccount &&
+    nowTick - c.timestamp <= 5 * 60_000 &&
+    hasHighIntentTag(c.userTags) &&
+    !filledReplies[c.id];
+
+  const pendingHighIntentComments = useMemo(
+    () => filteredComments.filter((c) => isPendingHighIntentComment(c)),
+    [filteredComments, filledReplies, nowTick],
+  );
+
+  const orderedComments = useMemo(() => {
+    if (!pinHighIntent || pendingHighIntentComments.length === 0) return filteredComments;
+    const hiIds = new Set(pendingHighIntentComments.map((c) => c.id));
+    return [
+      ...filteredComments.filter((c) => hiIds.has(c.id)),
+      ...filteredComments.filter((c) => !hiIds.has(c.id)),
+    ];
+  }, [filteredComments, pinHighIntent, pendingHighIntentComments]);
+
+  const oldestHighIntentWaitSec = useMemo(() => {
+    if (pendingHighIntentComments.length === 0) return 0;
+    return Math.max(
+      0,
+      ...pendingHighIntentComments.map((c) => Math.floor((nowTick - c.timestamp) / 1000)),
+    );
+  }, [pendingHighIntentComments, nowTick]);
 
   const threshold = Math.max(
     15,
@@ -1421,6 +1524,40 @@ function SidePanelApp() {
                   />
                   只看提问
                 </label>
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={pinHighIntent}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setPinHighIntent(next);
+                      try {
+                        window.localStorage.setItem('jjzl_pin_high_intent', next ? '1' : '0');
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                  />
+                  高意向置顶
+                </label>
+                <label className="sp-row sp-muted">
+                  <input
+                    type="checkbox"
+                    checked={highIntentSound}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setHighIntentSound(next);
+                      highIntentSoundRef.current = next;
+                      try {
+                        window.localStorage.setItem('jjzl_high_intent_sound', next ? '1' : '0');
+                      } catch {
+                        // ignore
+                      }
+                      if (next) playHighIntentChime();
+                    }}
+                  />
+                  🔔 抢单音
+                </label>
                 {isConsoleMode && (
                   <>
                     <label className="sp-row sp-muted">
@@ -1524,14 +1661,60 @@ function SidePanelApp() {
               </div>
             )}
 
+            {pendingHighIntentComments.length > 0 && (
+              <div className={`sp-hi-banner ${oldestHighIntentWaitSec >= 25 ? 'urgent' : ''}`}>
+                <span>
+                  🔥 高意向待抢单 ({pendingHighIntentComments.length}) · 最久已等{' '}
+                  {oldestHighIntentWaitSec}s{oldestHighIntentWaitSec >= 25 ? '（快回复！）' : ''}
+                </span>
+                <div className="sp-row">
+                  <button
+                    type="button"
+                    className="sp-btn xs"
+                    title={highIntentSound ? '关闭抢单提示音' : '开启抢单提示音'}
+                    onClick={() => {
+                      const next = !highIntentSound;
+                      setHighIntentSound(next);
+                      highIntentSoundRef.current = next;
+                      try {
+                        window.localStorage.setItem('jjzl_high_intent_sound', next ? '1' : '0');
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                  >
+                    {highIntentSound ? '🔊' : '🔇'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`sp-btn xs ${pinHighIntent ? 'amber' : ''}`}
+                    onClick={() => {
+                      const next = !pinHighIntent;
+                      setPinHighIntent(next);
+                      try {
+                        window.localStorage.setItem('jjzl_pin_high_intent', next ? '1' : '0');
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                  >
+                    {pinHighIntent ? '已置顶' : '置顶抢单'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {filteredComments.length === 0 && (
               <div className="sp-card sp-muted">
                 等待符合过滤规则的观众提问...（已屏蔽的扣1/已拍等仍会采集保存）
               </div>
             )}
 
-            {filteredComments.slice(0, 50).map((c) => {
+            {orderedComments.slice(0, 50).map((c) => {
               const verdict = verdictsById[c.id];
+              const pendingHi = isPendingHighIntentComment(c);
+              const hiWaitSec = pendingHi ? Math.max(0, Math.floor((nowTick - c.timestamp) / 1000)) : 0;
+              const hiOverdue = pendingHi && hiWaitSec >= 25;
               const ctx = extractUserContext(
                 c,
                 historyWithReplies,
@@ -1552,10 +1735,20 @@ function SidePanelApp() {
               const moreOpen = openMoreMenuId === c.id;
               const editingThisMemory = memoryEditState?.commentId === c.id;
               return (
-                <div key={c.id} className={`sp-card ${c.isQuestion ? 'question' : ''}`}>
+                <div
+                  key={c.id}
+                  className={`sp-card ${c.isQuestion ? 'question' : ''} ${
+                    hiOverdue ? 'hi-overdue' : pendingHi ? 'hi-priority' : ''
+                  }`}
+                >
                   <div className="sp-between">
                     <div className="sp-row wrap">
                       <strong>{c.author}</strong>
+                      {pendingHi && (
+                        <span className={`sp-tag hi-wait ${hiOverdue ? 'overdue' : ''}`}>
+                          {hiOverdue ? `🔥 超时 ${hiWaitSec}s` : `🔥 抢单 ${hiWaitSec}s`}
+                        </span>
+                      )}
                       {(c.userTags || []).map((tag) => {
                         const meta = getBuyerTagMeta(tag);
                         return (
@@ -1996,9 +2189,14 @@ function SidePanelApp() {
             )}
 
             <div className="sp-between">
-              <strong>
-                推荐暖场 ({activeWarmupGroup || '全部'})
-              </strong>
+              <div className="sp-row wrap">
+                <strong>
+                  推荐暖场 ({activeWarmupGroup || '全部'})
+                </strong>
+                {explainingLinkNo && (
+                  <span className="sp-explaining-pill">🎙️ 讲解中 {explainingLinkNo}</span>
+                )}
+              </div>
               <div className="sp-row">
                 <button
                   className="sp-btn"
@@ -2018,7 +2216,14 @@ function SidePanelApp() {
                     const used = [...warmupList.map((w) => w.text), ...recentWarmups].slice(0, 12);
                     setRecentWarmups(used);
                     setWarmupList(
-                      pickWarmupSuggestions(state.warmups, state.faqs, used, 3, activeWarmupGroup),
+                      pickWarmupSuggestions(
+                        state.warmups,
+                        state.faqs,
+                        used,
+                        3,
+                        activeWarmupGroup,
+                        explainingLinkNo,
+                      ),
                     );
                   }}
                 >
@@ -2043,7 +2248,9 @@ function SidePanelApp() {
                     ...state,
                     idleWarmupConfig: { ...state.idleWarmupConfig, activeWarmupGroup: '' },
                   };
-                  setWarmupList(pickWarmupSuggestions(state.warmups, state.faqs, [], 3, ''));
+                  setWarmupList(
+                    pickWarmupSuggestions(state.warmups, state.faqs, [], 3, '', explainingLinkNo),
+                  );
                   void persistState(next);
                 }}
               >
@@ -2059,7 +2266,16 @@ function SidePanelApp() {
                       ...state,
                       idleWarmupConfig: { ...state.idleWarmupConfig, activeWarmupGroup: g.name },
                     };
-                    setWarmupList(pickWarmupSuggestions(state.warmups, state.faqs, [], 3, g.name));
+                    setWarmupList(
+                      pickWarmupSuggestions(
+                        state.warmups,
+                        state.faqs,
+                        [],
+                        3,
+                        g.name,
+                        explainingLinkNo,
+                      ),
+                    );
                     void persistState(next);
                   }}
                 >

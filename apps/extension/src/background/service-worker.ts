@@ -1494,7 +1494,7 @@ async function syncLiveProductsFromCloudIfNeeded(
     liveProductsCache &&
     liveProductsCache.products.length > 0 &&
     lastCloudProductsFetchStoreId === storeKey &&
-    now - lastCloudProductsFetchAt < 180_000
+    now - lastCloudProductsFetchAt < 45_000
   ) {
     return;
   }
@@ -2363,14 +2363,41 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
   explainingProductIds: string[];
   explainingLinkIndices: number[];
   hotProductIds: string[];
+  explainingLinkNo?: string;
+  explainingSummary?: string;
 } {
   const liveItems = liveProductsCache?.products || [];
+  const metricLinkRaw = String(liveMetricsCache?.snapshot?.explainingLinkNo || '').trim();
+  const metricLinkMatch = metricLinkRaw.match(/(\d+)/);
+  const metricLinkIdx = metricLinkMatch ? Number(metricLinkMatch[1]) : 0;
+
   if (liveItems.length === 0) {
+    const fallbackIds: string[] = [];
+    const fallbackIndices: number[] = [];
+    let explainingLinkNo: string | undefined;
+    let explainingSummary: string | undefined;
+    if (metricLinkIdx > 0) {
+      fallbackIndices.push(metricLinkIdx);
+      explainingLinkNo = `${metricLinkIdx}号链接`;
+      const matched = storeProducts.find((sp) => {
+        const m = String(sp.linkNo || '').match(/(\d+)/);
+        return m && Number(m[1]) === metricLinkIdx;
+      });
+      if (matched) {
+        fallbackIds.push(matched.id);
+        if (matched.douyinProductId) fallbackIds.push(matched.douyinProductId.trim());
+        explainingSummary = `${matched.linkNo || explainingLinkNo} · ${matched.name}${matched.priceInfo ? `（${matched.priceInfo}）` : ''}`;
+      } else {
+        explainingSummary = `${explainingLinkNo}（主播正在讲解）`;
+      }
+    }
     return {
       products: storeProducts,
-      explainingProductIds: [],
-      explainingLinkIndices: [],
+      explainingProductIds: [...new Set(fallbackIds)],
+      explainingLinkIndices: fallbackIndices,
       hotProductIds: [],
+      explainingLinkNo,
+      explainingSummary,
     };
   }
 
@@ -2383,13 +2410,26 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
     if (p.douyinProductId) byProductId.set(p.douyinProductId.trim(), idx);
   });
 
+  const hasExplicitExplaining = liveItems.some((lp) => lp.isExplaining);
   const explainingProductIds: string[] = [];
   const explainingLinkIndices: number[] = [];
+  let explainingLinkNo: string | undefined;
+  let explainingSummary: string | undefined;
 
   for (const lp of liveItems) {
-    if (lp.isExplaining) {
+    const isExplainingNow =
+      Boolean(lp.isExplaining) ||
+      (!hasExplicitExplaining && metricLinkIdx > 0 && lp.linkIndex === metricLinkIdx);
+    if (isExplainingNow) {
       if (lp.productId) explainingProductIds.push(lp.productId.trim());
       if (lp.linkIndex > 0) explainingLinkIndices.push(lp.linkIndex);
+      if (!explainingLinkNo) {
+        explainingLinkNo = lp.linkNo || (lp.linkIndex > 0 ? `${lp.linkIndex}号链接` : undefined);
+      }
+      if (!explainingSummary) {
+        const pricePart = lp.minPriceYuan > 0 ? `（到手价 ¥${lp.minPriceYuan}）` : '';
+        explainingSummary = `${lp.linkNo || `${lp.linkIndex}号链接`} · ${lp.title.slice(0, 36)}${pricePart}`;
+      }
     }
 
     const existingIdx =
@@ -2397,7 +2437,7 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
       (lp.linkIndex > 0 ? byLinkKey.get(String(lp.linkIndex)) : undefined);
     if (existingIdx !== undefined) {
       const updated = convertLiveProductToKnowledgeItem(lp, merged[existingIdx]);
-      if (lp.isExplaining) {
+      if (isExplainingNow) {
         updated.sellingPoints = updated.sellingPoints.includes('正在讲解')
           ? updated.sellingPoints
           : `【当前直播间镜头正在讲解此款】${updated.sellingPoints ? ` ${updated.sellingPoints}` : ''}`;
@@ -2406,12 +2446,18 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
       merged[existingIdx] = updated;
     } else {
       const converted = convertLiveProductToKnowledgeItem(lp);
-      if (lp.isExplaining) {
+      if (isExplainingNow) {
         converted.sellingPoints = `【当前直播间镜头正在讲解此款】${converted.sellingPoints ? ` ${converted.sellingPoints}` : ''}`;
         explainingProductIds.push(converted.id);
       }
       merged.push(converted);
     }
+  }
+
+  if (!explainingSummary && metricLinkIdx > 0) {
+    explainingLinkIndices.push(metricLinkIdx);
+    explainingLinkNo = `${metricLinkIdx}号链接`;
+    explainingSummary = `${explainingLinkNo}（主播正在讲解）`;
   }
 
   const hotProductIds = [...liveItems]
@@ -2426,6 +2472,8 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
     explainingProductIds: [...new Set(explainingProductIds)],
     explainingLinkIndices: [...new Set(explainingLinkIndices)],
     hotProductIds,
+    explainingLinkNo,
+    explainingSummary,
   };
 }
 
@@ -2507,6 +2555,7 @@ async function handleLlmDraft(
       explainingProductIds: catalogMeta.explainingProductIds,
       explainingLinkIndices: catalogMeta.explainingLinkIndices,
       hotProductIds: catalogMeta.hotProductIds,
+      explainingSummary: catalogMeta.explainingSummary,
       recentAnchorAnnouncements,
     },
   );
@@ -2748,18 +2797,23 @@ async function handleLlmWarmup(payload: {
   recentWarmups?: string[];
   recentViewerTopics?: string[];
 }): Promise<LlmDraftResult> {
+  await ensureLiveConsoleCachesLoaded();
   const state = await getState();
+  await syncLiveProductsFromCloudIfNeeded(state);
+  const effectiveLlm = resolveEffectiveLlmConfig(state);
+  const catalogMeta = buildLiveDraftCatalog(state.products);
   const recentWarmups = payload.recentWarmups || [];
   const recentViewerTopics = payload.recentViewerTopics || [];
 
   if (state.mode === 'bridge') {
     const proxied = await callServerLlm<LlmDraftResult>(state, '/api/llm/warmup', {
-      products: state.products,
+      products: catalogMeta.products,
       faqs: state.faqs,
       knowledgeDocs: state.knowledgeDocs,
       recentWarmups,
       recentViewerTopics,
-      llmConfig: state.llmConfig,
+      explainingSummary: catalogMeta.explainingSummary,
+      llmConfig: effectiveLlm,
       llmProfiles: state.llmProfiles,
     });
     if (proxied) {
@@ -2769,23 +2823,29 @@ async function handleLlmWarmup(payload: {
   }
 
   const messages = buildWarmupMessages(
-    state.products,
+    catalogMeta.products,
     state.faqs,
     recentWarmups,
     recentViewerTopics,
-    state.llmConfig,
+    effectiveLlm,
     state.knowledgeDocs,
+    {
+      explainingProductIds: catalogMeta.explainingProductIds,
+      explainingLinkIndices: catalogMeta.explainingLinkIndices,
+      hotProductIds: catalogMeta.hotProductIds,
+      explainingSummary: catalogMeta.explainingSummary,
+    },
   );
   const res = await executeDirectLlmRequest(
     'warmup',
-    state.llmConfig,
+    effectiveLlm,
     messages,
     state.llmProfiles,
   );
-  const rawWarmups = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
+  const rawWarmups = parseDraftReplies(res.rawText, effectiveLlm.maxReplyChars);
   const filteredWarmups = filterRepliesByForbiddenPhrases(
     rawWarmups,
-    state.llmConfig.forbiddenPhrases,
+    effectiveLlm.forbiddenPhrases,
   );
   const perspectiveFiltered = filterWarmupsByBuyerPerspective(filteredWarmups.safe);
   const replies = perspectiveFiltered.safe;
