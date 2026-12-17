@@ -450,6 +450,7 @@ export interface EvaluateCommentFilterOptions {
   hasUserContext?: boolean;
   autoDraftMode?: AutoDraftMode;
   warmupTexts?: string[];
+  recentSubmittedWarmupTexts?: string[];
 }
 
 export function evaluateCommentFilter(
@@ -496,6 +497,7 @@ export function evaluateCommentFilter(
     isWarmupAccountMessage(comment, {
       warmupNicknames: filterConfig.warmupAccountNicknames,
       warmupTexts: options?.warmupTexts,
+      recentSubmittedWarmupTexts: options?.recentSubmittedWarmupTexts,
     })
   ) {
     return {

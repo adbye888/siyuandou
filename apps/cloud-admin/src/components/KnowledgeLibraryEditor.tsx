@@ -59,6 +59,7 @@ interface KnowledgeLibraryEditorProps {
     options?: { pushImmediately?: boolean; successMessage?: string },
   ) => Promise<boolean>;
   saving?: boolean;
+  onOpenDailyDigest?: () => void;
   onNotify: (msg: string, err?: boolean) => void;
 }
 
@@ -232,6 +233,7 @@ export function KnowledgeLibraryEditor({
   onChangeState,
   onCommitState,
   saving = false,
+  onOpenDailyDigest,
   onNotify,
 }: KnowledgeLibraryEditorProps) {
   const [subTab, setSubTab] = useState<LibrarySubTab>('products');
@@ -2036,15 +2038,28 @@ export function KnowledgeLibraryEditor({
             <div className="subbox">
               <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
                 <strong>为「{activeStoreName}」新增暖场话术</strong>
-                <button
-                  type="button"
-                  className="btn amber"
-                  onClick={handleApplyShortWarmups}
-                  title="仅替换暖场库为真实买家简短提问（5-16字），不影响商品库/FAQ/知识库/提示词"
-                >
-                  <Sparkles size={13} />
-                  <span>套用真实买家简短暖场库</span>
-                </button>
+                <div className="row wrap" style={{ gap: 6 }}>
+                  {onOpenDailyDigest && (
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={onOpenDailyDigest}
+                      title="前往每日复盘池，从对应直播间真实高频买家提问中勾选一键加入暖场库"
+                    >
+                      <Sparkles size={13} />
+                      <span>从直播间高频问一键筛选暖场</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn amber"
+                    onClick={handleApplyShortWarmups}
+                    title="仅替换暖场库为真实买家简短提问（5-16字），不影响商品库/FAQ/知识库/提示词"
+                  >
+                    <Sparkles size={13} />
+                    <span>套用真实买家简短暖场库</span>
+                  </button>
+                </div>
               </div>
               <div className="row wrap">
                 <select

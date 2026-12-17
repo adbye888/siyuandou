@@ -46,6 +46,7 @@ interface RemoteControlViewProps {
   focusUserId?: string;
   onClearFocusUser: () => void;
   onStoresUpdated?: (stores: StoreProfile[]) => void;
+  onOpenDailyDigest?: () => void;
   onNotify: (msg: string, err?: boolean) => void;
 }
 
@@ -55,6 +56,7 @@ export function RemoteControlView({
   focusUserId,
   onClearFocusUser,
   onStoresUpdated,
+  onOpenDailyDigest,
   onNotify,
 }: RemoteControlViewProps) {
   const [subTab, setSubTab] = useState<'global' | 'per_user' | 'bundle'>('global');
@@ -567,6 +569,7 @@ export function RemoteControlView({
           onChangeState={setState}
           onCommitState={handleCommitState}
           saving={saving || autoSaving}
+          onOpenDailyDigest={onOpenDailyDigest}
           onNotify={onNotify}
         />
       )}

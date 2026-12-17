@@ -59,7 +59,9 @@ import {
   matchFaqs,
   matchStoreForRoom,
   aggregateTopicInsights,
+  buildDailyDigestReport,
   detectWarmupAccountNicknameFromMessage,
+  evaluateWarmupCandidateEligibility,
   extractContextualQaExchanges,
   migrateLegacyBuiltinWarmupsInState,
   normalizeBuyerTags,
@@ -2216,20 +2218,34 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(vWarmupNick.eligibleForAutoAi).toBe(false);
     expect(vWarmupNick.hiddenReason).toBe('暖场自发账号/话术');
 
-    // Exact warmup script from any author is also filtered
-    const vExactScript = evaluateCommentFilter(
+    // Exact long warmup script (>=10 chars) is filtered even from masked author,
+    // while short common real-buyer questions (e.g. "3号多少钱") are NOT falsely hidden!
+    const vExactLongScript = evaluateCommentFilter(
       {
         author: '小*****',
-        text: '2号和1号有啥区别',
+        text: '2号链接一米是指多少尺寸',
         isAnchor: false,
         isSystem: false,
         isQuestion: true,
       },
       filterCfg,
-      { warmupTexts: activeWarmups },
+      { warmupTexts: [...activeWarmups, '2号链接一米是指多少尺寸'] },
     );
-    expect(vExactScript.visibleInAdmin).toBe(false);
-    expect(vExactScript.eligibleForAutoAi).toBe(false);
+    expect(vExactLongScript.visibleInAdmin).toBe(false);
+    expect(vExactLongScript.eligibleForAutoAi).toBe(false);
+
+    const vRealBuyerShortQ = evaluateCommentFilter(
+      {
+        author: '冰*****',
+        text: '3号多少钱？',
+        isAnchor: false,
+        isSystem: false,
+        isQuestion: true,
+      },
+      filterCfg,
+      { warmupTexts: [...activeWarmups, '3号多少钱'] },
+    );
+    expect(vRealBuyerShortQ.visibleInAdmin).toBe(true);
 
     const topics: Parameters<typeof inferStoreAnchorRecords>[0] = [
       {
@@ -2389,5 +2405,194 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(timelineNoPhantom.buckets).toHaveLength(1);
     expect(timelineNoPhantom.messageBreakdown.dedupedTotal).toBe(1);
     expect(timelineNoPhantom.messageBreakdown.warmupAccountCount).toBe(3);
+  });
+
+  it('builds per-store daily digests with ranked real-buyer warmup & FAQ candidates while excluding own small accounts, filler, and complaints', () => {
+    expect(evaluateWarmupCandidateEligibility('多少钱').ok).toBe(false);
+    expect(evaluateWarmupCandidateEligibility('发错了申请退款').ok).toBe(false);
+    expect(evaluateWarmupCandidateEligibility('家人们扣1主播马上报号').ok).toBe(false);
+    expect(evaluateWarmupCandidateEligibility('1号和2号尺寸差多少？').ok).toBe(true);
+
+    const state = createDefaultStateBundle();
+    const storeA = state.stores[0];
+    state.filterConfig.warmupAccountNicknames = ['芷萱家具'];
+    state.stores = state.stores.map((s) => ({
+      ...s,
+      filterConfig: { ...s.filterConfig, warmupAccountNicknames: ['芷萱家具'] },
+    }));
+
+    const ts = new Date('2026-12-17T20:10:00+08:00').getTime();
+    const rawTopics: Parameters<typeof buildDailyDigestReport>[0]['topics'] = [
+      // Real buyers asking high-value short questions
+      {
+        id: 'd_r1',
+        date: '2026-12-17',
+        timestamp: ts,
+        roomId: 'room_a',
+        roomTitle: `${storeA.name}的直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '冰*****',
+        text: '1号和2号尺寸差多少？',
+        userTags: ['已加购'],
+        topics: ['尺寸规格'],
+        isQuestion: true,
+      },
+      {
+        id: 'd_r2',
+        date: '2026-12-17',
+        timestamp: ts + 60_000,
+        roomId: 'room_a',
+        roomTitle: `${storeA.name}的直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '阿*****',
+        text: '1号和2号尺寸差多少',
+        topics: ['尺寸规格'],
+        isQuestion: true,
+      },
+      {
+        id: 'd_r3',
+        date: '2026-12-17',
+        timestamp: ts + 80_000,
+        roomId: 'room_a',
+        roomTitle: `${storeA.name}的直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '正*****',
+        text: '1号背面贴墙稳不稳',
+        topics: ['材质工艺'],
+        isQuestion: true,
+      },
+      // Anchor reply to the top question (should enrich suggestedAnswer on FAQ candidate)
+      {
+        id: 'd_anc',
+        date: '2026-12-17',
+        timestamp: ts + 15_000,
+        roomId: 'room_a',
+        roomTitle: `${storeA.name}的直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: `${storeA.name.slice(0, 1)}*****`,
+        text: '@冰*** 亲，1号宽1米、2号宽1米2，按家里预留墙宽选就行~',
+        isAnchor: true,
+        isQuestion: false,
+        topics: ['尺寸规格'],
+      },
+      // Own small account asking repeatedly -> must be strictly excluded!
+      {
+        id: 'd_alt1',
+        date: '2026-12-17',
+        timestamp: ts + 100_000,
+        roomId: 'room_a',
+        roomTitle: `${storeA.name}的直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '芷萱家具',
+        text: '自己小号发的测试问题会排除吗？',
+        topics: ['其他咨询'],
+        isQuestion: true,
+      },
+      {
+        id: 'd_alt2',
+        date: '2026-12-17',
+        timestamp: ts + 120_000,
+        roomId: 'room_a',
+        roomTitle: `${storeA.name}的直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '芷萱家具',
+        text: '自己小号发的测试问题会排除吗？',
+        topics: ['其他咨询'],
+        isQuestion: true,
+      },
+      // Vague filler & after-sales complaint -> must be rejected from warmup candidates
+      {
+        id: 'd_vague',
+        date: '2026-12-17',
+        timestamp: ts + 140_000,
+        roomId: 'room_a',
+        roomTitle: `${storeA.name}的直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '小*****',
+        text: '多少钱',
+        topics: ['价格优惠'],
+        isQuestion: true,
+      },
+      {
+        id: 'd_bad',
+        date: '2026-12-17',
+        timestamp: ts + 160_000,
+        roomId: 'room_a',
+        roomTitle: `${storeA.name}的直播间`,
+        storeId: storeA.id,
+        storeName: storeA.name,
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '李*****',
+        text: '发错了我要申请退款',
+        topics: ['售后保障'],
+        isQuestion: true,
+      },
+    ];
+
+    const digest = buildDailyDigestReport({
+      date: '2026-12-17',
+      topics: rawTopics,
+      teamState: state,
+      generatedBy: 'tester',
+      trigger: 'manual',
+    });
+
+    expect(digest.totalExcludedWarmupMessages).toBe(2);
+    expect(digest.stores).toHaveLength(1);
+    const st = digest.stores[0];
+    expect(st.storeId).toBe(storeA.id);
+    expect(st.excludedWarmupAccountCount).toBe(2);
+    expect(st.excludedAnchorCount).toBe(1);
+    expect(st.totalBuyerQuestions).toBe(5);
+    expect(st.warmupCandidates.map((w) => w.text)).toEqual([
+      '1号和2号尺寸差多少',
+      '1号背面贴墙稳不稳',
+    ]);
+    expect(st.warmupCandidates[0].askCount).toBe(2);
+    expect(st.warmupCandidates[0].uniqueBuyerCount).toBe(2);
+    expect(st.warmupCandidates[0].highIntentCount).toBe(1);
+    expect(st.warmupCandidates[0].mentionedLinkNos).toEqual(['1号', '2号']);
+    expect(
+      st.warmupCandidates.some((w) => w.text.includes('自己小号')),
+    ).toBe(false);
+    expect(st.faqCandidates[0].question).toContain('1号和2号尺寸差多少');
+    expect(st.faqCandidates[0].suggestedAnswer).toContain('1号宽1米');
+
+    // Regenerating preserves prior accepted/dismissed decisions
+    st.warmupCandidates[0].status = 'accepted';
+    st.warmupCandidates[1].status = 'dismissed';
+    const regen = buildDailyDigestReport({
+      date: '2026-12-17',
+      topics: rawTopics,
+      teamState: state,
+      existingReport: digest,
+      generatedBy: 'tester',
+      trigger: 'manual',
+    });
+    expect(regen.stores[0].warmupCandidates[0].status).toBe('accepted');
+    expect(regen.stores[0].warmupCandidates[1].status).toBe('dismissed');
+    expect(regen.pendingWarmupCount).toBe(0);
   });
 });

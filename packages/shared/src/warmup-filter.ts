@@ -9,6 +9,7 @@ import type {
 export interface WarmupFilterContext {
   warmupNicknames?: string[];
   warmupTexts?: string[];
+  recentSubmittedWarmupTexts?: string[];
 }
 
 const GENERIC_NON_WARMUP_NAMES = new Set([
@@ -118,13 +119,17 @@ export function collectAllStoreWarmupTexts(
   return out;
 }
 
-export function isExactWarmupTextMatch(text: string, warmupTexts?: string[]): boolean {
+export function isExactWarmupTextMatch(
+  text: string,
+  warmupTexts?: string[],
+  minCoreLength = 10,
+): boolean {
   const cleanText = String(text || '').trim();
   if (!cleanText) return false;
   if (isLegacyBuiltinWarmupText(cleanText)) return true;
   if (!warmupTexts || warmupTexts.length === 0) return false;
   const targetKey = normalizeWarmupTextKey(cleanText);
-  if (targetKey.length < 4) return false;
+  if (targetKey.length < minCoreLength) return false;
   for (const w of warmupTexts) {
     if (normalizeWarmupTextKey(w) === targetKey) {
       return true;
@@ -150,7 +155,15 @@ export function isWarmupAccountMessage(
       }
     }
   }
-  return isExactWarmupTextMatch(rec.text, ctx?.warmupTexts);
+  if (
+    ctx?.recentSubmittedWarmupTexts?.length &&
+    isExactWarmupTextMatch(rec.text, ctx.recentSubmittedWarmupTexts, 4)
+  ) {
+    return true;
+  }
+  // Static warmup library exact match uses >= 10 core chars (or any legacy verbose builtin)
+  // so short real-buyer questions like "3号多少钱" or "1号还有优惠吗" are never falsely hidden.
+  return isExactWarmupTextMatch(rec.text, ctx?.warmupTexts, 10);
 }
 
 export function detectWarmupAccountNicknameFromMessage(
@@ -161,9 +174,14 @@ export function detectWarmupAccountNicknameFromMessage(
     isSystem?: boolean;
   },
   warmupTexts?: string[],
+  recentSubmittedWarmupTexts?: string[],
 ): string | null {
   if (rec.isAnchor || rec.isSystem) return null;
   if (!isLikelyUnmaskedNickname(rec.author)) return null;
-  if (!isExactWarmupTextMatch(rec.text, warmupTexts)) return null;
+  const matchedRecent =
+    Boolean(recentSubmittedWarmupTexts?.length) &&
+    isExactWarmupTextMatch(rec.text, recentSubmittedWarmupTexts, 4);
+  const matchedLibrary = isExactWarmupTextMatch(rec.text, warmupTexts, 8);
+  if (!matchedRecent && !matchedLibrary) return null;
   return normalizeWarmupNickname(rec.author);
 }

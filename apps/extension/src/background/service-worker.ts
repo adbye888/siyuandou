@@ -329,12 +329,11 @@ function recordSubmittedWarmupText(text?: string): void {
   recentSubmittedWarmups.push({ text: clean, norm, at: now }, ...kept.slice(0, 39));
 }
 
-function getMergedWarmupTextsForMatching(state: AssistantStateBundle): string[] {
+function getActiveRecentSubmittedWarmupTexts(): string[] {
   const now = Date.now();
-  const activeSubmitted = recentSubmittedWarmups
+  return recentSubmittedWarmups
     .filter((item) => now - item.at <= WARMUP_SUBMITTED_TTL_MS)
     .map((item) => item.text);
-  return Array.from(new Set([...collectAllStoreWarmupTexts(state), ...activeSubmitted]));
 }
 
 async function syncWarmupNicknameToCloud(nickname: string, sampleText?: string): Promise<void> {
@@ -1716,7 +1715,8 @@ async function maybeEnqueueAutoAi(
   const verdict = evaluateCommentFilter(comment, state.filterConfig, {
     hasUserContext: userContext.length > 0,
     autoDraftMode: effectiveLlm.autoDraftMode,
-    warmupTexts: getMergedWarmupTextsForMatching(state),
+    warmupTexts: collectAllStoreWarmupTexts(state),
+    recentSubmittedWarmupTexts: getActiveRecentSubmittedWarmupTexts(),
   });
   if (!verdict.eligibleForAutoAi) return false;
   if (effectiveLlm.autoDraftMode === 'unmatched' && matches.length > 0) return false;
@@ -3178,10 +3178,12 @@ chrome.runtime.onConnect.addListener((port) => {
               return;
             }
             const state = await getState();
-            const warmupTexts = getMergedWarmupTextsForMatching(state);
+            const warmupTexts = collectAllStoreWarmupTexts(state);
+            const recentSubmittedTexts = getActiveRecentSubmittedWarmupTexts();
             const warmupCtx = {
               warmupNicknames: collectAllWarmupAccountNicknames(state),
               warmupTexts,
+              recentSubmittedWarmupTexts: recentSubmittedTexts,
             };
             const senderPageMode =
               typeof senderTabId === 'number'
@@ -3198,7 +3200,11 @@ chrome.runtime.onConnect.addListener((port) => {
                   : null;
               detectedWarmupNick =
                 liveRoomUnmaskedSelf ||
-                detectWarmupAccountNicknameFromMessage(capturedComment, warmupTexts) ||
+                detectWarmupAccountNicknameFromMessage(
+                  capturedComment,
+                  warmupTexts,
+                  recentSubmittedTexts,
+                ) ||
                 (capturedComment.isWarmupAccount &&
                 isLikelyUnmaskedNickname(capturedComment.author)
                   ? normalizeWarmupNickname(capturedComment.author)

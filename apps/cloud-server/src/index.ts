@@ -50,6 +50,7 @@ import {
   type ConfigBundleImportMode,
   type ConfigBundlePackage,
   type ConfigBundleSectionKey,
+  type DailyDigestConfig,
   type ExtensionLatestInfo,
   type ExtensionPreconfig,
   type ExtensionUpdateInfo,
@@ -1793,6 +1794,129 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         return;
       }
 
+      // --- Daily Digest & Warmup Recommendation Review ---
+      if (pathname === '/api/admin/daily-digests' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const digests = store.listDailyDigests();
+        const availableDates = [
+          ...new Set([
+            formatDateKey(),
+            formatDateKey(Date.now() - 86_400_000),
+            ...store.listTopicDates(),
+            ...store.listLiveMetricsDates(),
+            ...digests.map((d) => d.date),
+          ]),
+        ].sort((a, b) => b.localeCompare(a));
+        const counts = store.getPendingDigestCounts();
+        sendJson(res, 200, {
+          ok: true,
+          config: store.getDailyDigestConfig(),
+          digests,
+          availableDates,
+          ...counts,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/daily-digests/generate' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{ date?: string }>(req);
+        const targetDate = body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+          ? body.date
+          : formatDateKey();
+        const digest = store.generateDailyDigest(
+          targetDate,
+          auth.claims.displayName || auth.claims.username,
+          'manual',
+        );
+        const counts = store.getPendingDigestCounts();
+        sendJson(res, 200, {
+          ok: true,
+          digest,
+          digests: store.listDailyDigests(),
+          ...counts,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/daily-digests/config' && req.method === 'PUT') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<Partial<DailyDigestConfig>>(req);
+        const config = store.updateDailyDigestConfig(
+          body,
+          auth.claims.displayName || auth.claims.username,
+        );
+        sendJson(res, 200, { ok: true, config });
+        return;
+      }
+
+      if (pathname === '/api/admin/daily-digests/decide' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          date?: string;
+          storeId?: string;
+          warmupActions?: Array<{
+            id: string;
+            action: 'accept' | 'dismiss';
+            text?: string;
+            category?: string;
+          }>;
+          faqActions?: Array<{
+            id: string;
+            action: 'accept' | 'dismiss';
+            question?: string;
+            answer?: string;
+            category?: string;
+            keywords?: string[];
+          }>;
+          pushToClients?: boolean;
+        }>(req);
+        if (!body.date || !body.storeId) {
+          sendJson(res, 400, { ok: false, error: '缺少 date 或 storeId 参数' });
+          return;
+        }
+        const decision = store.applyDailyDigestDecisions(
+          {
+            date: body.date,
+            storeId: body.storeId,
+            warmupActions: Array.isArray(body.warmupActions) ? body.warmupActions : [],
+            faqActions: Array.isArray(body.faqActions) ? body.faqActions : [],
+          },
+          auth.claims.displayName || auth.claims.username,
+        );
+        if (!decision.ok) {
+          sendJson(res, 404, decision);
+          return;
+        }
+        let pushedClients = 0;
+        if (
+          (decision.addedWarmupCount > 0 || decision.addedFaqCount > 0) &&
+          body.pushToClients !== false
+        ) {
+          const parts: string[] = [];
+          if (decision.addedWarmupCount > 0) parts.push(`暖场 +${decision.addedWarmupCount} 条`);
+          if (decision.addedFaqCount > 0) parts.push(`FAQ +${decision.addedFaqCount} 条`);
+          pushedClients = pushConfigToConnectedUsers({
+            sections: ['stores', 'warmups', 'faqs'],
+            mode: 'overwrite',
+            pushedBy: auth.claims.displayName || auth.claims.username,
+            notice: `管理员已从每日复盘推荐入库（${parts.join('、')}）`,
+          });
+        }
+        const counts = store.getPendingDigestCounts();
+        sendJson(res, 200, {
+          ...decision,
+          pushedClients,
+          digests: store.listDailyDigests(),
+          ...counts,
+        });
+        return;
+      }
+
       // --- AI Script Optimization ---
       if (pathname === '/api/admin/ai/analyses' && req.method === 'GET') {
         const auth = authenticateRequest(req, res, true);
@@ -2608,6 +2732,47 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     }
   }, 25_000);
 
+  const maybeRunAutoDailyDigest = () => {
+    try {
+      const cfg = store.getDailyDigestConfig();
+      if (!cfg.enabled) return;
+      const now = new Date();
+      const nowMinutes = now.getHours() * 60 + now.getMinutes();
+      const scheduledMinutes = cfg.runHour * 60 + cfg.runMinute;
+      const yesterday = formatDateKey(Date.now() - 86_400_000);
+      const today = formatDateKey();
+
+      // Catch-up: if yesterday has livestream data and no digest yet, generate it automatically
+      if (!store.getDailyDigest(yesterday)) {
+        const hasYesterdayData =
+          store.queryTopicRecords({ date: yesterday }).length > 0 ||
+          store.queryLiveMetrics({ date: yesterday }).length > 0;
+        if (hasYesterdayData) {
+          store.generateDailyDigest(yesterday, '每日自动复盘', 'auto');
+          store.updateDailyDigestConfig({ lastAutoRunDate: yesterday }, 'auto_scheduler');
+          console.log(`[cloud-server] 已自动补生成昨日 (${yesterday}) 直播复盘与暖场推荐`);
+        }
+      }
+
+      // Scheduled daily trigger
+      const targetDate = cfg.runHour < 6 ? yesterday : today;
+      if (nowMinutes >= scheduledMinutes && cfg.lastAutoRunDate !== targetDate) {
+        const hasTargetData =
+          store.queryTopicRecords({ date: targetDate }).length > 0 ||
+          store.queryLiveMetrics({ date: targetDate }).length > 0;
+        if (hasTargetData) {
+          store.generateDailyDigest(targetDate, '每日自动复盘', 'auto');
+          store.updateDailyDigestConfig({ lastAutoRunDate: targetDate }, 'auto_scheduler');
+          console.log(`[cloud-server] 已自动生成 ${targetDate} 每日直播复盘与暖场推荐`);
+        }
+      }
+    } catch (err) {
+      console.error('[cloud-server] 每日自动复盘任务执行异常:', err);
+    }
+  };
+  const dailyDigestStartupTimer = setTimeout(maybeRunAutoDailyDigest, 4_000);
+  const dailyDigestIntervalTimer = setInterval(maybeRunAutoDailyDigest, 60_000);
+
   wss.on('connection', (socket, req) => {
     aliveMap.set(socket, true);
     socket.on('pong', () => {
@@ -2802,6 +2967,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     close: () =>
       new Promise<void>((resolveClose) => {
         clearInterval(wsHeartbeatTimer);
+        clearTimeout(dailyDigestStartupTimer);
+        clearInterval(dailyDigestIntervalTimer);
         for (const pending of pendingInspectRequests.values()) {
           clearTimeout(pending.timer);
           pending.reject(new Error('服务已关闭'));

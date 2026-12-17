@@ -219,7 +219,8 @@ export function inferStoreAnchorRecords(
       isLikelyUnmaskedNickname(rec.author) &&
       (rec.isWarmupAccount ||
         rec.messageKind === 'warmup_account' ||
-        isExactWarmupTextMatch(rec.text, warmupCtx?.warmupTexts))
+        isExactWarmupTextMatch(rec.text, warmupCtx?.warmupTexts, 8) ||
+        isExactWarmupTextMatch(rec.text, warmupCtx?.recentSubmittedWarmupTexts, 4))
     ) {
       discoveredWarmupAuthors.add(normalizeWarmupNickname(rec.author));
     }

@@ -20,6 +20,8 @@ import type {
   ConfigBundleImportSummary,
   ConfigBundlePackage,
   ConfigBundleSectionKey,
+  DailyDigestConfig,
+  DailyDigestReport,
   ExtensionLatestInfo,
   KpiTargetsConfig,
   LiveConsoleProductItem,
@@ -558,4 +560,72 @@ export const cloudAdminApi = {
         body: JSON.stringify(payload),
       },
     ),
+
+  getDailyDigests: () =>
+    apiFetch<{
+      ok: boolean;
+      config: DailyDigestConfig;
+      digests: DailyDigestReport[];
+      availableDates: string[];
+      totalPendingWarmups: number;
+      totalPendingFaqs: number;
+      error?: string;
+    }>('/api/admin/daily-digests'),
+
+  generateDailyDigest: (date?: string) =>
+    apiFetch<{
+      ok: boolean;
+      digest?: DailyDigestReport;
+      digests?: DailyDigestReport[];
+      totalPendingWarmups?: number;
+      totalPendingFaqs?: number;
+      error?: string;
+    }>('/api/admin/daily-digests/generate', {
+      method: 'POST',
+      body: JSON.stringify({ date }),
+    }),
+
+  saveDailyDigestConfig: (patch: Partial<DailyDigestConfig>) =>
+    apiFetch<{ ok: boolean; config?: DailyDigestConfig; error?: string }>(
+      '/api/admin/daily-digests/config',
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  decideDailyDigest: (payload: {
+    date: string;
+    storeId: string;
+    warmupActions?: Array<{
+      id: string;
+      action: 'accept' | 'dismiss';
+      text?: string;
+      category?: string;
+    }>;
+    faqActions?: Array<{
+      id: string;
+      action: 'accept' | 'dismiss';
+      question?: string;
+      answer?: string;
+      category?: string;
+      keywords?: string[];
+    }>;
+    pushToClients?: boolean;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      digest?: DailyDigestReport;
+      digests?: DailyDigestReport[];
+      addedWarmupCount: number;
+      addedFaqCount: number;
+      skippedDuplicateCount: number;
+      pushedClients?: number;
+      totalPendingWarmups?: number;
+      totalPendingFaqs?: number;
+      error?: string;
+    }>('/api/admin/daily-digests/decide', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

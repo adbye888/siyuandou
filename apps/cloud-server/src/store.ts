@@ -15,19 +15,25 @@ import {
   APP_SEMVER,
   applyConfigBundleImport,
   applyStoreToState,
+  buildDailyDigestReport,
   collectAllStoreWarmupTexts,
   collectAllWarmupAccountNicknames,
+  createDefaultDailyDigestConfig,
   createDefaultKpiTargets,
   createDefaultStateBundle,
+  createWarmupFromQuestion,
   detectWarmupAccountNicknameFromMessage,
   exportConfigBundle,
   formatDateKey,
   generateId,
+  hasSimilarWarmup,
   isLikelyUnmaskedNickname,
   migrateLegacyBuiltinWarmupsInState,
   normalizeAdminPermissions,
+  normalizeDailyDigestConfig,
   normalizeStateBundle,
   normalizeWarmupNickname,
+  normalizeWarmupTextKey,
   sanitizeAiMemories,
   sanitizeWarmupAccountNicknames,
   type AdminPermissions,
@@ -44,6 +50,9 @@ import {
   type CloudUserOverride,
   type CloudUserPublic,
   type CloudUserRole,
+  type DailyDigestConfig,
+  type DailyDigestReport,
+  type FaqItem,
   type ConfigBundleImportMode,
   type ConfigBundleImportSummary,
   type ConfigBundlePackage,
@@ -142,6 +151,8 @@ export class CloudDataStore {
   private extensionPackages: StoredExtensionPackage[] = [];
   private extensionBuilds: ExtensionBuildRecord[] = [];
   private aiAnalyses: CloudAiAnalysisResult[] = [];
+  private dailyDigests: DailyDigestReport[] = [];
+  private dailyDigestConfig: DailyDigestConfig = createDefaultDailyDigestConfig();
   private lastLiveMetricByDateScope = new Map<string, CloudLiveMetricsRecord>();
   private liveMetricsLoadedDates = new Set<string>();
   private inspectPolicy: CloudInspectPolicy = {
@@ -173,6 +184,8 @@ export class CloudDataStore {
     this.loadAiAnalyses();
     this.loadOrInitInspectPolicy();
     this.loadOrInitProductQuickTags();
+    this.loadOrInitDailyDigestConfig();
+    this.loadDailyDigests();
   }
 
   private get secretPath() {
@@ -201,6 +214,12 @@ export class CloudDataStore {
   }
   private get productQuickTagsPath() {
     return resolve(this.dataDir, 'product-field-quick-tags.json');
+  }
+  private get dailyDigestsPath() {
+    return resolve(this.dataDir, 'daily-digests.json');
+  }
+  private get dailyDigestConfigPath() {
+    return resolve(this.dataDir, 'daily-digest-config.json');
   }
 
   private loadOrInitInspectPolicy(): void {
@@ -1850,5 +1869,268 @@ export class CloudDataStore {
         `[cloud-server] 已从近期历史弹幕自动识别己方暖场小号: ${discovered.join('、')}`,
       );
     }
+  }
+
+  private loadOrInitDailyDigestConfig(): void {
+    const loaded = readJsonOrNull<Partial<DailyDigestConfig>>(this.dailyDigestConfigPath);
+    this.dailyDigestConfig = normalizeDailyDigestConfig(loaded);
+    if (!loaded) {
+      writeJsonAtomic(this.dailyDigestConfigPath, this.dailyDigestConfig);
+    }
+  }
+
+  private loadDailyDigests(): void {
+    const loaded = readJsonOrNull<DailyDigestReport[]>(this.dailyDigestsPath);
+    if (Array.isArray(loaded)) {
+      this.dailyDigests = loaded
+        .filter((item) => item && typeof item.date === 'string' && Array.isArray(item.stores))
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .slice(0, 60);
+    } else {
+      this.dailyDigests = [];
+    }
+  }
+
+  private saveDailyDigests(): void {
+    writeJsonAtomic(this.dailyDigestsPath, this.dailyDigests.slice(0, 60));
+  }
+
+  getDailyDigestConfig(): DailyDigestConfig {
+    return { ...this.dailyDigestConfig };
+  }
+
+  updateDailyDigestConfig(
+    patch: Partial<DailyDigestConfig>,
+    updatedBy: string,
+  ): DailyDigestConfig {
+    this.dailyDigestConfig = normalizeDailyDigestConfig({
+      ...this.dailyDigestConfig,
+      ...patch,
+      updatedAt: Date.now(),
+      updatedBy: updatedBy || 'admin',
+    });
+    writeJsonAtomic(this.dailyDigestConfigPath, this.dailyDigestConfig);
+    return { ...this.dailyDigestConfig };
+  }
+
+  listDailyDigests(): DailyDigestReport[] {
+    return this.dailyDigests.map((d) => JSON.parse(JSON.stringify(d)) as DailyDigestReport);
+  }
+
+  getDailyDigest(date: string): DailyDigestReport | null {
+    const found = this.dailyDigests.find((d) => d.date === date);
+    return found ? (JSON.parse(JSON.stringify(found)) as DailyDigestReport) : null;
+  }
+
+  getPendingDigestCounts(): { totalPendingWarmups: number; totalPendingFaqs: number } {
+    const recent = this.dailyDigests.slice(0, 7);
+    let totalPendingWarmups = 0;
+    let totalPendingFaqs = 0;
+    for (const d of recent) {
+      totalPendingWarmups += d.pendingWarmupCount || 0;
+      totalPendingFaqs += d.pendingFaqCount || 0;
+    }
+    return { totalPendingWarmups, totalPendingFaqs };
+  }
+
+  generateDailyDigest(
+    date: string,
+    generatedBy: string,
+    trigger: 'auto' | 'manual' = 'manual',
+  ): DailyDigestReport {
+    const safeDate = isValidDateKey(date) ? date : formatDateKey();
+    const topics = this.queryTopicRecords({ date: safeDate });
+    const metricsSnapshots = this.queryLiveMetrics({ date: safeDate });
+    const liveProducts = this.queryLiveProducts({ date: safeDate });
+    const existingReport = this.getDailyDigest(safeDate);
+    const report = buildDailyDigestReport({
+      date: safeDate,
+      topics,
+      metricsSnapshots,
+      liveProducts,
+      teamState: this.getTeamRawState().state,
+      config: this.dailyDigestConfig,
+      existingReport,
+      generatedBy,
+      trigger,
+    });
+    this.dailyDigests = [
+      report,
+      ...this.dailyDigests.filter((d) => d.date !== safeDate),
+    ]
+      .sort((a, b) => b.date.localeCompare(a.date))
+      .slice(0, 60);
+    this.saveDailyDigests();
+    return JSON.parse(JSON.stringify(report)) as DailyDigestReport;
+  }
+
+  applyDailyDigestDecisions(
+    params: {
+      date: string;
+      storeId: string;
+      warmupActions?: Array<{
+        id: string;
+        action: 'accept' | 'dismiss';
+        text?: string;
+        category?: string;
+      }>;
+      faqActions?: Array<{
+        id: string;
+        action: 'accept' | 'dismiss';
+        question?: string;
+        answer?: string;
+        category?: string;
+        keywords?: string[];
+      }>;
+    },
+    updatedBy: string,
+  ): {
+    ok: boolean;
+    digest?: DailyDigestReport;
+    addedWarmupCount: number;
+    addedFaqCount: number;
+    skippedDuplicateCount: number;
+    configVersion: number;
+    error?: string;
+  } {
+    const digestIdx = this.dailyDigests.findIndex((d) => d.date === params.date);
+    if (digestIdx === -1) {
+      return {
+        ok: false,
+        addedWarmupCount: 0,
+        addedFaqCount: 0,
+        skippedDuplicateCount: 0,
+        configVersion: this.teamConfig.configVersion,
+        error: `未找到 ${params.date} 的每日复盘记录`,
+      };
+    }
+    const digest = JSON.parse(JSON.stringify(this.dailyDigests[digestIdx])) as DailyDigestReport;
+    const storeDigest = digest.stores.find((s) => s.storeId === params.storeId);
+    if (!storeDigest) {
+      return {
+        ok: false,
+        addedWarmupCount: 0,
+        addedFaqCount: 0,
+        skippedDuplicateCount: 0,
+        configVersion: this.teamConfig.configVersion,
+        error: '未找到对应店铺的每日复盘记录',
+      };
+    }
+
+    const baseState = normalizeStateBundle(this.teamConfig.state);
+    const originalActiveStoreId = baseState.activeStoreId;
+    const targetStore =
+      params.storeId !== '__unassigned__'
+        ? baseState.stores.find((s) => s.id === params.storeId)
+        : baseState.stores.find((s) => s.id === originalActiveStoreId) || baseState.stores[0];
+
+    let working =
+      targetStore && originalActiveStoreId !== targetStore.id
+        ? applyStoreToState(baseState, targetStore.id)
+        : (JSON.parse(JSON.stringify(baseState)) as AssistantStateBundle);
+
+    const now = Date.now();
+    let addedWarmupCount = 0;
+    let addedFaqCount = 0;
+    let skippedDuplicateCount = 0;
+
+    for (const act of params.warmupActions || []) {
+      const cand = storeDigest.warmupCandidates.find((c) => c.id === act.id);
+      if (!cand) continue;
+      if (act.action === 'dismiss') {
+        cand.status = 'dismissed';
+        cand.decidedAt = now;
+        cand.decidedBy = updatedBy;
+        continue;
+      }
+      const finalText = String(act.text ?? cand.text).trim();
+      const finalCat = String(act.category ?? cand.category).trim() || '高频暖场';
+      if (!finalText) continue;
+      if (hasSimilarWarmup(working.warmups, finalText)) {
+        skippedDuplicateCount += 1;
+      } else {
+        const item = createWarmupFromQuestion(finalText, [finalCat], finalCat);
+        working = { ...working, warmups: [item, ...working.warmups] };
+        addedWarmupCount += 1;
+      }
+      cand.text = finalText;
+      cand.category = finalCat;
+      cand.alreadyInLibrary = true;
+      cand.status = 'accepted';
+      cand.decidedAt = now;
+      cand.decidedBy = updatedBy;
+    }
+
+    const existingFaqKeys = new Set(
+      working.faqs.map((f) => normalizeWarmupTextKey(f.question)).filter(Boolean),
+    );
+    for (const act of params.faqActions || []) {
+      const cand = storeDigest.faqCandidates.find((c) => c.id === act.id);
+      if (!cand) continue;
+      if (act.action === 'dismiss') {
+        cand.status = 'dismissed';
+        cand.decidedAt = now;
+        cand.decidedBy = updatedBy;
+        continue;
+      }
+      const finalQ = String(act.question ?? cand.question).trim();
+      const finalA = String(act.answer ?? cand.suggestedAnswer ?? '').trim();
+      const finalCat = String(act.category ?? cand.category).trim() || '买家高频咨询';
+      const finalKw =
+        Array.isArray(act.keywords) && act.keywords.length > 0
+          ? act.keywords.map((k) => String(k).trim()).filter(Boolean)
+          : cand.keywords;
+      if (!finalQ || !finalA) continue;
+      const qKey = normalizeWarmupTextKey(finalQ);
+      if (existingFaqKeys.has(qKey)) {
+        skippedDuplicateCount += 1;
+      } else {
+        const faqItem: FaqItem = {
+          id: generateId('faq'),
+          category: finalCat,
+          question: finalQ,
+          keywords: finalKw.length > 0 ? finalKw : [finalCat],
+          answer: finalA,
+          enabled: true,
+        };
+        working = { ...working, faqs: [faqItem, ...working.faqs] };
+        existingFaqKeys.add(qKey);
+        addedFaqCount += 1;
+      }
+      cand.question = finalQ;
+      cand.category = finalCat;
+      cand.suggestedAnswer = finalA;
+      cand.keywords = finalKw;
+      cand.status = 'accepted';
+      cand.decidedAt = now;
+      cand.decidedBy = updatedBy;
+    }
+
+    if (addedWarmupCount > 0 || addedFaqCount > 0) {
+      if (originalActiveStoreId && working.activeStoreId !== originalActiveStoreId) {
+        working = applyStoreToState(working, originalActiveStoreId);
+      }
+      this.updateTeamRawState({ state: working }, updatedBy);
+    }
+
+    digest.pendingWarmupCount = digest.stores.reduce(
+      (sum, s) => sum + s.warmupCandidates.filter((w) => w.status === 'pending').length,
+      0,
+    );
+    digest.pendingFaqCount = digest.stores.reduce(
+      (sum, s) => sum + s.faqCandidates.filter((f) => f.status === 'pending').length,
+      0,
+    );
+    this.dailyDigests[digestIdx] = digest;
+    this.saveDailyDigests();
+
+    return {
+      ok: true,
+      digest: JSON.parse(JSON.stringify(digest)) as DailyDigestReport,
+      addedWarmupCount,
+      addedFaqCount,
+      skippedDuplicateCount,
+      configVersion: this.teamConfig.configVersion,
+    };
   }
 }

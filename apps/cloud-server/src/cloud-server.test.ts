@@ -1932,6 +1932,139 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       });
       expect(adminPut.ok).toBe(true);
       expect(adminPut.nicknames).toEqual(['芷萱家具', '手动测试暖场号']);
+
+      // 6. Daily digest config, generation (strictly excluding 芷萱家具), and admin approval into store library
+      const cfgPut = await jsonRequest<{
+        ok: boolean;
+        config: { enabled: boolean; runHour: number; maxWarmupCandidatesPerStore: number };
+      }>(`${base}/api/admin/daily-digests/config`, {
+        method: 'PUT',
+        token,
+        body: JSON.stringify({ enabled: true, runHour: 2, runMinute: 15, maxWarmupCandidatesPerStore: 10 }),
+      });
+      expect(cfgPut.ok).toBe(true);
+      expect(cfgPut.config.runHour).toBe(2);
+      expect(cfgPut.config.maxWarmupCandidatesPerStore).toBe(10);
+
+      // Add a second distinct real buyer question for richer approval testing
+      await jsonRequest(`${base}/api/client/topics`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          records: [
+            {
+              id: 't_real_buyer_2',
+              date: today,
+              timestamp: baseTs + 20_000,
+              roomId,
+              roomTitle: `${store.name}的直播间`,
+              storeId: store.id,
+              storeName: store.name,
+              author: '冰*****',
+              text: '1号实木承重多少斤',
+              topics: ['材质工艺'],
+              isQuestion: true,
+            },
+          ],
+        }),
+      });
+
+      const genRes = await jsonRequest<{
+        ok: boolean;
+        digest: {
+          date: string;
+          totalExcludedWarmupMessages: number;
+          pendingWarmupCount: number;
+          stores: Array<{
+            storeId: string;
+            excludedWarmupAccountCount: number;
+            warmupCandidates: Array<{ id: string; text: string; status: string }>;
+            faqCandidates: Array<{ id: string; question: string; status: string }>;
+          }>;
+        };
+      }>(`${base}/api/admin/daily-digests/generate`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ date: today }),
+      });
+      expect(genRes.ok).toBe(true);
+      expect(genRes.digest.totalExcludedWarmupMessages).toBe(2);
+      const digestStore = genRes.digest.stores.find((s) => s.storeId === store.id)!;
+      expect(digestStore.excludedWarmupAccountCount).toBe(2);
+      expect(digestStore.warmupCandidates.some((w) => w.text.includes('1号链接有现货吗'))).toBe(false);
+      expect(digestStore.warmupCandidates.length).toBeGreaterThanOrEqual(2);
+
+      const acceptCand = digestStore.warmupCandidates[0];
+      const dismissCand = digestStore.warmupCandidates[1];
+      const faqCand = digestStore.faqCandidates[0];
+
+      const decideRes = await jsonRequest<{
+        ok: boolean;
+        addedWarmupCount: number;
+        addedFaqCount: number;
+        totalPendingWarmups: number;
+        digest: {
+          stores: Array<{
+            storeId: string;
+            warmupCandidates: Array<{ id: string; status: string; text: string }>;
+          }>;
+        };
+      }>(`${base}/api/admin/daily-digests/decide`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          date: today,
+          storeId: store.id,
+          warmupActions: [
+            { id: acceptCand.id, action: 'accept', text: `${acceptCand.text}？`, category: '精选热问' },
+            { id: dismissCand.id, action: 'dismiss' },
+          ],
+          faqActions: faqCand
+            ? [{ id: faqCand.id, action: 'accept', answer: '亲，1号承重200斤没问题，具体看小黄车参数~' }]
+            : [],
+          pushToClients: false,
+        }),
+      });
+      expect(decideRes.ok).toBe(true);
+      expect(decideRes.addedWarmupCount).toBe(1);
+      expect(decideRes.addedFaqCount).toBe(faqCand ? 1 : 0);
+
+      // Verify approved warmup & FAQ landed in that store's persisted library
+      const cfgAfterApprove = await jsonRequest<{
+        ok: boolean;
+        state: {
+          stores: Array<{
+            id: string;
+            warmups: Array<{ text: string }>;
+            faqs: Array<{ question: string; answer: string }>;
+          }>;
+        };
+      }>(`${base}/api/admin/config`, { token });
+      const updatedStore = cfgAfterApprove.state.stores.find((s) => s.id === store.id)!;
+      expect(updatedStore.warmups.some((w) => w.text === `${acceptCand.text}？`)).toBe(true);
+      if (faqCand) {
+        expect(
+          updatedStore.faqs.some((f) => f.answer.includes('1号承重200斤')),
+        ).toBe(true);
+      }
+
+      // Regenerating preserves accepted/dismissed decisions
+      const regenRes = await jsonRequest<{
+        ok: boolean;
+        digest: {
+          stores: Array<{
+            storeId: string;
+            warmupCandidates: Array<{ id: string; status: string }>;
+          }>;
+        };
+      }>(`${base}/api/admin/daily-digests/generate`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ date: today }),
+      });
+      const regenStore = regenRes.digest.stores.find((s) => s.storeId === store.id)!;
+      expect(regenStore.warmupCandidates.find((w) => w.id === acceptCand.id)?.status).toBe('accepted');
+      expect(regenStore.warmupCandidates.find((w) => w.id === dismissCand.id)?.status).toBe('dismissed');
     } finally {
       await app.close();
     }

@@ -1,6 +1,6 @@
 {
   "name": "@douyin-assistant/cloud-server",
-  "version": "1.1.18",
+  "version": "1.1.19",
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",

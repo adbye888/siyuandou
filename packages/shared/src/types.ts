@@ -1647,3 +1647,99 @@ export interface CloudStorageSummary {
   usersCount: number;
   configVersion: number;
 }
+
+export type DailyCandidateStatus = 'pending' | 'accepted' | 'dismissed';
+
+export interface DailyWarmupCandidate {
+  id: string;
+  text: string;
+  rawSampleText: string;
+  category: string;
+  askCount: number;
+  uniqueBuyerCount: number;
+  unmatchedCount: number;
+  highIntentCount: number;
+  mentionedLinkNos: string[];
+  score: number;
+  reason: string;
+  alreadyInLibrary?: boolean;
+  status: DailyCandidateStatus;
+  decidedAt?: number;
+  decidedBy?: string;
+}
+
+export interface DailyFaqCandidate {
+  id: string;
+  question: string;
+  category: string;
+  keywords: string[];
+  askCount: number;
+  unmatchedCount: number;
+  suggestedAnswer?: string;
+  mentionedLinkNos: string[];
+  status: DailyCandidateStatus;
+  decidedAt?: number;
+  decidedBy?: string;
+}
+
+export interface StoreDailyDigest {
+  storeId: string;
+  storeName: string;
+  roomIds: string[];
+  roomTitles: string[];
+  totalBuyerComments: number;
+  totalBuyerQuestions: number;
+  faqHitCount: number;
+  faqHitRate: number;
+  unmatchedQuestionCount: number;
+  repliedCount: number;
+  replyRate: number;
+  highIntentBuyerCount: number;
+  excludedWarmupAccountCount: number;
+  excludedAnchorCount: number;
+  excludedSpamCount: number;
+  cumulativeGmvYuan: number;
+  deltaGmvYuan: number;
+  deltaOrders: number;
+  peakOnlineUsers: number;
+  peakGmvLabel?: string;
+  peakCommentLabel?: string;
+  topTopics: Array<{ topic: string; count: number }>;
+  hotMentionedLinks: Array<{
+    linkNo: string;
+    mentionCount: number;
+    lookCount: number;
+    title?: string;
+  }>;
+  summaryHeadline: string;
+  highlights: string[];
+  actionItems: string[];
+  warmupCandidates: DailyWarmupCandidate[];
+  faqCandidates: DailyFaqCandidate[];
+}
+
+export interface DailyDigestReport {
+  id: string;
+  date: string;
+  generatedAt: number;
+  generatedBy: string;
+  trigger: 'auto' | 'manual';
+  totalExcludedWarmupMessages: number;
+  totalBuyerQuestions: number;
+  pendingWarmupCount: number;
+  pendingFaqCount: number;
+  stores: StoreDailyDigest[];
+}
+
+export interface DailyDigestConfig {
+  enabled: boolean;
+  runHour: number;
+  runMinute: number;
+  maxWarmupCandidatesPerStore: number;
+  maxFaqCandidatesPerStore: number;
+  minAskCount: number;
+  autoSkipExistingWarmups: boolean;
+  lastAutoRunDate?: string;
+  updatedAt?: number;
+  updatedBy?: string;
+}

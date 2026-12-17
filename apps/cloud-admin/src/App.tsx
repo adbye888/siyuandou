@@ -13,6 +13,7 @@ import {
   BarChart3,
   BookOpenText,
   BrainCircuit,
+  CalendarCheck2,
   KeyRound,
   LayoutDashboard,
   LayoutGrid,
@@ -31,6 +32,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { cloudAdminApi, getStoredToken, setStoredToken } from './api';
+import { DailyDigestView } from './components/DailyDigestView';
 import { DashboardView } from './components/DashboardView';
 import { ExtensionCenterView } from './components/ExtensionCenterView';
 import { HelpView } from './components/HelpView';
@@ -45,6 +47,7 @@ import { applyTheme, getSavedTheme, type AdminThemeId } from './theme';
 type TabKey =
   | 'dashboard'
   | 'live_screen'
+  | 'daily_digest'
   | 'users'
   | 'insights'
   | 'knowledge'
@@ -90,6 +93,15 @@ const NAV_ITEMS: NavItem[] = [
     title: '直播中控运营大屏',
     description: '全链路串联成交走势、主播/管理员话术过滤、买家意图标签、值班绩效与商品转化漏斗',
     icon: BarChart3,
+  },
+  {
+    key: 'daily_digest',
+    group: 'monitor',
+    label: '每日复盘与暖场推荐',
+    shortLabel: '每日复盘',
+    title: '每日自动复盘总结与高频暖场推荐',
+    description: '按店铺自动汇总每日真实买家高频问题（排除己方小号），审核后一键加入暖场库并下发',
+    icon: CalendarCheck2,
   },
   {
     key: 'users',
@@ -200,6 +212,7 @@ export function App() {
   const [latestExtensionAppVersion, setLatestExtensionAppVersion] = useState('');
   const [latestExtensionBuildId, setLatestExtensionBuildId] = useState('');
   const [latestExtension, setLatestExtension] = useState<ExtensionLatestInfo | null>(null);
+  const [pendingDigestCount, setPendingDigestCount] = useState(0);
   const [focusUserId, setFocusUserId] = useState<string | undefined>(undefined);
   const [wsConnected, setWsConnected] = useState(false);
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
@@ -255,10 +268,11 @@ export function App() {
   }, [toast]);
 
   const loadMetadata = useCallback(async () => {
-    const [uRes, cRes, oRes] = await Promise.all([
+    const [uRes, cRes, oRes, dRes] = await Promise.all([
       cloudAdminApi.getUsers(),
       cloudAdminApi.getTeamConfig(),
       cloudAdminApi.getOverview(formatDateKey()),
+      cloudAdminApi.getDailyDigests().catch(() => null),
     ]);
     if (uRes.ok) setUsers(uRes.users);
     if (cRes.ok && cRes.state?.stores) setStores(cRes.state.stores);
@@ -267,6 +281,9 @@ export function App() {
       if (oRes.latestExtensionAppVersion) setLatestExtensionAppVersion(oRes.latestExtensionAppVersion);
       if (oRes.latestExtensionBuildId) setLatestExtensionBuildId(oRes.latestExtensionBuildId);
       if (oRes.latestExtension) setLatestExtension(oRes.latestExtension);
+    }
+    if (dRes?.ok) {
+      setPendingDigestCount(dRes.totalPendingWarmups || 0);
     }
   }, []);
 
@@ -380,9 +397,11 @@ export function App() {
         ? users.length
         : item.key === 'dashboard' && onlineOperators.length > 0
           ? onlineOperators.length
-          : item.key === 'plugins' && outdatedOnlineCount > 0
-            ? outdatedOnlineCount
-            : undefined;
+          : item.key === 'daily_digest' && pendingDigestCount > 0
+            ? pendingDigestCount
+            : item.key === 'plugins' && outdatedOnlineCount > 0
+              ? outdatedOnlineCount
+              : undefined;
     return (
       <button
         key={item.key}
@@ -594,6 +613,15 @@ export function App() {
             />
           )}
 
+          {tab === 'daily_digest' && (
+            <DailyDigestView
+              stores={stores}
+              onNotify={notify}
+              onPendingCountChange={setPendingDigestCount}
+              onOpenKnowledge={() => selectTab('knowledge')}
+            />
+          )}
+
           {tab === 'users' && (
             <UsersView
               currentUser={user}
@@ -618,6 +646,7 @@ export function App() {
               focusUserId={focusUserId}
               onClearFocusUser={() => setFocusUserId(undefined)}
               onStoresUpdated={setStores}
+              onOpenDailyDigest={() => selectTab('daily_digest')}
               onNotify={notify}
             />
           )}
