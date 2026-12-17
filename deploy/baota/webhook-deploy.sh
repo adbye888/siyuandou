@@ -4,7 +4,24 @@ set -Eeuo pipefail
 if [ -n "${DEPLOY_NODE_BIN_DIR:-}" ]; then
   export PATH="$DEPLOY_NODE_BIN_DIR:$PATH"
 fi
+if command -v npm >/dev/null 2>&1; then
+  NPM_BIN_DIR="$(npm prefix -g 2>/dev/null || true)/bin"
+  if [ -d "$NPM_BIN_DIR" ]; then
+    export PATH="$NPM_BIN_DIR:$PATH"
+  fi
+fi
 export PATH="/usr/local/bin:/usr/local/sbin:$PATH"
+hash -r
+
+run_with_timeout() {
+  local sec="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$sec" "$@"
+  else
+    "$@"
+  fi
+}
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="${DEPLOY_REPO_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
@@ -23,6 +40,13 @@ touch "$LOG_FILE"
 exec >>"$LOG_FILE" 2>&1
 
 LOCK_DIR="$DATA_DIR/.webhook-deploy.lock"
+if [ -d "$LOCK_DIR" ]; then
+  STALE_LOCK="$(LOCK_PATH="$LOCK_DIR" node -e 'try{const fs=require("node:fs");const age=Date.now()-fs.statSync(process.env.LOCK_PATH).mtimeMs;process.stdout.write(age>20*60*1000?"1":"0")}catch{process.stdout.write("0")}')"
+  if [ "$STALE_LOCK" = "1" ]; then
+    echo "[$(date '+%F %T')] 检测到超过 20 分钟的残留部署锁，自动清理并继续"
+    rm -rf "$LOCK_DIR"
+  fi
+fi
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   echo "[$(date '+%F %T')] 已有部署任务正在执行，跳过本次触发 ($TASK_ID)"
   exit 0
@@ -88,11 +112,49 @@ if [ ! -d .git ]; then
   exit 1
 fi
 
+CURRENT_STEP="探测最快 GitHub 线路"
+ORIGIN_URL="$(git remote get-url origin 2>/dev/null || true)"
+if [ -n "${DEPLOY_GIT_CANDIDATES:-}" ]; then
+  read -r -a CANDIDATES <<< "$DEPLOY_GIT_CANDIDATES"
+elif [[ "$ORIGIN_URL" =~ (https://github\.com/.+)$ ]]; then
+  CANONICAL_GH_URL="${BASH_REMATCH[1]}"
+  CANDIDATES=(
+    "https://edgeone.gh-proxy.org/$CANONICAL_GH_URL"
+    "https://hk.gh-proxy.org/$CANONICAL_GH_URL"
+    "https://cdn.gh-proxy.org/$CANONICAL_GH_URL"
+    "https://gh-proxy.org/$CANONICAL_GH_URL"
+    "https://gh-proxy.com/$CANONICAL_GH_URL"
+    "$CANONICAL_GH_URL"
+  )
+else
+  CANDIDATES=()
+fi
+
+if [ "${#CANDIDATES[@]}" -gt 0 ]; then
+  SELECTED_URL=""
+  for CANDIDATE in "${CANDIDATES[@]}"; do
+    echo "测试线路: $CANDIDATE"
+    if run_with_timeout 12 git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=8 ls-remote --exit-code "$CANDIDATE" HEAD >/dev/null 2>&1; then
+      SELECTED_URL="$CANDIDATE"
+      break
+    fi
+  done
+  if [ -z "$SELECTED_URL" ]; then
+    echo "所有 GitHub 线路均无法连通（12s 超时或连接失败）"
+    write_status "failed" "所有 GitHub 线路均无法连通，请检查服务器 DNS 或网络出口"
+    exit 1
+  fi
+  if [ "$SELECTED_URL" != "$ORIGIN_URL" ]; then
+    echo "切换 origin 为: $SELECTED_URL"
+    git remote set-url origin "$SELECTED_URL"
+  fi
+fi
+
 CURRENT_STEP="拉取远程代码"
 COMMIT_BEFORE="$(git rev-parse HEAD 2>/dev/null || true)"
-git fetch origin "$BRANCH" --prune
+run_with_timeout 90 git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=15 fetch origin "$BRANCH" --prune
 git checkout "$BRANCH"
-git pull --ff-only origin "$BRANCH"
+run_with_timeout 90 git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=15 pull --ff-only origin "$BRANCH"
 COMMIT_AFTER="$(git rev-parse HEAD)"
 
 echo "Commit: $COMMIT_BEFORE -> $COMMIT_AFTER"
@@ -123,8 +185,8 @@ elif command -v pm2 >/dev/null 2>&1; then
   echo "通过 PM2 重启 jjzl-douyin-cloud"
   pm2 restart jjzl-douyin-cloud --update-env || {
     pm2 start apps/cloud-server/dist/index.js --name jjzl-douyin-cloud --time
-    pm2 save
   }
+  pm2 save || true
   write_status "success" "自动拉取、构建和 PM2 重启全部完成"
 else
   echo "未检测到 PM2 或 DEPLOY_RESTART_CMD，构建已完成但需要手动重启服务"

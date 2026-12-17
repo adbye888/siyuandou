@@ -539,6 +539,19 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           sendJson(res, 401, { ok: false, error: 'Webhook 密钥或签名校验失败' });
           return;
         }
+        const ghEventRaw = req.headers['x-github-event'];
+        const ghEvent = (Array.isArray(ghEventRaw) ? ghEventRaw[0] : ghEventRaw || '')
+          .trim()
+          .toLowerCase();
+        if (ghEvent === 'ping') {
+          sendJson(res, 200, {
+            ok: true,
+            pong: true,
+            branch: deployBranch,
+            message: 'Webhook 连通性校验成功',
+          });
+          return;
+        }
         let payload: { ref?: string; repository?: { full_name?: string } } = {};
         try {
           payload = rawBody.length > 0 ? JSON.parse(rawBody.toString('utf8')) : {};

@@ -397,6 +397,22 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       });
       expect(bad.status).toBe(401);
 
+      const pingBody = JSON.stringify({ zen: 'Keep it logically awesome.' });
+      const pingSig = `sha256=${createHmac('sha256', secret).update(pingBody).digest('hex')}`;
+      const pingRes = await fetch(`${base}/api/deploy/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-github-event': 'ping',
+          'x-hub-signature-256': pingSig,
+        },
+        body: pingBody,
+      });
+      expect(pingRes.status).toBe(200);
+      const pingData = (await pingRes.json()) as { ok: boolean; pong?: boolean };
+      expect(pingData.ok).toBe(true);
+      expect(pingData.pong).toBe(true);
+
       const signature = `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
       const ignored = await fetch(`${base}/api/deploy/webhook`, {
         method: 'POST',
