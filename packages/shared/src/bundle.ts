@@ -529,11 +529,24 @@ function mergeFilterConfig(
   const nicknames = [
     ...new Set([...(current.ignoredNicknames || []), ...(incoming.ignoredNicknames || [])]),
   ];
+  const warmupSeen = new Set<string>();
+  const warmupNicknames: string[] = [];
+  for (const nick of [
+    ...(current.warmupAccountNicknames || []),
+    ...(incoming.warmupAccountNicknames || []),
+  ]) {
+    const clean = String(nick || '').trim();
+    const key = clean.toLowerCase();
+    if (!clean || warmupSeen.has(key)) continue;
+    warmupSeen.add(key);
+    warmupNicknames.push(clean);
+  }
   return {
     merged: {
       ...current,
       ...incoming,
       ignoredNicknames: nicknames,
+      warmupAccountNicknames: warmupNicknames,
       blockRules: rulesRes.merged,
     },
     addedCount: rulesRes.addedCount,

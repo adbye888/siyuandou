@@ -23,6 +23,7 @@ import type {
   StreamKeepaliveConfig,
   WarmupTopicItem,
 } from './types.js';
+import { sanitizeWarmupAccountNicknames } from './warmup-filter.js';
 
 export const DOUYIN_INSPECT_HOST_RE = /(^|\.)(douyin\.com|jinritemai\.com)$/i;
 
@@ -517,8 +518,10 @@ export function createDefaultFilterConfig(): FilterConfig {
   return {
     hideAnchor: true,
     hideSystem: true,
+    hideWarmupAccount: true,
     questionOnly: false,
     ignoredNicknames: [],
+    warmupAccountNicknames: [],
     maxDisplayComments: 200,
     enableBlockRules: true,
     blockRules,
@@ -604,7 +607,9 @@ export function createStoreProfile(options: {
     filterConfig: {
       ...createDefaultFilterConfig(),
       ...srcFilter,
+      hideWarmupAccount: srcFilter.hideWarmupAccount !== false,
       ignoredNicknames: [...(srcFilter.ignoredNicknames || [])],
+      warmupAccountNicknames: sanitizeWarmupAccountNicknames(srcFilter.warmupAccountNicknames),
       blockRules: (srcFilter.blockRules || []).map((r) => ({ ...r })),
     },
     streamKeepaliveConfig: {
@@ -642,7 +647,11 @@ export function extractStoreFromState(
     idleWarmupConfig: { ...state.idleWarmupConfig },
     filterConfig: {
       ...state.filterConfig,
+      hideWarmupAccount: state.filterConfig.hideWarmupAccount !== false,
       ignoredNicknames: [...(state.filterConfig.ignoredNicknames || [])],
+      warmupAccountNicknames: sanitizeWarmupAccountNicknames(
+        state.filterConfig.warmupAccountNicknames,
+      ),
       blockRules: (state.filterConfig.blockRules || []).map((r) => ({ ...r })),
     },
     streamKeepaliveConfig: {
@@ -739,7 +748,11 @@ export function applyStoreToState(
     idleWarmupConfig: { ...target.idleWarmupConfig },
     filterConfig: {
       ...target.filterConfig,
+      hideWarmupAccount: target.filterConfig.hideWarmupAccount !== false,
       ignoredNicknames: [...(target.filterConfig.ignoredNicknames || [])],
+      warmupAccountNicknames: sanitizeWarmupAccountNicknames(
+        target.filterConfig.warmupAccountNicknames,
+      ),
       blockRules: (target.filterConfig.blockRules || []).map((r) => ({ ...r })),
     },
     streamKeepaliveConfig: {
@@ -1494,9 +1507,16 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
   const mergedFilterConfig: FilterConfig = {
     ...defaults.filterConfig,
     ...(raw.filterConfig ?? {}),
+    hideWarmupAccount:
+      typeof raw.filterConfig?.hideWarmupAccount === 'boolean'
+        ? raw.filterConfig.hideWarmupAccount
+        : true,
     ignoredNicknames: Array.isArray(raw.filterConfig?.ignoredNicknames)
       ? [...raw.filterConfig.ignoredNicknames]
       : [...defaults.filterConfig.ignoredNicknames],
+    warmupAccountNicknames: sanitizeWarmupAccountNicknames(
+      raw.filterConfig?.warmupAccountNicknames,
+    ),
     blockRules: Array.isArray(raw.filterConfig?.blockRules)
       ? raw.filterConfig.blockRules.map((r) => ({ ...r }))
       : defaults.filterConfig.blockRules.map((r) => ({ ...r })),
@@ -1581,9 +1601,16 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
       const sFilter: FilterConfig = {
         ...createDefaultFilterConfig(),
         ...(s.filterConfig ?? {}),
+        hideWarmupAccount:
+          typeof s.filterConfig?.hideWarmupAccount === 'boolean'
+            ? s.filterConfig.hideWarmupAccount
+            : true,
         ignoredNicknames: Array.isArray(s.filterConfig?.ignoredNicknames)
           ? [...s.filterConfig.ignoredNicknames]
           : [],
+        warmupAccountNicknames: sanitizeWarmupAccountNicknames(
+          s.filterConfig?.warmupAccountNicknames,
+        ),
         blockRules: Array.isArray(s.filterConfig?.blockRules)
           ? s.filterConfig.blockRules.map((r) => ({ ...r }))
           : createDefaultFilterConfig().blockRules,

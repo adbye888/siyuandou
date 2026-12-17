@@ -14,3 +14,4 @@ export * from './knowledge-health.js';
 export * from './buyer-tags.js';
 export * from './live-products.js';
 export * from './live-metrics.js';
+export * from './warmup-filter.js';

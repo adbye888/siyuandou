@@ -5,6 +5,14 @@ import type {
   CloudTopicRecord,
   TopicMessageKind,
 } from './types.js';
+import {
+  isExactWarmupTextMatch,
+  isLikelyUnmaskedNickname,
+  isWarmupAccountMessage,
+  normalizeWarmupNickname,
+  sanitizeWarmupAccountNicknames,
+  type WarmupFilterContext,
+} from './warmup-filter.js';
 
 interface QuestionBucket {
   text: string;
@@ -37,10 +45,13 @@ function toInsight(bucket: QuestionBucket): CloudQuestionInsight {
 }
 
 export function classifyTopicMessage(
-  record: Pick<CloudTopicRecord, 'text' | 'isQuestion' | 'isAnchor' | 'isSystem'>,
+  record: Pick<CloudTopicRecord, 'text' | 'isQuestion' | 'isAnchor' | 'isSystem'> &
+    Partial<Pick<CloudTopicRecord, 'isWarmupAccount' | 'author' | 'messageKind'>>,
+  warmupCtx?: WarmupFilterContext,
 ): TopicMessageKind {
   if (record.isSystem) return 'system';
   if (record.isAnchor) return 'anchor';
+  if (isWarmupAccountMessage(record, warmupCtx)) return 'warmup_account';
   const compact = (record.text || '').toLowerCase().replace(/\s+/g, '');
   if (!compact) return 'chat';
   const pureSpam = /^(扣[0-9一二三四五六七八九十]+|666+|打卡|来了|来啦|支持|想要|已拍|已下单|拍了|冲|冲冲冲|福袋|抽奖|中奖|求中|参与|抢|111+)$/.test(
@@ -60,7 +71,9 @@ export function filterTopicRecordsBySender(
 ): CloudTopicRecord[] {
   if (!senderType || senderType === 'all') return records;
   return records.filter((record) => {
-    if (senderType === 'buyer') return !record.isAnchor && !record.isSystem;
+    const isWarmup = Boolean(record.isWarmupAccount || record.messageKind === 'warmup_account');
+    if (senderType === 'buyer') return !record.isAnchor && !record.isSystem && !isWarmup;
+    if (senderType === 'warmup') return isWarmup;
     if (senderType === 'staff') return Boolean(record.isAnchor);
     if (senderType === 'system') return Boolean(record.isSystem);
     return true;
@@ -184,18 +197,31 @@ export function isStaffOrAutoReplyRecord(
   return false;
 }
 
-export function inferStoreAnchorRecords(records: CloudTopicRecord[]): CloudTopicRecord[] {
+export function inferStoreAnchorRecords(
+  records: CloudTopicRecord[],
+  warmupCtx?: WarmupFilterContext,
+): CloudTopicRecord[] {
   const anchorKeys = new Map<string, number[]>();
   const prefixRepeatCounts = new Map<string, number>();
+  const discoveredWarmupAuthors = new Set<string>();
 
   for (const rec of records) {
     const norm = normalizeText(rec.text) || String(rec.text || '').trim();
     if (!norm) continue;
     const key = `${rec.roomId || ''}::${(rec.author || '').trim()}::${norm}`;
-    if (rec.isAnchor || isStaffOrAutoReplyRecord(rec)) {
+    const isStaff = Boolean(rec.isAnchor || isStaffOrAutoReplyRecord(rec));
+    if (isStaff) {
       const list = anchorKeys.get(key) || [];
       list.push(rec.timestamp || 0);
       anchorKeys.set(key, list);
+    } else if (
+      !rec.isSystem &&
+      isLikelyUnmaskedNickname(rec.author) &&
+      (rec.isWarmupAccount ||
+        rec.messageKind === 'warmup_account' ||
+        isExactWarmupTextMatch(rec.text, warmupCtx?.warmupTexts))
+    ) {
+      discoveredWarmupAuthors.add(normalizeWarmupNickname(rec.author));
     }
     if (
       !rec.isSystem &&
@@ -208,11 +234,19 @@ export function inferStoreAnchorRecords(records: CloudTopicRecord[]): CloudTopic
     }
   }
 
+  const mergedWarmupCtx: WarmupFilterContext = {
+    warmupNicknames: sanitizeWarmupAccountNicknames([
+      ...(warmupCtx?.warmupNicknames || []),
+      ...discoveredWarmupAuthors,
+    ]),
+    warmupTexts: warmupCtx?.warmupTexts,
+  };
+
   return records.map((rec) => {
     if (rec.isSystem) {
       return {
         ...rec,
-        messageKind: classifyTopicMessage(rec),
+        messageKind: classifyTopicMessage(rec, mergedWarmupCtx),
       };
     }
     if (isStaffOrAutoReplyRecord(rec)) {
@@ -220,8 +254,9 @@ export function inferStoreAnchorRecords(records: CloudTopicRecord[]): CloudTopic
         ...rec,
         isAnchor: true,
         isQuestion: false,
+        isWarmupAccount: undefined,
       };
-      next.messageKind = classifyTopicMessage(next);
+      next.messageKind = classifyTopicMessage(next, mergedWarmupCtx);
       return next;
     }
 
@@ -247,26 +282,40 @@ export function inferStoreAnchorRecords(records: CloudTopicRecord[]): CloudTopic
         ...rec,
         isAnchor: true,
         isQuestion: false,
+        isWarmupAccount: undefined,
       };
-      next.messageKind = classifyTopicMessage(next);
+      next.messageKind = classifyTopicMessage(next, mergedWarmupCtx);
       return next;
+    }
+
+    if (isWarmupAccountMessage(rec, mergedWarmupCtx)) {
+      return {
+        ...rec,
+        isWarmupAccount: true,
+        isQuestion: false,
+        messageKind: 'warmup_account',
+      };
     }
 
     return {
       ...rec,
-      messageKind: classifyTopicMessage(rec),
+      messageKind: classifyTopicMessage(rec, mergedWarmupCtx),
     };
   });
 }
 
-export function aggregateTopicInsights(rawRecords: CloudTopicRecord[]): CloudTopicInsights {
-  const records = inferStoreAnchorRecords(rawRecords);
+export function aggregateTopicInsights(
+  rawRecords: CloudTopicRecord[],
+  warmupCtx?: WarmupFilterContext,
+): CloudTopicInsights {
+  const records = inferStoreAnchorRecords(rawRecords, warmupCtx);
   let totalQuestions = 0;
   let normalBuyerMessageCount = 0;
   let luckyBagSpamCount = 0;
   let normalChatCount = 0;
   let anchorMessageCount = 0;
   let systemMessageCount = 0;
+  let warmupAccountMessageCount = 0;
   let answeredQuestions = 0;
   let faqHitCount = 0;
   let unmatchedQuestionCount = 0;
@@ -300,7 +349,13 @@ export function aggregateTopicInsights(rawRecords: CloudTopicRecord[]): CloudTop
     };
     storeStat.totalMessages += 1;
 
-    const kind = classifyTopicMessage(rec);
+    const kind = classifyTopicMessage(rec, warmupCtx);
+    if (kind === 'warmup_account') {
+      warmupAccountMessageCount += 1;
+      dateMap.set(date, dateStat);
+      storeMap.set(storeName, storeStat);
+      continue;
+    }
     if (kind === 'system') systemMessageCount += 1;
     else if (kind === 'anchor') anchorMessageCount += 1;
     else {
@@ -391,6 +446,7 @@ export function aggregateTopicInsights(rawRecords: CloudTopicRecord[]): CloudTop
     normalChatCount,
     anchorMessageCount,
     systemMessageCount,
+    warmupAccountMessageCount,
     answeredQuestions,
     faqHitCount,
     unmatchedQuestionCount,
@@ -464,8 +520,9 @@ function sharesTopicOrKeyword(a: CloudTopicRecord, b: CloudTopicRecord): boolean
 export function extractContextualQaExchanges(
   rawRecords: CloudTopicRecord[],
   limit = 18,
+  warmupCtx?: WarmupFilterContext,
 ): ContextualQaExchange[] {
-  const records = inferStoreAnchorRecords(rawRecords);
+  const records = inferStoreAnchorRecords(rawRecords, warmupCtx);
   const byRoom = new Map<string, CloudTopicRecord[]>();
   for (const rec of records) {
     const key = rec.roomId || 'default';
@@ -480,13 +537,19 @@ export function extractContextualQaExchanges(
 
     for (let i = 0; i < roomRecords.length; i += 1) {
       const current = roomRecords[i];
-      if (current.messageKind !== 'question') continue;
+      if (
+        current.isWarmupAccount ||
+        current.messageKind === 'warmup_account' ||
+        current.messageKind !== 'question'
+      ) {
+        continue;
+      }
 
       const priorContext: string[] = [];
       for (let j = i - 1; j >= 0 && priorContext.length < 2; j -= 1) {
         const prev = roomRecords[j];
         if ((current.timestamp || 0) - (prev.timestamp || 0) > 180_000) break;
-        if (prev.isSystem || prev.isAnchor) continue;
+        if (prev.isSystem || prev.isAnchor || prev.isWarmupAccount || prev.messageKind === 'warmup_account') continue;
         if (isSameBuyerRecord(current, prev)) {
           const t = String(prev.text || '').trim();
           if (t && t !== current.text.trim()) {
@@ -506,7 +569,12 @@ export function extractContextualQaExchanges(
         if (next.isSystem) continue;
 
         if (!next.isAnchor) {
-          if (followUpContext.length < 2 && isSameBuyerRecord(current, next)) {
+          if (
+            !next.isWarmupAccount &&
+            next.messageKind !== 'warmup_account' &&
+            followUpContext.length < 2 &&
+            isSameBuyerRecord(current, next)
+          ) {
             const t = String(next.text || '').trim();
             if (t && t !== current.text.trim()) {
               followUpContext.push(t);
@@ -711,7 +779,17 @@ export function dedupeTopicRecords(
 
     const isAnchor = Boolean(prev.isAnchor || rec.isAnchor);
     const isSystem = !isAnchor && Boolean(prev.isSystem || rec.isSystem);
-    const isQuestion = !isAnchor && !isSystem && Boolean(prev.isQuestion || rec.isQuestion);
+    const isWarmupAccount =
+      !isAnchor &&
+      !isSystem &&
+      Boolean(
+        prev.isWarmupAccount ||
+          rec.isWarmupAccount ||
+          prev.messageKind === 'warmup_account' ||
+          rec.messageKind === 'warmup_account',
+      );
+    const isQuestion =
+      !isAnchor && !isSystem && !isWarmupAccount && Boolean(prev.isQuestion || rec.isQuestion);
 
     result[matchedIdx] = {
       ...prev,
@@ -720,8 +798,9 @@ export function dedupeTopicRecords(
       topics: mergedTopics,
       isAnchor,
       isSystem,
+      ...(isWarmupAccount ? { isWarmupAccount: true } : {}),
       isQuestion,
-      messageKind: prev.messageKind || rec.messageKind,
+      messageKind: isWarmupAccount ? 'warmup_account' : prev.messageKind || rec.messageKind,
       matchedFaqId: prev.matchedFaqId || rec.matchedFaqId,
       matchedFaqQuestion: prev.matchedFaqQuestion || rec.matchedFaqQuestion,
       filledText: prev.filledText || rec.filledText,

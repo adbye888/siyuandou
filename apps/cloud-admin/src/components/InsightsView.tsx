@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   applyStoreToState,
+  collectAllWarmupAccountNicknames,
   formatDateKey,
   generateId,
   getBuyerTagMeta,
   normalizeForbiddenPhrases,
+  sanitizeWarmupAccountNicknames,
   type AiAnalysisScope,
   type AiFaqSuggestion,
   type AiReplySuggestion,
@@ -18,7 +20,7 @@ import {
   type StoreProfile,
   type TopicMessageKind,
 } from '@douyin-assistant/shared';
-import { Ban } from 'lucide-react';
+import { Ban, Plus, ShieldAlert, X } from 'lucide-react';
 import { cloudAdminApi, getStoredToken } from '../api';
 import { ForbiddenPhrasesEditor } from './ForbiddenPhrasesEditor';
 
@@ -43,6 +45,7 @@ const EMPTY_INSIGHTS: CloudTopicInsights = {
   luckyBagSpamCount: 0,
   normalChatCount: 0,
   anchorMessageCount: 0,
+  warmupAccountMessageCount: 0,
   systemMessageCount: 0,
   answeredQuestions: 0,
   faqHitCount: 0,
@@ -84,6 +87,7 @@ const MESSAGE_KIND_META: Record<TopicMessageKind, { label: string; className: st
   lucky_bag_spam: { label: '福袋刷屏', className: 'danger' },
   chat: { label: '正常互动', className: 'ok' },
   anchor: { label: '主播/管理员', className: 'amber' },
+  warmup_account: { label: '暖场自发', className: '' },
   system: { label: '系统消息', className: '' },
 };
 
@@ -117,6 +121,10 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
   const [forbiddenPhrases, setForbiddenPhrases] = useState<string[]>([]);
   const [showForbiddenEditor, setShowForbiddenEditor] = useState(false);
   const [savingForbidden, setSavingForbidden] = useState(false);
+  const [warmupNicknames, setWarmupNicknames] = useState<string[]>([]);
+  const [showWarmupAccountsEditor, setShowWarmupAccountsEditor] = useState(false);
+  const [warmupNicknameInput, setWarmupNicknameInput] = useState('');
+  const [savingWarmupAccounts, setSavingWarmupAccounts] = useState(false);
 
   const rangeParams = useMemo(
     () => {
@@ -183,6 +191,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
       ? applyStoreToState(teamStateCache, storeId).llmConfig.forbiddenPhrases
       : teamStateCache.llmConfig.forbiddenPhrases;
     setForbiddenPhrases(normalizeForbiddenPhrases(effective));
+    setWarmupNicknames(collectAllWarmupAccountNicknames(teamStateCache));
   }, [teamStateCache, storeId]);
 
   const handleSaveForbiddenPhrases = async (syncAllStores: boolean) => {
@@ -250,6 +259,40 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
     } finally {
       setSavingForbidden(false);
     }
+  };
+
+  const handleSaveWarmupAccounts = async (listToSave?: string[]) => {
+    const cleaned = sanitizeWarmupAccountNicknames(listToSave ?? warmupNicknames);
+    setSavingWarmupAccounts(true);
+    try {
+      const res = await cloudAdminApi.saveWarmupAccounts(cleaned, true);
+      if (res.ok) {
+        setWarmupNicknames(res.nicknames);
+        const cfgRes = await cloudAdminApi.getTeamConfig();
+        if (cfgRes.ok && cfgRes.state) {
+          setTeamStateCache(cfgRes.state);
+        }
+        onNotify(
+          `已保存 ${res.nicknames.length} 个暖场自发账号过滤名单，并下发到 ${res.pushedClients} 台在线中控`,
+        );
+        void loadData();
+      } else {
+        onNotify(res.error || '保存暖场账号过滤名单失败', true);
+      }
+    } finally {
+      setSavingWarmupAccounts(false);
+    }
+  };
+
+  const addWarmupNickname = () => {
+    const next = sanitizeWarmupAccountNicknames([...warmupNicknames, warmupNicknameInput]);
+    if (next.length === warmupNicknames.length && !warmupNicknameInput.trim()) return;
+    setWarmupNicknames(next);
+    setWarmupNicknameInput('');
+  };
+
+  const removeWarmupNickname = (nick: string) => {
+    setWarmupNicknames((prev) => prev.filter((item) => item !== nick));
   };
 
   const loadData = useCallback(async () => {
@@ -726,6 +769,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
               <option value="all">全部发言身份</option>
               <option value="buyer">普通买家</option>
               <option value="staff">主播 / 管理员</option>
+              <option value="warmup">暖场自发账号</option>
               <option value="system">系统消息</option>
             </select>
             <select
@@ -739,6 +783,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
               <option value="lucky_bag_spam">福袋 / 刷屏</option>
               <option value="chat">正常互动</option>
               <option value="anchor">主播 / 管理员</option>
+              <option value="warmup_account">暖场自发</option>
               <option value="system">系统消息</option>
             </select>
             <input
@@ -765,11 +810,94 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
             <a className="btn" href={exportUrl} download>
               导出当前筛选 CSV
             </a>
+            <button
+              type="button"
+              className={`btn ${warmupNicknames.length > 0 ? 'amber' : ''}`}
+              onClick={() => setShowWarmupAccountsEditor((v) => !v)}
+              title="管理自动捕获或手动登记的己方暖场账号昵称，以后自动过滤，不计入买家统计与 AI 话术分析"
+            >
+              <ShieldAlert size={13} />
+              <span>暖场自发账号过滤名单 ({warmupNicknames.length})</span>
+            </button>
           </div>
         </div>
-        <div className="muted">
-          当前筛选共 {records.length} 条记录。已设置精确时间段时优先按时间段查询；插件会同步采集到的全部弹幕，不只同步提问。
+        <div className="row wrap muted" style={{ gap: 8 }}>
+          <span>
+            当前筛选共 {records.length} 条记录。已设置精确时间段时优先按时间段查询；插件会同步采集到的全部弹幕，不只同步提问。
+          </span>
+          {(insights.warmupAccountMessageCount || 0) > 0 && (
+            <span className="tag amber">
+              已自动过滤暖场自发 {insights.warmupAccountMessageCount} 条（不计入买家统计与 AI 分析）
+            </span>
+          )}
         </div>
+        {showWarmupAccountsEditor && (
+          <div className="card" style={{ marginTop: 10 }}>
+            <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <div className="row wrap" style={{ gap: 8 }}>
+                <strong>暖场自发账号过滤名单（自动识别 + 手动维护）</strong>
+                <span className="tag q">共 {warmupNicknames.length} 个账号</span>
+              </div>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={savingWarmupAccounts}
+                onClick={() => void handleSaveWarmupAccounts()}
+              >
+                {savingWarmupAccounts ? '保存同步中...' : '保存并立即下发全员'}
+              </button>
+            </div>
+            <div className="muted" style={{ marginTop: 6 }}>
+              当己方暖场账号在直播间发送暖场库/暖场工作台话术时，系统会自动记录其完整昵称（如 芷萱家具）并过滤该账号的所有发言；也可在此手动增删。
+            </div>
+            <div className="row wrap" style={{ gap: 8, marginTop: 10 }}>
+              <input
+                className="input"
+                style={{ maxWidth: 260 }}
+                value={warmupNicknameInput}
+                onChange={(e) => setWarmupNicknameInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    addWarmupNickname();
+                  }
+                }}
+                placeholder="输入暖场账号完整昵称，例如 芷萱家具"
+              />
+              <button type="button" className="btn" onClick={addWarmupNickname}>
+                <Plus size={13} />
+                <span>添加账号</span>
+              </button>
+            </div>
+            <div className="row wrap" style={{ gap: 6, marginTop: 10 }}>
+              {warmupNicknames.length === 0 ? (
+                <span className="muted">暂未记录暖场账号（命中同文暖场话术时会自动采集，或手动添加）。</span>
+              ) : (
+                warmupNicknames.map((nick) => (
+                  <span key={nick} className="tag amber" style={{ gap: 4 }}>
+                    <span>{nick}</span>
+                    <button
+                      type="button"
+                      onClick={() => removeWarmupNickname(nick)}
+                      aria-label={`移除 ${nick}`}
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        color: 'inherit',
+                        cursor: 'pointer',
+                        padding: 0,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {faqDraft && (
@@ -853,12 +981,15 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
             <tbody>
               {records.slice(0, 300).map((record) => {
                 const kind = record.messageKind || 'chat';
+                const isWarmup = Boolean(record.isWarmupAccount) || kind === 'warmup_account';
                 const kindMeta = MESSAGE_KIND_META[kind];
                 const senderIdentity = record.isSystem
                   ? '系统消息'
                   : record.isAnchor
                     ? '主播 / 管理员'
-                    : '普通买家';
+                    : isWarmup
+                      ? '暖场自发账号'
+                      : '普通买家';
                 return (
                   <tr key={`${record.operatorId}_${record.id}_${record.timestamp}`}>
                     <td className="muted col-time">
@@ -879,7 +1010,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
                     <td className="col-role">
                       <span
                         className={`tag ${
-                          record.isSystem ? '' : record.isAnchor ? 'amber' : 'q'
+                          record.isSystem ? '' : record.isAnchor || isWarmup ? 'amber' : 'q'
                         }`}
                       >
                         {senderIdentity}
@@ -911,7 +1042,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
                       </div>
                     </td>
                     <td className="muted col-faq">
-                      {record.matchedFaqQuestion || '未命中 FAQ'}
+                      {isWarmup ? '已过滤（暖场自发）' : record.matchedFaqQuestion || '未命中 FAQ'}
                     </td>
                     <td className="muted col-result">
                       {record.filledText ? `已填入：${record.filledText}` : '未回复'}

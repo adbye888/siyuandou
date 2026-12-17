@@ -394,18 +394,25 @@ export function LiveTimelineChart({
   const drillFilteredRecords = useMemo(() => {
     const kw = drillKeyword.trim().toLowerCase();
     return drillRecords.filter((rec) => {
-      if (drillExcludeStaff && rec.isAnchor && drillTab !== 'anchor_targeted' && drillTab !== 'anchor_broadcast') {
+      const kind = rec.messageKind || classifyTopicMessage(rec);
+      const isWarmup = Boolean(rec.isWarmupAccount) || kind === 'warmup_account';
+      if (
+        drillExcludeStaff &&
+        (rec.isAnchor || isWarmup) &&
+        drillTab !== 'anchor_targeted' &&
+        drillTab !== 'anchor_broadcast'
+      ) {
         return false;
       }
       if (drillTab === 'buyer_questions') {
-        if (rec.isSystem || rec.isAnchor || !rec.isQuestion) return false;
+        if (rec.isSystem || rec.isAnchor || isWarmup || !rec.isQuestion) return false;
       } else if (drillTab === 'buyer_normal') {
-        if (rec.isSystem || rec.isAnchor) return false;
-        if ((rec.messageKind || classifyTopicMessage(rec)) === 'lucky_bag_spam') return false;
+        if (rec.isSystem || rec.isAnchor || isWarmup) return false;
+        if (kind === 'lucky_bag_spam') return false;
       } else if (drillTab === 'high_intent') {
-        if (rec.isSystem || rec.isAnchor || !hasHighIntentTag(rec.userTags)) return false;
+        if (rec.isSystem || rec.isAnchor || isWarmup || !hasHighIntentTag(rec.userTags)) return false;
       } else if (drillTab === 'unreplied') {
-        if (rec.isSystem || rec.isAnchor || !rec.isQuestion || rec.filledText) return false;
+        if (rec.isSystem || rec.isAnchor || isWarmup || !rec.isQuestion || rec.filledText) return false;
       } else if (drillTab === 'anchor_targeted') {
         if (!rec.isAnchor || classifyAnchorMessageRole(rec) !== 'targeted_reply') return false;
       } else if (drillTab === 'anchor_broadcast') {
@@ -1373,7 +1380,13 @@ export function LiveTimelineChart({
             <div className="war-drill-list">
               {drillFilteredRecords.slice(0, 120).map((rec) => {
                 const role = classifyAnchorMessageRole(rec);
-                const mentioned = !rec.isAnchor && !rec.isSystem ? extractMentionedLinkNumbers(rec.text) : [];
+                const isWarmup =
+                  Boolean(rec.isWarmupAccount) ||
+                  (rec.messageKind || classifyTopicMessage(rec)) === 'warmup_account';
+                const mentioned =
+                  !rec.isAnchor && !rec.isSystem && !isWarmup
+                    ? extractMentionedLinkNumbers(rec.text)
+                    : [];
                 return (
                   <div key={rec.id} className="war-drill-row">
                     <span className="war-drill-time tabular-nums">
@@ -1387,6 +1400,8 @@ export function LiveTimelineChart({
                         </span>
                       ) : rec.isSystem ? (
                         <span className="tag">系统</span>
+                      ) : isWarmup ? (
+                        <span className="tag amber">暖场自发</span>
                       ) : (
                         <>
                           {rec.userTags?.map((t) => {

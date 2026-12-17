@@ -16,6 +16,7 @@ import type {
   WarmupGroupStat,
   WarmupTopicItem,
 } from './types.js';
+import { isWarmupAccountMessage } from './warmup-filter.js';
 
 const QUESTION_PATTERNS = [
   /[?？]$/,
@@ -243,9 +244,12 @@ export function buildTopicRecordFromComment(
     authorKey: comment.authorKey,
     userTags: comment.userTags?.length ? [...comment.userTags] : undefined,
     text: comment.text,
-    isQuestion: comment.isQuestion,
+    isQuestion: comment.isWarmupAccount ? false : comment.isQuestion,
     isAnchor: comment.isAnchor,
     isSystem: comment.isSystem,
+    ...(comment.isWarmupAccount
+      ? { isWarmupAccount: true, messageKind: 'warmup_account' as const }
+      : {}),
     topics,
     matchedFaqId: topMatch?.faq.id,
     matchedFaqQuestion: topMatch?.faq.question,
@@ -445,11 +449,13 @@ export function matchBlockRule(text: string, rule: BlockRule): boolean {
 export interface EvaluateCommentFilterOptions {
   hasUserContext?: boolean;
   autoDraftMode?: AutoDraftMode;
+  warmupTexts?: string[];
 }
 
 export function evaluateCommentFilter(
   comment: Pick<CommentItem, 'author' | 'text' | 'isAnchor' | 'isSystem' | 'isQuestion'> & {
     userTags?: string[];
+    isWarmupAccount?: boolean;
   },
   filterConfig: FilterConfig,
   options?: EvaluateCommentFilterOptions,
@@ -481,6 +487,21 @@ export function evaluateCommentFilter(
       visibleInAdmin: false,
       eligibleForAutoAi: false,
       hiddenReason: '忽略昵称',
+      charCount,
+      wordCount,
+    };
+  }
+  if (
+    filterConfig.hideWarmupAccount !== false &&
+    isWarmupAccountMessage(comment, {
+      warmupNicknames: filterConfig.warmupAccountNicknames,
+      warmupTexts: options?.warmupTexts,
+    })
+  ) {
+    return {
+      visibleInAdmin: false,
+      eligibleForAutoAi: false,
+      hiddenReason: '暖场自发账号/话术',
       charCount,
       wordCount,
     };

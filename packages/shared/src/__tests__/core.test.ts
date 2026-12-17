@@ -58,6 +58,10 @@ import {
   KNOWN_BUYER_TAG_LABELS,
   matchFaqs,
   matchStoreForRoom,
+  aggregateTopicInsights,
+  detectWarmupAccountNicknameFromMessage,
+  extractContextualQaExchanges,
+  migrateLegacyBuiltinWarmupsInState,
   normalizeBuyerTags,
   normalizeForbiddenPhrases,
   normalizeStateBundle,
@@ -2131,5 +2135,205 @@ describe('LLM headers, presets, and prompt builders', () => {
       expect(w.text.length).toBeLessThanOrEqual(20);
       expect(detectHostVoiceWarmupReason(w.text)).toBeNull();
     }
+  });
+
+  it('migrates legacy verbose built-in warmups and excludes warmup accounts + exact warmup matches end to end', () => {
+    const legacyTextA = '岩板挺重的，如果快递途中不小心压裂了包不包赔、能不能免费补发？';
+    const legacyTextB =
+      '主播能拉近镜头对比一下不锈钢真空电镀杆和马鞍皮缝线的细节吗？想看看质感~';
+    const customWarmup = '门口通道75cm能进吗';
+
+    const stateBefore = createDefaultStateBundle();
+    const withLegacy = {
+      ...stateBefore,
+      warmups: [
+        { id: 'leg_a', text: legacyTextA, category: '售后保障', enabled: true },
+        { id: 'leg_b', text: legacyTextB, category: '材质工艺', enabled: true },
+        { id: 'cust_1', text: customWarmup, category: '尺寸规格', enabled: true },
+      ],
+      stores: stateBefore.stores.map((s, idx) =>
+        idx === 0
+          ? {
+              ...s,
+              warmups: [
+                { id: 's_leg_a', text: legacyTextA, category: '售后保障', enabled: true },
+                { id: 's_cust', text: customWarmup, category: '尺寸规格', enabled: true },
+              ],
+            }
+          : s,
+      ),
+    };
+
+    const migrated = migrateLegacyBuiltinWarmupsInState(withLegacy);
+    expect(migrated.replacedCount).toBe(3);
+    expect(migrated.state.warmups.some((w) => w.text === legacyTextA)).toBe(false);
+    expect(migrated.state.warmups.some((w) => w.text === legacyTextB)).toBe(false);
+    expect(migrated.state.warmups.some((w) => w.text === customWarmup)).toBe(true);
+    expect(migrated.state.stores[0].warmups.some((w) => w.text === legacyTextA)).toBe(false);
+    expect(migrated.state.stores[0].warmups.some((w) => w.text === customWarmup)).toBe(true);
+
+    // Auto-detects unmasked nickname on exact warmup match and ignores masked buyer
+    const activeWarmups = ['岩板压裂了包赔吗', '2号和1号有啥区别'];
+    expect(
+      detectWarmupAccountNicknameFromMessage(
+        { author: '芷萱家具', text: '岩板压裂了包赔吗' },
+        activeWarmups,
+      ),
+    ).toBe('芷萱家具');
+    expect(
+      detectWarmupAccountNicknameFromMessage(
+        { author: '小*****', text: '2号和1号有啥区别' },
+        activeWarmups,
+      ),
+    ).toBeNull();
+
+    const ts = new Date('2026-12-17T15:00:00+08:00').getTime();
+    const filterCfg = {
+      ...stateBefore.filterConfig,
+      hideWarmupAccount: true,
+      warmupAccountNicknames: ['芷萱家具'],
+    };
+
+    // Named warmup account is hidden even for non-script followups
+    const vWarmupNick = evaluateCommentFilter(
+      {
+        author: '芷萱家具',
+        text: '3号能发顺丰吗？',
+        isAnchor: false,
+        isSystem: false,
+        isQuestion: true,
+      },
+      filterCfg,
+      { warmupTexts: activeWarmups },
+    );
+    expect(vWarmupNick.visibleInAdmin).toBe(false);
+    expect(vWarmupNick.eligibleForAutoAi).toBe(false);
+    expect(vWarmupNick.hiddenReason).toBe('暖场自发账号/话术');
+
+    // Exact warmup script from any author is also filtered
+    const vExactScript = evaluateCommentFilter(
+      {
+        author: '小*****',
+        text: '2号和1号有啥区别',
+        isAnchor: false,
+        isSystem: false,
+        isQuestion: true,
+      },
+      filterCfg,
+      { warmupTexts: activeWarmups },
+    );
+    expect(vExactScript.visibleInAdmin).toBe(false);
+    expect(vExactScript.eligibleForAutoAi).toBe(false);
+
+    const topics: Parameters<typeof inferStoreAnchorRecords>[0] = [
+      {
+        id: 'tp_w1',
+        date: '2026-12-17',
+        timestamp: ts,
+        roomId: 'room_1',
+        roomTitle: '敬杰家具旗舰店',
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '芷萱家具',
+        text: '岩板压裂了包赔吗',
+        topics: ['售后保障'],
+        isQuestion: true,
+      },
+      {
+        id: 'tp_w2',
+        date: '2026-12-17',
+        timestamp: ts + 5000,
+        roomId: 'room_1',
+        roomTitle: '敬杰家具旗舰店',
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '芷萱家具',
+        text: '3号链接能延迟发货吗？',
+        topics: ['物流发货'],
+        isQuestion: true,
+      },
+      {
+        id: 'tp_real',
+        date: '2026-12-17',
+        timestamp: ts + 10_000,
+        roomId: 'room_1',
+        roomTitle: '敬杰家具旗舰店',
+        operatorId: 'op1',
+        operatorName: '运营1',
+        author: '冰*****',
+        text: '3号多少钱？',
+        topics: ['价格优惠'],
+        isQuestion: true,
+      },
+    ];
+
+    const inferred = inferStoreAnchorRecords(topics, { warmupTexts: activeWarmups });
+    expect(inferred[0].isWarmupAccount).toBe(true);
+    expect(inferred[0].messageKind).toBe('warmup_account');
+    expect(inferred[1].isWarmupAccount).toBe(true);
+    expect(inferred[1].messageKind).toBe('warmup_account');
+    expect(inferred[2].isWarmupAccount).toBeFalsy();
+    expect(inferred[2].messageKind).toBe('question');
+
+    const insights = aggregateTopicInsights(topics, { warmupTexts: activeWarmups });
+    expect(insights.normalBuyerMessageCount).toBe(1);
+    expect(insights.totalQuestions).toBe(1);
+    expect(insights.warmupAccountMessageCount).toBe(2);
+    expect(insights.topQuestions).toHaveLength(1);
+    expect(insights.topQuestions[0].text).toBe('3号多少钱？');
+
+    const qaExchanges = extractContextualQaExchanges(topics, 18, {
+      warmupTexts: activeWarmups,
+    });
+    expect(qaExchanges.every((ex) => ex.author !== '芷萱家具')).toBe(true);
+
+    const prodSummary = analyzeLiveProducts(
+      [
+        {
+          id: 'p3',
+          date: '2026-12-17',
+          roomId: 'room_1',
+          roomTitle: '敬杰家具旗舰店',
+          linkIndex: 3,
+          linkNo: '3号链接',
+          productId: 'p3',
+          title: '3号黑胡桃衣帽架',
+          thumbnailUrl: '',
+          minPriceYuan: 1559,
+          payOrderGmvYuan: 0,
+          payOrderNum: 0,
+          updatedAt: ts,
+          syncedAt: ts,
+        },
+      ],
+      inferred,
+      [],
+      { warmupTexts: activeWarmups },
+    );
+    expect(prodSummary.items[0].mentionCount).toBe(1);
+
+    const timeline = buildLiveTimelineAnalytics(
+      [
+        {
+          id: 'snap_w',
+          date: '2026-12-17',
+          timestamp: ts + 15_000,
+          roomId: 'room_1',
+          roomTitle: '敬杰家具旗舰店',
+          granularity: 'cumulative',
+          cumulativeGmvYuan: 3200,
+          onlineUserCount: 28,
+          watchPayRatePct: 0.7,
+          uvValueYuan: 9.2,
+          newFansCount: 12,
+          avgWatchDurationSec: 90,
+        },
+      ],
+      inferred,
+      { date: '2026-12-17', bucketMinutes: 30, warmupCtx: { warmupTexts: activeWarmups } },
+    );
+    expect(timeline.messageBreakdown.buyerNormalCount).toBe(1);
+    expect(timeline.messageBreakdown.buyerQuestionCount).toBe(1);
+    expect(timeline.messageBreakdown.warmupAccountCount).toBe(2);
   });
 });

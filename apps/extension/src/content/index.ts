@@ -1,6 +1,10 @@
 import {
   buildTopicRecordFromComment,
+  collectAllStoreWarmupTexts,
+  collectAllWarmupAccountNicknames,
   createDefaultStateBundle,
+  DEFAULT_DOUYIN_SELECTORS,
+  isWarmupAccountMessage,
   matchFaqs,
   type AssistantStateBundle,
   type AutoAiQueueStatus,
@@ -38,6 +42,78 @@ let heartbeatTimer: number | null = null;
 let invalidated = false;
 let bootstrapped = false;
 let spaWatcherStarted = false;
+let warmupKeyListenerBound = false;
+
+function markCommentWarmupStatus(comment: CommentItem): CommentItem {
+  if (comment.isSystem || comment.isAnchor) return comment;
+  const matched = isWarmupAccountMessage(comment, {
+    warmupNicknames: collectAllWarmupAccountNicknames(currentState),
+    warmupTexts: collectAllStoreWarmupTexts(currentState),
+  });
+  if (!matched) return comment;
+  return {
+    ...comment,
+    isWarmupAccount: true,
+    isQuestion: false,
+  };
+}
+
+function reportWarmupTextSubmitted(text: string): void {
+  const clean = (text || '').replace(/\u200B/g, '').trim();
+  if (clean.length < 2) return;
+  const meta = getCurrentRoomMetaPayload();
+  const payload = {
+    text: clean,
+    roomId: meta.roomId,
+    timestamp: Date.now(),
+  };
+  if (port) {
+    try {
+      port.postMessage({ type: 'WARMUP_TEXT_SUBMITTED', payload });
+      return;
+    } catch {
+      // fall back to runtime message below
+    }
+  }
+  void sendRuntimeMessage('WARMUP_TEXT_SUBMITTED', payload);
+}
+
+function installWarmupEnterListener(): void {
+  if (warmupKeyListenerBound) return;
+  warmupKeyListenerBound = true;
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (invalidated || activePageMode !== 'live_room') return;
+      if (currentState.roleMode !== 'warmup' && currentState.roleMode !== 'dual') return;
+      if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (!target) return;
+      const editorSel =
+        currentState.selectors?.editorSelector || DEFAULT_DOUYIN_SELECTORS.editorSelector;
+      const contentEditableTarget = target.closest<HTMLElement>(
+        `${editorSel}, [data-slate-editor="true"][contenteditable="true"], #chatInput [contenteditable="true"]`,
+      );
+      const inputTarget =
+        !contentEditableTarget &&
+        (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') &&
+        target.closest('#chatInput, [class*="chat-input"], [class*="comment"]')
+          ? (target as HTMLInputElement | HTMLTextAreaElement)
+          : null;
+      const editor = contentEditableTarget || inputTarget;
+      if (!editor) return;
+      const rawText =
+        editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement
+          ? editor.value
+          : editor.textContent || '';
+      const clean = rawText.replace(/\u200B/g, '').trim();
+      if (clean.length >= 2) {
+        reportWarmupTextSubmitted(clean);
+      }
+    },
+    true,
+  );
+}
 
 function handleExtensionInvalidated(): void {
   if (invalidated) return;
@@ -393,6 +469,9 @@ async function bootstrap(): Promise<void> {
   }
   bootstrapped = true;
   activePageMode = pageMode;
+  if (pageMode === 'live_room') {
+    installWarmupEnterListener();
+  }
 
   const init = await sendRuntimeMessage<{
     state?: AssistantStateBundle;
@@ -427,6 +506,9 @@ async function bootstrap(): Promise<void> {
         pinAfterPublish: options?.pinAfterPublish,
       });
       if (result.ok) {
+        if (source === 'warmup' || source === 'ai-warmup') {
+          reportWarmupTextSubmitted(text);
+        }
         await sendRuntimeMessage('MARK_TOPIC_FILLED', { commentId, text, source });
       }
       return result;
@@ -532,17 +614,20 @@ async function bootstrap(): Promise<void> {
   if (pageMode === 'live_control') {
     liveControlObserver = new LiveControlObserver({
       onComment: (comment) => {
-        keepalive?.notifyCommentReceived(comment.timestamp);
+        const finalComment = markCommentWarmupStatus(comment);
+        if (!finalComment.isSystem && !finalComment.isAnchor && !finalComment.isWarmupAccount) {
+          keepalive?.notifyCommentReceived(finalComment.timestamp);
+        }
         if (port) {
           try {
-            port.postMessage({ type: 'COMMENT_CAPTURED', payload: comment });
+            port.postMessage({ type: 'COMMENT_CAPTURED', payload: finalComment });
           } catch {
             // wait for reconnect
           }
         }
-        const matches = matchFaqs(comment.text, currentState.faqs);
-        const record = buildTopicRecordFromComment(comment, matches);
-        drawer?.pushComment(comment, record);
+        const matches = matchFaqs(finalComment.text, currentState.faqs);
+        const record = buildTopicRecordFromComment(finalComment, matches);
+        drawer?.pushComment(finalComment, record);
       },
       onRoomChange: (meta) => {
         drawer?.setRoomMeta(meta);
@@ -642,17 +727,20 @@ async function bootstrap(): Promise<void> {
 
   douyinObserver = new DouyinChatObserver(currentState.selectors, {
     onComment: (comment) => {
-      keepalive?.notifyCommentReceived(comment.timestamp);
+      const finalComment = markCommentWarmupStatus(comment);
+      if (!finalComment.isSystem && !finalComment.isAnchor && !finalComment.isWarmupAccount) {
+        keepalive?.notifyCommentReceived(finalComment.timestamp);
+      }
       if (port) {
         try {
-          port.postMessage({ type: 'COMMENT_CAPTURED', payload: comment });
+          port.postMessage({ type: 'COMMENT_CAPTURED', payload: finalComment });
         } catch {
           // wait for reconnect
         }
       }
-      const matches = matchFaqs(comment.text, currentState.faqs);
-      const record = buildTopicRecordFromComment(comment, matches);
-      drawer?.pushComment(comment, record);
+      const matches = matchFaqs(finalComment.text, currentState.faqs);
+      const record = buildTopicRecordFromComment(finalComment, matches);
+      drawer?.pushComment(finalComment, record);
     },
     onRoomChange: (meta) => {
       const payload = { ...meta, pageMode: 'live_room' as const };

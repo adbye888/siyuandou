@@ -1,6 +1,8 @@
 import {
   aggregateTopicInsights,
   buildLlmAttemptPlan,
+  collectAllStoreWarmupTexts,
+  collectAllWarmupAccountNicknames,
   detectHostVoiceWarmupReason,
   extractAnchorReplySamples,
   extractContextualQaExchanges,
@@ -159,10 +161,14 @@ export function buildScriptAnalysisPrompt(options: {
   insights: CloudTopicInsights;
   messages: Array<{ role: 'system' | 'user'; content: string }>;
 } {
-  const insights = aggregateTopicInsights(options.records);
-  const contextualExchanges = extractContextualQaExchanges(options.records, 18);
-  const anchorSamples = extractAnchorReplySamples(options.records, 15);
   const { state, scope } = options;
+  const warmupCtx = {
+    warmupNicknames: collectAllWarmupAccountNicknames(state),
+    warmupTexts: collectAllStoreWarmupTexts(state),
+  };
+  const insights = aggregateTopicInsights(options.records, warmupCtx);
+  const contextualExchanges = extractContextualQaExchanges(options.records, 18, warmupCtx);
+  const anchorSamples = extractAnchorReplySamples(options.records, 15);
   const activeStore = options.storeId
     ? state.stores.find((s) => s.id === options.storeId)
     : state.stores.find((s) => s.id === state.activeStoreId);

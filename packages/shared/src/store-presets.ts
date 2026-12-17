@@ -541,22 +541,25 @@ export const BUILTIN_STORE_PRESETS: BuiltinStorePreset[] = [
       },
     ],
     warmups: [
-      { id: 'js_wu_1', category: '材质工艺', text: '香槟金会掉色吗', enabled: true },
-      { id: 'js_wu_2', category: '材质工艺', text: '是不锈钢还是铁的', enabled: true },
-      { id: 'js_wu_3', category: '底座稳固', text: '底座稳不稳', enabled: true },
-      { id: 'js_wu_4', category: '材质工艺', text: '岩板底座好打理吗', enabled: true },
-      { id: 'js_wu_5', category: '承重稳定', text: '挂满冬衣会晃吗', enabled: true },
-      { id: 'js_wu_6', category: '尺寸规格', text: '80和100怎么选', enabled: true },
-      { id: 'js_wu_7', category: '风格配色', text: '奶油风选哪个色', enabled: true },
-      { id: 'js_wu_8', category: '颜色实拍', text: '看看香槟金近景', enabled: true },
-      { id: 'js_wu_9', category: '颜色实拍', text: '看看奶白色', enabled: true },
-      { id: 'js_wu_10', category: '镜子功能', text: '有带全身镜的吗', enabled: true },
-      { id: 'js_wu_11', category: '快递物流', text: '发什么快递从哪发', enabled: true },
-      { id: 'js_wu_12', category: '安装使用', text: '收到要自己装吗', enabled: true },
-      { id: 'js_wu_13', category: '发货时效', text: '几天能发货', enabled: true },
-      { id: 'js_wu_14', category: '售后保障', text: '岩板碎了怎么赔', enabled: true },
-      { id: 'js_wu_15', category: '售后保障', text: '有运费险吗', enabled: true },
-      { id: 'js_wu_16', category: '选款咨询', text: '几号链接最划算', enabled: true },
+      { id: 'js_wu_1', category: '镜子功能', text: '那个镜子是固定的吗', enabled: true },
+      { id: 'js_wu_2', category: '选款对比', text: '2号和1号有啥区别', enabled: true },
+      { id: 'js_wu_3', category: '价格优惠', text: '3号多少钱', enabled: true },
+      { id: 'js_wu_4', category: '价格优惠', text: '1号还有优惠吗', enabled: true },
+      { id: 'js_wu_5', category: '材质工艺', text: '是不锈钢还是铁的', enabled: true },
+      { id: 'js_wu_6', category: '材质工艺', text: '香槟金会掉色吗', enabled: true },
+      { id: 'js_wu_7', category: '五金配件', text: '万向轮静音吗带刹车不', enabled: true },
+      { id: 'js_wu_8', category: '底座稳固', text: '底座稳不稳', enabled: true },
+      { id: 'js_wu_9', category: '材质工艺', text: '岩板压裂了包赔吗', enabled: true },
+      { id: 'js_wu_10', category: '承重稳定', text: '挂满冬衣会晃吗', enabled: true },
+      { id: 'js_wu_11', category: '尺寸规格', text: '80和100怎么选', enabled: true },
+      { id: 'js_wu_12', category: '尺寸规格', text: '长风衣挂着拖地吗', enabled: true },
+      { id: 'js_wu_13', category: '风格配色', text: '奶油风选哪个色', enabled: true },
+      { id: 'js_wu_14', category: '颜色实拍', text: '看看奶白色', enabled: true },
+      { id: 'js_wu_15', category: '颜色实拍', text: '看看香槟金细节', enabled: true },
+      { id: 'js_wu_16', category: '安装使用', text: '收到要自己装吗', enabled: true },
+      { id: 'js_wu_17', category: '物流发货', text: '几天能发货', enabled: true },
+      { id: 'js_wu_18', category: '快递物流', text: '发什么快递', enabled: true },
+      { id: 'js_wu_19', category: '售后保障', text: '有运费险吗', enabled: true },
     ],
     reminders: [
       {
@@ -791,5 +794,108 @@ export function applyBuiltinWarmupsOnlyToState(
     warmups: clonedWarmups,
     llmConfig: nextLlmConfig,
     stores: nextStores,
+  };
+}
+
+export const LEGACY_BUILTIN_WARMUP_RULES: Array<{
+  pattern: RegExp;
+  category: string;
+  replacement: string;
+}> = [
+  { pattern: /不锈钢真空电镀杆和马鞍皮缝线/, category: '材质工艺', replacement: '看看香槟金细节' },
+  { pattern: /现场敲一敲底座真岩板.*马鞍皮/, category: '材质工艺', replacement: '底座稳不稳好打理吗' },
+  { pattern: /多挂几件厚羊绒大衣和羽绒服试一下/, category: '承重稳定', replacement: '挂满冬衣会晃吗' },
+  { pattern: /挂钩和焊点位置光不光滑/, category: '护衣细节', replacement: '挂钩会勾坏羊绒吗' },
+  { pattern: /120cm\s*左右的长款大衣\/长裙上去.*拖地/, category: '尺寸规格', replacement: '长风衣挂着拖地吗' },
+  { pattern: /香槟金、枪灰和奶白色放一起对比下色泽/, category: '风格配色', replacement: '看看香槟金和奶白' },
+  { pattern: /加厚防滑静音垫.*实木地板/, category: '地板保护', replacement: '会刮花木地板吗' },
+  { pattern: /高清防爆镜吗.*照全身显瘦变形不/, category: '镜子功能', replacement: '那个镜子是固定的吗' },
+  { pattern: /需要用电钻打孔吗.*女生大概几分钟/, category: '安装使用', replacement: '收到要自己装吗' },
+  { pattern: /快递途中不小心压裂了包不包赔|岩板挺重的.*压裂了/, category: '售后保障', replacement: '岩板压裂了包赔吗' },
+  { pattern: /白蜡木跟胡桃木哪个纹路更清晰/, category: '材质实拍', replacement: '白蜡木和胡桃木看对比' },
+  { pattern: /环保水性漆收到打开会有刺鼻味道吗/, category: '环保味道', replacement: '刚拆开有味道吗' },
+  { pattern: /4号链接的高清防爆穿衣镜顺滑旋转一下.*另一边/, category: '镜子演示', replacement: '镜子能换另一边吗' },
+  { pattern: /卧室门后墙宽只有\s*1米3.*3号还是\s*4号/, category: '尺寸对比', replacement: '1米2占地多大' },
+  { pattern: /白色实木款.*切近镜头看下漆面质感/, category: '颜色实拍', replacement: '看看白色实拍' },
+  { pattern: /乡镇或没电梯的楼梯房包上门安装吗/, category: '安装确认', replacement: '乡镇楼梯房包安装吗' },
+  { pattern: /冬天厚羽绒服和长羊绒大衣比较多.*横杆和底盘/, category: '承重实测', replacement: '能挂多少件厚衣服' },
+  { pattern: /冲\s*10万粉丝下单有哪些赠品/, category: '赠品活动', replacement: '今天下单送什么' },
+  { pattern: /新房还在刷漆通风要下个月才入住/, category: '延迟发货', replacement: '还在装修能晚点发吗' },
+  { pattern: /大件运费险是快递小哥免费上门取件吗/, category: '运费险售后', replacement: '退货包运费吗' },
+  { pattern: /想要下面带抽屉、不带镜子的款应该看几号/, category: '选款对比', replacement: '3号和4号差在哪' },
+  { pattern: /4号带镜款和\s*65号链接搭配一起放主卧/, category: '搭配优惠', replacement: '买两件有优惠吗' },
+  { pattern: /近景展示一下黑金岩板台面和电力滑轨/, category: '材质工艺', replacement: '黑金岩板是哪一块' },
+  { pattern: /2号链接中间带洞洞板和灯带吗.*1米2和1米4/, category: '尺寸规格', replacement: '1.2和1.4怎么选' },
+  { pattern: /餐边柜收到需要自己安装还是整装上门.*矮柜/, category: '找款报号', replacement: '矮柜在几号' },
+];
+
+export function isLegacyBuiltinWarmupText(text: string): boolean {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  return LEGACY_BUILTIN_WARMUP_RULES.some((rule) => rule.pattern.test(clean));
+}
+
+function normWarmupMigrationKey(text: string): string {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[\s~～!！?？,，.。、:：;；"'“”‘’()（）[\]【】\-—_·/]+/g, '')
+    .trim();
+}
+
+export function migrateLegacyWarmupsInList(warmups: WarmupTopicItem[]): {
+  warmups: WarmupTopicItem[];
+  replacedCount: number;
+} {
+  let replacedCount = 0;
+  const seen = new Set<string>();
+  const out: WarmupTopicItem[] = [];
+
+  for (const item of warmups || []) {
+    if (!item) continue;
+    const rawText = String(item.text || '').trim();
+    if (!rawText) continue;
+    const matchedRule = LEGACY_BUILTIN_WARMUP_RULES.find((rule) => rule.pattern.test(rawText));
+    const nextText = matchedRule ? matchedRule.replacement : rawText;
+    const nextCat = matchedRule ? item.category || matchedRule.category : item.category;
+    if (matchedRule) replacedCount += 1;
+    const key = normWarmupMigrationKey(nextText);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(
+      matchedRule
+        ? { ...item, category: nextCat, text: nextText }
+        : item,
+    );
+  }
+
+  return { warmups: out, replacedCount };
+}
+
+export function migrateLegacyBuiltinWarmupsInState(state: AssistantStateBundle): {
+  state: AssistantStateBundle;
+  replacedCount: number;
+} {
+  let replacedCount = 0;
+  const topRes = migrateLegacyWarmupsInList(state.warmups || []);
+  replacedCount += topRes.replacedCount;
+
+  const nextStores = (state.stores || []).map((store) => {
+    const storeRes = migrateLegacyWarmupsInList(store.warmups || []);
+    replacedCount += storeRes.replacedCount;
+    return storeRes.replacedCount > 0 ? { ...store, warmups: storeRes.warmups } : store;
+  });
+
+  if (replacedCount === 0) {
+    return { state, replacedCount: 0 };
+  }
+
+  const activeStore = nextStores.find((s) => s.id === state.activeStoreId);
+  return {
+    state: {
+      ...state,
+      warmups: activeStore ? activeStore.warmups.map((w) => ({ ...w })) : topRes.warmups,
+      stores: nextStores,
+    },
+    replacedCount,
   };
 }

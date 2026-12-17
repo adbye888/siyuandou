@@ -268,6 +268,18 @@ export const cloudAdminApi = {
       body: JSON.stringify(payload),
     }),
 
+  saveWarmupAccounts: (nicknames: string[], pushToClients = true) =>
+    apiFetch<{
+      ok: boolean;
+      nicknames: string[];
+      configVersion: number;
+      pushedClients: number;
+      error?: string;
+    }>('/api/admin/warmup-accounts', {
+      method: 'PUT',
+      body: JSON.stringify({ nicknames, pushToClients }),
+    }),
+
   getProductQuickTags: () =>
     apiFetch<{
       ok: boolean;

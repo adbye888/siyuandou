@@ -11,10 +11,13 @@ import {
   buildTopicRecordFromComment,
   buildWarmupMessages,
   classifyFillActionType,
+  collectAllStoreWarmupTexts,
+  collectAllWarmupAccountNicknames,
   computeOperatorKpi,
   computePromptPrefixSignature,
   convertLiveProductToKnowledgeItem,
   detectQuestion,
+  detectWarmupAccountNicknameFromMessage,
   evaluateCommentFilter,
   exportConfigBundle,
   extractUserContext,
@@ -24,14 +27,17 @@ import {
   formatEmptyCompletionDiagnostic,
   generateId,
   isActiveOperatorAction,
+  isWarmupAccountMessage,
   matchFaqs,
   matchStoreForRoom,
+  migrateLegacyBuiltinWarmupsInState,
   normalizeStateBundle,
   normalizeText,
   parseConfigBundle,
   parseDraftReplies,
   parseSseStream,
   sanitizeAiMemories,
+  sanitizeWarmupAccountNicknames,
   selectRelevantProductsForComment,
   syncActiveStoreFromState,
   type AiMemoryItem,
@@ -304,12 +310,152 @@ const pendingBridgeFills = new Map<
   { commentId?: string; text: string; source?: string; resolve?: (res: FillResult) => void }
 >();
 
+const WARMUP_SUBMITTED_TTL_MS = 15 * 60_000;
+const recentSubmittedWarmups: Array<{ text: string; norm: string; at: number }> = [];
+let legacyWarmupMigrated = false;
+
+function recordSubmittedWarmupText(text?: string): void {
+  const clean = (text || '').replace(/\u200B/g, '').trim();
+  if (clean.length < 2) return;
+  const norm = normalizeText(clean);
+  if (!norm) return;
+  const now = Date.now();
+  const kept = recentSubmittedWarmups.filter(
+    (item) => now - item.at <= WARMUP_SUBMITTED_TTL_MS && item.norm !== norm,
+  );
+  recentSubmittedWarmups.length = 0;
+  recentSubmittedWarmups.push({ text: clean, norm, at: now }, ...kept.slice(0, 39));
+}
+
+function getMergedWarmupTextsForMatching(state: AssistantStateBundle): string[] {
+  const now = Date.now();
+  const activeSubmitted = recentSubmittedWarmups
+    .filter((item) => now - item.at <= WARMUP_SUBMITTED_TTL_MS)
+    .map((item) => item.text);
+  return Array.from(new Set([...collectAllStoreWarmupTexts(state), ...activeSubmitted]));
+}
+
+async function syncWarmupNicknameToCloud(nickname: string, sampleText?: string): Promise<void> {
+  const st = await getState();
+  if (st.mode !== 'standalone' || !st.cloudConfig?.enabled) return;
+  const auth = await getCloudAuth();
+  if (!auth.token) return;
+  const base = (st.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return;
+  try {
+    await fetch(`${base}/api/client/warmup-account`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.token}`,
+      },
+      body: JSON.stringify({ nickname, sampleText }),
+    });
+  } catch {
+    // Retry on subsequent detections if offline
+  }
+}
+
+async function registerDiscoveredWarmupNickname(
+  state: AssistantStateBundle,
+  nickname: string,
+  sampleText?: string,
+): Promise<AssistantStateBundle> {
+  const existing = collectAllWarmupAccountNicknames(state);
+  if (existing.some((n) => normalizeText(n) === normalizeText(nickname))) {
+    return state;
+  }
+  const mergedGlobal = sanitizeWarmupAccountNicknames([
+    ...(state.filterConfig.warmupAccountNicknames || []),
+    nickname,
+  ]);
+  const nextState: AssistantStateBundle = {
+    ...state,
+    filterConfig: {
+      ...state.filterConfig,
+      warmupAccountNicknames: mergedGlobal,
+    },
+    stores: state.stores.map((store) => ({
+      ...store,
+      filterConfig: {
+        ...store.filterConfig,
+        warmupAccountNicknames: sanitizeWarmupAccountNicknames([
+          ...(store.filterConfig.warmupAccountNicknames || []),
+          nickname,
+        ]),
+      },
+    })),
+  };
+  const saved = await saveState(nextState);
+
+  const nickNorm = normalizeText(nickname);
+  try {
+    const recentList = await getRecentComments();
+    let commentsDirty = false;
+    for (const item of recentList) {
+      if (
+        !item.isSystem &&
+        !item.isAnchor &&
+        !item.isWarmupAccount &&
+        normalizeText(item.author) === nickNorm
+      ) {
+        item.isWarmupAccount = true;
+        item.isQuestion = false;
+        commentsDirty = true;
+      }
+    }
+    if (commentsDirty) {
+      await chrome.storage.local.set({ [STORAGE_KEYS.comments]: recentList });
+    }
+
+    const topicList = await getTopics();
+    let topicsDirty = false;
+    const updatedTopics: TopicRecord[] = [];
+    for (const rec of topicList.slice(0, 200)) {
+      if (
+        !rec.isSystem &&
+        !rec.isAnchor &&
+        !rec.isWarmupAccount &&
+        normalizeText(rec.author) === nickNorm
+      ) {
+        rec.isWarmupAccount = true;
+        rec.isQuestion = false;
+        rec.messageKind = 'warmup_account';
+        topicsDirty = true;
+        updatedTopics.push(rec);
+      }
+    }
+    if (topicsDirty) {
+      await chrome.storage.local.set({ [STORAGE_KEYS.topics]: topicList });
+      for (const rec of updatedTopics.slice(0, 20)) {
+        broadcastToUi({ type: 'TOPIC_UPDATED', payload: rec });
+        broadcastToLiveTabs({ type: 'TOPIC_UPDATED', payload: rec });
+        await queueCloudTopic(rec);
+      }
+    }
+  } catch {
+    // Ignore local backfill failures
+  }
+
+  void syncWarmupNicknameToCloud(nickname, sampleText);
+  return saved;
+}
+
 async function getState(): Promise<AssistantStateBundle> {
   const stored = await chrome.storage.local.get(STORAGE_KEYS.state);
   const raw = stored[STORAGE_KEYS.state] as Partial<AssistantStateBundle> | undefined;
-  const normalized = normalizeStateBundle(raw);
+  let normalized = normalizeStateBundle(raw);
+  let changed = !raw;
+  if (!legacyWarmupMigrated) {
+    legacyWarmupMigrated = true;
+    const migrated = migrateLegacyBuiltinWarmupsInState(normalized);
+    if (migrated.replacedCount > 0) {
+      normalized = normalizeStateBundle(migrated.state);
+      changed = true;
+    }
+  }
   latestAutoDraftSpacingMs = normalized.llmConfig.autoDraftCooldownMs || 1500;
-  if (!raw) {
+  if (changed) {
     await chrome.storage.local.set({ [STORAGE_KEYS.state]: normalized });
   }
   return normalized;
@@ -1551,7 +1697,7 @@ async function maybeEnqueueAutoAi(
   state: AssistantStateBundle,
   senderTabId?: number,
 ): Promise<boolean> {
-  if (comment.isSystem || comment.isAnchor) return false;
+  if (comment.isSystem || comment.isAnchor || comment.isWarmupAccount) return false;
   if (state.mode === 'bridge' && wsConnected) return false;
 
   const tabMeta = typeof senderTabId === 'number' ? liveTabMeta.get(senderTabId) : undefined;
@@ -1568,6 +1714,7 @@ async function maybeEnqueueAutoAi(
   const verdict = evaluateCommentFilter(comment, state.filterConfig, {
     hasUserContext: userContext.length > 0,
     autoDraftMode: effectiveLlm.autoDraftMode,
+    warmupTexts: getMergedWarmupTextsForMatching(state),
   });
   if (!verdict.eligibleForAutoAi) return false;
   if (effectiveLlm.autoDraftMode === 'unmatched' && matches.length > 0) return false;
@@ -1611,7 +1758,7 @@ async function backfillAutoAiForRecentComments(
   for (const c of recentComments) {
     if (queued >= limit) break;
     if (c.timestamp < cutoff) continue;
-    if (c.isSystem || c.isAnchor) continue;
+    if (c.isSystem || c.isAnchor || c.isWarmupAccount) continue;
     const rec = topicById.get(c.id);
     if (rec?.aiDrafts?.length || rec?.filledText) continue;
     const matches = matchFaqs(c.text, state.faqs);
@@ -2805,8 +2952,13 @@ async function dispatchFillToLiveTab(
           commentText: extra?.commentText,
         },
       })) as FillResult | undefined;
-      if (res?.ok && commentId) {
-        await updateTopicRecord(commentId, { filledText: text, filledAt: Date.now() });
+      if (res?.ok) {
+        if (source === 'warmup' || source === 'ai-warmup') {
+          recordSubmittedWarmupText(text);
+        }
+        if (commentId) {
+          await updateTopicRecord(commentId, { filledText: text, filledAt: Date.now() });
+        }
       }
       return (
         res || {
@@ -2989,17 +3141,21 @@ chrome.runtime.onConnect.addListener((port) => {
             error: resPayload.error,
           });
         }
+      } else if (msg.type === 'WARMUP_TEXT_SUBMITTED') {
+        const p = msg.payload as { text?: string } | undefined;
+        recordSubmittedWarmupText(p?.text);
       } else if (msg.type === 'COMMENT_CAPTURED') {
         const rawComment = msg.payload as CommentItem;
         const capturedComment: CommentItem = {
           ...rawComment,
           isQuestion:
-            Boolean(rawComment.isQuestion) ||
-            (!rawComment.isSystem && !rawComment.isAnchor && detectQuestion(rawComment.text)),
+            !rawComment.isSystem &&
+            !rawComment.isAnchor &&
+            !rawComment.isWarmupAccount &&
+            (Boolean(rawComment.isQuestion) || detectQuestion(rawComment.text)),
         };
         commentCaptureChain = commentCaptureChain
           .then(async () => {
-            if (!capturedComment.isSystem && !capturedComment.isAnchor) lastCommentAt = Date.now();
             const recentList = await getRecentComments();
             const dupExisting = recentList.slice(0, 35).find(
               (item) =>
@@ -3020,20 +3176,52 @@ chrome.runtime.onConnect.addListener((port) => {
               return;
             }
             const state = await getState();
-            const matches = matchFaqs(capturedComment.text, state.faqs);
-            const record = buildTopicRecordFromComment(capturedComment, matches);
+            const warmupTexts = getMergedWarmupTextsForMatching(state);
+            const warmupCtx = {
+              warmupNicknames: collectAllWarmupAccountNicknames(state),
+              warmupTexts,
+            };
+            let effectiveState = state;
+            let detectedWarmupNick: string | null = null;
+            let isWarmupAcc = false;
+            if (!capturedComment.isSystem && !capturedComment.isAnchor) {
+              detectedWarmupNick = detectWarmupAccountNicknameFromMessage(
+                capturedComment,
+                warmupTexts,
+              );
+              isWarmupAcc =
+                Boolean(capturedComment.isWarmupAccount) ||
+                Boolean(detectedWarmupNick) ||
+                isWarmupAccountMessage(capturedComment, warmupCtx);
+              if (detectedWarmupNick) {
+                effectiveState = await registerDiscoveredWarmupNickname(
+                  state,
+                  detectedWarmupNick,
+                  capturedComment.text,
+                );
+              }
+            }
+            const finalComment: CommentItem = isWarmupAcc
+              ? { ...capturedComment, isWarmupAccount: true, isQuestion: false }
+              : capturedComment;
+            if (!finalComment.isSystem && !finalComment.isAnchor && !finalComment.isWarmupAccount) {
+              lastCommentAt = Date.now();
+            }
 
-            await appendComment(capturedComment);
+            const matches = matchFaqs(finalComment.text, effectiveState.faqs);
+            const record = buildTopicRecordFromComment(finalComment, matches);
+
+            await appendComment(finalComment);
             await appendTopic(record);
             broadcastToUi({
               type: 'COMMENT_NEW',
-              payload: { comment: capturedComment, record, matches },
+              payload: { comment: finalComment, record, matches },
             });
             sendWs({
               type: 'COMMENT_NEW',
-              payload: { comment: capturedComment, record, matches },
+              payload: { comment: finalComment, record, matches },
             });
-            await maybeEnqueueAutoAi(capturedComment, matches, state, senderTabId);
+            await maybeEnqueueAutoAi(finalComment, matches, effectiveState, senderTabId);
           })
           .catch(() => {
             // Keep capture chain intact across transient errors
@@ -3046,6 +3234,9 @@ chrome.runtime.onConnect.addListener((port) => {
           commentId?: string;
           source?: string;
         };
+        if (data.result.ok && (data.source === 'warmup' || data.source === 'ai-warmup')) {
+          recordSubmittedWarmupText(data.text);
+        }
         if (data.result.ok && data.commentId) {
           await updateTopicRecord(data.commentId, {
             filledText: data.text,
@@ -3646,6 +3837,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         commentText,
       });
       if (result.ok) {
+        if (source === 'warmup' || source === 'ai-warmup') {
+          recordSubmittedWarmupText(text);
+        }
         let rec: TopicRecord | null = null;
         if (commentId) {
           rec = await updateTopicRecord(commentId, { filledText: text, filledAt: Date.now() });
@@ -3736,12 +3930,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
+    if (type === 'WARMUP_TEXT_SUBMITTED') {
+      recordSubmittedWarmupText((payload as { text?: string } | undefined)?.text);
+      sendResponse({ ok: true });
+      return;
+    }
+
     if (type === 'MARK_TOPIC_FILLED') {
       const { commentId, text, source } = (payload || {}) as {
         commentId?: string;
         text: string;
         source?: string;
       };
+      if (source === 'warmup' || source === 'ai-warmup') {
+        recordSubmittedWarmupText(text);
+      }
       let rec: TopicRecord | null = null;
       if (commentId) {
         rec = await updateTopicRecord(commentId, { filledText: text, filledAt: Date.now() });

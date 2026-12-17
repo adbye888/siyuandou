@@ -6,6 +6,7 @@ import {
   APP_VERSION_TAG,
   applyLlmProfileToConfig,
   buildBlankProductLinkTemplate,
+  collectAllStoreWarmupTexts,
   copyStoreLibraryBetweenStores,
   computeOperatorKpi,
   createDefaultStateBundle,
@@ -401,7 +402,7 @@ function SidePanelApp() {
           const { comment, record } = msg.payload as { comment: CommentItem; record: TopicRecord };
           setComments((prev) => [comment, ...prev].slice(0, 200));
           setTopicRecords((prev) => [record, ...prev].slice(0, 3000));
-          if (!comment.isSystem && !comment.isAnchor) {
+          if (!comment.isSystem && !comment.isAnchor && !comment.isWarmupAccount) {
             setLastInteractionAt(Date.now());
           }
         }
@@ -781,7 +782,7 @@ function SidePanelApp() {
     const counts: Record<string, number> = {};
     let tagged = 0;
     for (const c of comments) {
-      if (c.isSystem || c.isAnchor) continue;
+      if (c.isSystem || c.isAnchor || c.isWarmupAccount) continue;
       if (c.userTags?.length) {
         tagged += 1;
         for (const t of c.userTags) {
@@ -794,6 +795,7 @@ function SidePanelApp() {
 
   const { filteredComments, noiseFilteredCount, verdictsById } = useMemo(() => {
     const f = state.filterConfig;
+    const warmupTexts = collectAllStoreWarmupTexts(state);
     const map: Record<string, CommentFilterVerdict> = {};
     let noiseCount = 0;
     const list: CommentItem[] = [];
@@ -807,7 +809,7 @@ function SidePanelApp() {
           continue;
         }
       }
-      const verdict = evaluateCommentFilter(c, f);
+      const verdict = evaluateCommentFilter(c, f, { warmupTexts });
       map[c.id] = verdict;
       if (!verdict.visibleInAdmin) {
         if (verdict.hiddenReason !== '非提问消息') noiseCount += 1;
@@ -1562,7 +1564,7 @@ function SidePanelApp() {
                           </span>
                         );
                       })}
-                      {c.isQuestion && <span className="sp-tag q">问</span>}
+                      {c.isQuestion && !c.isWarmupAccount && <span className="sp-tag q">问</span>}
                       {ctx.length > 0 && <span className="sp-tag">上下文×{ctx.length}</span>}
                       {filledReplies[c.id] && <span className="sp-tag ok">已填入</span>}
                       {isAutoProcessing && <span className="sp-tag q">⏳ AI分析中</span>}

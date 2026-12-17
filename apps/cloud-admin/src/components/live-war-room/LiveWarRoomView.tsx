@@ -325,7 +325,11 @@ export function LiveWarRoomView({
             </button>
           )}
           <span className="muted tabular-nums">
-            累计采样 {analytics?.snapshotCount || 0} 次 · 去重有效弹幕 {breakdown?.dedupedTotal || 0} 条（已剥离主播广播 {breakdown?.anchorBroadcastCount || 0} 条）
+            累计采样 {analytics?.snapshotCount || 0} 次 · 去重有效弹幕 {breakdown?.dedupedTotal || 0} 条（已剥离主播广播 {breakdown?.anchorBroadcastCount || 0} 条
+            {(breakdown?.warmupAccountCount || 0) > 0
+              ? `、自发暖场 ${breakdown!.warmupAccountCount} 条`
+              : ''}
+            ）
           </span>
         </div>
 

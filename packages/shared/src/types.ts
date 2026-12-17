@@ -32,6 +32,7 @@ export interface CommentItem {
   text: string;
   isAnchor: boolean;
   isSystem: boolean;
+  isWarmupAccount?: boolean;
   isQuestion: boolean;
   topics: string[];
   timestamp: number;
@@ -270,8 +271,10 @@ export interface CommentFilterVerdict {
 export interface FilterConfig {
   hideAnchor: boolean;
   hideSystem: boolean;
+  hideWarmupAccount?: boolean;
   questionOnly: boolean;
   ignoredNicknames: string[];
+  warmupAccountNicknames?: string[];
   maxDisplayComments: number;
   enableBlockRules: boolean;
   blockRules: BlockRule[];
@@ -810,6 +813,7 @@ export interface CloudTopicInsights {
   normalChatCount: number;
   anchorMessageCount: number;
   systemMessageCount: number;
+  warmupAccountMessageCount?: number;
   answeredQuestions: number;
   faqHitCount: number;
   unmatchedQuestionCount: number;
@@ -832,7 +836,13 @@ export interface CloudTopicInsights {
   }>;
 }
 
-export type TopicMessageKind = 'question' | 'lucky_bag_spam' | 'chat' | 'anchor' | 'system';
+export type TopicMessageKind =
+  | 'question'
+  | 'lucky_bag_spam'
+  | 'chat'
+  | 'anchor'
+  | 'system'
+  | 'warmup_account';
 
 export type AiAnalysisScope = 'faqs' | 'warmups' | 'both';
 
@@ -1075,6 +1085,7 @@ export interface TopicRecord {
   isQuestion: boolean;
   isAnchor?: boolean;
   isSystem?: boolean;
+  isWarmupAccount?: boolean;
   messageKind?: TopicMessageKind;
   topics: string[];
   matchedFaqId?: string;
@@ -1441,6 +1452,7 @@ export interface LiveMessageBreakdown {
   anchorBroadcastCount: number;
   anchorTargetedReplyCount: number;
   systemCount: number;
+  warmupAccountCount?: number;
   adminFilledCount: number;
   adminEventReplyCount: number;
   faqHitCount: number;

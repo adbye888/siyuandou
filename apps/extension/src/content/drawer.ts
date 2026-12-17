@@ -3,6 +3,7 @@ import {
   APP_VERSION_TAG,
   applyLlmProfileToConfig,
   buildBlankProductLinkTemplate,
+  collectAllStoreWarmupTexts,
   createWarmupFromQuestion,
   evaluateCommentFilter,
   exportFaqsToCsv,
@@ -719,10 +720,12 @@ export class AssistantDrawer {
       }
     }
 
-    if (!comment.isSystem && !comment.isAnchor) {
+    if (!comment.isSystem && !comment.isAnchor && !comment.isWarmupAccount) {
       this.lastInteractionAt = Date.now();
       this.warmupBannerVisible = false;
-      const verdict = evaluateCommentFilter(comment, this.state.filterConfig);
+      const verdict = evaluateCommentFilter(comment, this.state.filterConfig, {
+        warmupTexts: collectAllStoreWarmupTexts(this.state),
+      });
       if (this.collapsed && verdict.visibleInAdmin && comment.isQuestion) {
         this.unreadQuestions += 1;
       }
@@ -1818,6 +1821,7 @@ export class AssistantDrawer {
     this.liveCommentsWrap.replaceChildren();
 
     const f = this.state.filterConfig;
+    const warmupTexts = collectAllStoreWarmupTexts(this.state);
     let hiddenNoise = 0;
     const visible: Array<{ comment: CommentItem; hiddenReason?: string }> = [];
 
@@ -1831,7 +1835,7 @@ export class AssistantDrawer {
           continue;
         }
       }
-      const verdict = evaluateCommentFilter(c, f);
+      const verdict = evaluateCommentFilter(c, f, { warmupTexts });
       if (!verdict.visibleInAdmin) {
         if (verdict.hiddenReason !== '非提问消息') hiddenNoise += 1;
         if (!this.showBlockedInAdmin) continue;
@@ -1844,7 +1848,7 @@ export class AssistantDrawer {
 
     if (hiddenNoise > 0) {
       this.liveCommentsWrap.appendChild(
-        el('div', 'muted', `已自动屏蔽 ${hiddenNoise} 条扣1/已拍/短弹幕（仍会采集保存）`),
+        el('div', 'muted', `已自动屏蔽 ${hiddenNoise} 条扣1/已拍/暖场自发/短弹幕（仍会采集保存）`),
       );
     }
 
@@ -1871,7 +1875,7 @@ export class AssistantDrawer {
           leftHead.append(el('span', `tag tone-${meta.tone}`, tag));
         }
       }
-      if (c.isQuestion) leftHead.append(el('span', 'tag q', '问'));
+      if (c.isQuestion && !c.isWarmupAccount) leftHead.append(el('span', 'tag q', '问'));
       if (hiddenReason) leftHead.append(el('span', 'tag amber', hiddenReason));
 
       const ctx = extractUserContext(

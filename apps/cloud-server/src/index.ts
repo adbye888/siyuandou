@@ -15,6 +15,7 @@ import {
   computeOperatorKpi,
   convertLiveProductToKnowledgeItem,
   dedupeTopicRecords,
+  detectWarmupAccountNicknameFromMessage,
   exportConfigBundle,
   exportCloudTopicsToCsv,
   exportOperatorEventsToCsv,
@@ -25,9 +26,12 @@ import {
   inferStoreAnchorRecords,
   isActiveOperatorAction,
   isDouyinInspectUrl,
+  isLikelyUnmaskedNickname,
+  isWarmupAccountMessage,
   matchStoreForRoom,
   normalizeAdminPermissions,
   normalizeBuyerTags,
+  normalizeWarmupNickname,
   parseConfigBundle,
   type AdminPermissions,
   type AiAnalysisScope,
@@ -272,6 +276,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     const derivedEndDate = endTime ? formatDateKey(endTime) : endDate;
     const date = hasRange ? undefined : dateParam || formatDateKey();
 
+    const warmupCtx = store.getWarmupFilterContext();
     let records = inferStoreAnchorRecords(
       store.queryTopicRecords({
         date,
@@ -280,6 +285,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         operatorId,
         storeId,
       }),
+      warmupCtx,
     );
     if (roomId) records = records.filter((record) => record.roomId === roomId);
     if (startTime) records = records.filter((record) => record.timestamp >= startTime);
@@ -325,6 +331,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     const endTime =
       typeof body.endTime === 'number' && body.endTime > 0 ? body.endTime : undefined;
     const useRange = Boolean(body.startDate || body.endDate || startTime || endTime);
+    const warmupCtx = store.getWarmupFilterContext();
     let records = inferStoreAnchorRecords(
       store.queryTopicRecords({
         date: useRange ? undefined : body.date || formatDateKey(),
@@ -340,6 +347,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           : undefined,
         storeId: body.storeId || undefined,
       }),
+      warmupCtx,
     );
     if (startTime) records = records.filter((record) => record.timestamp >= startTime);
     if (endTime) records = records.filter((record) => record.timestamp <= endTime);
@@ -829,6 +837,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           includeApiKeys: false,
         }).bundle.data.stores || [];
         const fallbackStoreId = user.boundStoreId;
+        const warmupCtx = store.getWarmupFilterContext();
+        const newlyDiscoveredNicknames = new Set<string>();
 
         const records: CloudTopicRecord[] = rawRecords
           .filter((r) => r && typeof r.id === 'string' && typeof r.text === 'string')
@@ -849,16 +859,36 @@ export function createCloudServer(options: CloudServerOptions = {}) {
               undefined;
             const timestamp = Number(raw.timestamp) || Date.now();
             const text = String(raw.text || '').slice(0, 1000);
+            const author = String(raw.author || '匿名观众');
             const isQuestion = Boolean(raw.isQuestion);
             const isAnchor = Boolean(raw.isAnchor);
             const isSystem = Boolean(raw.isSystem);
+            const isWarmupFlag = Boolean(raw.isWarmupAccount);
+            const detectedNick =
+              detectWarmupAccountNicknameFromMessage(
+                { author, text, isAnchor, isSystem },
+                warmupCtx.warmupTexts,
+              ) ||
+              (isWarmupFlag && !isAnchor && !isSystem && isLikelyUnmaskedNickname(author)
+                ? normalizeWarmupNickname(author)
+                : null);
+            if (detectedNick) {
+              newlyDiscoveredNicknames.add(detectedNick);
+            }
+            const isWarmupAccount =
+              !isAnchor &&
+              !isSystem &&
+              (isWarmupFlag ||
+                Boolean(detectedNick) ||
+                isWarmupAccountMessage({ author, text, isAnchor, isSystem }, warmupCtx));
+            const finalIsQuestion = isAnchor || isSystem || isWarmupAccount ? false : isQuestion;
             const record: CloudTopicRecord = {
               id: String(raw.id),
               date: typeof raw.date === 'string' ? raw.date : formatDateKey(timestamp),
               timestamp,
               roomId: String(raw.roomId || ''),
               roomTitle: String(raw.roomTitle || ''),
-              author: String(raw.author || '匿名观众'),
+              author,
               authorKey:
                 typeof raw.authorKey === 'string' && raw.authorKey.trim()
                   ? raw.authorKey.trim().slice(0, 160)
@@ -868,15 +898,21 @@ export function createCloudServer(options: CloudServerOptions = {}) {
                   ? normalizeBuyerTags(raw.userTags.map(String)).slice(0, 8)
                   : undefined,
               text,
-              isQuestion,
+              isQuestion: finalIsQuestion,
               isAnchor,
               isSystem,
-              messageKind: classifyTopicMessage({
-                text,
-                isQuestion,
-                isAnchor,
-                isSystem,
-              }),
+              ...(isWarmupAccount ? { isWarmupAccount: true } : {}),
+              messageKind: classifyTopicMessage(
+                {
+                  author,
+                  text,
+                  isQuestion: finalIsQuestion,
+                  isAnchor,
+                  isSystem,
+                  isWarmupAccount,
+                },
+                warmupCtx,
+              ),
               topics: Array.isArray(raw.topics) ? raw.topics.map(String).slice(0, 12) : [],
               matchedFaqId:
                 typeof raw.matchedFaqId === 'string' ? raw.matchedFaqId : undefined,
@@ -899,7 +935,53 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             return record;
           });
         const result = store.appendTopicRecords(records);
+        let anyNicknameAdded = false;
+        for (const nick of newlyDiscoveredNicknames) {
+          const reg = store.registerWarmupAccountNickname(nick, user.displayName);
+          if (reg.added) anyNicknameAdded = true;
+        }
+        if (anyNicknameAdded) {
+          pushConfigToConnectedUsers({
+            sections: ['filterConfig', 'stores'],
+            mode: 'merge',
+            pushedBy: user.displayName,
+            notice: `已自动识别暖场账号「${[...newlyDiscoveredNicknames].join('、')}」并同步过滤规则`,
+          });
+        }
         sendJson(res, 200, { ok: true, acceptedCount: result.acceptedCount });
+        return;
+      }
+
+      if (pathname === '/api/client/warmup-account' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const user = store.findUserById(auth.claims.sub);
+        if (!user) {
+          sendJson(res, 401, { ok: false, error: '用户不存在' });
+          return;
+        }
+        const body = await readJsonBody<{ nickname?: string; sampleText?: string }>(req);
+        const reg = store.registerWarmupAccountNickname(
+          String(body.nickname || ''),
+          user.displayName || user.username,
+        );
+        if (!reg.ok) {
+          sendJson(res, 400, {
+            ok: false,
+            error: '昵称需为完整的未脱敏暖场账号昵称',
+          });
+          return;
+        }
+        let pushedClients = 0;
+        if (reg.added) {
+          pushedClients = pushConfigToConnectedUsers({
+            sections: ['filterConfig', 'stores'],
+            mode: 'merge',
+            pushedBy: user.displayName || user.username,
+            notice: `已自动将暖场账号「${normalizeWarmupNickname(body.nickname)}」同步至过滤名单`,
+          });
+        }
+        sendJson(res, 200, { ...reg, pushedClients });
         return;
       }
 
@@ -1418,8 +1500,9 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       if (pathname === '/api/admin/topics/insights' && req.method === 'GET') {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
+        const warmupCtx = store.getWarmupFilterContext();
         const { records, date, dates } = queryTopicRecordsForAdmin(reqUrl.searchParams);
-        const insights = aggregateTopicInsights(records);
+        const insights = aggregateTopicInsights(records, warmupCtx);
         sendJson(res, 200, {
           ok: true,
           date,
@@ -1427,6 +1510,27 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           insights,
           records: records.slice(0, 1000),
         });
+        return;
+      }
+
+      if (pathname === '/api/admin/warmup-accounts' && req.method === 'PUT') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{ nicknames?: string[]; pushToClients?: boolean }>(req);
+        const result = store.updateWarmupAccountNicknames(
+          Array.isArray(body.nicknames) ? body.nicknames : [],
+          auth.claims.displayName,
+        );
+        let pushedClients = 0;
+        if (body.pushToClients !== false) {
+          pushedClients = pushConfigToConnectedUsers({
+            sections: ['filterConfig', 'stores'],
+            mode: 'overwrite',
+            pushedBy: auth.claims.displayName,
+            notice: '管理员更新了暖场自发账号过滤名单',
+          });
+        }
+        sendJson(res, 200, { ...result, pushedClients });
         return;
       }
 
@@ -1483,7 +1587,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             }
           }
         }
-        let topics = inferStoreAnchorRecords(store.queryTopicRecords({ date, storeId }));
+        const warmupCtx = store.getWarmupFilterContext();
+        let topics = inferStoreAnchorRecords(store.queryTopicRecords({ date, storeId }), warmupCtx);
         if (roomId) {
           topics = topics.filter((t) => t.roomId === roomId);
         }
@@ -1491,7 +1596,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           ? applyStoreToState(teamState, storeId).products
           : teamState.stores.flatMap((s) => s.products || []);
 
-        const summary = analyzeLiveProducts(liveProducts, topics, storeProducts);
+        const summary = analyzeLiveProducts(liveProducts, topics, storeProducts, warmupCtx);
         if (keyword) {
           summary.items = summary.items.filter(
             (item) =>
@@ -1623,8 +1728,9 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const bucketMinutesRaw = Number(reqUrl.searchParams.get('bucketMinutes') || 30);
         const bucketMinutes = [15, 30, 60].includes(bucketMinutesRaw) ? bucketMinutesRaw : 30;
 
+        const warmupCtx = store.getWarmupFilterContext();
         const snapshots = store.queryLiveMetrics({ date, storeId, roomId });
-        let topics = inferStoreAnchorRecords(store.queryTopicRecords({ date, storeId }));
+        let topics = inferStoreAnchorRecords(store.queryTopicRecords({ date, storeId }), warmupCtx);
         if (roomId) {
           topics = topics.filter((t) => t.roomId === roomId);
         }
@@ -1655,6 +1761,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           events,
           products: liveProducts,
           storeProducts,
+          warmupCtx,
         });
         const dates = [
           ...new Set([

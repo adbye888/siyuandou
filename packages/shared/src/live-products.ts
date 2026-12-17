@@ -16,6 +16,7 @@ import type {
   LiveProductHeatLevel,
   ProductItem,
 } from './types.js';
+import type { WarmupFilterContext } from './warmup-filter.js';
 
 const CHINESE_DIGITS: Record<string, number> = {
   零: 0,
@@ -123,8 +124,9 @@ export function analyzeLiveProducts(
   products: CloudLiveProductRecord[],
   topics: CloudTopicRecord[],
   storeProducts: ProductItem[] = [],
+  warmupCtx?: WarmupFilterContext,
 ): CloudLiveProductSummary {
-  const dedupedTopics = dedupeTopicRecords(inferStoreAnchorRecords(topics));
+  const dedupedTopics = dedupeTopicRecords(inferStoreAnchorRecords(topics, warmupCtx));
   const byLinkIndex = new Map<
     number,
     {
@@ -141,8 +143,11 @@ export function analyzeLiveProducts(
     if (
       t.isSystem ||
       t.isAnchor ||
+      t.isWarmupAccount ||
+      t.messageKind === 'warmup_account' ||
       isStaffOrAutoReplyRecord(t) ||
-      classifyTopicMessage(t) === 'lucky_bag_spam'
+      classifyTopicMessage(t, warmupCtx) === 'lucky_bag_spam' ||
+      classifyTopicMessage(t, warmupCtx) === 'warmup_account'
     ) {
       continue;
     }

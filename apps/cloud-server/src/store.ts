@@ -15,14 +15,20 @@ import {
   APP_SEMVER,
   applyConfigBundleImport,
   applyStoreToState,
+  collectAllStoreWarmupTexts,
+  collectAllWarmupAccountNicknames,
   createDefaultKpiTargets,
   createDefaultStateBundle,
   exportConfigBundle,
   formatDateKey,
   generateId,
+  isLikelyUnmaskedNickname,
+  migrateLegacyBuiltinWarmupsInState,
   normalizeAdminPermissions,
   normalizeStateBundle,
+  normalizeWarmupNickname,
   sanitizeAiMemories,
+  sanitizeWarmupAccountNicknames,
   type AdminPermissions,
   type AiMemoryItem,
   type AssistantStateBundle,
@@ -45,6 +51,7 @@ import {
   type ExtensionLatestInfo,
   type KpiTargetsConfig,
   type OperatorActionEvent,
+  type WarmupFilterContext,
 } from '@douyin-assistant/shared';
 import { hashPassword } from './auth.js';
 import {
@@ -376,12 +383,31 @@ export class CloudDataStore {
   private loadOrInitTeamConfig(): void {
     const loaded = readJsonOrNull<StoredTeamConfig>(this.teamConfigPath);
     if (loaded && loaded.state) {
+      const normalized = normalizeStateBundle(loaded.state);
+      const migrated = migrateLegacyBuiltinWarmupsInState(normalized);
+      if (migrated.replacedCount > 0) {
+        this.teamConfig = {
+          configVersion: (typeof loaded.configVersion === 'number' ? loaded.configVersion : 1) + 1,
+          updatedAt: Date.now(),
+          updatedBy: 'system',
+          notice: '系统已自动将旧版长暖场话术升级为真实买家简短提问',
+          lastPushMode: 'overwrite',
+          state: migrated.state,
+          kpiTargets: { ...createDefaultKpiTargets(), ...(loaded.kpiTargets || {}) },
+        };
+        this.saveTeamConfig();
+        console.log(
+          `[cloud-server] 已自动升级 ${migrated.replacedCount} 条旧版长暖场话术，configVersion=${this.teamConfig.configVersion}`,
+        );
+        return;
+      }
       this.teamConfig = {
         configVersion: typeof loaded.configVersion === 'number' ? loaded.configVersion : 1,
         updatedAt: loaded.updatedAt || Date.now(),
         updatedBy: loaded.updatedBy || 'system',
         notice: loaded.notice,
-        state: normalizeStateBundle(loaded.state),
+        lastPushMode: loaded.lastPushMode,
+        state: normalized,
         kpiTargets: { ...createDefaultKpiTargets(), ...(loaded.kpiTargets || {}) },
       };
       return;
@@ -1714,6 +1740,77 @@ export class CloudDataStore {
       storeName: targetStore.name,
       configVersion: this.teamConfig.configVersion,
       memoryCount: nextMemories.length,
+    };
+  }
+
+  getWarmupFilterContext(): WarmupFilterContext {
+    return {
+      warmupNicknames: collectAllWarmupAccountNicknames(this.teamConfig.state),
+      warmupTexts: collectAllStoreWarmupTexts(this.teamConfig.state),
+    };
+  }
+
+  registerWarmupAccountNickname(
+    nickname: string,
+    updatedBy: string,
+  ): { ok: boolean; added: boolean; nicknames: string[]; configVersion: number } {
+    const clean = normalizeWarmupNickname(nickname);
+    if (!isLikelyUnmaskedNickname(clean)) {
+      return {
+        ok: false,
+        added: false,
+        nicknames: collectAllWarmupAccountNicknames(this.teamConfig.state),
+        configVersion: this.teamConfig.configVersion,
+      };
+    }
+    const currentAll = collectAllWarmupAccountNicknames(this.teamConfig.state);
+    if (currentAll.some((n) => n.toLowerCase() === clean.toLowerCase())) {
+      return {
+        ok: true,
+        added: false,
+        nicknames: currentAll,
+        configVersion: this.teamConfig.configVersion,
+      };
+    }
+    const res = this.updateWarmupAccountNicknames([clean, ...currentAll], updatedBy);
+    return { ok: true, added: true, nicknames: res.nicknames, configVersion: res.configVersion };
+  }
+
+  updateWarmupAccountNicknames(
+    nicknames: string[],
+    updatedBy: string,
+  ): { ok: boolean; nicknames: string[]; configVersion: number } {
+    const sanitized = sanitizeWarmupAccountNicknames(nicknames);
+    const baseState = normalizeStateBundle(this.teamConfig.state);
+    const nextState = normalizeStateBundle({
+      ...baseState,
+      filterConfig: {
+        ...baseState.filterConfig,
+        hideWarmupAccount: true,
+        warmupAccountNicknames: sanitized,
+      },
+      stores: (baseState.stores || []).map((store) => ({
+        ...store,
+        filterConfig: {
+          ...store.filterConfig,
+          hideWarmupAccount: true,
+          warmupAccountNicknames: sanitized,
+        },
+      })),
+    });
+
+    this.teamConfig = {
+      ...this.teamConfig,
+      configVersion: this.teamConfig.configVersion + 1,
+      updatedAt: Date.now(),
+      updatedBy: updatedBy || 'system',
+      state: nextState,
+    };
+    this.saveTeamConfig();
+    return {
+      ok: true,
+      nicknames: sanitized,
+      configVersion: this.teamConfig.configVersion,
     };
   }
 }

@@ -423,6 +423,7 @@ export function exportCloudTopicsToCsv(records: CloudTopicRecord[]): string {
     chat: '正常互动',
     anchor: '主播/管理员',
     system: '系统消息',
+    warmup_account: '暖场自发',
   };
 
   const lines = records.map((record) => {
@@ -431,7 +432,9 @@ export function exportCloudTopicsToCsv(records: CloudTopicRecord[]): string {
       ? '系统消息'
       : record.isAnchor
         ? '主播/管理员'
-        : '普通买家';
+        : record.isWarmupAccount || kind === 'warmup_account'
+          ? '暖场账号'
+          : '普通买家';
     return [
       formatTime(record.timestamp),
       record.roomId,

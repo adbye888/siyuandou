@@ -1642,4 +1642,255 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       await s2.app.close();
     }
   });
+
+  it('auto-migrates legacy built-in warmups on startup, captures unmasked warmup accounts, and excludes them from insights/products/metrics', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-warmup-filter-test-'));
+    cleanupDirs.push(tempRoot);
+    const dataDir = resolve(tempRoot, 'data');
+    mkdirSync(dataDir, { recursive: true });
+
+    const legacyWarmupA = '岩板挺重的，如果快递途中不小心压裂了包不包赔、能不能免费补发？';
+    const legacyWarmupB =
+      '主播能拉近镜头对比一下不锈钢真空电镀杆和马鞍皮缝线的细节吗？想看看质感~';
+    const customWarmup = '我家电梯门宽70cm能进吗';
+    const { createDefaultStateBundle } = await import('@douyin-assistant/shared');
+    const seedState = createDefaultStateBundle();
+    seedState.warmups = [
+      { id: 'leg_a', text: legacyWarmupA, category: '售后保障', enabled: true },
+      { id: 'leg_b', text: legacyWarmupB, category: '材质工艺', enabled: true },
+      { id: 'cust_1', text: customWarmup, category: '物流配送', enabled: true },
+    ];
+    seedState.stores = seedState.stores.map((store, idx) =>
+      idx === 0 ? { ...store, warmups: [...seedState.warmups] } : store,
+    );
+
+    writeFileSync(
+      resolve(dataDir, 'team-config.json'),
+      JSON.stringify(
+        {
+          configVersion: 12,
+          updatedAt: Date.now() - 60_000,
+          updatedBy: 'legacy-seed',
+          state: seedState,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-888888',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const login = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      const token = login.token;
+
+      // 1. Legacy verbose built-in warmups were automatically migrated on startup
+      const cfg = await jsonRequest<{
+        ok: boolean;
+        configVersion: number;
+        state: {
+          warmups: Array<{ text: string }>;
+          filterConfig: { warmupAccountNicknames?: string[] };
+          stores: Array<{
+            id: string;
+            name: string;
+            warmups: Array<{ text: string }>;
+          }>;
+        };
+      }>(`${base}/api/admin/config`, { token });
+      expect(cfg.configVersion).toBeGreaterThan(12);
+      expect(cfg.state.warmups.some((w) => w.text === legacyWarmupA)).toBe(false);
+      expect(cfg.state.warmups.some((w) => w.text === legacyWarmupB)).toBe(false);
+      expect(cfg.state.warmups.some((w) => w.text === customWarmup)).toBe(true);
+
+      const store = cfg.state.stores[0];
+      const migratedWarmupText =
+        store.warmups.find((w) => w.text !== customWarmup)?.text ||
+        cfg.state.warmups.find((w) => w.text !== customWarmup)!.text;
+
+      // 2. Upload topics: 芷萱家具 posts exact migrated warmup + follow-up; 阿***** posts real buyer question
+      const today = formatDateKey();
+      const baseTs = Date.now() - 30_000;
+      const roomId = `live:${store.name}`;
+      const upload = await jsonRequest<{
+        ok: boolean;
+        acceptedCount: number;
+      }>(`${base}/api/client/topics`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          records: [
+            {
+              id: 't_warmup_exact',
+              date: today,
+              timestamp: baseTs,
+              roomId,
+              roomTitle: `${store.name}的直播间`,
+              storeId: store.id,
+              storeName: store.name,
+              author: '芷萱家具',
+              text: migratedWarmupText,
+              topics: ['售后保障'],
+              isQuestion: true,
+            },
+            {
+              id: 't_warmup_followup',
+              date: today,
+              timestamp: baseTs + 4000,
+              roomId,
+              roomTitle: `${store.name}的直播间`,
+              storeId: store.id,
+              storeName: store.name,
+              author: '芷萱家具',
+              text: '1号链接有现货吗',
+              topics: ['其他咨询'],
+              isQuestion: true,
+            },
+            {
+              id: 't_real_buyer',
+              date: today,
+              timestamp: baseTs + 8000,
+              roomId,
+              roomTitle: `${store.name}的直播间`,
+              storeId: store.id,
+              storeName: store.name,
+              author: '阿*****',
+              text: '1号还有优惠吗',
+              topics: ['价格优惠'],
+              isQuestion: true,
+            },
+          ],
+        }),
+      });
+      expect(upload.ok).toBe(true);
+      expect(upload.acceptedCount).toBe(3);
+
+      const cfgAfterUpload = await jsonRequest<{
+        ok: boolean;
+        state: { filterConfig: { warmupAccountNicknames?: string[] } };
+      }>(`${base}/api/admin/config`, { token });
+      expect(cfgAfterUpload.state.filterConfig.warmupAccountNicknames).toContain('芷萱家具');
+
+      // 3. Insights exclude both 芷萱家具 messages from buyer totals & unmatched questions
+      const insightsRes = await jsonRequest<{
+        ok: boolean;
+        insights: {
+          normalBuyerMessageCount: number;
+          totalQuestions: number;
+          warmupAccountMessageCount?: number;
+          unmatchedQuestions: Array<{ text: string }>;
+        };
+      }>(`${base}/api/admin/topics/insights?date=${encodeURIComponent(today)}`, { token });
+      expect(insightsRes.insights.normalBuyerMessageCount).toBe(1);
+      expect(insightsRes.insights.totalQuestions).toBe(1);
+      expect(insightsRes.insights.warmupAccountMessageCount).toBe(2);
+      expect(insightsRes.insights.unmatchedQuestions.map((q) => q.text)).toEqual([
+        '1号还有优惠吗',
+      ]);
+
+      // 4. Live product mentions & war-room metrics also exclude 芷萱家具
+      await jsonRequest(`${base}/api/client/live-products`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          date: today,
+          roomId,
+          roomTitle: `${store.name}的直播间`,
+          storeName: store.name,
+          products: [
+            {
+              linkIndex: 1,
+              linkNo: '1号链接',
+              productId: 'p_1',
+              title: '1号衣帽架',
+              minPriceYuan: 980,
+              payOrderGmvYuan: 980,
+              payOrderNum: 1,
+            },
+          ],
+        }),
+      });
+      const prodsRes = await jsonRequest<{
+        ok: boolean;
+        summary: { items: Array<{ linkNo: string; mentionCount: number }> };
+      }>(`${base}/api/admin/live-products?date=${encodeURIComponent(today)}`, { token });
+      expect(prodsRes.summary.items[0].mentionCount).toBe(1);
+
+      await jsonRequest(`${base}/api/client/live-metrics`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          date: today,
+          roomId,
+          roomTitle: `${store.name}的直播间`,
+          storeName: store.name,
+          snapshot: {
+            capturedAt: baseTs + 12_000,
+            granularity: 'cumulative',
+            cumulativeGmvYuan: 980,
+            onlineUserCount: 22,
+            watchPayRatePct: 0.8,
+            uvValueYuan: 11,
+            newFansCount: 6,
+            avgWatchDurationSec: 80,
+          },
+        }),
+      });
+      const metricsRes = await jsonRequest<{
+        ok: boolean;
+        analytics: {
+          messageBreakdown: {
+            buyerNormalCount: number;
+            buyerQuestionCount: number;
+            warmupAccountCount?: number;
+          };
+        };
+      }>(`${base}/api/admin/live-metrics?date=${encodeURIComponent(today)}`, { token });
+      expect(metricsRes.analytics.messageBreakdown.buyerNormalCount).toBe(1);
+      expect(metricsRes.analytics.messageBreakdown.buyerQuestionCount).toBe(1);
+      expect(metricsRes.analytics.messageBreakdown.warmupAccountCount).toBe(2);
+
+      // 5. Client register & admin PUT /api/admin/warmup-accounts work cleanly
+      const clientAdd = await jsonRequest<{
+        ok: boolean;
+        added: boolean;
+        nicknames: string[];
+      }>(`${base}/api/client/warmup-account`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({ nickname: '自建测试暖场号' }),
+      });
+      expect(clientAdd.ok).toBe(true);
+      expect(clientAdd.added).toBe(true);
+      expect(clientAdd.nicknames).toContain('自建测试暖场号');
+
+      const adminPut = await jsonRequest<{
+        ok: boolean;
+        nicknames: string[];
+        configVersion: number;
+      }>(`${base}/api/admin/warmup-accounts`, {
+        method: 'PUT',
+        token,
+        body: JSON.stringify({ nicknames: ['芷萱家具', '手动测试暖场号'], pushToClients: false }),
+      });
+      expect(adminPut.ok).toBe(true);
+      expect(adminPut.nicknames).toEqual(['芷萱家具', '手动测试暖场号']);
+    } finally {
+      await app.close();
+    }
+  });
 });

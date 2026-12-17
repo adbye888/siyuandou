@@ -30,6 +30,7 @@ import type {
   OperatorActionEvent,
   ProductItem,
 } from './types.js';
+import type { WarmupFilterContext } from './warmup-filter.js';
 
 export function parseChineseAmountYuan(raw: string): number {
   const s = String(raw || '')
@@ -168,6 +169,7 @@ export function buildLiveTimelineAnalytics(
     events?: OperatorActionEvent[];
     products?: CloudLiveProductRecord[];
     storeProducts?: ProductItem[];
+    warmupCtx?: WarmupFilterContext;
   },
 ): CloudLiveTimelineAnalytics {
   const bucketMinutes = Math.max(5, Math.min(120, Math.round(options?.bucketMinutes || 30)));
@@ -176,7 +178,9 @@ export function buildLiveTimelineAnalytics(
     options?.date || snapshots[0]?.date || topics[0]?.date || formatDateKey();
 
   const sortedSnaps = [...snapshots].sort((a, b) => a.timestamp - b.timestamp);
-  const normalizedTopics = dedupeTopicRecords(inferStoreAnchorRecords(topics));
+  const normalizedTopics = dedupeTopicRecords(
+    inferStoreAnchorRecords(topics, options?.warmupCtx),
+  );
   const actionEvents = (options?.events || []).filter((ev) =>
     INTERACTION_EVENT_TYPES.has(ev.actionType),
   );
@@ -357,8 +361,14 @@ export function buildLiveTimelineAnalytics(
         }
         continue;
       }
+      if (t.isWarmupAccount || t.messageKind === 'warmup_account') {
+        continue;
+      }
+      const kind = classifyTopicMessage(t, options?.warmupCtx);
+      if (kind === 'warmup_account') {
+        continue;
+      }
       buyerAll.push(t);
-      const kind = classifyTopicMessage(t);
       if (kind === 'lucky_bag_spam') {
         luckyBagSpamCount += 1;
       } else {
@@ -511,7 +521,13 @@ export function buildLiveTimelineAnalytics(
   });
 
   // Order spike events (exact timestamps where new orders/GMV occurred + nearby 5min buyer comments)
-  const buyerTopicsAll = normalizedTopics.filter((t) => !t.isSystem && !t.isAnchor);
+  const buyerTopicsAll = normalizedTopics.filter(
+    (t) =>
+      !t.isSystem &&
+      !t.isAnchor &&
+      !t.isWarmupAccount &&
+      t.messageKind !== 'warmup_account',
+  );
   const orderSpikes: LiveOrderSpikeEvent[] = [];
   for (const snap of sortedSnaps) {
     const dOrders = Number(snap.deltaOrders) || 0;
@@ -587,6 +603,7 @@ export function buildLiveTimelineAnalytics(
   let anchorBroadcastCount = 0;
   let anchorTargetedReplyCount = 0;
   let systemCount = 0;
+  let warmupAccountCount = 0;
   let adminFilledCount = 0;
   let faqHitCount = 0;
   let unmatchedQuestionCount = 0;
@@ -602,7 +619,15 @@ export function buildLiveTimelineAnalytics(
       else anchorBroadcastCount += 1;
       continue;
     }
-    if (classifyTopicMessage(t) === 'lucky_bag_spam') {
+    if (
+      t.isWarmupAccount ||
+      t.messageKind === 'warmup_account' ||
+      classifyTopicMessage(t, options?.warmupCtx) === 'warmup_account'
+    ) {
+      warmupAccountCount += 1;
+      continue;
+    }
+    if (classifyTopicMessage(t, options?.warmupCtx) === 'lucky_bag_spam') {
       luckyBagSpamCount += 1;
     } else {
       buyerNormalCount += 1;
@@ -623,6 +648,7 @@ export function buildLiveTimelineAnalytics(
     anchorBroadcastCount,
     anchorTargetedReplyCount,
     systemCount,
+    warmupAccountCount,
     adminFilledCount,
     adminEventReplyCount: actionEvents.filter(
       (ev) => ev.actionType === 'reply_fill' || ev.actionType === 'script_fill',
@@ -864,6 +890,7 @@ export function buildLiveTimelineAnalytics(
       options.products,
       normalizedTopics,
       options.storeProducts || [],
+      options.warmupCtx,
     );
     const checkoutDrop = prodSummary.items.find((i) => i.funnelDiagnosis === 'checkout_drop');
     const topPotential = [...prodSummary.items]
