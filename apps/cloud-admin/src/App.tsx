@@ -15,8 +15,10 @@ import {
   BrainCircuit,
   KeyRound,
   LayoutDashboard,
+  LayoutGrid,
   LibraryBig,
   LogOut,
+  Menu,
   PackageOpen,
   Radio,
   Send,
@@ -173,6 +175,7 @@ function isRemoteConfigTab(tab: TabKey): tab is RemoteConfigSection {
 }
 
 const ACTIVE_TAB_STORAGE_KEY = 'douyin_admin_active_tab_v1';
+const MOBILE_PRIMARY_TABS: TabKey[] = ['dashboard', 'live_screen', 'insights', 'knowledge'];
 
 function getInitialTab(): TabKey {
   try {
@@ -204,6 +207,7 @@ export function App() {
   const [pwdModalOpen, setPwdModalOpen] = useState(false);
   const [oldPwd, setOldPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
   const notify = useCallback((msg: string, err = false) => {
     setToast({ msg, err });
@@ -212,6 +216,7 @@ export function App() {
   const selectTab = useCallback((next: TabKey) => {
     if (next !== 'remote_dispatch') setFocusUserId(undefined);
     setTab(next);
+    setMobileDrawerOpen(false);
     try {
       window.localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, next);
     } catch {
@@ -219,6 +224,20 @@ export function App() {
     }
     window.requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'smooth' }));
   }, []);
+
+  useEffect(() => {
+    if (!mobileDrawerOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const handleKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setMobileDrawerOpen(false);
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [mobileDrawerOpen]);
 
   const handleThemeChange = useCallback((next: AdminThemeId) => {
     applyTheme(next);
@@ -392,8 +411,29 @@ export function App() {
       </div>
     ));
 
-  const renderMobileNavItems = () =>
-    NAV_ITEMS.map((item) => renderSingleNavItem(item, true));
+  const renderMobileNavItems = () => {
+    const primaryItems = MOBILE_PRIMARY_TABS.map((key) =>
+      NAV_ITEMS.find((item) => item.key === key),
+    ).filter((item): item is NavItem => Boolean(item));
+    const moreActive = mobileDrawerOpen || !MOBILE_PRIMARY_TABS.includes(tab);
+    return (
+      <>
+        {primaryItems.map((item) => renderSingleNavItem(item, true))}
+        <button
+          type="button"
+          className={`mobile-nav-btn ${moreActive ? 'active' : ''}`}
+          onClick={() => setMobileDrawerOpen((open) => !open)}
+          aria-expanded={mobileDrawerOpen}
+          aria-controls="mobile-nav-drawer"
+          title="展开全部菜单、主题切换与账号设置"
+        >
+          <LayoutGrid size={18} strokeWidth={1.8} />
+          <span>更多</span>
+          {outdatedOnlineCount > 0 && <span className="nav-badge">{outdatedOnlineCount}</span>}
+        </button>
+      </>
+    );
+  };
 
   return (
     <div className="app-shell">
@@ -455,13 +495,24 @@ export function App() {
       <div className="workspace">
         <header className="topbar">
           <div className="topbar-left">
+            <button
+              type="button"
+              className="icon-btn mobile-menu-btn"
+              onClick={() => setMobileDrawerOpen(true)}
+              aria-label="打开全部菜单"
+              aria-expanded={mobileDrawerOpen}
+              aria-controls="mobile-nav-drawer"
+              title="打开菜单与主题设置"
+            >
+              <Menu size={18} />
+            </button>
             <div className="mobile-brand">
               <div className="brand-mark">
-                <Radio size={18} />
+                <Radio size={17} />
               </div>
-              <div>
-                <strong>直播中控</strong>
-                <span>云端运营后台</span>
+              <div className="mobile-brand-text">
+                <strong>{currentMeta.shortLabel}</strong>
+                <span>{user.displayName}</span>
               </div>
             </div>
             <div className="page-heading">
@@ -472,22 +523,24 @@ export function App() {
           </div>
 
           <div className="topbar-actions">
-            <ThemeSwitcher theme={theme} onChange={handleThemeChange} compact />
-            {latestExtensionAppVersion && (
-              <span
-                className="status-pill"
-                title={
-                  latestExtension
-                    ? `构建 ID：${latestExtension.buildId} · 构建时间：${new Date(latestExtension.builtAt).toLocaleString('zh-CN')}`
-                    : `最新插件版本 v${latestExtensionAppVersion}`
-                }
-              >
-                <span>
-                  最新插件 v{latestExtensionAppVersion}
-                  {latestExtension ? ` (#${latestExtension.revision})` : ''}
+            <div className="topbar-desktop-only">
+              <ThemeSwitcher theme={theme} onChange={handleThemeChange} compact />
+              {latestExtensionAppVersion && (
+                <span
+                  className="status-pill"
+                  title={
+                    latestExtension
+                      ? `构建 ID：${latestExtension.buildId} · 构建时间：${new Date(latestExtension.builtAt).toLocaleString('zh-CN')}`
+                      : `最新插件版本 v${latestExtensionAppVersion}`
+                  }
+                >
+                  <span>
+                    最新插件 v{latestExtensionAppVersion}
+                    {latestExtension ? ` (#${latestExtension.revision})` : ''}
+                  </span>
                 </span>
-              </span>
-            )}
+              )}
+            </div>
             {outdatedOnlineCount > 0 && (
               <button
                 type="button"
@@ -495,36 +548,13 @@ export function App() {
                 onClick={() => selectTab('plugins')}
                 title="点击前往预配置插件包下载新版发给对应员工"
               >
-                <span>{outdatedOnlineCount} 人插件待更新</span>
+                <span>{outdatedOnlineCount} 待升级</span>
               </button>
             )}
             <span className={`status-pill ${wsConnected ? 'online' : 'offline'}`}>
               {wsConnected ? <Wifi size={14} /> : <WifiOff size={14} />}
-              <span>{wsConnected ? `${onlineOperators.length} 人在线` : '连接重试中'}</span>
+              <span>{wsConnected ? `${onlineOperators.length} 在线` : '重连中'}</span>
             </span>
-            <div className="mobile-account-actions">
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setPwdModalOpen(true)}
-                aria-label="修改密码"
-                title="修改密码"
-              >
-                <KeyRound size={17} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn danger"
-                onClick={() => {
-                  setStoredToken('');
-                  setUser(null);
-                }}
-                aria-label="退出登录"
-                title="退出登录"
-              >
-                <LogOut size={17} />
-              </button>
-            </div>
           </div>
         </header>
 
@@ -618,6 +648,101 @@ export function App() {
           {renderMobileNavItems()}
         </nav>
       </div>
+
+      {mobileDrawerOpen && (
+        <div
+          className="mobile-drawer-backdrop"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.currentTarget === e.target) setMobileDrawerOpen(false);
+          }}
+        >
+          <div
+            id="mobile-nav-drawer"
+            className="mobile-drawer-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="后台全部功能菜单"
+          >
+            <div className="mobile-drawer-head">
+              <div className="sidebar-brand" style={{ borderBottom: 0, padding: 0 }}>
+                <div className="brand-mark">
+                  <Radio size={18} strokeWidth={2} />
+                </div>
+                <div>
+                  <strong>直播中控</strong>
+                  <span>云端运营后台</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="icon-btn mobile-drawer-close"
+                onClick={() => setMobileDrawerOpen(false)}
+                aria-label="关闭菜单"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="mobile-drawer-status">
+              <div className={`sidebar-status ${wsConnected ? 'online' : 'offline'}`}>
+                <span className="status-dot" />
+                <div>
+                  <strong>{wsConnected ? '实时通道已连接' : '正在重连实时通道'}</strong>
+                  <span>
+                    {onlineOperators.length} 位中控在线
+                    {latestExtensionAppVersion ? ` · 插件 v${latestExtensionAppVersion}` : ''}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <nav className="mobile-drawer-nav" aria-label="移动端完整菜单">
+              {renderDesktopNavGroups()}
+            </nav>
+
+            <div className="mobile-drawer-theme">
+              <span className="muted">界面主题切换</span>
+              <ThemeSwitcher theme={theme} onChange={handleThemeChange} />
+            </div>
+
+            <div className="mobile-drawer-foot">
+              <div className="sidebar-user" style={{ width: '100%' }}>
+                <div className="avatar">{user.displayName.slice(0, 1)}</div>
+                <div className="sidebar-user-meta">
+                  <strong>{user.displayName}</strong>
+                  <span>{user.isSuperAdmin ? '超级管理员' : '管理员'}</span>
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => {
+                    setMobileDrawerOpen(false);
+                    setPwdModalOpen(true);
+                  }}
+                  title="修改密码"
+                  aria-label="修改密码"
+                >
+                  <KeyRound size={16} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn danger"
+                  onClick={() => {
+                    setMobileDrawerOpen(false);
+                    setStoredToken('');
+                    setUser(null);
+                  }}
+                  title="退出登录"
+                  aria-label="退出登录"
+                >
+                  <LogOut size={16} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {pwdModalOpen && (
         <div

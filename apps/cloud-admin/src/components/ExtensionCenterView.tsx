@@ -343,10 +343,11 @@ export function ExtensionCenterView({
         {onlineOperators.length === 0 ? (
           <div className="muted">当前暂无在线员工客户端。</div>
         ) : (
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>员工</th>
+          <div className="table-scroll" tabIndex={0} role="region" aria-label="员工插件版本实时对比">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>员工</th>
                 <th>客户端</th>
                 <th>员工当前版本</th>
                 <th>与服务器最新版差距</th>
@@ -444,6 +445,7 @@ export function ExtensionCenterView({
               })}
             </tbody>
           </table>
+          </div>
         )}
       </div>
 
@@ -454,10 +456,11 @@ export function ExtensionCenterView({
             {loading ? '刷新中...' : '刷新列表'}
           </button>
         </div>
-        <table className="tbl">
-          <thead>
-            <tr>
-              <th>状态</th>
+        <div className="table-scroll" tabIndex={0} role="region" aria-label="已生成插件包列表">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>状态</th>
               <th>插件包名称</th>
               <th>绑定账号 / 店铺</th>
               <th>配置 / 上次下发版本</th>
@@ -574,6 +577,7 @@ export function ExtensionCenterView({
             )}
           </tbody>
         </table>
+        </div>
       </div>
     </div>
   );

@@ -200,6 +200,9 @@ export interface LlmConfig {
   warmupUserPromptTemplate: string;
   promptVariables: PromptVariableKey[];
   forbiddenPhrases?: string[];
+  promptCacheOptimized?: boolean;
+  smartProductFilterEnabled?: boolean;
+  maxProductsInPrompt?: number;
   maxReplyChars: number;
   temperature: number;
   thinkingEnabled: boolean;
@@ -266,6 +269,9 @@ export interface StoreLlmOverride {
   warmupUserPromptTemplate: string;
   promptVariables: PromptVariableKey[];
   forbiddenPhrases?: string[];
+  promptCacheOptimized?: boolean;
+  smartProductFilterEnabled?: boolean;
+  maxProductsInPrompt?: number;
   maxReplyChars: number;
   temperature: number;
   autoDraftMode: AutoDraftMode;
@@ -383,6 +389,9 @@ export interface ConfigBundleLlmPromptsPayload {
   warmupUserPromptTemplate: string;
   promptVariables: PromptVariableKey[];
   forbiddenPhrases?: string[];
+  promptCacheOptimized?: boolean;
+  smartProductFilterEnabled?: boolean;
+  maxProductsInPrompt?: number;
   maxReplyChars: number;
   temperature: number;
   autoDraftMode: AutoDraftMode;
@@ -1081,7 +1090,10 @@ export interface LlmLogEntry {
   ttftMs?: number;
   completionTokens?: number;
   promptTokens?: number;
+  cachedPromptTokens?: number;
   reasoningTokens?: number;
+  matchedProductCount?: number;
+  totalCatalogProductCount?: number;
   tokensPerSec?: number;
   tokensEstimated?: boolean;
   thinkingEnabled?: boolean;
@@ -1105,6 +1117,9 @@ export interface LlmMetricsSummary {
   avgTtftMs: number;
   avgTokensPerSec: number;
   totalCompletionTokens: number;
+  totalPromptTokens?: number;
+  totalCachedPromptTokens?: number;
+  cacheHitRatePct?: number;
   lastTtftMs?: number;
   lastTokensPerSec?: number;
   lastLatencyMs?: number;
@@ -1117,6 +1132,7 @@ export interface LlmTestResult {
   ttftMs?: number;
   completionTokens?: number;
   promptTokens?: number;
+  cachedPromptTokens?: number;
   reasoningTokens?: number;
   tokensPerSec?: number;
   tokensEstimated?: boolean;
@@ -1144,7 +1160,10 @@ export interface LlmDraftResult {
   ttftMs?: number;
   completionTokens?: number;
   promptTokens?: number;
+  cachedPromptTokens?: number;
   reasoningTokens?: number;
+  matchedProductCount?: number;
+  totalCatalogProductCount?: number;
   tokensPerSec?: number;
   tokensEstimated?: boolean;
   thinkingEnabled?: boolean;

@@ -29,6 +29,7 @@ import {
   dedupeTopicRecords,
   detectHostVoiceWarmupReason,
   detectQuestion,
+  estimateStorePromptTokens,
   evaluateCommentFilter,
   exportConfigBundle,
   exportFaqsToCsv,
@@ -61,10 +62,12 @@ import {
   parseFaqCsv,
   parseFaqText,
   parseOpenAiCompletionContent,
+  parseSseStream,
   parseWarmupText,
   pickWarmupSuggestions,
   previewConfigBundleImport,
   renderPromptTemplate,
+  selectRelevantProductsForComment,
   stripThinkTags,
   summarizeLlmMetrics,
   summarizePauseSamples,
@@ -341,10 +344,19 @@ describe('LLM headers, presets, and prompt builders', () => {
       state.llmConfig,
       ctx,
     );
+    expect(promptMsgs[0].content).toContain('【店铺标准FAQ话术库（固定前缀缓存）】');
     expect(promptMsgs[1].content).toContain('【该观众近期上下文对话】');
     expect(promptMsgs[1].content).toContain('2号链接有香槟金吗？');
     expect(promptMsgs[1].content).toContain('场控已答：亲，有拉丝香槟金哦~');
-    expect(promptMsgs[1].content).toContain('【优先参考FAQ话术】');
+
+    const legacyPromptMsgs = buildModeratorMessages(
+      { author: '林*****', text: '会刮花实木地板吗', topics: ['环保细节'] },
+      state.faqs,
+      state.products,
+      { ...state.llmConfig, promptCacheOptimized: false },
+      ctx,
+    );
+    expect(legacyPromptMsgs[1].content).toContain('【优先参考FAQ话术】');
   });
 
   it('builds provider-specific thinking bodies and enlarged max_tokens safely', () => {
@@ -439,7 +451,17 @@ describe('LLM headers, presets, and prompt builders', () => {
       state.knowledgeDocs,
     );
     expect(fullMsgs[1].content).toContain('大件家具专运物流');
-    expect(fullMsgs[1].content).toContain('发货时效、快递承运与破损保障');
+    expect(fullMsgs[0].content).toContain('发货时效、快递承运与破损保障');
+
+    const legacyFullMsgs = buildModeratorMessages(
+      { author: '阿杰', text: '发什么快递，从哪里发货？', topics: ['物流发货'] },
+      state.faqs,
+      state.products,
+      { ...state.llmConfig, promptCacheOptimized: false },
+      [],
+      state.knowledgeDocs,
+    );
+    expect(legacyFullMsgs[1].content).toContain('发货时效、快递承运与破损保障');
   });
 
   it('summarizes LLM performance telemetry and migrates v1 state losslessly', () => {
@@ -1492,5 +1514,153 @@ describe('LLM headers, presets, and prompt builders', () => {
     const warmupMsgs = buildWarmupMessages([], [], [], ['尺寸规格'], legacyCfg);
     expect(warmupMsgs[0].content).toContain('你是历史保存的暖场提示词');
     expect(warmupMsgs[0].content).toContain(BUYER_WARMUP_PERSPECTIVE_RULE);
+  });
+
+  it('filters 100+ product catalogs locally, maximizes prefix cache identity, and parses cached prompt tokens', async () => {
+    const state = createDefaultStateBundle();
+    const bigCatalog = Array.from({ length: 120 }, (_, i) => {
+      const idx = i + 1;
+      const isTarget65 = idx === 65;
+      return {
+        id: `p_${idx}`,
+        linkNo: `${idx}号链接`,
+        name: isTarget65 ? '意式黑金岩板餐边柜65号' : `现代简约家居单品${idx}号`,
+        douyinProductId: `dy_${idx}`,
+        productType: isTarget65 ? '餐边柜' : '置物架',
+        material: isTarget65 ? '1.2公分黑金岩板+不锈钢电镀框架' : '北美白蜡木',
+        dimensions: isTarget65 ? '140×40×85cm (1.4米)' : '80×35×160cm',
+        colors: isTarget65 ? '黑金岩板 / 奶油白' : '胡桃色 / 原木色',
+        weightCapacity: '120kg',
+        courier: '顺丰大件',
+        shipFrom: '佛山',
+        shipTime: '48小时内',
+        freeShipping: '全国包邮',
+        installationInfo: '整装发货',
+        afterSales: '7天无理由+破损补寄',
+        specs: isTarget65 ? '1.4米电动滑轨轨道插座' : '常规标准尺寸',
+        priceInfo: '到手价 ¥1680',
+        shippingInfo: '顺丰送货上门',
+        sellingPoints: idx === 4 ? '热卖主力款' : '日常款',
+        enabled: true,
+      };
+    });
+
+    // 1. Explicit link mention -> exact hit & cap <= 5
+    const hit65 = selectRelevantProductsForComment(bigCatalog, '看看65号尺寸多大', {
+      maxProducts: 5,
+      explainingLinkIndices: [4],
+    });
+    expect(hit65.filtered).toBe(true);
+    expect(hit65.totalEnabled).toBe(120);
+    expect(hit65.selected.length).toBeLessThanOrEqual(5);
+    expect(hit65.selected.some((p) => p.linkNo === '65号链接')).toBe(true);
+
+    // 2. Deictic camera question -> explaining link prioritized #1
+    const hitDeictic = selectRelevantProductsForComment(bigCatalog, '镜头面前这款什么材质？', {
+      maxProducts: 5,
+      explainingLinkIndices: [4],
+    });
+    expect(hitDeictic.selected[0].linkNo).toBe('4号链接');
+
+    // 3. Dimension / material semantic match -> hits 65号 without saying "65号"
+    const hitSpec = selectRelevantProductsForComment(bigCatalog, '有1.4米黑金岩板餐边柜吗', {
+      maxProducts: 5,
+    });
+    expect(hitSpec.selected.some((p) => p.linkNo === '65号链接')).toBe(true);
+
+    // 4. Generic question -> falls back to <= 3 compact items instead of 120
+    const hitGeneric = selectRelevantProductsForComment(bigCatalog, '包邮吗', {
+      maxProducts: 5,
+      hotProductIds: ['p_10'],
+    });
+    expect(hitGeneric.selected.length).toBeLessThanOrEqual(3);
+
+    // 5. Prefix cache stability: distinct comments produce identical msg[0].content bytes
+    const msgsA = buildModeratorMessages(
+      { author: '买家甲', text: '1号什么木头', topics: ['材质工艺'] },
+      state.faqs,
+      bigCatalog,
+      state.llmConfig,
+      [],
+      state.knowledgeDocs,
+    );
+    const msgsB = buildModeratorMessages(
+      { author: '买家乙', text: '65号有1.4米吗', topics: ['尺寸规格'] },
+      state.faqs,
+      bigCatalog,
+      state.llmConfig,
+      [],
+      state.knowledgeDocs,
+    );
+    expect(msgsA[0].content).toBe(msgsB[0].content);
+    expect(msgsB[1].content).toContain('65号链接');
+    expect(msgsB[1].content).not.toContain('99号链接');
+
+    // 6. Token estimation shows substantial savings & high prefix share on 120-product catalog
+    const tokenEst = estimateStorePromptTokens(
+      bigCatalog,
+      state.faqs,
+      state.knowledgeDocs,
+      state.llmConfig,
+    );
+    expect(tokenEst.enabledProductCount).toBe(120);
+    expect(tokenEst.savedPct).toBeGreaterThanOrEqual(60);
+    expect(tokenEst.estimatedCacheHitPct).toBeGreaterThan(20);
+
+    // 7. Cached token extraction (OpenAI prompt_tokens_details + DeepSeek prompt_cache_hit_tokens + SSE)
+    const openaiExtracted = extractCompletionResponse({
+      choices: [{ finish_reason: 'stop', message: { content: '{"replies":["亲，有现货"]}' } }],
+      usage: {
+        prompt_tokens: 1800,
+        completion_tokens: 32,
+        prompt_tokens_details: { cached_tokens: 1440 },
+      },
+    });
+    expect(openaiExtracted.promptTokens).toBe(1800);
+    expect(openaiExtracted.cachedPromptTokens).toBe(1440);
+
+    const dsExtracted = extractCompletionResponse({
+      choices: [{ finish_reason: 'stop', message: { content: '{"replies":["亲，包邮的"]}' } }],
+      usage: {
+        prompt_tokens: 1600,
+        completion_tokens: 28,
+        prompt_cache_hit_tokens: 1280,
+      },
+    });
+    expect(dsExtracted.cachedPromptTokens).toBe(1280);
+
+    const sseBody = [
+      'data: {"choices":[{"delta":{"content":"{\\"replies\\":[\\"亲，65号有1.4米\\"]}"}}]}\n\n',
+      'data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":1500,"completion_tokens":20,"prompt_cache_hit_tokens":1200}}\n\n',
+      'data: [DONE]\n\n',
+    ].join('');
+    const sseResp = new Response(sseBody, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+    const sseParsed = await parseSseStream(sseResp, Date.now() - 20);
+    expect(sseParsed.promptTokens).toBe(1500);
+    expect(sseParsed.cachedPromptTokens).toBe(1200);
+
+    const summary = summarizeLlmMetrics([
+      {
+        id: 'c1',
+        timestamp: 1000,
+        kind: 'draft',
+        model: 'deepseek-chat',
+        url: 'https://api.deepseek.com/v1/chat/completions',
+        status: 200,
+        ok: true,
+        latencyMs: 500,
+        promptTokens: 2000,
+        cachedPromptTokens: 1600,
+        completionTokens: 30,
+        headerKeys: [],
+        redactedHeaders: {},
+      },
+    ]);
+    expect(summary.totalPromptTokens).toBe(2000);
+    expect(summary.totalCachedPromptTokens).toBe(1600);
+    expect(summary.cacheHitRatePct).toBe(80);
   });
 });

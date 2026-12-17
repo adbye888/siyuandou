@@ -407,6 +407,9 @@ export function createDefaultLlmConfig(preset: LlmPresetId = 'opencode-go'): Llm
     warmupUserPromptTemplate: DEFAULT_WARMUP_USER_PROMPT_TEMPLATE,
     promptVariables: [...DEFAULT_PROMPT_VARIABLES],
     forbiddenPhrases: [],
+    promptCacheOptimized: true,
+    smartProductFilterEnabled: true,
+    maxProductsInPrompt: 5,
     maxReplyChars: 45,
     temperature: profile.temperature,
     thinkingEnabled: profile.thinkingEnabled,
@@ -508,6 +511,9 @@ export function createStoreLlmOverride(
     warmupUserPromptTemplate: config.warmupUserPromptTemplate,
     promptVariables: [...(config.promptVariables || DEFAULT_PROMPT_VARIABLES)],
     forbiddenPhrases: sanitizeForbiddenPhraseList(config.forbiddenPhrases),
+    promptCacheOptimized: config.promptCacheOptimized !== false,
+    smartProductFilterEnabled: config.smartProductFilterEnabled !== false,
+    maxProductsInPrompt: Math.max(1, Math.min(20, Math.round(config.maxProductsInPrompt ?? 5))),
     maxReplyChars: config.maxReplyChars,
     temperature: config.temperature,
     autoDraftMode: config.autoDraftMode,
@@ -578,6 +584,12 @@ export function createStoreProfile(options: {
       ...srcLlmOverride,
       promptVariables: [...(srcLlmOverride.promptVariables || DEFAULT_PROMPT_VARIABLES)],
       forbiddenPhrases: sanitizeForbiddenPhraseList(srcLlmOverride.forbiddenPhrases),
+      promptCacheOptimized: srcLlmOverride.promptCacheOptimized !== false,
+      smartProductFilterEnabled: srcLlmOverride.smartProductFilterEnabled !== false,
+      maxProductsInPrompt: Math.max(
+        1,
+        Math.min(20, Math.round(srcLlmOverride.maxProductsInPrompt ?? 5)),
+      ),
     },
   };
 }
@@ -639,6 +651,23 @@ export function applyStoreToState(
     forbiddenPhrases: Array.isArray(target.llmOverride.forbiddenPhrases)
       ? sanitizeForbiddenPhraseList(target.llmOverride.forbiddenPhrases)
       : sanitizeForbiddenPhraseList(baseLlm.forbiddenPhrases),
+    promptCacheOptimized:
+      typeof target.llmOverride.promptCacheOptimized === 'boolean'
+        ? target.llmOverride.promptCacheOptimized
+        : baseLlm.promptCacheOptimized !== false,
+    smartProductFilterEnabled:
+      typeof target.llmOverride.smartProductFilterEnabled === 'boolean'
+        ? target.llmOverride.smartProductFilterEnabled
+        : baseLlm.smartProductFilterEnabled !== false,
+    maxProductsInPrompt: Math.max(
+      1,
+      Math.min(
+        20,
+        Math.round(
+          target.llmOverride.maxProductsInPrompt ?? baseLlm.maxProductsInPrompt ?? 5,
+        ),
+      ),
+    ),
     maxReplyChars: target.llmOverride.maxReplyChars,
     temperature: target.llmOverride.temperature,
     autoDraftMode: target.llmOverride.autoDraftMode,
@@ -1309,6 +1338,16 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
         ? [...rawLlm.promptVariables]
         : [...defaultLlm.promptVariables],
     forbiddenPhrases: sanitizeForbiddenPhraseList(rawLlm.forbiddenPhrases),
+    promptCacheOptimized:
+      typeof rawLlm.promptCacheOptimized === 'boolean' ? rawLlm.promptCacheOptimized : true,
+    smartProductFilterEnabled:
+      typeof rawLlm.smartProductFilterEnabled === 'boolean'
+        ? rawLlm.smartProductFilterEnabled
+        : true,
+    maxProductsInPrompt:
+      typeof rawLlm.maxProductsInPrompt === 'number'
+        ? Math.max(1, Math.min(20, Math.round(rawLlm.maxProductsInPrompt)))
+        : 5,
     thinkingEnabled: typeof rawLlm.thinkingEnabled === 'boolean' ? rawLlm.thinkingEnabled : false,
     thinkingBudget:
       typeof rawLlm.thinkingBudget === 'number' && rawLlm.thinkingBudget > 0
@@ -1552,6 +1591,18 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
             s.llmOverride.promptVariables.length > 0
               ? [...s.llmOverride.promptVariables]
               : [...DEFAULT_PROMPT_VARIABLES],
+          promptCacheOptimized:
+            typeof s.llmOverride?.promptCacheOptimized === 'boolean'
+              ? s.llmOverride.promptCacheOptimized
+              : true,
+          smartProductFilterEnabled:
+            typeof s.llmOverride?.smartProductFilterEnabled === 'boolean'
+              ? s.llmOverride.smartProductFilterEnabled
+              : true,
+          maxProductsInPrompt:
+            typeof s.llmOverride?.maxProductsInPrompt === 'number'
+              ? Math.max(1, Math.min(20, Math.round(s.llmOverride.maxProductsInPrompt)))
+              : 5,
         },
       };
     });

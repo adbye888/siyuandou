@@ -1,4 +1,5 @@
 import { formatBuyerTagsForPrompt } from './buyer-tags.js';
+import { extractMentionedLinkNumbers } from './live-products.js';
 import { matchFaqs } from './matcher.js';
 import {
   applyLlmProfileToConfig,
@@ -310,6 +311,287 @@ export function buildChatCompletionBody(
   return body;
 }
 
+export interface ProductSelectionOptions {
+  maxProducts?: number;
+  explainingProductIds?: string[];
+  explainingLinkIndices?: number[];
+  hotProductIds?: string[];
+}
+
+export interface ProductSelectionResult {
+  selected: ProductItem[];
+  totalEnabled: number;
+  filtered: boolean;
+  reasons: Array<{ productId: string; linkNo: string; score: number; reason: string }>;
+}
+
+const DEICTIC_CAMERA_RE =
+  /(这款|面前|镜头|主播手里|刚拿|正在讲|视频里|身后|旁边|这个|那款|这套|这个颜色|这个尺寸|手上|手里|样品|展示的)/;
+
+const QUERY_STOP_WORDS_RE =
+  /(这个|那个|多少|多少钱|什么|怎么|怎样|怎么选|可以|一下|请问|有没有|是不是|主播|链接|一个|几个|还是|或者|这里|哪里|能看|看看|看下|亲亲|一下吗)/g;
+
+function extractLinkNumberFromProduct(linkNo?: string): number | null {
+  const m = String(linkNo || '').match(/(\d{1,3})/);
+  if (!m) return null;
+  const num = Number(m[1]);
+  return Number.isInteger(num) && num >= 1 && num <= 999 ? num : null;
+}
+
+function extractNumericSpecTokens(text: string): string[] {
+  const tokens = new Set<string>();
+  const raw = String(text || '');
+
+  // 中文尺寸写法如 "1米4" -> "1.4" / "140"
+  for (const m of raw.matchAll(/(\d)\s*米\s*(\d?)/g)) {
+    const whole = m[1];
+    const dec = m[2];
+    if (dec) {
+      tokens.add(`${whole}.${dec}`);
+      tokens.add(String(Number(whole) * 100 + Number(dec) * 10));
+    } else {
+      tokens.add(`${whole}米`);
+      tokens.add(String(Number(whole) * 100));
+    }
+  }
+
+  for (const m of raw.matchAll(/(\d+(?:\.\d+)?)/g)) {
+    const valStr = m[1];
+    const valNum = Number(valStr);
+    if (valStr.includes('.') || (Number.isFinite(valNum) && valNum >= 15)) {
+      tokens.add(valStr);
+    }
+  }
+
+  return [...tokens];
+}
+
+function extractQueryTerms(text: string): string[] {
+  const cleaned = String(text || '')
+    .toLowerCase()
+    .replace(QUERY_STOP_WORDS_RE, ' ');
+  const terms = new Set<string>();
+
+  for (const m of cleaned.matchAll(/[a-z0-9]{2,}/g)) {
+    terms.add(m[0]);
+  }
+  for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+    const seg = m[0];
+    if (seg.length <= 4) {
+      terms.add(seg);
+    }
+    for (let i = 0; i <= seg.length - 2; i += 1) {
+      terms.add(seg.slice(i, i + 2));
+    }
+  }
+
+  return [...terms].slice(0, 24);
+}
+
+export function selectRelevantProductsForComment(
+  products: ProductItem[],
+  queryText: string,
+  options: ProductSelectionOptions = {},
+): ProductSelectionResult {
+  const enabledProducts = products.filter((p) => p.enabled);
+  const totalEnabled = enabledProducts.length;
+  const maxProducts = Math.max(1, Math.min(20, Math.round(options.maxProducts ?? 5)));
+
+  const sortDeterministic = (list: ProductItem[], explainingCheck?: (p: ProductItem) => boolean) =>
+    [...list].sort((a, b) => {
+      if (explainingCheck) {
+        const ae = explainingCheck(a) ? 1 : 0;
+        const be = explainingCheck(b) ? 1 : 0;
+        if (ae !== be) return be - ae;
+      }
+      const na = extractLinkNumberFromProduct(a.linkNo) ?? 9999;
+      const nb = extractLinkNumberFromProduct(b.linkNo) ?? 9999;
+      if (na !== nb) return na - nb;
+      return a.id.localeCompare(b.id);
+    });
+
+  const explainingSet = new Set(
+    (options.explainingProductIds || []).map((id) => id.trim()).filter(Boolean),
+  );
+  const explainingLinkSet = new Set(options.explainingLinkIndices || []);
+  const hotSet = new Set((options.hotProductIds || []).map((id) => id.trim()).filter(Boolean));
+
+  const isProductExplaining = (p: ProductItem): boolean => {
+    const ln = extractLinkNumberFromProduct(p.linkNo);
+    return Boolean(
+      explainingSet.has(p.id) ||
+        (p.douyinProductId && explainingSet.has(p.douyinProductId.trim())) ||
+        (ln !== null && explainingLinkSet.has(ln)) ||
+        (p.sellingPoints || '').includes('正在讲解'),
+    );
+  };
+
+  if (totalEnabled <= maxProducts) {
+    const ordered = sortDeterministic(enabledProducts, isProductExplaining);
+    return {
+      selected: ordered,
+      totalEnabled,
+      filtered: false,
+      reasons: ordered.map((p) => ({
+        productId: p.id,
+        linkNo: p.linkNo || '',
+        score: isProductExplaining(p) ? 100 : 1,
+        reason: isProductExplaining(p) ? '全量保留（讲解中）' : '全量保留',
+      })),
+    };
+  }
+
+  const rawQuery = String(queryText || '').trim();
+  const mentionedNums = new Set(extractMentionedLinkNumbers(rawQuery));
+  const hasDeictic = DEICTIC_CAMERA_RE.test(rawQuery);
+  const specTokens = extractNumericSpecTokens(rawQuery);
+  const queryTerms = extractQueryTerms(rawQuery);
+
+  const scored = enabledProducts.map((p) => {
+    const ln = extractLinkNumberFromProduct(p.linkNo);
+    const isExplaining = isProductExplaining(p);
+    const isHot = Boolean(
+      hotSet.has(p.id) || (p.douyinProductId && hotSet.has(p.douyinProductId.trim())),
+    );
+    let score = 0;
+    const reasonParts: string[] = [];
+
+    if (ln !== null && mentionedNums.has(ln)) {
+      score += 1000;
+      reasonParts.push(`提及${ln}号`);
+    }
+    if (p.douyinProductId && p.douyinProductId.trim().length >= 4 && rawQuery.includes(p.douyinProductId.trim())) {
+      score += 1000;
+      reasonParts.push('匹配商品ID');
+    }
+    if (isExplaining) {
+      score += hasDeictic ? 750 : 320;
+      reasonParts.push(hasDeictic ? '讲解中+镜头指代' : '正在讲解');
+    }
+
+    const specHaystack = `${p.dimensions} ${p.specs} ${p.name}`.toLowerCase();
+    let specScore = 0;
+    for (const st of specTokens) {
+      if (st && specHaystack.includes(st.toLowerCase())) {
+        specScore += 120;
+        if (specScore >= 360) break;
+      }
+    }
+    if (specScore > 0) {
+      score += specScore;
+      reasonParts.push('匹配规格尺寸');
+    }
+
+    const titleTypeHaystack = `${p.productType} ${p.name}`.toLowerCase();
+    const matColorHaystack = `${p.material} ${p.colors}`.toLowerCase();
+    const detailHaystack =
+      `${p.sellingPoints} ${p.specs} ${p.installationInfo} ${p.shippingInfo} ${p.freeShipping} ${p.afterSales} ${p.priceInfo}`.toLowerCase();
+
+    let termScore = 0;
+    const hitTerms: string[] = [];
+    for (const term of queryTerms) {
+      if (titleTypeHaystack.includes(term)) {
+        termScore += 75;
+        hitTerms.push(term);
+      } else if (matColorHaystack.includes(term)) {
+        termScore += 65;
+        hitTerms.push(term);
+      } else if (detailHaystack.includes(term)) {
+        termScore += 45;
+        hitTerms.push(term);
+      }
+      if (termScore >= 360) break;
+    }
+    if (termScore > 0) {
+      score += termScore;
+      reasonParts.push(`关键词:${hitTerms.slice(0, 3).join('/')}`);
+    }
+
+    if (isHot && score > 0) {
+      score += 30;
+      reasonParts.push('热卖加权');
+    }
+
+    return {
+      product: p,
+      linkNum: ln ?? 9999,
+      isExplaining,
+      isHot,
+      score,
+      reason: reasonParts.join('+') || '默认代表款',
+    };
+  });
+
+  const matchedItems = scored.filter((item) => item.score > 0);
+  const maxScore = matchedItems.reduce((max, item) => Math.max(max, item.score), 0);
+  const isStorewideUniformMatch =
+    matchedItems.length > Math.max(maxProducts, Math.ceil(enabledProducts.length * 0.5)) &&
+    maxScore < 100;
+
+  let picked: typeof scored;
+  if (matchedItems.length > 0 && !isStorewideUniformMatch) {
+    picked = [...matchedItems]
+      .sort((a, b) => b.score - a.score || a.linkNum - b.linkNum || a.product.id.localeCompare(b.product.id))
+      .slice(0, maxProducts);
+  } else {
+    const genericCap = Math.min(3, maxProducts);
+    picked = [...scored]
+      .sort((a, b) => {
+        if (a.isExplaining !== b.isExplaining) return a.isExplaining ? -1 : 1;
+        if (a.isHot !== b.isHot) return a.isHot ? -1 : 1;
+        if (b.score !== a.score) return b.score - a.score;
+        return a.linkNum - b.linkNum || a.product.id.localeCompare(b.product.id);
+      })
+      .slice(0, genericCap);
+  }
+
+  const orderedSelected = sortDeterministic(
+    picked.map((x) => x.product),
+    isProductExplaining,
+  );
+  const reasonById = new Map(picked.map((x) => [x.product.id, x]));
+
+  return {
+    selected: orderedSelected,
+    totalEnabled,
+    filtered: true,
+    reasons: orderedSelected.map((p) => {
+      const info = reasonById.get(p.id);
+      return {
+        productId: p.id,
+        linkNo: p.linkNo || '',
+        score: info?.score ?? 0,
+        reason: info?.reason || '通用兜底',
+      };
+    }),
+  };
+}
+
+function formatStaticKnowledgeDocsBlock(docs: KnowledgeDocItem[], maxItems = 16): string {
+  const enabledDocs = docs.filter((d) => d.enabled);
+  if (enabledDocs.length === 0) return '';
+  return enabledDocs
+    .slice(0, maxItems)
+    .map((doc) => {
+      const tagStr = doc.tags?.length ? `（标签：${doc.tags.join('/')}）` : '';
+      return `- [${doc.category}] ${doc.title}${tagStr}：${doc.content}`;
+    })
+    .join('\n');
+}
+
+function formatStaticFaqBlock(
+  faqs: FaqItem[],
+  maxItems = 24,
+): { text: string; includedIds: Set<string> } {
+  const enabledFaqs = faqs.filter((f) => f.enabled);
+  if (enabledFaqs.length === 0) return { text: '', includedIds: new Set() };
+  const slice = enabledFaqs.slice(0, maxItems);
+  return {
+    text: slice.map((f) => `- [${f.category}] Q: ${f.question} -> A: ${f.answer}`).join('\n'),
+    includedIds: new Set(slice.map((f) => f.id)),
+  };
+}
+
 export function formatProductCatalog(products: ProductItem[]): string {
   const enabledProducts = products.filter((p) => p.enabled);
   if (enabledProducts.length === 0) return '（暂未录入商品资料）';
@@ -538,6 +820,89 @@ export function filterWarmupsByBuyerPerspective(warmups: string[]): {
   return { safe, blocked };
 }
 
+export interface PromptTokenEstimate {
+  enabledProductCount: number;
+  enabledFaqCount: number;
+  enabledDocCount: number;
+  matchedProductCount: number;
+  fullCatalogTokens: number;
+  staticPrefixTokens: number;
+  smartDynamicTokens: number;
+  smartTotalTokens: number;
+  savedPct: number;
+  estimatedCacheHitPct: number;
+}
+
+export function estimateStorePromptTokens(
+  products: ProductItem[],
+  faqs: FaqItem[],
+  knowledgeDocs: KnowledgeDocItem[],
+  config: LlmConfig,
+): PromptTokenEstimate {
+  const sampleComment: Pick<CommentItem, 'author' | 'text' | 'topics'> = {
+    author: '轻奢家居粉',
+    text: '1号链接胡桃木餐边柜最低多少钱，发什么快递？',
+    topics: ['价格优惠', '物流发货'],
+  };
+  const enabledProducts = products.filter((p) => p.enabled);
+  const enabledFaqs = faqs.filter((f) => f.enabled);
+  const enabledDocs = knowledgeDocs.filter((d) => d.enabled);
+
+  const legacyCfg: LlmConfig = {
+    ...config,
+    promptCacheOptimized: false,
+    smartProductFilterEnabled: false,
+  };
+  const [legacySys, legacyUser] = buildModeratorMessages(
+    sampleComment,
+    faqs,
+    products,
+    legacyCfg,
+    [],
+    knowledgeDocs,
+  );
+  const fullCatalogTokens =
+    estimateTokenCount(legacySys.content) + estimateTokenCount(legacyUser.content);
+
+  const smartCfg: LlmConfig = {
+    ...config,
+    promptCacheOptimized: true,
+    smartProductFilterEnabled: true,
+    maxProductsInPrompt: Math.max(1, Math.min(20, Math.round(config.maxProductsInPrompt ?? 5))),
+  };
+  const [smartSys, smartUser] = buildModeratorMessages(
+    sampleComment,
+    faqs,
+    products,
+    smartCfg,
+    [],
+    knowledgeDocs,
+  );
+  const staticPrefixTokens = estimateTokenCount(smartSys.content);
+  const smartDynamicTokens = estimateTokenCount(smartUser.content);
+  const smartTotalTokens = staticPrefixTokens + smartDynamicTokens;
+  const matchedProductCount = Math.min(enabledProducts.length, smartCfg.maxProductsInPrompt ?? 5);
+  const savedPct =
+    fullCatalogTokens > 0
+      ? Math.max(0, Math.round(((fullCatalogTokens - smartTotalTokens) / fullCatalogTokens) * 100))
+      : 0;
+  const estimatedCacheHitPct =
+    smartTotalTokens > 0 ? Math.round((staticPrefixTokens / smartTotalTokens) * 100) : 0;
+
+  return {
+    enabledProductCount: enabledProducts.length,
+    enabledFaqCount: enabledFaqs.length,
+    enabledDocCount: enabledDocs.length,
+    matchedProductCount,
+    fullCatalogTokens,
+    staticPrefixTokens,
+    smartDynamicTokens,
+    smartTotalTokens,
+    savedPct,
+    estimatedCacheHitPct,
+  };
+}
+
 export function buildModeratorMessages(
   comment: Pick<CommentItem, 'author' | 'text' | 'topics' | 'userTags'>,
   faqs: FaqItem[],
@@ -545,18 +910,32 @@ export function buildModeratorMessages(
   config: LlmConfig,
   userContext: UserContextTurn[] = [],
   knowledgeDocs: KnowledgeDocItem[] = [],
+  options: Omit<ProductSelectionOptions, 'maxProducts'> = {},
 ): ChatMessagePayload[] {
   const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
+  const cacheOptimized = config.promptCacheOptimized !== false;
+  const smartFilter = config.smartProductFilterEnabled !== false;
+  const maxProducts = Math.max(1, Math.min(20, Math.round(config.maxProductsInPrompt ?? 5)));
+  const enabledVariables = new Set<PromptVariableKey>(
+    config.promptVariables && config.promptVariables.length > 0
+      ? config.promptVariables
+      : DEFAULT_PROMPT_VARIABLES,
+  );
   const forbiddenBlock = formatForbiddenPhrasesPromptBlock(config.forbiddenPhrases);
-  const system = [
-    config.systemPrompt || DEFAULT_SYSTEM_PROMPT,
-    `每条回复严格控制在 ${maxChars} 个汉字以内。`,
-    forbiddenBlock,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-
   const combinedQuery = [...userContext.map((u) => u.text), comment.text].join(' ');
+
+  const selection: ProductSelectionResult = smartFilter
+    ? selectRelevantProductsForComment(products, combinedQuery, {
+        ...options,
+        maxProducts,
+      })
+    : {
+        selected: products.filter((p) => p.enabled),
+        totalEnabled: products.filter((p) => p.enabled).length,
+        filtered: false,
+        reasons: [],
+      };
+
   const contextText =
     userContext.length > 0
       ? userContext
@@ -572,27 +951,120 @@ export function buildModeratorMessages(
   const audienceName = buyerTagSummary
     ? `${comment.author || '匿名观众'}（买家标签：${buyerTagSummary}）`
     : comment.author || '匿名观众';
-
+  const catalogLabel = selection.filtered
+    ? `（共 ${selection.totalEnabled} 款，本地精准匹配 ${selection.selected.length} 款）`
+    : '';
+  const productCatalogText = formatProductCatalog(selection.selected);
   const template = (config.userPromptTemplate || '').trim() || DEFAULT_USER_PROMPT_TEMPLATE;
-  const user = renderPromptTemplate(
-    template,
-    {
-      audience_name: audienceName,
-      audience_message: comment.text,
-      detected_topics: comment.topics.join('、') || '常规咨询',
-      user_context: contextText,
-      product_catalog: formatProductCatalog(products),
-      matched_faqs: formatFaqSection(faqs, combinedQuery),
-      knowledge_docs: formatKnowledgeDocs(knowledgeDocs, combinedQuery),
-      recent_warmups: '',
-      recent_viewer_topics: '',
-      max_chars: String(maxChars),
-    },
-    config.promptVariables,
-  );
+
+  if (!cacheOptimized) {
+    const system = [
+      config.systemPrompt || DEFAULT_SYSTEM_PROMPT,
+      `每条回复严格控制在 ${maxChars} 个汉字以内。`,
+      forbiddenBlock,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const user = renderPromptTemplate(
+      template,
+      {
+        audience_name: audienceName,
+        audience_message: comment.text,
+        detected_topics: comment.topics.join('、') || '常规咨询',
+        user_context: contextText,
+        product_catalog: productCatalogText,
+        matched_faqs: formatFaqSection(faqs, combinedQuery),
+        knowledge_docs: formatKnowledgeDocs(knowledgeDocs, combinedQuery),
+        recent_warmups: '',
+        recent_viewer_topics: '',
+        max_chars: String(maxChars),
+      },
+      config.promptVariables,
+    );
+
+    return [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ];
+  }
+
+  // Maximum KV Prefix Cache mode: keep static rules, knowledge docs, and core FAQs invariant in system message
+  const staticDocsText = enabledVariables.has('knowledge_docs')
+    ? formatStaticKnowledgeDocsBlock(knowledgeDocs, 16)
+    : '';
+  const staticFaqs = enabledVariables.has('matched_faqs')
+    ? formatStaticFaqBlock(faqs, 24)
+    : { text: '', includedIds: new Set<string>() };
+
+  const systemParts = [
+    config.systemPrompt || DEFAULT_SYSTEM_PROMPT,
+    `每条回复严格控制在 ${maxChars} 个汉字以内。`,
+    forbiddenBlock,
+    staticDocsText ? `【店铺通用资料库（固定前缀缓存）】\n${staticDocsText}` : '',
+    staticFaqs.text ? `【店铺标准FAQ话术库（固定前缀缓存）】\n${staticFaqs.text}` : '',
+  ].filter(Boolean);
+
+  const enabledFaqs = faqs.filter((f) => f.enabled);
+  const matchedOverflowFaqs = enabledVariables.has('matched_faqs')
+    ? matchFaqs(combinedQuery, enabledFaqs, 6)
+        .map((m) => m.faq)
+        .filter((f) => !staticFaqs.includedIds.has(f.id))
+    : [];
+  const overflowFaqText = matchedOverflowFaqs
+    .map((f) => `- [${f.category}] Q: ${f.question} -> A: ${f.answer}`)
+    .join('\n');
+
+  let user: string;
+  if (template === DEFAULT_USER_PROMPT_TEMPLATE) {
+    const userSections: string[] = [];
+    if (enabledVariables.has('product_catalog')) {
+      userSections.push(`【商品与参数库${catalogLabel}】\n${productCatalogText}`);
+    }
+    if (overflowFaqText) {
+      userSections.push(`【优先参考FAQ话术（本条补充命中）】\n${overflowFaqText}`);
+    }
+    const infoParts: string[] = [];
+    if (enabledVariables.has('audience_name')) {
+      infoParts.push(`昵称：${audienceName}`);
+    }
+    if (enabledVariables.has('detected_topics')) {
+      infoParts.push(`识别话题：${comment.topics.join('、') || '常规咨询'}`);
+    }
+    if (infoParts.length > 0) {
+      userSections.push(`【观众信息】${infoParts.join(' | ')}`);
+    }
+    if (enabledVariables.has('user_context')) {
+      userSections.push(`【该观众近期上下文对话】\n${contextText}`);
+    }
+    if (enabledVariables.has('audience_message')) {
+      userSections.push(`【当前弹幕问题】${comment.text}`);
+    }
+    userSections.push(
+      `只返回 JSON 对象：{"replies": ["回复1", "回复2"]}${enabledVariables.has('max_chars') ? `，每条控制在 ${maxChars} 字以内` : ''}。`,
+    );
+    user = userSections.join('\n\n').trim();
+  } else {
+    user = renderPromptTemplate(
+      template,
+      {
+        audience_name: audienceName,
+        audience_message: comment.text,
+        detected_topics: comment.topics.join('、') || '常规咨询',
+        user_context: contextText,
+        product_catalog: productCatalogText,
+        matched_faqs: overflowFaqText || '（已置入系统固定FAQ话术库，请直接参考）',
+        knowledge_docs: '（已置入系统固定通用资料库，请直接参考）',
+        recent_warmups: '',
+        recent_viewer_topics: '',
+        max_chars: String(maxChars),
+      },
+      config.promptVariables,
+    );
+  }
 
   return [
-    { role: 'system', content: system },
+    { role: 'system', content: systemParts.join('\n\n') },
     { role: 'user', content: user },
   ];
 }
@@ -606,39 +1078,116 @@ export function buildWarmupMessages(
   knowledgeDocs: KnowledgeDocItem[] = [],
 ): ChatMessagePayload[] {
   const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
+  const cacheOptimized = config.promptCacheOptimized !== false;
+  const smartFilter = config.smartProductFilterEnabled !== false;
+  const maxProducts = Math.max(1, Math.min(20, Math.round(config.maxProductsInPrompt ?? 5)));
+  const warmupCap = Math.min(8, Math.max(5, maxProducts));
+  const enabledVariables = new Set<PromptVariableKey>(
+    config.promptVariables && config.promptVariables.length > 0
+      ? config.promptVariables
+      : DEFAULT_PROMPT_VARIABLES,
+  );
   const forbiddenBlock = formatForbiddenPhrasesPromptBlock(config.forbiddenPhrases);
-  const system = [
+  const query = recentViewerTopics.join(' ');
+  const selectedProducts = smartFilter
+    ? selectRelevantProductsForComment(products, query, { maxProducts: warmupCap }).selected
+    : products.filter((p) => p.enabled);
+
+  const template =
+    (config.warmupUserPromptTemplate || '').trim() || DEFAULT_WARMUP_USER_PROMPT_TEMPLATE;
+
+  if (!cacheOptimized) {
+    const system = [
+      config.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT,
+      BUYER_WARMUP_PERSPECTIVE_RULE,
+      `每条暖场消息严格控制在 ${maxChars} 个汉字以内。`,
+      forbiddenBlock,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const user = renderPromptTemplate(
+      template,
+      {
+        audience_name: '',
+        audience_message: '',
+        detected_topics: recentViewerTopics.join('、') || '直播间常规',
+        user_context: '',
+        product_catalog: formatProductCatalog(selectedProducts),
+        matched_faqs: formatFaqSection(faqs, query),
+        knowledge_docs: formatKnowledgeDocs(knowledgeDocs, query),
+        recent_warmups:
+          recentWarmups.length > 0 ? recentWarmups.map((w) => `- ${w}`).join('\n') : '暂无',
+        recent_viewer_topics: recentViewerTopics.length > 0 ? recentViewerTopics.join('、') : '暂无',
+        max_chars: String(maxChars),
+      },
+      config.promptVariables,
+    );
+
+    return [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ];
+  }
+
+  const staticDocsText = enabledVariables.has('knowledge_docs')
+    ? formatStaticKnowledgeDocsBlock(knowledgeDocs, 16)
+    : '';
+  const staticFaqs = enabledVariables.has('matched_faqs')
+    ? formatStaticFaqBlock(faqs, 24)
+    : { text: '', includedIds: new Set<string>() };
+
+  const systemParts = [
     config.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT,
     BUYER_WARMUP_PERSPECTIVE_RULE,
     `每条暖场消息严格控制在 ${maxChars} 个汉字以内。`,
     forbiddenBlock,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+    staticDocsText ? `【店铺通用资料库（固定前缀缓存）】\n${staticDocsText}` : '',
+    staticFaqs.text ? `【店铺标准FAQ话术库（固定前缀缓存）】\n${staticFaqs.text}` : '',
+  ].filter(Boolean);
 
-  const query = recentViewerTopics.join(' ');
-  const template =
-    (config.warmupUserPromptTemplate || '').trim() || DEFAULT_WARMUP_USER_PROMPT_TEMPLATE;
-  const user = renderPromptTemplate(
-    template,
-    {
-      audience_name: '',
-      audience_message: '',
-      detected_topics: recentViewerTopics.join('、') || '直播间常规',
-      user_context: '',
-      product_catalog: formatProductCatalog(products),
-      matched_faqs: formatFaqSection(faqs, query),
-      knowledge_docs: formatKnowledgeDocs(knowledgeDocs, query),
-      recent_warmups:
-        recentWarmups.length > 0 ? recentWarmups.map((w) => `- ${w}`).join('\n') : '暂无',
-      recent_viewer_topics: recentViewerTopics.length > 0 ? recentViewerTopics.join('、') : '暂无',
-      max_chars: String(maxChars),
-    },
-    config.promptVariables,
-  );
+  const productText = formatProductCatalog(selectedProducts);
+  const recentWarmupsText =
+    recentWarmups.length > 0 ? recentWarmups.map((w) => `- ${w}`).join('\n') : '暂无';
+  const topicsText = recentViewerTopics.length > 0 ? recentViewerTopics.join('、') : '暂无';
+
+  let user: string;
+  if (template === DEFAULT_WARMUP_USER_PROMPT_TEMPLATE) {
+    const sections: string[] = [];
+    if (enabledVariables.has('product_catalog')) {
+      sections.push(`【商品与参数库】\n${productText}`);
+    }
+    if (enabledVariables.has('recent_viewer_topics')) {
+      sections.push(`【近期公屏关注话题】${topicsText}`);
+    }
+    if (enabledVariables.has('recent_warmups')) {
+      sections.push(`【最近已使用暖场（请勿重复）】${recentWarmupsText}`);
+    }
+    sections.push(
+      `请站在真实普通买家视角向主播提问，生成 3 条自然的公屏暖场弹幕（严禁写成主播/场控让观众扣字或报信息的口吻），只返回 JSON：{"replies": ["买家提问1", "买家提问2", "买家提问3"]}${enabledVariables.has('max_chars') ? `，每条控制在 ${maxChars} 字以内` : ''}。`,
+    );
+    user = sections.join('\n\n').trim();
+  } else {
+    user = renderPromptTemplate(
+      template,
+      {
+        audience_name: '',
+        audience_message: '',
+        detected_topics: recentViewerTopics.join('、') || '直播间常规',
+        user_context: '',
+        product_catalog: productText,
+        matched_faqs: '（已置入系统固定FAQ话术库，请直接参考）',
+        knowledge_docs: '（已置入系统固定通用资料库，请直接参考）',
+        recent_warmups: recentWarmupsText,
+        recent_viewer_topics: topicsText,
+        max_chars: String(maxChars),
+      },
+      config.promptVariables,
+    );
+  }
 
   return [
-    { role: 'system', content: system },
+    { role: 'system', content: systemParts.join('\n\n') },
     { role: 'user', content: user },
   ];
 }
@@ -709,6 +1258,7 @@ export interface ExtractedCompletionResponse {
   reasoning: string;
   finishReason?: string;
   promptTokens?: number;
+  cachedPromptTokens?: number;
   completionTokens?: number;
   reasoningTokens?: number;
   tokensEstimated: boolean;
@@ -728,6 +1278,9 @@ export function extractCompletionResponse(payload: unknown): ExtractedCompletion
     }>;
     usage?: {
       prompt_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number };
+      prompt_cache_hit_tokens?: number;
+      cache_read_input_tokens?: number;
       completion_tokens?: number;
       completion_tokens_details?: { reasoning_tokens?: number };
     };
@@ -771,6 +1324,11 @@ export function extractCompletionResponse(payload: unknown): ExtractedCompletion
   const reasoning = reasoningParts.join('\n').trim();
 
   const promptTokens = typeof p?.usage?.prompt_tokens === 'number' ? p.usage.prompt_tokens : undefined;
+  const rawCached =
+    p?.usage?.prompt_tokens_details?.cached_tokens ??
+    p?.usage?.prompt_cache_hit_tokens ??
+    p?.usage?.cache_read_input_tokens;
+  const cachedPromptTokens = typeof rawCached === 'number' ? rawCached : undefined;
   const rawCompletionTokens =
     typeof p?.usage?.completion_tokens === 'number' ? p.usage.completion_tokens : undefined;
   const reasoningTokens =
@@ -790,6 +1348,7 @@ export function extractCompletionResponse(payload: unknown): ExtractedCompletion
     reasoning,
     finishReason: first?.finish_reason,
     promptTokens,
+    cachedPromptTokens,
     completionTokens: estimatedCompletion > 0 ? estimatedCompletion : 0,
     reasoningTokens,
     tokensEstimated: rawCompletionTokens === undefined,
@@ -850,6 +1409,7 @@ export async function parseSseStream(response: Response, startedAt: number): Pro
   let ttftMs: number | undefined;
   let finishReason: string | undefined;
   let promptTokens: number | undefined;
+  let cachedPromptTokens: number | undefined;
   let usageCompletionTokens: number | undefined;
   let usageReasoningTokens: number | undefined;
   let streamError: string | undefined;
@@ -877,6 +1437,9 @@ export async function parseSseStream(response: Response, startedAt: number): Pro
       }>;
       usage?: {
         prompt_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+        prompt_cache_hit_tokens?: number;
+        cache_read_input_tokens?: number;
         completion_tokens?: number;
         completion_tokens_details?: { reasoning_tokens?: number };
       };
@@ -893,6 +1456,11 @@ export async function parseSseStream(response: Response, startedAt: number): Pro
 
     if (chunk.usage) {
       if (typeof chunk.usage.prompt_tokens === 'number') promptTokens = chunk.usage.prompt_tokens;
+      const chunkCached =
+        chunk.usage.prompt_tokens_details?.cached_tokens ??
+        chunk.usage.prompt_cache_hit_tokens ??
+        chunk.usage.cache_read_input_tokens;
+      if (typeof chunkCached === 'number') cachedPromptTokens = chunkCached;
       if (typeof chunk.usage.completion_tokens === 'number') {
         usageCompletionTokens = chunk.usage.completion_tokens;
       }
@@ -954,6 +1522,7 @@ export async function parseSseStream(response: Response, startedAt: number): Pro
     reasoning,
     finishReason,
     promptTokens,
+    cachedPromptTokens,
     completionTokens,
     reasoningTokens,
     tokensEstimated: usageCompletionTokens === undefined,
@@ -1010,6 +1579,18 @@ export function summarizeLlmMetrics(logs: LlmLogEntry[]): LlmMetricsSummary {
       : 0;
 
   const totalCompletionTokens = logs.reduce((sum, l) => sum + (l.completionTokens || 0), 0);
+  const totalPromptTokens = logs.reduce((sum, l) => sum + (l.promptTokens || 0), 0);
+  const totalCachedPromptTokens = logs.reduce(
+    (sum, l) => sum + Math.min(l.promptTokens || 0, l.cachedPromptTokens || 0),
+    0,
+  );
+  const logsWithPrompt = logs.filter((l) => typeof l.promptTokens === 'number' && l.promptTokens > 0);
+  const sumPrompt = logsWithPrompt.reduce((sum, l) => sum + (l.promptTokens || 0), 0);
+  const sumCached = logsWithPrompt.reduce(
+    (sum, l) => sum + Math.min(l.promptTokens || 0, l.cachedPromptTokens || 0),
+    0,
+  );
+  const cacheHitRatePct = sumPrompt > 0 ? Math.round((sumCached / sumPrompt) * 100) : 0;
   const latestSuccess = [...logs].reverse().find((l) => l.ok);
 
   return {
@@ -1021,6 +1602,9 @@ export function summarizeLlmMetrics(logs: LlmLogEntry[]): LlmMetricsSummary {
     avgTtftMs,
     avgTokensPerSec,
     totalCompletionTokens,
+    totalPromptTokens,
+    totalCachedPromptTokens,
+    cacheHitRatePct,
     lastTtftMs: latestSuccess?.ttftMs,
     lastTokensPerSec: latestSuccess?.tokensPerSec,
     lastLatencyMs: latestSuccess?.latencyMs,

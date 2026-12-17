@@ -183,6 +183,7 @@ export function HourlyActivityChart({ hourly }: HourlyActivityChartProps) {
                 key={b.hour}
                 className={`hourly-col ${hoverIdx === idx ? 'hovered' : ''}`}
                 onMouseEnter={() => setHoverIdx(idx)}
+                onClick={() => setHoverIdx((cur) => (cur === idx ? null : idx))}
               >
                 <span
                   className="hourly-val-label tabular-nums"

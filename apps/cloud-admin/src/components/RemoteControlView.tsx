@@ -11,6 +11,7 @@ import {
   DEFAULT_KPI_TARGETS,
   DEFAULT_SYSTEM_PROMPT,
   DEFAULT_WARMUP_SYSTEM_PROMPT,
+  estimateStorePromptTokens,
   extractProfileFromConfig,
   extractProvidersPayload,
   generateId,
@@ -764,6 +765,78 @@ export function RemoteControlView({
                 })}
               </div>
               <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="subbox">
+                  <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                    <strong>Token 降本与前缀缓存优化（百款链接智能筛查）</strong>
+                    <span className="tag ok">
+                      默认开启 · 已启用 {state.products.filter((p) => p.enabled).length} 款商品
+                    </span>
+                  </div>
+                  <span className="muted">
+                    将固定资料与标准 FAQ 置于不随每条弹幕变化的 System 前缀，并在本地先从上百个链接中精准筛选最相关商品发给 AI，可显著提高平台 KV Cache 缓存命中率并大幅降低输入 Token 消耗。
+                  </span>
+                  <div className="row wrap" style={{ gap: 14 }}>
+                    <label className="row" style={{ gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={llm.promptCacheOptimized !== false}
+                        onChange={(e) => updateLlm({ promptCacheOptimized: e.target.checked })}
+                      />
+                      <span>前缀缓存优化（固定资料/FAQ 置入 System 前缀）</span>
+                    </label>
+                    <label className="row" style={{ gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={llm.smartProductFilterEnabled !== false}
+                        onChange={(e) => updateLlm({ smartProductFilterEnabled: e.target.checked })}
+                      />
+                      <span>本地智能筛选相关商品（避免每条都发全量链接）</span>
+                    </label>
+                  </div>
+                  <div className="row wrap" style={{ gap: 12, alignItems: 'center' }}>
+                    <label className="row" style={{ gap: 8 }}>
+                      <span className="muted">单次最多提交给 AI 的商品数（1~20）：</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min={1}
+                        max={20}
+                        style={{ width: 82 }}
+                        value={llm.maxProductsInPrompt ?? 5}
+                        onChange={(e) =>
+                          updateLlm({
+                            maxProductsInPrompt: Math.max(
+                              1,
+                              Math.min(20, Number(e.target.value) || 5),
+                            ),
+                          })
+                        }
+                      />
+                    </label>
+                  </div>
+                  {(() => {
+                    const est = estimateStorePromptTokens(
+                      state.products,
+                      state.faqs,
+                      state.knowledgeDocs,
+                      llm,
+                    );
+                    return (
+                      <div className="row wrap" style={{ gap: 8 }}>
+                        <span className="tag q">
+                          全量模式 ≈ {est.fullCatalogTokens} tok/次
+                        </span>
+                        <span className="tag ok">
+                          优化后 ≈ {est.smartTotalTokens} tok/次（固定前缀 {est.staticPrefixTokens} + 动态 {est.smartDynamicTokens}）
+                        </span>
+                        <span className="tag amber">
+                          预计缓存占比 {est.estimatedCacheHitPct}% · 单次省 {est.savedPct}%
+                        </span>
+                      </div>
+                    );
+                  })()}
+                </div>
+
                 <div className="between" style={{ flexWrap: 'wrap', gap: 6 }}>
                   <span className="muted">
                     当前正在配置「<strong>{activeStoreName}</strong>」的 AI 禁用词红线

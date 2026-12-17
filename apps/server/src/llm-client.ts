@@ -52,6 +52,7 @@ export class NodeLlmClient {
     ttftMs?: number;
     completionTokens?: number;
     promptTokens?: number;
+    cachedPromptTokens?: number;
     reasoningTokens?: number;
     tokensPerSec?: number;
     tokensEstimated?: boolean;
@@ -174,6 +175,7 @@ export class NodeLlmClient {
         ttftMs: parsed.ttftMs,
         completionTokens: parsed.completionTokens,
         promptTokens: parsed.promptTokens,
+        cachedPromptTokens: parsed.cachedPromptTokens,
         reasoningTokens: parsed.reasoningTokens,
         tokensPerSec: parsed.tokensPerSec,
         tokensEstimated: parsed.tokensEstimated,
@@ -197,6 +199,7 @@ export class NodeLlmClient {
         ttftMs: parsed.ttftMs,
         completionTokens: parsed.completionTokens,
         promptTokens: parsed.promptTokens,
+        cachedPromptTokens: parsed.cachedPromptTokens,
         reasoningTokens: parsed.reasoningTokens,
         tokensPerSec: parsed.tokensPerSec,
         tokensEstimated: parsed.tokensEstimated,
@@ -298,6 +301,7 @@ export class NodeLlmClient {
       ttftMs: res.ttftMs,
       completionTokens: res.completionTokens,
       promptTokens: res.promptTokens,
+      cachedPromptTokens: res.cachedPromptTokens,
       reasoningTokens: res.reasoningTokens,
       tokensPerSec: res.tokensPerSec,
       tokensEstimated: res.tokensEstimated,
@@ -350,6 +354,7 @@ export class NodeLlmClient {
       ttftMs: res.ttftMs,
       completionTokens: res.completionTokens,
       promptTokens: res.promptTokens,
+      cachedPromptTokens: res.cachedPromptTokens,
       reasoningTokens: res.reasoningTokens,
       tokensPerSec: res.tokensPerSec,
       tokensEstimated: res.tokensEstimated,
@@ -401,6 +406,7 @@ export class NodeLlmClient {
       ttftMs: res.ttftMs,
       completionTokens: res.completionTokens,
       promptTokens: res.promptTokens,
+      cachedPromptTokens: res.cachedPromptTokens,
       reasoningTokens: res.reasoningTokens,
       tokensPerSec: res.tokensPerSec,
       tokensEstimated: res.tokensEstimated,

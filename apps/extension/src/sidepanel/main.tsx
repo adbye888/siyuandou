@@ -3158,6 +3158,9 @@ function SidePanelApp() {
                   <strong>
                     请求日志 ({llmLogs.length}) · 均首字 {llmMetrics.avgTtftMs || '-'}ms ·{' '}
                     {llmMetrics.avgTokensPerSec || '-'} tok/s
+                    {(llmMetrics.totalPromptTokens || 0) > 0
+                      ? ` · 缓存命中 ${llmMetrics.cacheHitRatePct || 0}%`
+                      : ''}
                   </strong>
                   <button
                     className="sp-btn"
@@ -3174,6 +3177,13 @@ function SidePanelApp() {
                     <span className={`sp-tag ${l.ok ? 'ok' : ''}`}>
                       {l.kind} · {l.status || 'ERR'} · 首字 {l.ttftMs ?? l.latencyMs}ms ·{' '}
                       {l.tokensPerSec ?? 0} tok/s
+                      {typeof l.promptTokens === 'number'
+                        ? ` · 输入 ${l.promptTokens}${typeof l.cachedPromptTokens === 'number' ? ` (缓存 ${l.cachedPromptTokens})` : ''}`
+                        : ''}
+                      {typeof l.matchedProductCount === 'number' &&
+                      typeof l.totalCatalogProductCount === 'number'
+                        ? ` · 筛 ${l.matchedProductCount}/${l.totalCatalogProductCount}款`
+                        : ''}
                     </span>
                     {l.error && <span style={{ color: '#fca5a5' }}>{l.error}</span>}
                     {l.reasoningPreview && (

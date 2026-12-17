@@ -803,7 +803,13 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
             当前显示 {Math.min(records.length, 300)} 条
           </span>
         </div>
-        <div style={{ maxHeight: 520, overflow: 'auto' }}>
+        <div
+          className="table-scroll"
+          tabIndex={0}
+          role="region"
+          aria-label="全部同步弹幕明细"
+          style={{ maxHeight: 520, overflow: 'auto' }}
+        >
           <table className="tbl insights-records-table">
             <thead>
               <tr>
@@ -905,7 +911,13 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
             <strong>高频买家问题榜（同步聚合）</strong>
             <span className="muted">最多显示 20 条</span>
           </div>
-          <div style={{ maxHeight: 430, overflowY: 'auto' }}>
+          <div
+            className="table-scroll"
+            tabIndex={0}
+            role="region"
+            aria-label="高频买家问题榜"
+            style={{ maxHeight: 430, overflow: 'auto' }}
+          >
             <table className="tbl">
               <thead>
                 <tr>
@@ -974,7 +986,13 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
             ))}
             {insights.topTopics.length === 0 && <span className="muted">暂无话题数据</span>}
           </div>
-          <div style={{ maxHeight: 365, overflowY: 'auto' }}>
+          <div
+            className="table-scroll"
+            tabIndex={0}
+            role="region"
+            aria-label="未命中 FAQ 的问题"
+            style={{ maxHeight: 365, overflow: 'auto' }}
+          >
             <table className="tbl">
               <thead>
                 <tr>
@@ -1251,10 +1269,11 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
             </button>
           )}
         </div>
-        <table className="tbl">
-          <thead>
-            <tr>
-              <th>时间</th>
+        <div className="table-scroll" tabIndex={0} role="region" aria-label="AI 分析历史记录">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>时间</th>
               <th>范围</th>
               <th>模型</th>
               <th>建议</th>
@@ -1286,15 +1305,16 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
                 </td>
               </tr>
             ))}
-            {analyses.length === 0 && (
-              <tr>
-                <td colSpan={6} className="muted">
-                  暂无 AI 分析记录。
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+              {analyses.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="muted">
+                    暂无 AI 分析记录。
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

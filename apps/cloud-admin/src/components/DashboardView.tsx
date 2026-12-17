@@ -351,8 +351,9 @@ export function DashboardView({
         {onlineOperators.length === 0 ? (
           <div className="muted">暂无员工客户端在线。员工在插件或本地工作台登录云端账号后会立即出现在此处。</div>
         ) : (
-          <table className="tbl">
-            <thead>
+          <div className="table-scroll" tabIndex={0} role="region" aria-label="实时在线中控监控表">
+            <table className="tbl">
+              <thead>
               <tr>
                 <th>员工</th>
                 <th>客户端</th>
@@ -526,6 +527,7 @@ export function DashboardView({
               })}
             </tbody>
           </table>
+          </div>
         )}
       </div>
 
@@ -594,10 +596,11 @@ export function DashboardView({
           </div>
         </div>
 
-        <table className="tbl">
-          <thead>
-            <tr>
-              <th>员工姓名</th>
+        <div className="table-scroll" tabIndex={0} role="region" aria-label="中控业绩考核报表">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>员工姓名</th>
               <th>场次数</th>
               <th>在线时长</th>
               <th>总操作</th>
@@ -647,16 +650,17 @@ export function DashboardView({
                       {formatStatusLabel(r.status)}
                     </span>
                   </td>
-                  <td>
-                    <button className="btn" onClick={() => setSelectedRow(r)}>
-                      查看场次
-                    </button>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+                    <td>
+                      <button className="btn" onClick={() => setSelectedRow(r)}>
+                        查看场次
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       {/* Selected operator session breakdown */}
@@ -670,10 +674,11 @@ export function DashboardView({
               关闭明细
             </button>
           </div>
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>直播间 & 店铺</th>
+          <div className="table-scroll" tabIndex={0} role="region" aria-label="员工单场考核明细">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>直播间 & 店铺</th>
                 <th>时段</th>
                 <th>在线</th>
                 <th>总操作</th>
@@ -702,15 +707,16 @@ export function DashboardView({
                   </td>
                   <td>{s.opsPerHour}/h</td>
                   <td>{s.maxIdleGapMinutes}m</td>
-                  <td>
-                    <span className={`tag ${STATUS_TAG_CLASS[s.status]}`}>
-                      {formatStatusLabel(s.status)}
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+                    <td>
+                      <span className={`tag ${STATUS_TAG_CLASS[s.status]}`}>
+                        {formatStatusLabel(s.status)}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -724,7 +730,13 @@ export function DashboardView({
           <div className="between">
             <strong>最近操作流水 ({events.length} 条)</strong>
           </div>
-          <div style={{ maxHeight: 220, overflowY: 'auto' }}>
+          <div
+            className="table-scroll"
+            tabIndex={0}
+            role="region"
+            aria-label="最近操作流水"
+            style={{ maxHeight: 240, overflow: 'auto' }}
+          >
             <table className="tbl">
               <thead>
                 <tr>
@@ -873,7 +885,13 @@ export function DashboardView({
               </div>
             )}
 
-            <div style={{ maxHeight: 300, overflow: 'auto' }}>
+            <div
+              className="table-scroll"
+              tabIndex={0}
+              role="region"
+              aria-label="员工网页标签明细"
+              style={{ maxHeight: 300, overflow: 'auto' }}
+            >
               <table className="tbl">
                 <thead>
                   <tr>

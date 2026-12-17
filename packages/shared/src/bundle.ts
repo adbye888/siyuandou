@@ -149,6 +149,9 @@ export function extractPromptsPayload(llmConfig: LlmConfig): ConfigBundleLlmProm
     warmupUserPromptTemplate: llmConfig.warmupUserPromptTemplate,
     promptVariables: [...(llmConfig.promptVariables || DEFAULT_PROMPT_VARIABLES)],
     forbiddenPhrases: [...(llmConfig.forbiddenPhrases || [])],
+    promptCacheOptimized: llmConfig.promptCacheOptimized !== false,
+    smartProductFilterEnabled: llmConfig.smartProductFilterEnabled !== false,
+    maxProductsInPrompt: Math.max(1, Math.min(20, Math.round(llmConfig.maxProductsInPrompt ?? 5))),
     maxReplyChars: llmConfig.maxReplyChars,
     temperature: llmConfig.temperature,
     autoDraftMode: llmConfig.autoDraftMode,
@@ -1007,6 +1010,18 @@ export function applyConfigBundleImport(
           base.llmConfig = {
             ...base.llmConfig,
             ...cloneJson(inc),
+            promptCacheOptimized:
+              typeof inc.promptCacheOptimized === 'boolean'
+                ? inc.promptCacheOptimized
+                : base.llmConfig.promptCacheOptimized !== false,
+            smartProductFilterEnabled:
+              typeof inc.smartProductFilterEnabled === 'boolean'
+                ? inc.smartProductFilterEnabled
+                : base.llmConfig.smartProductFilterEnabled !== false,
+            maxProductsInPrompt:
+              typeof inc.maxProductsInPrompt === 'number'
+                ? Math.max(1, Math.min(20, Math.round(inc.maxProductsInPrompt)))
+                : Math.max(1, Math.min(20, Math.round(base.llmConfig.maxProductsInPrompt ?? 5))),
           };
           previews.push({
             section,

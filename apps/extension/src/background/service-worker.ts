@@ -14,7 +14,6 @@ import {
   computeOperatorKpi,
   convertLiveProductToKnowledgeItem,
   exportConfigBundle,
-  extractMentionedLinkNumbers,
   extractUserContext,
   filterRepliesByForbiddenPhrases,
   filterWarmupsByBuyerPerspective,
@@ -28,6 +27,7 @@ import {
   parseConfigBundle,
   parseDraftReplies,
   parseSseStream,
+  selectRelevantProductsForComment,
   type AssistantStateBundle,
   type BridgeWsMessage,
   type ChatMessagePayload,
@@ -1517,6 +1517,7 @@ async function executeSingleDirectLlmRequest(
   config: LlmConfig,
   messages: ChatMessagePayload[],
   routing?: { channel: 'primary' | 'fallback'; attempt: number },
+  extraMeta?: { matchedProductCount?: number; totalCatalogProductCount?: number },
 ): Promise<{
   ok: boolean;
   status: number;
@@ -1524,6 +1525,7 @@ async function executeSingleDirectLlmRequest(
   ttftMs?: number;
   completionTokens?: number;
   promptTokens?: number;
+  cachedPromptTokens?: number;
   reasoningTokens?: number;
   tokensPerSec?: number;
   tokensEstimated?: boolean;
@@ -1650,7 +1652,14 @@ async function executeSingleDirectLlmRequest(
       ttftMs: parsed.ttftMs,
       completionTokens: parsed.completionTokens,
       promptTokens: parsed.promptTokens,
+      cachedPromptTokens: parsed.cachedPromptTokens,
       reasoningTokens: parsed.reasoningTokens,
+      ...(extraMeta?.matchedProductCount !== undefined
+        ? { matchedProductCount: extraMeta.matchedProductCount }
+        : {}),
+      ...(extraMeta?.totalCatalogProductCount !== undefined
+        ? { totalCatalogProductCount: extraMeta.totalCatalogProductCount }
+        : {}),
       tokensPerSec: parsed.tokensPerSec,
       tokensEstimated: parsed.tokensEstimated,
       thinkingEnabled,
@@ -1673,6 +1682,7 @@ async function executeSingleDirectLlmRequest(
       ttftMs: parsed.ttftMs,
       completionTokens: parsed.completionTokens,
       promptTokens: parsed.promptTokens,
+      cachedPromptTokens: parsed.cachedPromptTokens,
       reasoningTokens: parsed.reasoningTokens,
       tokensPerSec: parsed.tokensPerSec,
       tokensEstimated: parsed.tokensEstimated,
@@ -1735,6 +1745,7 @@ async function executeDirectLlmRequest(
   config: LlmConfig,
   messages: ChatMessagePayload[],
   profiles: AssistantStateBundle['llmProfiles'],
+  extraMeta?: { matchedProductCount?: number; totalCatalogProductCount?: number },
 ) {
   const plan = buildLlmAttemptPlan(config, profiles);
   await syncDnrRulesForConfigs(plan.attempts.map((item) => item.config));
@@ -1742,10 +1753,16 @@ async function executeDirectLlmRequest(
 
   for (let index = 0; index < plan.attempts.length; index += 1) {
     const item = plan.attempts[index];
-    const result = await executeSingleDirectLlmRequest(kind, item.config, messages, {
-      channel: item.channel,
-      attempt: item.attempt,
-    });
+    const result = await executeSingleDirectLlmRequest(
+      kind,
+      item.config,
+      messages,
+      {
+        channel: item.channel,
+        attempt: item.attempt,
+      },
+      extraMeta,
+    );
     last = result;
     if (result.ok) {
       return {
@@ -1796,6 +1813,7 @@ async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult>
     ttftMs: res.ttftMs,
     completionTokens: res.completionTokens,
     promptTokens: res.promptTokens,
+    cachedPromptTokens: res.cachedPromptTokens,
     reasoningTokens: res.reasoningTokens,
     tokensPerSec: res.tokensPerSec,
     tokensEstimated: res.tokensEstimated,
@@ -1816,13 +1834,21 @@ async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult>
   };
 }
 
-function mergeLiveCatalogForDraft(
-  storeProducts: ProductItem[],
-  commentText: string,
-  extraContextText = '',
-): ProductItem[] {
+function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
+  products: ProductItem[];
+  explainingProductIds: string[];
+  explainingLinkIndices: number[];
+  hotProductIds: string[];
+} {
   const liveItems = liveProductsCache?.products || [];
-  if (liveItems.length === 0) return storeProducts;
+  if (liveItems.length === 0) {
+    return {
+      products: storeProducts,
+      explainingProductIds: [],
+      explainingLinkIndices: [],
+      hotProductIds: [],
+    };
+  }
 
   const merged = storeProducts.map((sp) => ({ ...sp }));
   const byLinkKey = new Map<string, number>();
@@ -1833,13 +1859,15 @@ function mergeLiveCatalogForDraft(
     if (p.douyinProductId) byProductId.set(p.douyinProductId.trim(), idx);
   });
 
-  const mentionedNums = new Set(
-    extractMentionedLinkNumbers(`${commentText || ''}\n${extraContextText || ''}`),
-  );
-  const extraLive: LiveConsoleProductItem[] = [];
-  let explainingIdx: number | undefined;
+  const explainingProductIds: string[] = [];
+  const explainingLinkIndices: number[] = [];
 
   for (const lp of liveItems) {
+    if (lp.isExplaining) {
+      if (lp.productId) explainingProductIds.push(lp.productId.trim());
+      if (lp.linkIndex > 0) explainingLinkIndices.push(lp.linkIndex);
+    }
+
     const existingIdx =
       (lp.productId ? byProductId.get(lp.productId.trim()) : undefined) ??
       (lp.linkIndex > 0 ? byLinkKey.get(String(lp.linkIndex)) : undefined);
@@ -1849,40 +1877,32 @@ function mergeLiveCatalogForDraft(
         updated.sellingPoints = updated.sellingPoints.includes('正在讲解')
           ? updated.sellingPoints
           : `【当前直播间镜头正在讲解此款】${updated.sellingPoints ? ` ${updated.sellingPoints}` : ''}`;
-        explainingIdx = existingIdx;
+        explainingProductIds.push(updated.id);
       }
       merged[existingIdx] = updated;
     } else {
-      extraLive.push(lp);
-    }
-  }
-
-  if (explainingIdx !== undefined && explainingIdx > 0) {
-    const [explainingProd] = merged.splice(explainingIdx, 1);
-    merged.unshift(explainingProd);
-  }
-
-  // Prioritize mentioned links, currently explaining link, and hot sellers, cap extras at 20
-  extraLive.sort((a, b) => {
-    const aMention = mentionedNums.has(a.linkIndex) ? 1 : 0;
-    const bMention = mentionedNums.has(b.linkIndex) ? 1 : 0;
-    if (aMention !== bMention) return bMention - aMention;
-    const aExp = a.isExplaining ? 1 : 0;
-    const bExp = b.isExplaining ? 1 : 0;
-    if (aExp !== bExp) return bExp - aExp;
-    return b.payOrderNum - a.payOrderNum || a.linkIndex - b.linkIndex;
-  });
-
-  for (const lp of extraLive.slice(0, 20)) {
-    const converted = convertLiveProductToKnowledgeItem(lp);
-    if (lp.isExplaining) {
-      converted.sellingPoints = `【当前直播间镜头正在讲解此款】${converted.sellingPoints ? ` ${converted.sellingPoints}` : ''}`;
-      merged.unshift(converted);
-    } else {
+      const converted = convertLiveProductToKnowledgeItem(lp);
+      if (lp.isExplaining) {
+        converted.sellingPoints = `【当前直播间镜头正在讲解此款】${converted.sellingPoints ? ` ${converted.sellingPoints}` : ''}`;
+        explainingProductIds.push(converted.id);
+      }
       merged.push(converted);
     }
   }
-  return merged;
+
+  const hotProductIds = [...liveItems]
+    .filter((lp) => lp.payOrderNum > 0 || lp.payOrderGmvYuan > 0)
+    .sort((a, b) => b.payOrderNum - a.payOrderNum || b.payOrderGmvYuan - a.payOrderGmvYuan)
+    .slice(0, 5)
+    .map((lp) => lp.productId.trim())
+    .filter(Boolean);
+
+  return {
+    products: merged,
+    explainingProductIds: [...new Set(explainingProductIds)],
+    explainingLinkIndices: [...new Set(explainingLinkIndices)],
+    hotProductIds,
+  };
 }
 
 async function handleLlmDraft(
@@ -1899,44 +1919,72 @@ async function handleLlmDraft(
           await getTopics(),
           state.llmConfig.contextWindowSize || 5,
         );
-  const effectiveProducts = mergeLiveCatalogForDraft(
-    state.products,
-    comment.text,
-    userContext.map((u) => u.text).join('\n'),
-  );
+  const catalogMeta = buildLiveDraftCatalog(state.products);
+  const combinedQuery = [...userContext.map((u) => u.text), comment.text].join(' ');
+  const smartEnabled = state.llmConfig.smartProductFilterEnabled !== false;
+  const maxProducts = Math.max(1, Math.min(20, Math.round(state.llmConfig.maxProductsInPrompt ?? 5)));
+  const selectionPreview = smartEnabled
+    ? selectRelevantProductsForComment(catalogMeta.products, combinedQuery, {
+        maxProducts,
+        explainingProductIds: catalogMeta.explainingProductIds,
+        explainingLinkIndices: catalogMeta.explainingLinkIndices,
+        hotProductIds: catalogMeta.hotProductIds,
+      })
+    : {
+        selected: catalogMeta.products.filter((p) => p.enabled),
+        totalEnabled: catalogMeta.products.filter((p) => p.enabled).length,
+      };
+  const matchedProductCount = selectionPreview.selected.length;
+  const totalCatalogProductCount = selectionPreview.totalEnabled;
 
   if (state.mode === 'bridge') {
     const proxied = await callServerLlm<LlmDraftResult>(state, '/api/llm/draft', {
       comment,
       faqs: state.faqs,
-      products: effectiveProducts,
+      products: selectionPreview.selected,
       knowledgeDocs: state.knowledgeDocs,
       llmConfig: state.llmConfig,
       llmProfiles: state.llmProfiles,
       userContext,
     });
     if (proxied) {
-      if (proxied.logEntry) await appendLlmLog(proxied.logEntry);
+      if (proxied.logEntry) {
+        await appendLlmLog({
+          ...proxied.logEntry,
+          matchedProductCount,
+          totalCatalogProductCount,
+        });
+      }
       if (proxied.ok && proxied.replies.length > 0) {
         await updateTopicRecord(comment.id, { aiDrafts: proxied.replies });
       }
-      return proxied;
+      return {
+        ...proxied,
+        matchedProductCount,
+        totalCatalogProductCount,
+      };
     }
   }
 
   const messages = buildModeratorMessages(
     comment,
     state.faqs,
-    effectiveProducts,
+    catalogMeta.products,
     state.llmConfig,
     userContext,
     state.knowledgeDocs,
+    {
+      explainingProductIds: catalogMeta.explainingProductIds,
+      explainingLinkIndices: catalogMeta.explainingLinkIndices,
+      hotProductIds: catalogMeta.hotProductIds,
+    },
   );
   const res = await executeDirectLlmRequest(
     'draft',
     state.llmConfig,
     messages,
     state.llmProfiles,
+    { matchedProductCount, totalCatalogProductCount },
   );
   const rawReplies = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
   const filtered = filterRepliesByForbiddenPhrases(rawReplies, state.llmConfig.forbiddenPhrases);
@@ -1964,7 +2012,10 @@ async function handleLlmDraft(
     ttftMs: res.ttftMs,
     completionTokens: res.completionTokens,
     promptTokens: res.promptTokens,
+    cachedPromptTokens: res.cachedPromptTokens,
     reasoningTokens: res.reasoningTokens,
+    matchedProductCount,
+    totalCatalogProductCount,
     tokensPerSec: res.tokensPerSec,
     tokensEstimated: res.tokensEstimated,
     thinkingEnabled: res.thinkingEnabled,
@@ -2045,6 +2096,7 @@ async function handleLlmWarmup(payload: {
     ttftMs: res.ttftMs,
     completionTokens: res.completionTokens,
     promptTokens: res.promptTokens,
+    cachedPromptTokens: res.cachedPromptTokens,
     reasoningTokens: res.reasoningTokens,
     tokensPerSec: res.tokensPerSec,
     tokensEstimated: res.tokensEstimated,

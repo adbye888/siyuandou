@@ -266,10 +266,11 @@ export function UsersView({
           </button>
         </div>
 
-        <table className="tbl">
-          <thead>
-            <tr>
-              <th>状态</th>
+        <div className="table-scroll" tabIndex={0} role="region" aria-label="团队账号清单">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>状态</th>
               <th>员工姓名</th>
               <th>登录账号</th>
               <th>角色</th>
@@ -564,6 +565,7 @@ export function UsersView({
             })}
           </tbody>
         </table>
+        </div>
       </div>
     </div>
   );
