@@ -1016,6 +1016,11 @@ export class AssistantDrawer {
     }
     if (this.keepaliveStatus && this.keepaliveStatus.pausedDurationSec > 0) {
       this.pillEl.append(el('span', 'pill-idle', `停${this.keepaliveStatus.pausedDurationSec}s`));
+    } else if (
+      this.keepaliveStatus?.lastRecoveredAt &&
+      Date.now() - this.keepaliveStatus.lastRecoveredAt < 60_000
+    ) {
+      this.pillEl.append(el('span', 'pill-badge', '已自动恢复'));
     } else if (this.state.idleWarmupConfig.enabled && idleSec >= this.state.idleWarmupConfig.idleSeconds) {
       this.pillEl.append(el('span', 'pill-idle', `静默${idleSec}s`));
     }
@@ -1543,11 +1548,22 @@ export class AssistantDrawer {
       return;
     }
 
-    for (const p of filtered.slice(0, 60)) {
+    container.appendChild(
+      el(
+        'div',
+        'muted',
+        q
+          ? `匹配 ${filtered.length} / ${this.liveProducts.length} 款直播商品`
+          : `共 ${this.liveProducts.length} 款直播商品（已全部展示）`,
+      ),
+    );
+
+    for (const p of filtered) {
       const card = el('div', 'console-product-card');
       if (p.thumbnailUrl) {
         const img = document.createElement('img');
         img.className = 'console-product-thumb';
+        img.loading = 'lazy';
         img.src = p.thumbnailUrl;
         img.alt = p.title;
         card.appendChild(img);

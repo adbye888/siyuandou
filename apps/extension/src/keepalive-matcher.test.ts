@@ -136,4 +136,121 @@ describe('pickBestResumeCandidate for Douyin idle pause popup', () => {
     expect(chosen?.ref).toBe('reload_btn');
     expect(chosen?.text).toBe('重新加载');
   });
+
+  it('picks "恢复" button in Douyin Live Control centered inactivity protection modal and ignores × close', () => {
+    const consoleViewport = { width: 1920, height: 1080 };
+    const keywords = createDefaultStreamKeepaliveConfig().promptKeywords;
+    const candidates: ResumeCandidateDescriptor<string>[] = [
+      makeCandidate('modal_close', {
+        text: '×',
+        ariaText: 'Close',
+        tagName: 'button',
+        cursorPointer: true,
+        inControlBar: false,
+        insidePauseCard: true,
+        rect: { left: 910, right: 932, top: 432, bottom: 454, width: 22, height: 22 },
+        selector: 'button.arco-modal-close-icon',
+      }),
+      makeCandidate('modal_title', {
+        text: '检测到您长时间未操作',
+        tagName: 'div',
+        inControlBar: false,
+        insidePauseCard: true,
+        rect: { left: 720, right: 900, top: 435, bottom: 460, width: 180, height: 25 },
+      }),
+      makeCandidate('modal_body', {
+        text: '为保障您的账号安全，系统已自动唤起保护机制',
+        tagName: 'div',
+        inControlBar: false,
+        insidePauseCard: true,
+        rect: { left: 720, right: 930, top: 472, bottom: 500, width: 210, height: 28 },
+      }),
+      makeCandidate('modal_recover_btn', {
+        text: '恢复',
+        tagName: 'button',
+        cursorPointer: true,
+        inControlBar: false,
+        insidePauseCard: true,
+        rect: { left: 840, right: 904, top: 520, bottom: 552, width: 64, height: 32 },
+        selector: 'button.ant-btn-primary',
+      }),
+    ];
+
+    const chosen = pickBestResumeCandidate(candidates, consoleViewport, null, keywords);
+    expect(chosen).not.toBeNull();
+    expect(chosen?.ref).toBe('modal_recover_btn');
+    expect(chosen?.text).toBe('恢复');
+  });
+
+  it('normalizes Ant/Arco space-inserted "恢 复" button text inside protection modal', () => {
+    const consoleViewport = { width: 1920, height: 1080 };
+    const keywords = createDefaultStreamKeepaliveConfig().promptKeywords;
+    const candidates: ResumeCandidateDescriptor<string>[] = [
+      makeCandidate('modal_spaced_recover', {
+        text: '恢 复',
+        tagName: 'button',
+        cursorPointer: true,
+        inControlBar: false,
+        insidePauseCard: true,
+        rect: { left: 840, right: 904, top: 520, bottom: 552, width: 64, height: 32 },
+      }),
+    ];
+
+    const chosen = pickBestResumeCandidate(candidates, consoleViewport, null, keywords);
+    expect(chosen?.ref).toBe('modal_spaced_recover');
+    expect(chosen?.text).toBe('恢复');
+  });
+
+  it('never clicks bare "恢复" or close/cancel buttons outside or inside non-recovery flows', () => {
+    const consoleViewport = { width: 1920, height: 1080 };
+    const keywords = createDefaultStreamKeepaliveConfig().promptKeywords;
+
+    const outsideCandidates: ResumeCandidateDescriptor<string>[] = [
+      makeCandidate('outside_recover', {
+        text: '恢复',
+        tagName: 'button',
+        cursorPointer: true,
+        inControlBar: false,
+        insidePauseCard: false,
+        dedicatedRecoveryControl: false,
+        rect: { left: 840, right: 904, top: 520, bottom: 552, width: 64, height: 32 },
+      }),
+      makeCandidate('outside_restore_default', {
+        text: '恢复默认',
+        tagName: 'button',
+        cursorPointer: true,
+        inControlBar: false,
+        insidePauseCard: false,
+        rect: { left: 200, right: 280, top: 700, bottom: 730, width: 80, height: 30 },
+      }),
+    ];
+    expect(pickBestResumeCandidate(outsideCandidates, consoleViewport, null, keywords)).toBeNull();
+
+    const destructiveModalCandidates: ResumeCandidateDescriptor<string>[] = [
+      makeCandidate('modal_close_word', {
+        text: '关闭',
+        tagName: 'button',
+        inControlBar: false,
+        insidePauseCard: true,
+        rect: { left: 840, right: 904, top: 520, bottom: 552, width: 64, height: 32 },
+      }),
+      makeCandidate('modal_cancel', {
+        text: '取消',
+        tagName: 'button',
+        inControlBar: false,
+        insidePauseCard: true,
+        rect: { left: 760, right: 824, top: 520, bottom: 552, width: 64, height: 32 },
+      }),
+      makeCandidate('modal_stop_live', {
+        text: '下播',
+        tagName: 'button',
+        inControlBar: false,
+        insidePauseCard: true,
+        rect: { left: 910, right: 974, top: 520, bottom: 552, width: 64, height: 32 },
+      }),
+    ];
+    expect(
+      pickBestResumeCandidate(destructiveModalCandidates, consoleViewport, null, keywords),
+    ).toBeNull();
+  });
 });

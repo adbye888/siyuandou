@@ -2,6 +2,7 @@ import { normalizeText } from './matcher.js';
 import {
   DEFAULT_PROMPT_VARIABLES,
   generateId,
+  mergeKeepalivePromptKeywords,
   normalizeStateBundle,
 } from './presets.js';
 import type {
@@ -1088,12 +1089,13 @@ export function applyConfigBundleImport(
               : {
                   ...base.streamKeepaliveConfig,
                   ...cloneJson(inc),
-                  promptKeywords: [
-                    ...new Set([
+                  promptKeywords: mergeKeepalivePromptKeywords(
+                    [
                       ...(base.streamKeepaliveConfig.promptKeywords || []),
                       ...(inc.promptKeywords || []),
-                    ]),
-                  ],
+                    ],
+                    base.streamKeepaliveConfig.promptKeywords || [],
+                  ),
                 };
           previews.push({
             section,

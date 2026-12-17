@@ -330,7 +330,7 @@ export interface StreamPauseSample {
   roomId: string;
   roomTitle: string;
   pausedDurationSec: number;
-  trigger: 'bottom-left-prompt' | 'video-error' | 'comment-stall' | 'manual-pulse';
+  trigger: 'bottom-left-prompt' | 'console-idle-modal' | 'video-error' | 'comment-stall' | 'manual-pulse';
   promptText?: string;
   promptSelector?: string;
   actionTaken: string;
@@ -347,6 +347,7 @@ export interface StreamKeepaliveStatus {
   lastPromptText?: string;
   lastAction?: string;
   lastActionAt?: number;
+  lastRecoveredAt?: number;
   updatedAt: number;
 }
 
@@ -1092,6 +1093,8 @@ export interface LlmLogEntry {
   promptTokens?: number;
   cachedPromptTokens?: number;
   reasoningTokens?: number;
+  systemPrefixHash?: string;
+  systemPrefixTokens?: number;
   matchedProductCount?: number;
   totalCatalogProductCount?: number;
   tokensPerSec?: number;
@@ -1162,6 +1165,8 @@ export interface LlmDraftResult {
   promptTokens?: number;
   cachedPromptTokens?: number;
   reasoningTokens?: number;
+  systemPrefixHash?: string;
+  systemPrefixTokens?: number;
   matchedProductCount?: number;
   totalCatalogProductCount?: number;
   tokensPerSec?: number;
@@ -1175,6 +1180,26 @@ export interface LlmDraftResult {
   usedFallback?: boolean;
   channel?: 'primary' | 'fallback';
   attempts?: number;
+}
+
+export interface LlmCacheTestRoundMetrics {
+  promptTokens?: number;
+  cachedPromptTokens?: number;
+  ttftMs?: number;
+  latencyMs: number;
+}
+
+export interface LlmCacheTestResult {
+  ok: boolean;
+  model: string;
+  prefixHash: string;
+  prefixTokens: number;
+  prefixMatched: boolean;
+  round1: LlmCacheTestRoundMetrics;
+  round2: LlmCacheTestRoundMetrics;
+  hitRatePct: number;
+  diagnosis: string;
+  error?: string;
 }
 
 export interface FillResult {

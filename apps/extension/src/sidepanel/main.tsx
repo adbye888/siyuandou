@@ -54,6 +54,7 @@ import {
   type KnowledgeDocItem,
   type LiveConsoleMetricsSnapshot,
   type LiveConsoleProductItem,
+  type LlmCacheTestResult,
   type LlmDraftResult,
   type LlmLogEntry,
   type LlmTestResult,
@@ -174,6 +175,8 @@ function SidePanelApp() {
   const [copyBusy, setCopyBusy] = useState(false);
   const [testResult, setTestResult] = useState<LlmTestResult | null>(null);
   const [testingLlm, setTestingLlm] = useState(false);
+  const [cacheTestLoading, setCacheTestLoading] = useState(false);
+  const [cacheTestResult, setCacheTestResult] = useState<LlmCacheTestResult | null>(null);
   const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
   const [tabAccess, setTabAccess] = useState<'checking' | 'allowed' | 'blocked'>('checking');
   const [modeGateOpen, setModeGateOpen] = useState(true);
@@ -900,7 +903,7 @@ function SidePanelApp() {
             {isConsoleMode ? (
               <div className="sp-console-banner">
                 <div className="sp-between">
-                  <div className="sp-row">
+                  <div className="sp-row wrap">
                     <span className="sp-console-pill">直播中控台 · 管理员模式</span>
                     <span
                       className={`sp-console-pill ${
@@ -909,17 +912,43 @@ function SidePanelApp() {
                     >
                       {roomStatus.consoleVideoMode === 'video' ? '有画面模式' : '无画面模式'}
                     </span>
+                    <span
+                      className={`sp-console-pill ${
+                        state.streamKeepaliveConfig.enabled ? 'video' : ''
+                      }`}
+                      title={keepaliveStatus?.lastAction || '自动监测「检测到您长时间未操作」弹窗并点「恢复」'}
+                    >
+                      {!state.streamKeepaliveConfig.enabled
+                        ? '保活已关闭'
+                        : keepaliveStatus?.lastRecoveredAt &&
+                            Date.now() - keepaliveStatus.lastRecoveredAt < 120_000
+                          ? '已自动恢复'
+                          : '防闲置保活中'}
+                    </span>
                   </div>
-                  <button
-                    className="sp-btn"
-                    onClick={() =>
-                      void sendMessage('REFRESH_CONSOLE_DATA').then(() =>
-                        notify('已触发中控台商品与累计指标刷新'),
-                      )
-                    }
-                  >
-                    刷新数据
-                  </button>
+                  <div className="sp-row">
+                    <button
+                      className="sp-btn"
+                      title="手动触发检查保护弹窗并发送防闲置心跳"
+                      onClick={() =>
+                        void sendMessage('STREAM_KEEPALIVE_CMD', { action: 'recover_now' }).then(
+                          () => notify('已检查保护弹窗并刷新中控台消息/指标'),
+                        )
+                      }
+                    >
+                      点恢复
+                    </button>
+                    <button
+                      className="sp-btn"
+                      onClick={() =>
+                        void sendMessage('REFRESH_CONSOLE_DATA').then(() =>
+                          notify('已触发中控台商品与累计指标刷新'),
+                        )
+                      }
+                    >
+                      刷新数据
+                    </button>
+                  </div>
                 </div>
                 {liveMetrics && (
                   <div className="sp-console-metrics">
@@ -1051,39 +1080,53 @@ function SidePanelApp() {
       )}
 
       <div className="sp-body">
-        {page === 'workspace' && isConsoleMode && consoleSubTab === 'products' && (
-          <>
-            <div className="sp-row">
-              <input
-                className="sp-input"
-                placeholder="搜链接编号 / 商品标题 / 商品ID..."
-                value={productSearchQuery}
-                onChange={(e) => setProductSearchQuery(e.target.value)}
-              />
-              <button
-                className="sp-btn primary"
-                style={{ whiteSpace: 'nowrap' }}
-                onClick={() =>
-                  void sendMessage('REFRESH_CONSOLE_DATA').then(() => notify('已刷新中控台直播商品'))
-                }
-              >
-                刷新
-              </button>
-            </div>
-            {liveProducts
-              .filter((p) => {
-                const q = productSearchQuery.trim().toLowerCase();
-                return (
-                  !q ||
-                  p.title.toLowerCase().includes(q) ||
-                  p.linkNo.toLowerCase().includes(q) ||
-                  p.productId.toLowerCase().includes(q)
-                );
-              })
-              .slice(0, 60)
-              .map((p) => (
+        {page === 'workspace' && isConsoleMode && consoleSubTab === 'products' && (() => {
+          const q = productSearchQuery.trim().toLowerCase();
+          const filteredLiveProducts = liveProducts.filter(
+            (p) =>
+              !q ||
+              p.title.toLowerCase().includes(q) ||
+              p.linkNo.toLowerCase().includes(q) ||
+              p.productId.toLowerCase().includes(q),
+          );
+          return (
+            <>
+              <div className="sp-row">
+                <input
+                  className="sp-input"
+                  placeholder="搜链接编号 / 商品标题 / 商品ID..."
+                  value={productSearchQuery}
+                  onChange={(e) => setProductSearchQuery(e.target.value)}
+                />
+                {q && (
+                  <button
+                    className="sp-btn"
+                    style={{ whiteSpace: 'nowrap' }}
+                    onClick={() => setProductSearchQuery('')}
+                  >
+                    清空
+                  </button>
+                )}
+                <button
+                  className="sp-btn primary"
+                  style={{ whiteSpace: 'nowrap' }}
+                  onClick={() =>
+                    void sendMessage('REFRESH_CONSOLE_DATA').then(() => notify('已刷新中控台直播商品'))
+                  }
+                >
+                  刷新
+                </button>
+              </div>
+              <div className="sp-between sp-muted">
+                <span>
+                  {q
+                    ? `匹配 ${filteredLiveProducts.length} / ${liveProducts.length} 款直播商品`
+                    : `共 ${liveProducts.length} 款直播商品（已全部展示）`}
+                </span>
+              </div>
+              {filteredLiveProducts.map((p) => (
                 <div key={`${p.productId}_${p.linkIndex}`} className="sp-console-product">
-                  {p.thumbnailUrl && <img src={p.thumbnailUrl} alt={p.title} />}
+                  {p.thumbnailUrl && <img src={p.thumbnailUrl} alt={p.title} loading="lazy" />}
                   <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 3 }}>
                     <div className="sp-row wrap">
                       <span className="sp-tag q">{p.linkNo}</span>
@@ -1113,13 +1156,17 @@ function SidePanelApp() {
                   </div>
                 </div>
               ))}
-            {liveProducts.length === 0 && (
-              <div className="sp-card sp-muted">
-                暂未获取到中控台直播商品，请确认中控台“直播商品”已加载后点击上方刷新。
-              </div>
-            )}
-          </>
-        )}
+              {liveProducts.length === 0 && (
+                <div className="sp-card sp-muted">
+                  暂未获取到中控台直播商品，请确认中控台“直播商品”已加载后点击上方刷新。
+                </div>
+              )}
+              {liveProducts.length > 0 && filteredLiveProducts.length === 0 && (
+                <div className="sp-card sp-muted">未找到匹配「{productSearchQuery}」的商品。</div>
+              )}
+            </>
+          );
+        })()}
 
         {page === 'workspace' && showAdminPane && (!isConsoleMode || consoleSubTab === 'comments') && (
           <>
@@ -3056,7 +3103,7 @@ function SidePanelApp() {
             </div>
 
             <div className="sp-card">
-              <strong>直播画面防断流保活与暂停断流测算</strong>
+              <strong>直播防断流 / 中控台防闲置保活</strong>
               <div className="sp-row wrap">
                 <label className="sp-row sp-muted">
                   <input
@@ -3072,7 +3119,7 @@ function SidePanelApp() {
                       })
                     }
                   />
-                  点左下角恢复
+                  自动点恢复（含中控台保护弹窗）
                 </label>
                 <label className="sp-row sp-muted">
                   <input
@@ -3088,7 +3135,7 @@ function SidePanelApp() {
                       })
                     }
                   />
-                  定时播几秒保活
+                  定时防闲置保活
                 </label>
                 <label className="sp-row sp-muted">
                   <input
@@ -3137,6 +3184,16 @@ function SidePanelApp() {
                   <button
                     className="sp-btn"
                     onClick={() =>
+                      void sendMessage('STREAM_KEEPALIVE_CMD', { action: 'recover_now' }).then(() =>
+                        notify('已触发检查并点击保护恢复按钮'),
+                      )
+                    }
+                  >
+                    点恢复
+                  </button>
+                  <button
+                    className="sp-btn"
+                    onClick={() =>
                       void sendMessage('STREAM_KEEPALIVE_CMD', { action: 'pulse_now' })
                     }
                   >
@@ -3152,7 +3209,7 @@ function SidePanelApp() {
               </div>
             </div>
 
-            {llmLogs.length > 0 && (
+            {(llmLogs.length > 0 || cacheTestResult !== null) && (
               <div className="sp-card">
                 <div className="sp-between">
                   <strong>
@@ -3162,27 +3219,65 @@ function SidePanelApp() {
                       ? ` · 缓存命中 ${llmMetrics.cacheHitRatePct || 0}%`
                       : ''}
                   </strong>
-                  <button
-                    className="sp-btn"
-                    onClick={async () => {
-                      await sendMessage('CLEAR_LOGS');
-                      setLlmLogs([]);
-                    }}
-                  >
-                    清空
-                  </button>
+                  <div className="sp-row">
+                    <button
+                      className="sp-btn primary"
+                      disabled={cacheTestLoading}
+                      title="连续发送 2 条同前缀问题实测接口是否支持 KV Prefix Cache"
+                      onClick={async () => {
+                        setCacheTestLoading(true);
+                        try {
+                          const res = await sendMessage<LlmCacheTestResult>('LLM_CACHE_TEST');
+                          setCacheTestResult(res);
+                          const init = await sendMessage<{ llmLogs?: LlmLogEntry[] }>('GET_INIT_DATA');
+                          if (init?.llmLogs) setLlmLogs(init.llmLogs);
+                        } finally {
+                          setCacheTestLoading(false);
+                        }
+                      }}
+                    >
+                      {cacheTestLoading ? '测缓存中...' : '测缓存命中'}
+                    </button>
+                    <button
+                      className="sp-btn"
+                      onClick={async () => {
+                        await sendMessage('CLEAR_LOGS');
+                        setLlmLogs([]);
+                        setCacheTestResult(null);
+                      }}
+                    >
+                      清空
+                    </button>
+                  </div>
                 </div>
+                {cacheTestResult && (
+                  <div className="sp-subbox">
+                    <span className={`sp-tag ${cacheTestResult.hitRatePct > 0 ? 'ok' : 'amber'}`}>
+                      {cacheTestResult.model} · 前缀 #{cacheTestResult.prefixHash || '-'} (~
+                      {cacheTestResult.prefixTokens} tok) · R1 输入{' '}
+                      {cacheTestResult.round1.promptTokens ?? '-'} (缓存{' '}
+                      {cacheTestResult.round1.cachedPromptTokens ?? 0}) → R2 输入{' '}
+                      {cacheTestResult.round2.promptTokens ?? '-'} (缓存{' '}
+                      {cacheTestResult.round2.cachedPromptTokens ?? 0})
+                    </span>
+                    <span className="sp-muted">{cacheTestResult.diagnosis}</span>
+                  </div>
+                )}
                 {llmLogs.slice(0, 6).map((l) => (
                   <div key={l.id} className="sp-subbox">
                     <span className={`sp-tag ${l.ok ? 'ok' : ''}`}>
-                      {l.kind} · {l.status || 'ERR'} · 首字 {l.ttftMs ?? l.latencyMs}ms ·{' '}
-                      {l.tokensPerSec ?? 0} tok/s
+                      {l.kind}
+                      {l.model ? `(${l.model.split('/').pop()})` : ''} · {l.status || 'ERR'} · 首字{' '}
+                      {l.ttftMs ?? l.latencyMs}ms · {l.tokensPerSec ?? 0} tok/s
                       {typeof l.promptTokens === 'number'
                         ? ` · 输入 ${l.promptTokens}${typeof l.cachedPromptTokens === 'number' ? ` (缓存 ${l.cachedPromptTokens})` : ''}`
                         : ''}
                       {typeof l.matchedProductCount === 'number' &&
                       typeof l.totalCatalogProductCount === 'number'
                         ? ` · 筛 ${l.matchedProductCount}/${l.totalCatalogProductCount}款`
+                        : ''}
+                      {l.systemPrefixHash
+                        ? ` · 前缀 #${l.systemPrefixHash}(~${l.systemPrefixTokens ?? 0})`
                         : ''}
                     </span>
                     {l.error && <span style={{ color: '#fca5a5' }}>{l.error}</span>}

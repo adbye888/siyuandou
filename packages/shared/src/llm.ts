@@ -581,7 +581,7 @@ function formatStaticKnowledgeDocsBlock(docs: KnowledgeDocItem[], maxItems = 16)
 
 function formatStaticFaqBlock(
   faqs: FaqItem[],
-  maxItems = 24,
+  maxItems = 40,
 ): { text: string; includedIds: Set<string> } {
   const enabledFaqs = faqs.filter((f) => f.enabled);
   if (enabledFaqs.length === 0) return { text: '', includedIds: new Set() };
@@ -994,7 +994,7 @@ export function buildModeratorMessages(
     ? formatStaticKnowledgeDocsBlock(knowledgeDocs, 16)
     : '';
   const staticFaqs = enabledVariables.has('matched_faqs')
-    ? formatStaticFaqBlock(faqs, 24)
+    ? formatStaticFaqBlock(faqs, 40)
     : { text: '', includedIds: new Set<string>() };
 
   const systemParts = [
@@ -1134,7 +1134,7 @@ export function buildWarmupMessages(
     ? formatStaticKnowledgeDocsBlock(knowledgeDocs, 16)
     : '';
   const staticFaqs = enabledVariables.has('matched_faqs')
-    ? formatStaticFaqBlock(faqs, 24)
+    ? formatStaticFaqBlock(faqs, 40)
     : { text: '', includedIds: new Set<string>() };
 
   const systemParts = [
@@ -1253,6 +1253,57 @@ export function parseDraftReplies(rawText: string, maxChars = 60): string[] {
   return lines.slice(0, 3);
 }
 
+export function extractCachedPromptTokens(usage: unknown): number | undefined {
+  if (!usage || typeof usage !== 'object') return undefined;
+  const u = usage as {
+    cached_tokens?: unknown;
+    prompt_cache_hit_tokens?: unknown;
+    cache_read_input_tokens?: unknown;
+    prompt_tokens_details?: {
+      cached_tokens?: unknown;
+      cache_read_tokens?: unknown;
+    };
+    input_tokens_details?: {
+      cached_tokens?: unknown;
+      cache_read_tokens?: unknown;
+    };
+  };
+  const candidates = [
+    u.prompt_tokens_details?.cached_tokens,
+    u.prompt_tokens_details?.cache_read_tokens,
+    u.input_tokens_details?.cached_tokens,
+    u.input_tokens_details?.cache_read_tokens,
+    u.prompt_cache_hit_tokens,
+    u.cache_read_input_tokens,
+    u.cached_tokens,
+  ];
+  const valid = candidates.filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0,
+  );
+  return valid.length > 0 ? Math.max(...valid) : undefined;
+}
+
+export function computePromptPrefixSignature(messages: ChatMessagePayload[]): {
+  hash: string;
+  tokens: number;
+} {
+  const sysText = (messages || [])
+    .filter((m) => m.role === 'system' && typeof m.content === 'string')
+    .map((m) => m.content)
+    .join('\n\n')
+    .trim();
+  if (!sysText) return { hash: '', tokens: 0 };
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < sysText.length; i += 1) {
+    hash ^= sysText.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return {
+    hash: (hash >>> 0).toString(16).padStart(8, '0').slice(0, 6),
+    tokens: estimateTokenCount(sysText),
+  };
+}
+
 export interface ExtractedCompletionResponse {
   content: string;
   reasoning: string;
@@ -1324,11 +1375,7 @@ export function extractCompletionResponse(payload: unknown): ExtractedCompletion
   const reasoning = reasoningParts.join('\n').trim();
 
   const promptTokens = typeof p?.usage?.prompt_tokens === 'number' ? p.usage.prompt_tokens : undefined;
-  const rawCached =
-    p?.usage?.prompt_tokens_details?.cached_tokens ??
-    p?.usage?.prompt_cache_hit_tokens ??
-    p?.usage?.cache_read_input_tokens;
-  const cachedPromptTokens = typeof rawCached === 'number' ? rawCached : undefined;
+  const cachedPromptTokens = extractCachedPromptTokens(p?.usage);
   const rawCompletionTokens =
     typeof p?.usage?.completion_tokens === 'number' ? p.usage.completion_tokens : undefined;
   const reasoningTokens =
@@ -1456,11 +1503,11 @@ export async function parseSseStream(response: Response, startedAt: number): Pro
 
     if (chunk.usage) {
       if (typeof chunk.usage.prompt_tokens === 'number') promptTokens = chunk.usage.prompt_tokens;
-      const chunkCached =
-        chunk.usage.prompt_tokens_details?.cached_tokens ??
-        chunk.usage.prompt_cache_hit_tokens ??
-        chunk.usage.cache_read_input_tokens;
-      if (typeof chunkCached === 'number') cachedPromptTokens = chunkCached;
+      const chunkCached = extractCachedPromptTokens(chunk.usage);
+      if (chunkCached !== undefined) {
+        cachedPromptTokens =
+          cachedPromptTokens === undefined ? chunkCached : Math.max(cachedPromptTokens, chunkCached);
+      }
       if (typeof chunk.usage.completion_tokens === 'number') {
         usageCompletionTokens = chunk.usage.completion_tokens;
       }

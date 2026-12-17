@@ -976,6 +976,29 @@ export function createDefaultCloudSyncConfig(): CloudSyncConfig {
   };
 }
 
+const REQUIRED_CONSOLE_KEEPALIVE_KEYWORDS = [
+  '检测到您长时间未操作',
+  '长时间未操作',
+  '自动唤起保护机制',
+  '保障您的账号安全',
+] as const;
+
+export function mergeKeepalivePromptKeywords(
+  saved: string[] | undefined,
+  defaults: string[],
+): string[] {
+  const base = Array.isArray(saved) && saved.length > 0 ? saved : defaults;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of [...base, ...REQUIRED_CONSOLE_KEEPALIVE_KEYWORDS]) {
+    const trimmed = String(item ?? '').trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export function createDefaultStreamKeepaliveConfig(): StreamKeepaliveConfig {
   return {
     enabled: true,
@@ -1002,6 +1025,10 @@ export function createDefaultStreamKeepaliveConfig(): StreamKeepaliveConfig {
       '长时间未',
       '连接已断开',
       '暂停播放',
+      '检测到您长时间未操作',
+      '长时间未操作',
+      '自动唤起保护机制',
+      '保障您的账号安全',
     ],
     customPromptSelector: '',
   };
@@ -1520,11 +1547,10 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
     streamKeepaliveConfig: {
       ...defaults.streamKeepaliveConfig,
       ...(raw.streamKeepaliveConfig ?? {}),
-      promptKeywords:
-        Array.isArray(raw.streamKeepaliveConfig?.promptKeywords) &&
-        raw.streamKeepaliveConfig.promptKeywords.length > 0
-          ? [...raw.streamKeepaliveConfig.promptKeywords]
-          : [...defaults.streamKeepaliveConfig.promptKeywords],
+      promptKeywords: mergeKeepalivePromptKeywords(
+        raw.streamKeepaliveConfig?.promptKeywords,
+        defaults.streamKeepaliveConfig.promptKeywords,
+      ),
     },
     streamPauseSamples: Array.isArray(raw.streamPauseSamples)
       ? raw.streamPauseSamples.slice(0, 30)
@@ -1577,11 +1603,10 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
         streamKeepaliveConfig: {
           ...defaults.streamKeepaliveConfig,
           ...(s.streamKeepaliveConfig ?? {}),
-          promptKeywords:
-            Array.isArray(s.streamKeepaliveConfig?.promptKeywords) &&
-            s.streamKeepaliveConfig.promptKeywords.length > 0
-              ? [...s.streamKeepaliveConfig.promptKeywords]
-              : [...defaults.streamKeepaliveConfig.promptKeywords],
+          promptKeywords: mergeKeepalivePromptKeywords(
+            s.streamKeepaliveConfig?.promptKeywords,
+            defaults.streamKeepaliveConfig.promptKeywords,
+          ),
         },
         llmOverride: {
           ...createStoreLlmOverride(mergedLlmConfig, activeProfileId),

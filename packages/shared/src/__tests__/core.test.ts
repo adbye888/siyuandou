@@ -20,6 +20,7 @@ import {
   classifyTopics,
   computeOperatorKpi,
   computeOrderDeltas,
+  computePromptPrefixSignature,
   convertLiveProductToKnowledgeItem,
   copyStoreLibraryBetweenStores,
   createDefaultLlmConfig,
@@ -37,6 +38,7 @@ import {
   exportOperatorKpiToCsv,
   exportTopicsToCsv,
   exportTopicsToMarkdown,
+  extractCachedPromptTokens,
   extractCompletionResponse,
   extractMentionedLinkNumbers,
   extractUserContext,
@@ -1662,5 +1664,73 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(summary.totalPromptTokens).toBe(2000);
     expect(summary.totalCachedPromptTokens).toBe(1600);
     expect(summary.cacheHitRatePct).toBe(80);
+  });
+
+  it('prefers non-zero prompt_cache_hit_tokens over cached_tokens=0, preserves SSE peak, computes prefix signature, and merges console keepalive keywords', async () => {
+    // 1. Gateway returns prompt_tokens_details.cached_tokens=0 alongside prompt_cache_hit_tokens=1856
+    expect(
+      extractCachedPromptTokens({
+        prompt_tokens: 2400,
+        prompt_tokens_details: { cached_tokens: 0 },
+        prompt_cache_hit_tokens: 1856,
+      }),
+    ).toBe(1856);
+
+    // 2. SSE trailing chunk with cached_tokens=0 must not overwrite earlier 1600 cache hit
+    const sseBody = [
+      'data: {"choices":[{"delta":{"content":"{\\"replies\\":[\\"亲，有现货\\"]}"}}],"usage":{"prompt_tokens":2200,"prompt_cache_hit_tokens":1600}}\n\n',
+      'data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":2200,"completion_tokens":18,"prompt_tokens_details":{"cached_tokens":0}}}\n\n',
+      'data: [DONE]\n\n',
+    ].join('');
+    const sseResp = new Response(sseBody, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+    const parsed = await parseSseStream(sseResp, Date.now() - 10);
+    expect(parsed.cachedPromptTokens).toBe(1600);
+
+    // 3. computePromptPrefixSignature stays identical across questions and changes on system prompt edit
+    const state = createDefaultStateBundle();
+    const m1 = buildModeratorMessages(
+      { author: '买家A', text: '1号链接尺寸多大？', topics: ['尺寸规格'] },
+      state.faqs,
+      state.products,
+      state.llmConfig,
+      [],
+      state.knowledgeDocs,
+    );
+    const m2 = buildModeratorMessages(
+      { author: '买家B', text: '2号链接发什么快递？', topics: ['物流发货'] },
+      state.faqs,
+      state.products,
+      state.llmConfig,
+      [],
+      state.knowledgeDocs,
+    );
+    const m3 = buildModeratorMessages(
+      { author: '买家B', text: '2号链接发什么快递？', topics: ['物流发货'] },
+      state.faqs,
+      state.products,
+      { ...state.llmConfig, systemPrompt: `${state.llmConfig.systemPrompt}\n新增规则` },
+      [],
+      state.knowledgeDocs,
+    );
+    const sig1 = computePromptPrefixSignature(m1);
+    const sig2 = computePromptPrefixSignature(m2);
+    const sig3 = computePromptPrefixSignature(m3);
+    expect(sig1.hash).toBeTruthy();
+    expect(sig1.hash).toBe(sig2.hash);
+    expect(sig1.hash).not.toBe(sig3.hash);
+
+    // 4. Legacy saved streamKeepaliveConfig inherits Live Control protection modal keywords automatically
+    const migrated = normalizeStateBundle({
+      streamKeepaliveConfig: {
+        ...state.streamKeepaliveConfig,
+        promptKeywords: ['继续播放'],
+      },
+    });
+    expect(migrated.streamKeepaliveConfig.promptKeywords).toContain('继续播放');
+    expect(migrated.streamKeepaliveConfig.promptKeywords).toContain('检测到您长时间未操作');
+    expect(migrated.streamKeepaliveConfig.promptKeywords).toContain('自动唤起保护机制');
   });
 });

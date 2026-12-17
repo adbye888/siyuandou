@@ -475,6 +475,7 @@ async function bootstrap(): Promise<void> {
   if (pageMode === 'live_control') {
     liveControlObserver = new LiveControlObserver({
       onComment: (comment) => {
+        keepalive?.notifyCommentReceived(comment.timestamp);
         if (port) {
           try {
             port.postMessage({ type: 'COMMENT_CAPTURED', payload: comment });
@@ -544,8 +545,38 @@ async function bootstrap(): Promise<void> {
     });
 
   if (pageMode === 'live_control') {
+    keepalive = new DouyinStreamKeepalive(currentState.streamKeepaliveConfig, {
+      pageMode: 'live_control',
+      getRoomMeta: () =>
+        liveControlObserver?.getRoomMeta() ?? {
+          roomId: 'live-control',
+          roomTitle: '抖音直播中控台',
+          url: location.href,
+        },
+      onStatusChange: (status) => {
+        drawer?.setKeepaliveStatus(status);
+        try {
+          port?.postMessage({ type: 'STREAM_KEEPALIVE_STATUS', payload: status });
+        } catch {
+          // wait for reconnect
+        }
+      },
+      onSample: (sample) => {
+        try {
+          port?.postMessage({ type: 'STREAM_KEEPALIVE_SAMPLE', payload: sample });
+        } catch {
+          // wait for reconnect
+        }
+      },
+      onRecovered: () => {
+        liveControlObserver?.keepLatestMessagesNow();
+        void liveControlObserver?.refreshSnapshotNow();
+        drawer?.resetInteractionTimer();
+      },
+    });
     connectPort();
     liveControlObserver?.start();
+    keepalive.start();
     return;
   }
 

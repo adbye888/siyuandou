@@ -12,6 +12,7 @@ import {
   buildWarmupMessages,
   classifyFillActionType,
   computeOperatorKpi,
+  computePromptPrefixSignature,
   convertLiveProductToKnowledgeItem,
   exportConfigBundle,
   extractUserContext,
@@ -46,6 +47,7 @@ import {
   type KpiTargetsConfig,
   type LiveConsoleMetricsSnapshot,
   type LiveConsoleProductItem,
+  type LlmCacheTestResult,
   type LlmConfig,
   type LlmDraftResult,
   type LlmLogEntry,
@@ -77,6 +79,10 @@ const STORAGE_KEYS = {
   kpiEvents: 'kpiEventsData',
   preconfigApplied: 'preconfigAppliedData',
 } as const;
+
+const SESSION_LIVE_PRODUCTS_KEY = 'douyin_live_products_cache_v1';
+const SESSION_LIVE_METRICS_KEY = 'douyin_live_metrics_cache_v1';
+const SESSION_CACHE_TTL_MS = 12 * 3600_000;
 
 const DNR_RULE_ID = 9001;
 
@@ -175,6 +181,60 @@ let liveMetricsCache: {
   snapshot: LiveConsoleMetricsSnapshot;
   updatedAt: number;
 } | null = null;
+let liveConsoleCachesHydrated = false;
+
+async function saveLiveProductsCache(
+  cache: typeof liveProductsCache,
+): Promise<void> {
+  try {
+    if (!cache || !chrome.storage?.session) return;
+    await chrome.storage.session.set({ [SESSION_LIVE_PRODUCTS_KEY]: cache });
+  } catch {
+    // Ignore session storage errors in restricted environments
+  }
+}
+
+async function saveLiveMetricsCache(
+  cache: typeof liveMetricsCache,
+): Promise<void> {
+  try {
+    if (!cache || !chrome.storage?.session) return;
+    await chrome.storage.session.set({ [SESSION_LIVE_METRICS_KEY]: cache });
+  } catch {
+    // Ignore session storage errors in restricted environments
+  }
+}
+
+async function ensureLiveConsoleCachesLoaded(): Promise<void> {
+  if (liveConsoleCachesHydrated) return;
+  liveConsoleCachesHydrated = true;
+  try {
+    if (!chrome.storage?.session) return;
+    const raw = await chrome.storage.session.get([
+      SESSION_LIVE_PRODUCTS_KEY,
+      SESSION_LIVE_METRICS_KEY,
+    ]);
+    const now = Date.now();
+    const cachedProducts = raw[SESSION_LIVE_PRODUCTS_KEY] as typeof liveProductsCache | undefined;
+    if (
+      !liveProductsCache &&
+      cachedProducts?.products?.length &&
+      now - (cachedProducts.updatedAt || 0) < SESSION_CACHE_TTL_MS
+    ) {
+      liveProductsCache = cachedProducts;
+    }
+    const cachedMetrics = raw[SESSION_LIVE_METRICS_KEY] as typeof liveMetricsCache | undefined;
+    if (
+      !liveMetricsCache &&
+      cachedMetrics?.snapshot &&
+      now - (cachedMetrics.updatedAt || 0) < SESSION_CACHE_TTL_MS
+    ) {
+      liveMetricsCache = cachedMetrics;
+    }
+  } catch {
+    // Ignore session storage read errors
+  }
+}
 let lastCloudProductsSyncKey = '';
 let lastCloudProductsSyncAt = 0;
 let latestKeepaliveStatus: StreamKeepaliveStatus | null = null;
@@ -1527,6 +1587,8 @@ async function executeSingleDirectLlmRequest(
   promptTokens?: number;
   cachedPromptTokens?: number;
   reasoningTokens?: number;
+  systemPrefixHash?: string;
+  systemPrefixTokens?: number;
   tokensPerSec?: number;
   tokensEstimated?: boolean;
   thinkingEnabled: boolean;
@@ -1545,6 +1607,10 @@ async function executeSingleDirectLlmRequest(
   const forbiddenMoved = Object.keys(forbiddenHeaders);
   const started = Date.now();
   const thinkingEnabled = Boolean(config.thinkingEnabled);
+  const prefixSig =
+    kind === 'draft' || kind === 'warmup'
+      ? computePromptPrefixSignature(messages)
+      : { hash: '', tokens: 0 };
 
   if (!url) {
     const err = '未配置 Base URL 或接口路径';
@@ -1654,6 +1720,9 @@ async function executeSingleDirectLlmRequest(
       promptTokens: parsed.promptTokens,
       cachedPromptTokens: parsed.cachedPromptTokens,
       reasoningTokens: parsed.reasoningTokens,
+      ...(prefixSig.hash
+        ? { systemPrefixHash: prefixSig.hash, systemPrefixTokens: prefixSig.tokens }
+        : {}),
       ...(extraMeta?.matchedProductCount !== undefined
         ? { matchedProductCount: extraMeta.matchedProductCount }
         : {}),
@@ -1684,6 +1753,9 @@ async function executeSingleDirectLlmRequest(
       promptTokens: parsed.promptTokens,
       cachedPromptTokens: parsed.cachedPromptTokens,
       reasoningTokens: parsed.reasoningTokens,
+      ...(prefixSig.hash
+        ? { systemPrefixHash: prefixSig.hash, systemPrefixTokens: prefixSig.tokens }
+        : {}),
       tokensPerSec: parsed.tokensPerSec,
       tokensEstimated: parsed.tokensEstimated,
       thinkingEnabled,
@@ -1908,6 +1980,7 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
 async function handleLlmDraft(
   input: CommentItem | { comment: CommentItem; userContext?: UserContextTurn[] },
 ): Promise<LlmDraftResult> {
+  await ensureLiveConsoleCachesLoaded();
   const comment = 'comment' in input ? input.comment : input;
   const state = await getState();
   const providedCtx = 'comment' in input ? input.userContext : undefined;
@@ -2014,6 +2087,8 @@ async function handleLlmDraft(
     promptTokens: res.promptTokens,
     cachedPromptTokens: res.cachedPromptTokens,
     reasoningTokens: res.reasoningTokens,
+    systemPrefixHash: res.systemPrefixHash,
+    systemPrefixTokens: res.systemPrefixTokens,
     matchedProductCount,
     totalCatalogProductCount,
     tokensPerSec: res.tokensPerSec,
@@ -2027,6 +2102,187 @@ async function handleLlmDraft(
     usedFallback: res.usedFallback,
     channel: res.channel,
     attempts: res.attempts,
+  };
+}
+
+async function handleLlmCacheTest(): Promise<LlmCacheTestResult> {
+  await ensureLiveConsoleCachesLoaded();
+  const state = await getState();
+  const catalogMeta = buildLiveDraftCatalog(state.products);
+  const maxProducts = Math.max(1, Math.min(20, Math.round(state.llmConfig.maxProductsInPrompt ?? 5)));
+  const smartEnabled = state.llmConfig.smartProductFilterEnabled !== false;
+
+  const sampleComments: Array<Pick<CommentItem, 'author' | 'text' | 'topics'>> = [
+    { author: '缓存测试买家A', text: '1号链接尺寸多大？', topics: ['尺寸规格'] },
+    { author: '缓存测试买家B', text: '2号链接发什么快递？', topics: ['物流发货'] },
+  ];
+
+  const msgPair = sampleComments.map((sample) =>
+    buildModeratorMessages(
+      sample,
+      state.faqs,
+      catalogMeta.products,
+      state.llmConfig,
+      [],
+      state.knowledgeDocs,
+      {
+        explainingProductIds: catalogMeta.explainingProductIds,
+        explainingLinkIndices: catalogMeta.explainingLinkIndices,
+        hotProductIds: catalogMeta.hotProductIds,
+      },
+    ),
+  );
+
+  const sig1 = computePromptPrefixSignature(msgPair[0]);
+  const sig2 = computePromptPrefixSignature(msgPair[1]);
+  const prefixMatched = Boolean(sig1.hash && sig1.hash === sig2.hash);
+
+  const runRound = async (
+    idx: 0 | 1,
+  ): Promise<{
+    ok: boolean;
+    promptTokens?: number;
+    cachedPromptTokens?: number;
+    ttftMs?: number;
+    latencyMs: number;
+    model: string;
+    error?: string;
+  }> => {
+    const sample = sampleComments[idx];
+    const messages = msgPair[idx];
+    const sel = smartEnabled
+      ? selectRelevantProductsForComment(catalogMeta.products, sample.text, {
+          maxProducts,
+          explainingProductIds: catalogMeta.explainingProductIds,
+          explainingLinkIndices: catalogMeta.explainingLinkIndices,
+          hotProductIds: catalogMeta.hotProductIds,
+        })
+      : {
+          selected: catalogMeta.products.filter((p) => p.enabled),
+          totalEnabled: catalogMeta.products.filter((p) => p.enabled).length,
+        };
+
+    if (state.mode === 'bridge') {
+      const proxied = await callServerLlm<LlmDraftResult>(state, '/api/llm/draft', {
+        comment: {
+          id: generateId('cache_test'),
+          timestamp: Date.now(),
+          author: sample.author,
+          text: sample.text,
+          rawText: sample.text,
+          isSystem: false,
+          isAnchor: false,
+          topics: sample.topics,
+          confidence: 1,
+        },
+        faqs: state.faqs,
+        products: sel.selected,
+        knowledgeDocs: state.knowledgeDocs,
+        llmConfig: state.llmConfig,
+        llmProfiles: state.llmProfiles,
+        userContext: [],
+      });
+      if (proxied) {
+        if (proxied.logEntry) {
+          await appendLlmLog({
+            ...proxied.logEntry,
+            systemPrefixHash: idx === 0 ? sig1.hash : sig2.hash,
+            systemPrefixTokens: idx === 0 ? sig1.tokens : sig2.tokens,
+            matchedProductCount: sel.selected.length,
+            totalCatalogProductCount: sel.totalEnabled,
+          });
+        }
+        return {
+          ok: proxied.ok,
+          promptTokens: proxied.promptTokens,
+          cachedPromptTokens: proxied.cachedPromptTokens,
+          ttftMs: proxied.ttftMs,
+          latencyMs: proxied.latencyMs,
+          model: state.llmConfig.model,
+          error: proxied.error,
+        };
+      }
+    }
+
+    const res = await executeDirectLlmRequest(
+      'draft',
+      state.llmConfig,
+      messages,
+      state.llmProfiles,
+      {
+        matchedProductCount: sel.selected.length,
+        totalCatalogProductCount: sel.totalEnabled,
+      },
+    );
+    return {
+      ok: res.ok,
+      promptTokens: res.promptTokens,
+      cachedPromptTokens: res.cachedPromptTokens,
+      ttftMs: res.ttftMs,
+      latencyMs: res.latencyMs,
+      model: res.model,
+      error: res.error,
+    };
+  };
+
+  const r1 = await runRound(0);
+  if (!r1.ok) {
+    return {
+      ok: false,
+      model: r1.model,
+      prefixHash: sig1.hash,
+      prefixTokens: sig1.tokens,
+      prefixMatched,
+      round1: {
+        promptTokens: r1.promptTokens,
+        cachedPromptTokens: r1.cachedPromptTokens,
+        ttftMs: r1.ttftMs,
+        latencyMs: r1.latencyMs,
+      },
+      round2: { latencyMs: 0 },
+      hitRatePct: 0,
+      error: r1.error,
+      diagnosis: `第1轮测试请求失败：${r1.error || '未知错误'}`,
+    };
+  }
+
+  const r2 = await runRound(1);
+  const r2Prompt = r2.promptTokens || 0;
+  const r2Cached = Math.min(r2Prompt, r2.cachedPromptTokens || 0);
+  const hitRatePct = r2Prompt > 0 ? Math.round((r2Cached / r2Prompt) * 100) : 0;
+
+  let diagnosis: string;
+  if (!r2.ok) {
+    diagnosis = `第2轮请求失败：${r2.error || '未知错误'}`;
+  } else if (r2Cached > 0) {
+    diagnosis = `缓存命中成功！第2轮命中 ${r2Cached}/${r2Prompt} tok（${hitRatePct}%），首字耗时 ${r1.ttftMs ?? r1.latencyMs}ms → ${r2.ttftMs ?? r2.latencyMs}ms。`;
+  } else if (!prefixMatched) {
+    diagnosis = '两轮 system 前缀指纹不一致（提示词模板关闭了系统前缀固定缓存或含动态变量），请检查云端「系统前缀缓存优化」开关。';
+  } else {
+    diagnosis = `两轮 system 前缀完全一致（#${sig1.hash}，约 ${sig1.tokens} tok），但通道（${r2.model}）仍返回 cached_tokens=0。说明请求体本身无误，问题在该模型通道未启用或未回传隐式前缀缓存（可尝试 DeepSeek 官方或硅基流动 DeepSeek-V3.2）。`;
+  }
+
+  return {
+    ok: r1.ok && r2.ok,
+    model: r2.model || r1.model,
+    prefixHash: sig1.hash,
+    prefixTokens: sig1.tokens,
+    prefixMatched,
+    round1: {
+      promptTokens: r1.promptTokens,
+      cachedPromptTokens: r1.cachedPromptTokens,
+      ttftMs: r1.ttftMs,
+      latencyMs: r1.latencyMs,
+    },
+    round2: {
+      promptTokens: r2.promptTokens,
+      cachedPromptTokens: r2.cachedPromptTokens,
+      ttftMs: r2.ttftMs,
+      latencyMs: r2.latencyMs,
+    },
+    hitRatePct,
+    error: r2.error,
+    diagnosis,
   };
 }
 
@@ -2368,6 +2624,7 @@ chrome.runtime.onConnect.addListener((port) => {
             products: syncPayload.products,
             updatedAt: Date.now(),
           };
+          void saveLiveProductsCache(liveProductsCache);
           broadcastToUi({
             type: 'LIVE_PRODUCTS_UPDATED',
             payload: liveProductsCache.products,
@@ -2387,6 +2644,7 @@ chrome.runtime.onConnect.addListener((port) => {
             snapshot: snapPayload.snapshot,
             updatedAt: Date.now(),
           };
+          void saveLiveMetricsCache(liveMetricsCache);
           broadcastToUi({
             type: 'LIVE_METRICS_UPDATED',
             payload: liveMetricsCache.snapshot,
@@ -2512,6 +2770,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const payload = message?.payload;
 
     if (type === 'GET_INIT_DATA') {
+      await ensureLiveConsoleCachesLoaded();
       const [state, roomStatus, recentComments, topicRecords, llmLogs, kpiEvents] = await Promise.all([
         getState(),
         getRoomStatus(),
@@ -3052,6 +3311,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'LLM_TEST') {
       const res = await handleLlmTest(payload as LlmConfig | undefined);
+      sendResponse(res);
+      return;
+    }
+
+    if (type === 'LLM_CACHE_TEST') {
+      const res = await handleLlmCacheTest();
       sendResponse(res);
       return;
     }
