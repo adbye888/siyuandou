@@ -19,6 +19,7 @@ import {
   normalizeForbiddenPhrases,
   STORE_LIBRARY_SECTIONS,
   type AssistantStateBundle,
+  type AutoDraftMode,
   type CloudUserPublic,
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
@@ -819,6 +820,46 @@ export function RemoteControlView({
                       })
                     }
                   />
+                </label>
+              </div>
+              <div className="grid-2">
+                <label className="field-label">
+                  <span>自动 AI 触发策略（当前店铺）</span>
+                  <select
+                    className="select"
+                    value={llm.autoDraftMode || 'all_questions'}
+                    onChange={(e) => {
+                      const val = e.target.value as AutoDraftMode;
+                      updateLlm({ autoDraftMode: val, autoDraftUnmatched: val !== 'off' });
+                    }}
+                  >
+                    <option value="all_questions">提问 + 上下文追问 + 高意向买家（推荐）</option>
+                    <option value="all_buyer">全部有效买家弹幕（不含纯应和/刷屏）</option>
+                    <option value="unmatched">仅未命中 FAQ 时自动 AI</option>
+                    <option value="off">关闭自动 AI</option>
+                  </select>
+                </label>
+                <label className="field-label">
+                  <span>自动 AI 队列防爆间隔（毫秒）</span>
+                  <input
+                    className="input"
+                    type="number"
+                    min={400}
+                    max={15000}
+                    step={100}
+                    value={llm.autoDraftCooldownMs ?? 1500}
+                    onChange={(e) =>
+                      updateLlm({
+                        autoDraftCooldownMs: Math.max(
+                          400,
+                          Math.min(15000, Number(e.target.value) || 1500),
+                        ),
+                      })
+                    }
+                  />
+                  <span className="muted" style={{ fontSize: 11 }}>
+                    多条弹幕同时进入时按优先级排队陆续分析，不再丢弃提问
+                  </span>
                 </label>
               </div>
               <span className="muted">变量开关：</span>

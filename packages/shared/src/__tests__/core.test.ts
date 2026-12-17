@@ -51,6 +51,7 @@ import {
   hasSimilarWarmup,
   inferStoreAnchorRecords,
   isStaffOrAutoReplyRecord,
+  isTrivialAckComment,
   KNOWN_BUYER_TAG_LABELS,
   matchFaqs,
   matchStoreForRoom,
@@ -1796,5 +1797,110 @@ describe('LLM headers, presets, and prompt builders', () => {
     const updatedZhenlin = partialApplied.nextState.stores.find((s) => s.id === 'store_zhenlin');
     expect(updatedZhenlin?.warmups).toHaveLength(2);
     expect(updatedZhenlin?.warmups[0].text).toBe('振林局部更新 暖场话术 1');
+  });
+
+  it('recognizes real fulfillment/contextual buyer messages for Auto-AI while filtering trivial acknowledgements', () => {
+    // 1. Expanded question keywords cover stock/warehouse/origin inquiries seen in live streams
+    expect(detectQuestion('有现货就行')).toBe(true);
+    expect(detectQuestion('上回买的从佛山发的')).toBe(true);
+    expect(detectQuestion('666')).toBe(false);
+    expect(detectQuestion('路过支持一下')).toBe(false);
+
+    // 2. Trivial acknowledgement helper
+    expect(isTrivialAckComment('好的')).toBe(true);
+    expect(isTrivialAckComment('对呀')).toBe(true);
+    expect(isTrivialAckComment('有现货就行')).toBe(false);
+    expect(isTrivialAckComment('110以内')).toBe(false);
+
+    const fc = createDefaultStateBundle().filterConfig;
+
+    // 3. Buyer follow-ups with context or conversion/buyer tags qualify even when phrased without '?' or <= 2 chars like "大号"
+    expect(
+      evaluateCommentFilter(
+        {
+          author: '初夏@雨',
+          text: '有现货就行',
+          userTags: ['已购买'],
+          isAnchor: false,
+          isSystem: false,
+          isQuestion: false,
+        },
+        fc,
+        { hasUserContext: true },
+      ).eligibleForAutoAi,
+    ).toBe(true);
+
+    expect(
+      evaluateCommentFilter(
+        {
+          author: '梁小乐',
+          text: '110以内',
+          userTags: ['已加购'],
+          isAnchor: false,
+          isSystem: false,
+          isQuestion: false,
+        },
+        fc,
+        { hasUserContext: true },
+      ).eligibleForAutoAi,
+    ).toBe(true);
+
+    expect(
+      evaluateCommentFilter(
+        {
+          author: '白玫瑰1',
+          text: '大号',
+          userTags: ['求讲解'],
+          isAnchor: false,
+          isSystem: false,
+          isQuestion: false,
+        },
+        { ...fc, minAiDraftChars: 3 },
+        { hasUserContext: true },
+      ).eligibleForAutoAi,
+    ).toBe(true);
+
+    // Trivial acks ("对呀" / "好的") do NOT burn Auto-AI tokens even when user has prior context
+    expect(
+      evaluateCommentFilter(
+        {
+          author: '用户185884',
+          text: '对呀',
+          isAnchor: false,
+          isSystem: false,
+          isQuestion: false,
+        },
+        fc,
+        { hasUserContext: true },
+      ).eligibleForAutoAi,
+    ).toBe(false);
+
+    // 4. all_buyer mode covers non-trivial 2+ char buyer comments while skipping spam & trivial acks
+    expect(
+      evaluateCommentFilter(
+        {
+          author: '新客',
+          text: '卧室刚好放得下',
+          isAnchor: false,
+          isSystem: false,
+          isQuestion: false,
+        },
+        fc,
+        { autoDraftMode: 'all_buyer' },
+      ).eligibleForAutoAi,
+    ).toBe(true);
+    expect(
+      evaluateCommentFilter(
+        {
+          author: '新客',
+          text: '好的',
+          isAnchor: false,
+          isSystem: false,
+          isQuestion: false,
+        },
+        fc,
+        { autoDraftMode: 'all_buyer' },
+      ).eligibleForAutoAi,
+    ).toBe(false);
   });
 });

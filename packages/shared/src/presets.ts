@@ -422,7 +422,7 @@ export function createDefaultLlmConfig(preset: LlmPresetId = 'opencode-go'): Llm
     autoDraftUnmatched: true,
     autoPrefillAiReply: false,
     contextWindowSize: 5,
-    autoDraftCooldownMs: 2500,
+    autoDraftCooldownMs: 1500,
     fallbackEnabled: false,
     fallbackProfileId: '',
     retryCount: 2,
@@ -493,7 +493,7 @@ export function createDefaultFilterConfig(): FilterConfig {
     blockRules,
     minDisplayChars: 2,
     minDisplayWords: 0,
-    minAiDraftChars: 3,
+    minAiDraftChars: 2,
     minAiDraftWords: 0,
     hideNumericOnly: true,
   };
@@ -1387,6 +1387,17 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
         ? rawLlm.maxTokens
         : defaultLlm.maxTokens,
     enableStream: typeof rawLlm.enableStream === 'boolean' ? rawLlm.enableStream : true,
+    autoDraftMode:
+      rawLlm.autoDraftMode === 'off' ||
+      rawLlm.autoDraftMode === 'unmatched' ||
+      rawLlm.autoDraftMode === 'all_questions' ||
+      rawLlm.autoDraftMode === 'all_buyer'
+        ? rawLlm.autoDraftMode
+        : defaultLlm.autoDraftMode,
+    autoDraftCooldownMs:
+      typeof rawLlm.autoDraftCooldownMs === 'number' && Number.isFinite(rawLlm.autoDraftCooldownMs)
+        ? Math.max(400, Math.min(15_000, Math.round(rawLlm.autoDraftCooldownMs)))
+        : defaultLlm.autoDraftCooldownMs,
     fallbackEnabled:
       typeof rawLlm.fallbackEnabled === 'boolean'
         ? rawLlm.fallbackEnabled

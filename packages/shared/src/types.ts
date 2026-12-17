@@ -157,7 +157,15 @@ export type PromptVariableKey =
 
 export type WorkspaceRoleMode = 'admin' | 'warmup' | 'dual';
 
-export type AutoDraftMode = 'off' | 'unmatched' | 'all_questions';
+export type AutoDraftMode = 'off' | 'unmatched' | 'all_questions' | 'all_buyer';
+
+export interface AutoAiQueueStatus {
+  processingCommentId: string | null;
+  queuedCommentIds: string[];
+  pendingCount: number;
+  spacingMs: number;
+  updatedAt: number;
+}
 
 export interface UserContextTurn {
   text: string;

@@ -671,7 +671,8 @@ export function LiveConsoleView(props: LiveConsoleViewProps) {
                   });
                 }}
               >
-                <option value="all_questions">自动AI: 全部提问</option>
+                <option value="all_questions">自动AI: 提问+追问</option>
+                <option value="all_buyer">自动AI: 全部有效买家</option>
                 <option value="unmatched">自动AI: 仅未命中</option>
                 <option value="off">自动AI: 关闭</option>
               </select>

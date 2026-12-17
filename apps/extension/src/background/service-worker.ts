@@ -14,6 +14,7 @@ import {
   computeOperatorKpi,
   computePromptPrefixSignature,
   convertLiveProductToKnowledgeItem,
+  evaluateCommentFilter,
   exportConfigBundle,
   extractUserContext,
   filterRepliesByForbiddenPhrases,
@@ -30,6 +31,7 @@ import {
   parseSseStream,
   selectRelevantProductsForComment,
   type AssistantStateBundle,
+  type AutoAiQueueStatus,
   type BridgeWsMessage,
   type ChatMessagePayload,
   type CloudClientStatus,
@@ -68,6 +70,11 @@ import {
 } from '@douyin-assistant/shared';
 import { isSupportedExtensionUrl } from '../domain.js';
 import { sanitizeInspectUrl, summarizeInspectTabs } from '../inspect.js';
+import {
+  AutoAiDraftQueue,
+  computeAutoAiPriority,
+  type AutoAiQueuedWorkItem,
+} from '../auto-ai-queue.js';
 
 const STORAGE_KEYS = {
   state: 'assistantState',
@@ -293,6 +300,7 @@ async function getState(): Promise<AssistantStateBundle> {
   const stored = await chrome.storage.local.get(STORAGE_KEYS.state);
   const raw = stored[STORAGE_KEYS.state] as Partial<AssistantStateBundle> | undefined;
   const normalized = normalizeStateBundle(raw);
+  latestAutoDraftSpacingMs = normalized.llmConfig.autoDraftCooldownMs || 1500;
   if (!raw) {
     await chrome.storage.local.set({ [STORAGE_KEYS.state]: normalized });
   }
@@ -301,25 +309,14 @@ async function getState(): Promise<AssistantStateBundle> {
 
 async function saveState(next: AssistantStateBundle): Promise<AssistantStateBundle> {
   const normalized = normalizeStateBundle(next);
+  latestAutoDraftSpacingMs = normalized.llmConfig.autoDraftCooldownMs || 1500;
+  if (normalized.llmConfig.autoDraftMode === 'off') {
+    autoAiQueue.clear();
+  }
   await chrome.storage.local.set({ [STORAGE_KEYS.state]: normalized });
   await syncDnrRules(normalized);
   broadcastToUi({ type: 'STATE_CHANGED', payload: normalized });
-  const notifiedPorts = new Set<chrome.runtime.Port>();
-  for (const [tabId, tabPort] of liveTabPorts.entries()) {
-    notifiedPorts.add(tabPort);
-    try {
-      tabPort.postMessage({ type: 'STATE_CHANGED', payload: normalized });
-    } catch {
-      liveTabPorts.delete(tabId);
-    }
-  }
-  if (activeLiveTabPort && !notifiedPorts.has(activeLiveTabPort)) {
-    try {
-      activeLiveTabPort.postMessage({ type: 'STATE_CHANGED', payload: normalized });
-    } catch {
-      // port may have closed
-    }
-  }
+  broadcastToLiveTabs({ type: 'STATE_CHANGED', payload: normalized });
   if (normalized.mode === 'bridge') {
     closeCloudSocket();
     ensureBridgeSocket(normalized);
@@ -1263,6 +1260,7 @@ async function updateTopicRecord(
   list[idx] = { ...list[idx], ...patch };
   await chrome.storage.local.set({ [STORAGE_KEYS.topics]: list });
   broadcastToUi({ type: 'TOPIC_UPDATED', payload: list[idx] });
+  broadcastToLiveTabs({ type: 'TOPIC_UPDATED', payload: list[idx] });
   void queueCloudTopic(list[idx]);
   return list[idx];
 }
@@ -1332,6 +1330,100 @@ function broadcastToUi(msg: Record<string, unknown>): void {
       sidepanelPorts.delete(port);
     }
   }
+}
+
+function broadcastToLiveTabs(msg: Record<string, unknown>): void {
+  const notifiedPorts = new Set<chrome.runtime.Port>();
+  for (const [tabId, tabPort] of liveTabPorts.entries()) {
+    notifiedPorts.add(tabPort);
+    try {
+      tabPort.postMessage(msg);
+    } catch {
+      liveTabPorts.delete(tabId);
+    }
+  }
+  if (activeLiveTabPort && !notifiedPorts.has(activeLiveTabPort)) {
+    try {
+      activeLiveTabPort.postMessage(msg);
+    } catch {
+      // port may have closed
+    }
+  }
+}
+
+let latestAutoDraftSpacingMs = 1500;
+let commentCaptureChain: Promise<void> = Promise.resolve();
+
+const autoAiQueue = new AutoAiDraftQueue<AutoAiQueuedWorkItem>({
+  getSpacingMs: () => latestAutoDraftSpacingMs,
+  maxQueueSize: 15,
+  maxAgeMs: 90_000,
+  onStatusChange: (status: AutoAiQueueStatus) => {
+    const payload = { type: 'AUTO_AI_QUEUE_STATUS', payload: status };
+    broadcastToUi(payload);
+    broadcastToLiveTabs(payload);
+  },
+  processor: async (item) => {
+    const state = await getState();
+    latestAutoDraftSpacingMs = state.llmConfig.autoDraftCooldownMs || 1500;
+    if (state.mode === 'bridge' && wsConnected) return;
+    if (state.llmConfig.autoDraftMode === 'off' || !state.llmConfig.apiKey.trim()) return;
+    const res = await handleLlmDraft({ comment: item.comment });
+    if (res.ok && res.replies.length > 0 && state.llmConfig.autoPrefillAiReply) {
+      const targetPort =
+        (typeof item.senderTabId === 'number' ? liveTabPorts.get(item.senderTabId) : undefined) ||
+        activeLiveTabPort;
+      if (targetPort) {
+        try {
+          targetPort.postMessage({
+            type: 'AUTO_AI_PREFILL',
+            payload: {
+              commentId: item.comment.id,
+              text: res.replies[0],
+              author: item.comment.author,
+              commentText: item.comment.text,
+            },
+          });
+        } catch {
+          // tab may have navigated or closed
+        }
+      }
+    }
+  },
+});
+
+async function maybeEnqueueAutoAi(
+  comment: CommentItem,
+  matches: ReturnType<typeof matchFaqs>,
+  state: AssistantStateBundle,
+  senderTabId?: number,
+): Promise<void> {
+  if (comment.isSystem || comment.isAnchor) return;
+  if (state.mode === 'bridge' && wsConnected) return;
+
+  const tabMeta = typeof senderTabId === 'number' ? liveTabMeta.get(senderTabId) : undefined;
+  const isConsole =
+    tabMeta?.pageMode === 'live_control' || (await getRoomStatus()).pageMode === 'live_control';
+  if (!isConsole && state.roleMode !== 'admin' && state.roleMode !== 'dual') return;
+
+  const llm = state.llmConfig;
+  latestAutoDraftSpacingMs = llm.autoDraftCooldownMs || 1500;
+  if (llm.autoDraftMode === 'off' || !llm.apiKey.trim()) return;
+
+  const topics = await getTopics();
+  const userContext = extractUserContext(comment, topics, llm.contextWindowSize || 5);
+  const verdict = evaluateCommentFilter(comment, state.filterConfig, {
+    hasUserContext: userContext.length > 0,
+    autoDraftMode: llm.autoDraftMode,
+  });
+  if (!verdict.eligibleForAutoAi) return;
+  if (llm.autoDraftMode === 'unmatched' && matches.length > 0) return;
+
+  autoAiQueue.enqueue({
+    comment,
+    senderTabId,
+    priority: computeAutoAiPriority(comment, userContext.length > 0),
+  });
 }
 
 function sendWs(msg: BridgeWsMessage): boolean {
@@ -2598,6 +2690,14 @@ chrome.runtime.onConnect.addListener((port) => {
         }
       }
     });
+    const queueStatus = autoAiQueue.getStatus();
+    if (queueStatus.processingCommentId || queueStatus.pendingCount > 0) {
+      try {
+        port.postMessage({ type: 'AUTO_AI_QUEUE_STATUS', payload: queueStatus });
+      } catch {
+        // port may have closed
+      }
+    }
 
     void ensureBridgeSocket();
 
@@ -2686,22 +2786,29 @@ chrome.runtime.onConnect.addListener((port) => {
           });
         }
       } else if (msg.type === 'COMMENT_CAPTURED') {
-        const comment = msg.payload as CommentItem;
-        if (!comment.isSystem && !comment.isAnchor) lastCommentAt = Date.now();
-        const state = await getState();
-        const matches = matchFaqs(comment.text, state.faqs);
-        const record = buildTopicRecordFromComment(comment, matches);
+        const capturedComment = msg.payload as CommentItem;
+        commentCaptureChain = commentCaptureChain
+          .then(async () => {
+            if (!capturedComment.isSystem && !capturedComment.isAnchor) lastCommentAt = Date.now();
+            const state = await getState();
+            const matches = matchFaqs(capturedComment.text, state.faqs);
+            const record = buildTopicRecordFromComment(capturedComment, matches);
 
-        await appendComment(comment);
-        await appendTopic(record);
-        broadcastToUi({
-          type: 'COMMENT_NEW',
-          payload: { comment, record, matches },
-        });
-        sendWs({
-          type: 'COMMENT_NEW',
-          payload: { comment, record, matches },
-        });
+            await appendComment(capturedComment);
+            await appendTopic(record);
+            broadcastToUi({
+              type: 'COMMENT_NEW',
+              payload: { comment: capturedComment, record, matches },
+            });
+            sendWs({
+              type: 'COMMENT_NEW',
+              payload: { comment: capturedComment, record, matches },
+            });
+            await maybeEnqueueAutoAi(capturedComment, matches, state, senderTabId);
+          })
+          .catch(() => {
+            // Keep capture chain intact across transient errors
+          });
       } else if (msg.type === 'DOUYIN_FILL_RESULT') {
         const data = msg.payload as {
           requestId: string;
@@ -2774,6 +2881,14 @@ chrome.runtime.onConnect.addListener((port) => {
         // port may have closed
       }
     }
+    const queueStatus = autoAiQueue.getStatus();
+    if (queueStatus.processingCommentId || queueStatus.pendingCount > 0) {
+      try {
+        port.postMessage({ type: 'AUTO_AI_QUEUE_STATUS', payload: queueStatus });
+      } catch {
+        // port may have closed
+      }
+    }
     port.onDisconnect.addListener(() => {
       sidepanelPorts.delete(port);
     });
@@ -2816,6 +2931,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         bridgeConnected: wsConnected,
         todayDate: formatDateKey(),
         extensionUpdate: extensionUpdateInfo,
+        autoAiQueueStatus: autoAiQueue.getStatus(),
         liveProducts: liveProductsCache?.products || [],
         liveMetrics: liveMetricsCache?.snapshot || null,
       });
@@ -3338,9 +3454,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'LLM_DRAFT') {
-      const res = await handleLlmDraft(
-        payload as CommentItem | { comment: CommentItem; userContext?: UserContextTurn[] },
-      );
+      const draftInput = payload as
+        | CommentItem
+        | { comment: CommentItem; userContext?: UserContextTurn[] };
+      const targetComment = 'comment' in draftInput ? draftInput.comment : draftInput;
+      if (targetComment?.id) {
+        autoAiQueue.cancel(targetComment.id);
+      }
+      const res = await handleLlmDraft(draftInput);
       sendResponse(res);
       return;
     }

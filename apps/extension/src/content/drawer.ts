@@ -32,6 +32,7 @@ import {
   summarizePauseSamples,
   summarizeTopics,
   type AssistantStateBundle,
+  type AutoAiQueueStatus,
   type AutoDraftMode,
   type BlockMatchMode,
   type CloudClientStatus,
@@ -155,7 +156,7 @@ export class AssistantDrawer {
   private draftsByComment = new Map<string, string[]>();
   private filledReplies = new Map<string, string>();
   private loadingDraftIds = new Set<string>();
-  private autoDraftedIds = new Set<string>();
+  private autoAiQueueStatus: AutoAiQueueStatus | null = null;
   private composerText = '';
   private activeCommentId: string | undefined;
   private pageMode: PageMode = 'live_room';
@@ -209,6 +210,7 @@ export class AssistantDrawer {
   private modeBtnEl!: HTMLButtonElement;
 
   private liveCommentsWrap: HTMLDivElement | null = null;
+  private queueStatusEl: HTMLDivElement | null = null;
   private deferredBannerEl: HTMLButtonElement | null = null;
   private deferredNewCount = 0;
   private composerTextareaEl: HTMLTextAreaElement | null = null;
@@ -218,7 +220,6 @@ export class AssistantDrawer {
 
   private commentFlushTimer: number | null = null;
   private timerHandle: number | null = null;
-  private lastAutoDraftAt = 0;
 
   constructor(initialState: AssistantStateBundle, callbacks: DrawerCallbacks) {
     this.state = initialState;
@@ -580,6 +581,61 @@ export class AssistantDrawer {
     this.renderHeader();
   }
 
+  applyTopicUpdate(record: TopicRecord): void {
+    if (!record?.id) return;
+    const idx = this.topicRecords.findIndex((item) => item.id === record.id);
+    if (idx !== -1) {
+      this.topicRecords[idx] = record;
+    } else {
+      this.topicRecords.unshift(record);
+      if (this.topicRecords.length > 3000) this.topicRecords.length = 3000;
+    }
+    if (record.aiDrafts?.length) {
+      this.draftsByComment.set(record.id, record.aiDrafts);
+    }
+    if (record.filledText) {
+      this.filledReplies.set(record.id, record.filledText);
+    }
+    if (
+      this.page === 'workspace' &&
+      (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
+      !(this.isConsoleMode && this.consoleSubTab === 'products')
+    ) {
+      const prevTop = this.bodyEl.scrollTop;
+      this.renderLiveCommentsOnly();
+      this.bodyEl.scrollTop = prevTop;
+    }
+  }
+
+  setAutoAiQueueStatus(status: AutoAiQueueStatus): void {
+    this.autoAiQueueStatus = status;
+    this.renderQueueStatusEl();
+    if (
+      this.page === 'workspace' &&
+      (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
+      !(this.isConsoleMode && this.consoleSubTab === 'products')
+    ) {
+      const prevTop = this.bodyEl.scrollTop;
+      this.renderLiveCommentsOnly();
+      this.bodyEl.scrollTop = prevTop;
+    }
+  }
+
+  private renderQueueStatusEl(): void {
+    if (!this.queueStatusEl) return;
+    const q = this.autoAiQueueStatus;
+    if (!q || (!q.processingCommentId && q.pendingCount === 0)) {
+      this.queueStatusEl.classList.add('hidden');
+      this.queueStatusEl.textContent = '';
+      return;
+    }
+    this.queueStatusEl.classList.remove('hidden');
+    const spacingSec = (q.spacingMs / 1000).toFixed(1);
+    const activeLabel = q.processingCommentId ? '正在分析 1 条' : '准备中';
+    const pendingLabel = q.pendingCount > 0 ? ` · 排队等待 ${q.pendingCount} 条` : '';
+    this.queueStatusEl.textContent = `⏳ 自动AI队列：${activeLabel}${pendingLabel}（每 ${spacingSec}s 陆续生成，高意向买家优先）`;
+  }
+
   pushComment(comment: CommentItem, record: TopicRecord): void {
     this.topicRecords.unshift(record);
     if (this.topicRecords.length > 3000) this.topicRecords.length = 3000;
@@ -615,28 +671,6 @@ export class AssistantDrawer {
       const verdict = evaluateCommentFilter(comment, this.state.filterConfig);
       if (this.collapsed && verdict.visibleInAdmin && comment.isQuestion) {
         this.unreadQuestions += 1;
-      }
-
-      const llm = this.state.llmConfig;
-      const autoMode = llm.autoDraftMode;
-      if (
-        !this.isBridgeOwned &&
-        (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
-        autoMode !== 'off' &&
-        verdict.eligibleForAutoAi &&
-        llm.apiKey.trim() &&
-        !this.autoDraftedIds.has(comment.id)
-      ) {
-        const matches = matchFaqs(comment.text, this.state.faqs);
-        const shouldRun =
-          autoMode === 'all_questions' || (autoMode === 'unmatched' && matches.length === 0);
-        const now = Date.now();
-        const cooldown = Math.max(800, llm.autoDraftCooldownMs || 2500);
-        if (shouldRun && now - this.lastAutoDraftAt >= cooldown) {
-          this.lastAutoDraftAt = now;
-          this.autoDraftedIds.add(comment.id);
-          void this.triggerAiDraft(comment, true);
-        }
       }
     }
 
@@ -1330,7 +1364,8 @@ export class AssistantDrawer {
     autoSel.style.padding = '3px 6px';
     autoSel.style.fontSize = '11px';
     for (const [val, lbl] of [
-      ['all_questions', '自动AI: 全部提问'],
+      ['all_questions', '自动AI: 提问+追问'],
+      ['all_buyer', '自动AI: 全部有效买家'],
       ['unmatched', '自动AI: 仅未命中'],
       ['off', '自动AI: 关闭'],
     ] as Array<[AutoDraftMode, string]>) {
@@ -1440,6 +1475,12 @@ export class AssistantDrawer {
       this.renderLiveCommentsOnly();
     });
     this.bodyEl.appendChild(this.deferredBannerEl);
+
+    this.queueStatusEl = el('div', 'muted hidden');
+    this.queueStatusEl.style.fontSize = '11px';
+    this.queueStatusEl.style.padding = '2px 4px';
+    this.bodyEl.appendChild(this.queueStatusEl);
+    this.renderQueueStatusEl();
 
     this.liveCommentsWrap = el('div', 'col');
     this.liveCommentsWrap.style.gap = '8px';
@@ -1668,6 +1709,15 @@ export class AssistantDrawer {
       if (this.filledReplies.has(c.id)) {
         leftHead.append(el('span', 'tag ok', '已填入'));
       }
+      const isAutoProcessing = this.autoAiQueueStatus?.processingCommentId === c.id;
+      const queuePos = this.autoAiQueueStatus
+        ? this.autoAiQueueStatus.queuedCommentIds.indexOf(c.id)
+        : -1;
+      if (isAutoProcessing) {
+        leftHead.append(el('span', 'tag q', '⏳ AI分析中'));
+      } else if (queuePos >= 0) {
+        leftHead.append(el('span', 'tag amber', `⏳ 队列 #${queuePos + 1}`));
+      }
       const pubReply = this.publicRepliedMap.get(c.id);
       if (pubReply) {
         const prTag = el('span', 'tag tone-emerald', '公屏已回');
@@ -1785,8 +1835,15 @@ export class AssistantDrawer {
       }
 
       const actRow = el('div', 'row');
-      const isLoading = this.loadingDraftIds.has(c.id);
-      const aiBtn = el('button', 'btn btn-primary', isLoading ? 'AI 分析中...' : '✨ AI 起草');
+      const isLoading = this.loadingDraftIds.has(c.id) || isAutoProcessing;
+      const btnText = isLoading
+        ? 'AI 分析中...'
+        : queuePos >= 0
+          ? '⚡ 立即起草'
+          : aiDrafts.length > 0
+            ? '🔄 重新起草'
+            : '✨ AI 起草';
+      const aiBtn = el('button', 'btn btn-primary', btnText);
       aiBtn.disabled = isLoading;
       aiBtn.addEventListener('click', () => void this.triggerAiDraft(c, false));
       const addWBtn = el('button', 'btn btn-amber', '+加暖场');

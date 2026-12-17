@@ -369,7 +369,15 @@ function App() {
 
               const llm = stateRef.current.llmConfig;
               const autoMode = llm.autoDraftMode;
-              const verdict = evaluateCommentFilter(comment, stateRef.current.filterConfig);
+              const ctx = extractUserContext(
+                comment,
+                commentsRef.current,
+                llm.contextWindowSize || 5,
+              );
+              const verdict = evaluateCommentFilter(comment, stateRef.current.filterConfig, {
+                hasUserContext: ctx.length > 0,
+                autoDraftMode: autoMode,
+              });
               if (
                 stateRef.current.roleMode === 'admin' &&
                 autoMode !== 'off' &&
@@ -380,13 +388,14 @@ function App() {
                 const matches = matchFaqs(comment.text, stateRef.current.faqs);
                 const shouldRun =
                   autoMode === 'all_questions' ||
+                  autoMode === 'all_buyer' ||
                   (autoMode === 'unmatched' && matches.length === 0);
                 const now = Date.now();
-                const cooldown = Math.max(800, llm.autoDraftCooldownMs || 2500);
+                const cooldown = Math.max(400, llm.autoDraftCooldownMs || 1500);
                 if (shouldRun && now - lastAutoDraftAtRef.current >= cooldown) {
                   lastAutoDraftAtRef.current = now;
                   autoDraftedIdsRef.current.add(comment.id);
-                  void handleAiDraft(comment, undefined, true);
+                  void handleAiDraft(comment, ctx, true);
                 }
               }
             }

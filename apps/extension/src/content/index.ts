@@ -3,6 +3,7 @@ import {
   createDefaultStateBundle,
   matchFaqs,
   type AssistantStateBundle,
+  type AutoAiQueueStatus,
   type CloudClientStatus,
   type CommentItem,
   type ExtensionUpdateInfo,
@@ -226,6 +227,33 @@ function connectPort(): void {
     } else if (msg.type === 'CLOUD_NOTICE') {
       const n = msg.payload as Parameters<AssistantDrawer['showRemoteNotice']>[0];
       drawer?.showRemoteNotice(n);
+    } else if (msg.type === 'TOPIC_UPDATED') {
+      drawer?.applyTopicUpdate(msg.payload as TopicRecord);
+    } else if (msg.type === 'AUTO_AI_QUEUE_STATUS') {
+      drawer?.setAutoAiQueueStatus(msg.payload as AutoAiQueueStatus);
+    } else if (msg.type === 'AUTO_AI_PREFILL') {
+      const p = msg.payload as {
+        commentId?: string;
+        text?: string;
+        author?: string;
+        commentText?: string;
+      };
+      if (p?.text) {
+        const res = await performFillInput(p.text, {
+          onlyIfEmpty: true,
+          commentId: p.commentId,
+          replyToComment: activePageMode === 'live_control',
+          commentAuthor: p.author,
+          commentText: p.commentText,
+        });
+        if (res.ok && p.commentId) {
+          await sendRuntimeMessage('MARK_TOPIC_FILLED', {
+            commentId: p.commentId,
+            text: p.text,
+            source: 'ai-auto',
+          });
+        }
+      }
     } else if (msg.type === 'INTERACTION_RESET') {
       drawer?.resetInteractionTimer();
     } else if (msg.type === 'DOUYIN_FILL_INPUT') {
@@ -365,6 +393,7 @@ async function bootstrap(): Promise<void> {
     bridgeConnected?: boolean;
     cloudStatus?: CloudClientStatus;
     extensionUpdate?: ExtensionUpdateInfo | null;
+    autoAiQueueStatus?: AutoAiQueueStatus;
     liveProducts?: LiveConsoleProductItem[];
     liveMetrics?: LiveConsoleMetricsSnapshot | null;
   }>('GET_INIT_DATA');
@@ -530,6 +559,9 @@ async function bootstrap(): Promise<void> {
     Boolean(init?.bridgeConnected),
     init?.cloudStatus,
   );
+  if (init?.autoAiQueueStatus) {
+    drawer.setAutoAiQueueStatus(init.autoAiQueueStatus);
+  }
   if (init?.extensionUpdate?.updateAvailable) {
     drawer.showUpdateAvailable(init.extensionUpdate);
   }

@@ -41,6 +41,7 @@ import {
   summarizeTopics,
   STORE_LIBRARY_SECTIONS,
   type AssistantStateBundle,
+  type AutoAiQueueStatus,
   type AutoDraftMode,
   type BlockMatchMode,
   type BlockRule,
@@ -120,6 +121,8 @@ function SidePanelApp() {
   const [composerText, setComposerText] = useState('');
   const [activeCommentId, setActiveCommentId] = useState<string | undefined>(undefined);
   const [draftsByComment, setDraftsByComment] = useState<Record<string, string[]>>({});
+  const [draftIndexByComment, setDraftIndexByComment] = useState<Record<string, number>>({});
+  const [autoAiQueue, setAutoAiQueue] = useState<AutoAiQueueStatus | null>(null);
   const [filledReplies, setFilledReplies] = useState<Record<string, string>>({});
   const [loadingCommentId, setLoadingCommentId] = useState<string | null>(null);
   const [showBlocked, setShowBlocked] = useState(false);
@@ -249,6 +252,7 @@ function SidePanelApp() {
         keepaliveStatus: StreamKeepaliveStatus | null;
         bridgeConnected: boolean;
         extensionUpdate?: ExtensionUpdateInfo | null;
+        autoAiQueueStatus?: AutoAiQueueStatus;
         liveProducts?: LiveConsoleProductItem[];
         liveMetrics?: LiveConsoleMetricsSnapshot | null;
       }>('GET_INIT_DATA');
@@ -290,6 +294,7 @@ function SidePanelApp() {
       if (init?.llmLogs) setLlmLogs(init.llmLogs);
       setBridgeConnected(Boolean(init?.bridgeConnected));
       if (init?.extensionUpdate) setExtensionUpdate(init.extensionUpdate);
+      if (init?.autoAiQueueStatus) setAutoAiQueue(init.autoAiQueueStatus);
       setInitLoaded(true);
       void sendMessage<{ ok: boolean; info?: ExtensionUpdateInfo | null }>(
         'CHECK_EXTENSION_UPDATE',
@@ -332,6 +337,8 @@ function SidePanelApp() {
           setCloudStatus(msg.payload as CloudClientStatus);
         } else if (msg.type === 'EXTENSION_UPDATE_AVAILABLE') {
           setExtensionUpdate(msg.payload as ExtensionUpdateInfo);
+        } else if (msg.type === 'AUTO_AI_QUEUE_STATUS') {
+          setAutoAiQueue((msg.payload as AutoAiQueueStatus) || null);
         } else if (msg.type === 'CLOUD_NOTICE') {
           const n = msg.payload as RemoteNoticePayload;
           if (n.displayMode === 'modal' || n.displayMode === 'fullscreen_danmaku') {
@@ -586,6 +593,7 @@ function SidePanelApp() {
     setLoadingCommentId(null);
     if (res?.ok && res.replies.length > 0) {
       setDraftsByComment((prev) => ({ ...prev, [comment.id]: res.replies }));
+      setDraftIndexByComment((prev) => ({ ...prev, [comment.id]: 0 }));
       setComposerText(res.replies[0]);
       setActiveCommentId(comment.id);
       notify(
@@ -1203,7 +1211,8 @@ function SidePanelApp() {
                   });
                 }}
               >
-                <option value="all_questions">自动AI: 全部提问</option>
+                <option value="all_questions">自动AI: 提问+追问</option>
+                <option value="all_buyer">自动AI: 全部有效买家</option>
                 <option value="unmatched">自动AI: 仅未命中</option>
                 <option value="off">自动AI: 关闭</option>
               </select>
@@ -1295,6 +1304,20 @@ function SidePanelApp() {
               </div>
             )}
 
+            {autoAiQueue && (autoAiQueue.processingCommentId || autoAiQueue.pendingCount > 0) && (
+              <div className="sp-subbox" style={{ borderColor: 'rgba(59, 130, 246, 0.38)' }}>
+                <div className="sp-between">
+                  <span className="sp-tag q">
+                    ⏳ 自动AI队列 · {autoAiQueue.processingCommentId ? '正在分析 1 条' : '准备中'}
+                    {autoAiQueue.pendingCount > 0 ? ` · 排队 ${autoAiQueue.pendingCount} 条` : ''}
+                  </span>
+                  <span className="sp-muted">
+                    间隔 {(autoAiQueue.spacingMs / 1000).toFixed(1)}s 陆续出结果
+                  </span>
+                </div>
+              </div>
+            )}
+
             {filteredComments.length === 0 && (
               <div className="sp-card sp-muted">
                 等待符合过滤规则的观众提问...（已屏蔽的扣1/已拍等仍会采集保存）
@@ -1310,6 +1333,13 @@ function SidePanelApp() {
               );
               const matches = matchFaqs(c.text, state.faqs, 1);
               const aiDrafts = draftsByComment[c.id] || [];
+              const activeDraftIdx = Math.min(
+                draftIndexByComment[c.id] || 0,
+                Math.max(0, aiDrafts.length - 1),
+              );
+              const activeAiReply = aiDrafts[activeDraftIdx] || '';
+              const isAutoProcessing = autoAiQueue?.processingCommentId === c.id;
+              const queuePos = autoAiQueue ? autoAiQueue.queuedCommentIds.indexOf(c.id) : -1;
               return (
                 <div key={c.id} className={`sp-card ${c.isQuestion ? 'question' : ''}`}>
                   <div className="sp-between">
@@ -1326,6 +1356,10 @@ function SidePanelApp() {
                       {c.isQuestion && <span className="sp-tag q">问</span>}
                       {ctx.length > 0 && <span className="sp-tag">上下文×{ctx.length}</span>}
                       {filledReplies[c.id] && <span className="sp-tag ok">已填入</span>}
+                      {isAutoProcessing && <span className="sp-tag q">⏳ AI分析中</span>}
+                      {!isAutoProcessing && queuePos >= 0 && (
+                        <span className="sp-tag amber">⏳ 队列 #{queuePos + 1}</span>
+                      )}
                       {verdict && !verdict.visibleInAdmin && (
                         <span className="sp-tag amber">{verdict.hiddenReason}</span>
                       )}
@@ -1341,15 +1375,30 @@ function SidePanelApp() {
                     </div>
                   )}
 
-                  {aiDrafts[0] && (
+                  {activeAiReply && (
                     <div className="sp-subbox">
                       <div className="sp-between">
                         <span className="sp-tag q">{ctx.length > 0 ? 'AI · 上下文' : 'AI 建议'}</span>
                         <div className="sp-row">
+                          {aiDrafts.length > 1 && (
+                            <button
+                              type="button"
+                              className="sp-btn"
+                              onClick={() =>
+                                setDraftIndexByComment((prev) => ({
+                                  ...prev,
+                                  [c.id]: (activeDraftIdx + 1) % aiDrafts.length,
+                                }))
+                              }
+                              title="零消耗切换模型生成的另一版答复"
+                            >
+                              换一版 {activeDraftIdx + 1}/{aiDrafts.length}
+                            </button>
+                          )}
                           <button
                             className="sp-btn"
                             onClick={() => {
-                              setComposerText(aiDrafts[0]);
+                              setComposerText(activeAiReply);
                               setActiveCommentId(c.id);
                             }}
                           >
@@ -1357,21 +1406,21 @@ function SidePanelApp() {
                           </button>
                           <button
                             className="sp-btn success"
-                            onClick={() => void handleFill(aiDrafts[0], c.id, 'ai')}
+                            onClick={() => void handleFill(activeAiReply, c.id, 'ai')}
                           >
                             {isConsoleMode && replyToCommentEnabled ? '点选并填入' : '填入答疑'}
                           </button>
                           {isConsoleMode && replyToCommentEnabled && (
                             <button
                               className="sp-btn"
-                              onClick={() => void handleFill(aiDrafts[0], c.id, 'ai', false)}
+                              onClick={() => void handleFill(activeAiReply, c.id, 'ai', false)}
                             >
                               直填
                             </button>
                           )}
                         </div>
                       </div>
-                      <div>{aiDrafts[0]}</div>
+                      <div>{activeAiReply}</div>
                     </div>
                   )}
 
@@ -1416,10 +1465,16 @@ function SidePanelApp() {
                   <div className="sp-row">
                     <button
                       className="sp-btn primary"
-                      disabled={loadingCommentId === c.id}
+                      disabled={loadingCommentId === c.id || isAutoProcessing}
                       onClick={() => void handleAiDraft(c)}
                     >
-                      {loadingCommentId === c.id ? 'AI分析中...' : '✨ AI 起草'}
+                      {loadingCommentId === c.id || isAutoProcessing
+                        ? 'AI分析中...'
+                        : queuePos >= 0
+                          ? '⚡ 立即插队起草'
+                          : aiDrafts.length > 0
+                            ? '🔄 重新起草'
+                            : '✨ AI 起草'}
                     </button>
                     {isConsoleMode && (
                       <button className="sp-btn" onClick={() => void handleSelectComment(c)}>
@@ -2780,6 +2835,29 @@ function SidePanelApp() {
                   />
                   自动预填(不发)
                 </label>
+                <div className="sp-row">
+                  <span className="sp-muted" style={{ whiteSpace: 'nowrap' }}>
+                    队列间隔(ms)
+                  </span>
+                  <input
+                    className="sp-input"
+                    style={{ width: 76 }}
+                    type="number"
+                    min={400}
+                    max={15000}
+                    step={100}
+                    value={state.llmConfig.autoDraftCooldownMs ?? 1500}
+                    onChange={(e) =>
+                      updateLlmDraft({
+                        autoDraftCooldownMs: Math.max(
+                          400,
+                          Math.min(15000, Number(e.target.value) || 1500),
+                        ),
+                      })
+                    }
+                    title="多条提问同时到来时，自动 AI 按此间隔陆续排队出结果"
+                  />
+                </div>
               </div>
 
               <div className="sp-row">
@@ -3038,7 +3116,7 @@ function SidePanelApp() {
                   style={{ width: 52 }}
                   type="number"
                   min={0}
-                  value={state.filterConfig.minAiDraftChars ?? 3}
+                  value={state.filterConfig.minAiDraftChars ?? 2}
                   onChange={(e) =>
                     setState({
                       ...state,

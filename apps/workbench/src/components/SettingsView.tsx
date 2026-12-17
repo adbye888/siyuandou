@@ -756,7 +756,8 @@ export function SettingsView({
                   updateLlm({ autoDraftMode: val, autoDraftUnmatched: val !== 'off' });
                 }}
               >
-                <option value="all_questions">全部观众提问自动 AI 起草（推荐）</option>
+                <option value="all_questions">提问 + 上下文追问 + 高意向买家（推荐）</option>
+                <option value="all_buyer">全部有效买家弹幕（不含纯应和/刷屏）</option>
                 <option value="unmatched">仅未命中 FAQ 的提问自动起草</option>
                 <option value="off">关闭自动起草（仅手动点击）</option>
               </select>

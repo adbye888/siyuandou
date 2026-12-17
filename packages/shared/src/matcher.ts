@@ -1,5 +1,6 @@
 import { formatDateKey, generateId } from './presets.js';
 import type {
+  AutoDraftMode,
   BlockRule,
   CommentFilterVerdict,
   CommentItem,
@@ -21,7 +22,29 @@ const QUESTION_PATTERNS = [
   /[?？]/,
   /(吗|呢|么|嘛|啥|什么|怎么|怎样|多少|几|多高|多大|多长|多宽|多重|哪|有没有|是不是|能不能|可不可以|行不行|好不好|会吗|掉吗|送啥|发啥|包邮|有货|链接|看看|展示|区别|对比|值吗|差在哪)/,
   /(颜色|金色|香槟|枪灰|银色|灰色|黑色|白色|奶白|材质|岩板|马鞍皮|不锈钢|304|电镀|掉色|掉漆|氧化|指纹|生锈|橡胶|合金|铁|钢|尺寸|cm|厘米|承重|拖地|安装|打孔|毛刺|勾丝|异味|甲醛|木地板|刮花|镜子|防爆|快递|发货|运费|破损|包赔|送货上门|售后|保修|质保|价格|多少钱|几号|贵|定制|发票|开票|奶油风|意式|轻奢)/i,
+  /(现货|预售|佛山|江西|河北|仓库|仓发|哪里发|发哪|发的|几天到|多久发|排单|延迟|装修|上楼|楼梯|步梯|电梯|乡镇|入户|送到家|送货|整装|免装|水性漆|加粗|加厚|稳不稳|摇晃|晃吗|高度|宽度|深度|长度|净高|占地|预留|左右|换边|号链接|大号|小号|中号|活动|优惠|领券|赠品|退货|退换|运费险|保价|最低|到手|便宜点|少点|能少|拍哪|拍几)/i,
 ];
+
+const TRIVIAL_ACK_RE =
+  /^(好的?|好滴|好哒|好呀|好哦|好的谢谢|谢谢|感谢|多谢|嗯+|哦+|噢+|对|对呀|对的|是的|是的呀|行|行吧|可以的?|明白|知道了|收到|了解|哈哈+|不错|挺好|好看|赞|支持|路过|打卡|来了|在|在呀|谢谢主播|感谢主播|加油|辛苦了)$/;
+
+const AUTO_AI_BUYER_TAG_SET = new Set([
+  '待支付',
+  '已加购',
+  '已购买',
+  '求补货',
+  '求讲解',
+  '问询',
+  '近期购买',
+  '资深老客',
+  '回流老客',
+]);
+
+export function isTrivialAckComment(text: string): boolean {
+  const norm = normalizeText(text || '');
+  if (!norm) return true;
+  return TRIVIAL_ACK_RE.test(norm);
+}
 
 const TOPIC_RULES: Array<{ topic: string; pattern: RegExp }> = [
   { topic: '质感价值', pattern: /(贵|值吗|区别|差在哪|一两百|铁艺|档次|做工|质感)/ },
@@ -398,9 +421,17 @@ export function matchBlockRule(text: string, rule: BlockRule): boolean {
   return stripped.length <= 2;
 }
 
+export interface EvaluateCommentFilterOptions {
+  hasUserContext?: boolean;
+  autoDraftMode?: AutoDraftMode;
+}
+
 export function evaluateCommentFilter(
-  comment: Pick<CommentItem, 'author' | 'text' | 'isAnchor' | 'isSystem' | 'isQuestion'>,
+  comment: Pick<CommentItem, 'author' | 'text' | 'isAnchor' | 'isSystem' | 'isQuestion'> & {
+    userTags?: string[];
+  },
   filterConfig: FilterConfig,
+  options?: EvaluateCommentFilterOptions,
 ): CommentFilterVerdict {
   const charCount = countMeaningfulChars(comment.text);
   const wordCount = countMeaningfulWords(comment.text);
@@ -496,9 +527,20 @@ export function evaluateCommentFilter(
 
   const minAiChars = filterConfig.minAiDraftChars || 0;
   const minAiWords = filterConfig.minAiDraftWords || 0;
+  const isTrivialAck = isTrivialAckComment(comment.text);
+  const hasEngagementTag = Boolean(
+    comment.userTags?.some((t) => AUTO_AI_BUYER_TAG_SET.has(String(t || '').trim())),
+  );
+  const hasContext = Boolean(options?.hasUserContext);
+  const isAllBuyerMode = options?.autoDraftMode === 'all_buyer';
+  const effectiveMinAiChars =
+    (hasContext || hasEngagementTag) && minAiChars > 2 && minAiChars <= 3 ? 2 : minAiChars;
+  const isAutoIntent =
+    !isTrivialAck &&
+    (Boolean(comment.isQuestion) || hasContext || hasEngagementTag || isAllBuyerMode);
   const eligibleForAutoAi =
-    Boolean(comment.isQuestion) &&
-    (minAiChars <= 0 || charCount >= minAiChars) &&
+    isAutoIntent &&
+    (effectiveMinAiChars <= 0 || charCount >= effectiveMinAiChars) &&
     (minAiWords <= 0 || wordCount >= minAiWords);
 
   return {
