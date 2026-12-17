@@ -27,12 +27,14 @@ import {
   formatEmptyCompletionDiagnostic,
   generateId,
   isActiveOperatorAction,
+  isLikelyUnmaskedNickname,
   isWarmupAccountMessage,
   matchFaqs,
   matchStoreForRoom,
   migrateLegacyBuiltinWarmupsInState,
   normalizeStateBundle,
   normalizeText,
+  normalizeWarmupNickname,
   parseConfigBundle,
   parseDraftReplies,
   parseSseStream,
@@ -3181,14 +3183,26 @@ chrome.runtime.onConnect.addListener((port) => {
               warmupNicknames: collectAllWarmupAccountNicknames(state),
               warmupTexts,
             };
+            const senderPageMode =
+              typeof senderTabId === 'number'
+                ? liveTabMeta.get(senderTabId)?.pageMode
+                : undefined;
             let effectiveState = state;
             let detectedWarmupNick: string | null = null;
             let isWarmupAcc = false;
             if (!capturedComment.isSystem && !capturedComment.isAnchor) {
-              detectedWarmupNick = detectWarmupAccountNicknameFromMessage(
-                capturedComment,
-                warmupTexts,
-              );
+              const liveRoomUnmaskedSelf =
+                senderPageMode === 'live_room' &&
+                isLikelyUnmaskedNickname(capturedComment.author)
+                  ? normalizeWarmupNickname(capturedComment.author)
+                  : null;
+              detectedWarmupNick =
+                liveRoomUnmaskedSelf ||
+                detectWarmupAccountNicknameFromMessage(capturedComment, warmupTexts) ||
+                (capturedComment.isWarmupAccount &&
+                isLikelyUnmaskedNickname(capturedComment.author)
+                  ? normalizeWarmupNickname(capturedComment.author)
+                  : null);
               isWarmupAcc =
                 Boolean(capturedComment.isWarmupAccount) ||
                 Boolean(detectedWarmupNick) ||

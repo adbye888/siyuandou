@@ -167,8 +167,11 @@ export function buildScriptAnalysisPrompt(options: {
     warmupTexts: collectAllStoreWarmupTexts(state),
   };
   const insights = aggregateTopicInsights(options.records, warmupCtx);
-  const contextualExchanges = extractContextualQaExchanges(options.records, 18, warmupCtx);
-  const anchorSamples = extractAnchorReplySamples(options.records, 15);
+  const cleanRecords = options.records.filter(
+    (rec) => !rec.isWarmupAccount && rec.messageKind !== 'warmup_account',
+  );
+  const contextualExchanges = extractContextualQaExchanges(cleanRecords, 18, warmupCtx);
+  const anchorSamples = extractAnchorReplySamples(cleanRecords, 15, warmupCtx);
   const activeStore = options.storeId
     ? state.stores.find((s) => s.id === options.storeId)
     : state.stores.find((s) => s.id === state.activeStoreId);

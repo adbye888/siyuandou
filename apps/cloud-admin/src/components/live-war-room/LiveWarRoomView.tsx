@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  collectAllWarmupAccountNicknames,
   formatDateKey,
   getBuyerTagMeta,
+  isLikelyUnmaskedNickname,
+  sanitizeWarmupAccountNicknames,
   type CloudLiveProductSummary,
   type CloudLiveTimelineAnalytics,
   type CloudOnlineOperator,
@@ -20,13 +23,16 @@ import {
   HeartHandshake,
   Layers,
   MessageCircle,
+  Plus,
   Radio,
   RefreshCw,
+  ShieldAlert,
   Sparkles,
   Target,
   TrendingUp,
   UserCheck,
   Users,
+  X,
   Zap,
 } from 'lucide-react';
 import { cloudAdminApi } from '../../api';
@@ -162,6 +168,11 @@ export function LiveWarRoomView({
   const [selectedBucketStart, setSelectedBucketStart] = useState<number | null>(null);
   const [rightTab, setRightTab] = useState<'operators' | 'spikes'>(initialPrefs.rightTab);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [warmupNicknames, setWarmupNicknames] = useState<string[]>([]);
+  const [showWarmupEditor, setShowWarmupEditor] = useState(false);
+  const [warmupInput, setWarmupInput] = useState('');
+  const [savingWarmup, setSavingWarmup] = useState(false);
+  const [drillReloadNonce, setDrillReloadNonce] = useState(0);
 
   useEffect(() => {
     writeStoredJson<StoredWarRoomPrefs>(WAR_ROOM_PREFS_KEY, {
@@ -214,6 +225,47 @@ export function LiveWarRoomView({
   useEffect(() => {
     void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    void cloudAdminApi.getTeamConfig().then((res) => {
+      if (res.ok && res.state) {
+        setWarmupNicknames(collectAllWarmupAccountNicknames(res.state));
+      }
+    });
+  }, []);
+
+  const handleSaveWarmupNicknames = async (listToSave?: string[]) => {
+    const cleaned = sanitizeWarmupAccountNicknames(listToSave ?? warmupNicknames);
+    setSavingWarmup(true);
+    try {
+      const res = await cloudAdminApi.saveWarmupAccounts(cleaned, true);
+      if (res.ok) {
+        setWarmupNicknames(res.nicknames);
+        setDrillReloadNonce((n) => n + 1);
+        onNotify(
+          `已更新 ${res.nicknames.length} 个己方小号过滤名单（同步至 ${res.pushedClients} 台在线中控，大屏指标已重算）`,
+        );
+        await loadData(false);
+      } else {
+        onNotify(res.error || '保存小号过滤名单失败', true);
+      }
+    } finally {
+      setSavingWarmup(false);
+    }
+  };
+
+  const handleQuickMarkWarmupAccount = async (author: string) => {
+    const clean = author.trim();
+    if (!clean) return;
+    await handleSaveWarmupNicknames([...warmupNicknames, clean]);
+  };
+
+  const addWarmupFromInput = () => {
+    const next = sanitizeWarmupAccountNicknames([...warmupNicknames, warmupInput]);
+    if (next.length === warmupNicknames.length && !warmupInput.trim()) return;
+    setWarmupNicknames(next);
+    setWarmupInput('');
+  };
 
   useEffect(() => {
     if (!autoRefresh) return undefined;
@@ -432,6 +484,16 @@ export function LiveWarRoomView({
             <span>{loading ? '同步中...' : '刷新大屏'}</span>
           </button>
 
+          <button
+            type="button"
+            className={`btn ${warmupNicknames.length > 0 ? 'amber' : ''}`}
+            onClick={() => setShowWarmupEditor((v) => !v)}
+            title="管理己方小号/暖场自发账号过滤名单，从全大屏数据与时序图中剔除"
+          >
+            <ShieldAlert size={13} />
+            <span>小号过滤 ({warmupNicknames.length})</span>
+          </button>
+
           {onOpenInsights && (
             <button type="button" className="btn" onClick={onOpenInsights}>
               <span>AI 话术分析</span>
@@ -440,6 +502,73 @@ export function LiveWarRoomView({
           )}
         </div>
       </div>
+
+      {showWarmupEditor && (
+        <div className="card">
+          <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <strong>己方小号过滤名单（实时剔除大屏统计、下钻弹幕、商品提及与 AI 分析）</strong>
+              <span className="tag q">共 {warmupNicknames.length} 个账号</span>
+            </div>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={savingWarmup}
+              onClick={() => void handleSaveWarmupNicknames()}
+            >
+              {savingWarmup ? '保存重算中...' : '保存并立即下发/重算大屏'}
+            </button>
+          </div>
+          <div className="row wrap" style={{ gap: 8, marginTop: 10 }}>
+            <input
+              className="input"
+              style={{ maxWidth: 320 }}
+              value={warmupInput}
+              onChange={(e) => setWarmupInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  addWarmupFromInput();
+                }
+              }}
+              placeholder="输入己方小号昵称（多个可用逗号分隔），如 芷萱家具"
+            />
+            <button type="button" className="btn" onClick={addWarmupFromInput}>
+              <Plus size={13} />
+              <span>添加账号</span>
+            </button>
+          </div>
+          <div className="row wrap" style={{ gap: 6, marginTop: 10 }}>
+            {warmupNicknames.length === 0 ? (
+              <span className="muted">暂未登记己方小号（直播间发暖场话术或未脱敏自发发言会自动录入）。</span>
+            ) : (
+              warmupNicknames.map((nick) => (
+                <span key={nick} className="tag amber" style={{ gap: 4 }}>
+                  <span>{nick}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWarmupNicknames((prev) => prev.filter((item) => item !== nick))
+                    }
+                    aria-label={`移除 ${nick}`}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      color: 'inherit',
+                      cursor: 'pointer',
+                      padding: 0,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                </span>
+              ))
+            )}
+          </div>
+        </div>
+      )}
 
       {(analytics?.roomSnapshots?.length || 0) > 0 && (
         <div className="war-room-strip tabular-nums">
@@ -729,6 +858,8 @@ export function LiveWarRoomView({
         selectedBucketStart={selectedBucketStart}
         onSelectBucket={setSelectedBucketStart}
         onLocateLink={jumpToLink}
+        onMarkWarmupAccount={handleQuickMarkWarmupAccount}
+        reloadNonce={drillReloadNonce}
       />
 
       {/* Full-Chain Correlation Row: Buyer 10-Tag Radar + Operators/Spikes */}
@@ -814,13 +945,26 @@ export function LiveWarRoomView({
                         </button>
                       ))}
                     </div>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => jumpToBucket(bucketStart)}
-                    >
-                      下钻时段
-                    </button>
+                    <div className="row wrap" style={{ gap: 5 }}>
+                      {isLikelyUnmaskedNickname(alert.author) && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={savingWarmup}
+                          onClick={() => void handleQuickMarkWarmupAccount(alert.author)}
+                          title="将此账号标为己方小号并从大屏中剔除"
+                        >
+                          标为小号
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => jumpToBucket(bucketStart)}
+                      >
+                        下钻时段
+                      </button>
+                    </div>
                   </div>
                   <div className="war-recovery-quote">{alert.text}</div>
                   {alert.matchedFaqQuestion && (

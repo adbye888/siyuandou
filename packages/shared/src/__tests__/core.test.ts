@@ -63,6 +63,7 @@ import {
   extractContextualQaExchanges,
   migrateLegacyBuiltinWarmupsInState,
   normalizeBuyerTags,
+  sanitizeWarmupAccountNicknames,
   normalizeForbiddenPhrases,
   normalizeStateBundle,
   parseChineseAmountYuan,
@@ -2186,6 +2187,11 @@ describe('LLM headers, presets, and prompt builders', () => {
         activeWarmups,
       ),
     ).toBeNull();
+    expect(sanitizeWarmupAccountNicknames('芷萱家具，小号2\n实木家具工厂')).toEqual([
+      '芷萱家具',
+      '小号2',
+      '实木家具工厂',
+    ]);
 
     const ts = new Date('2026-12-17T15:00:00+08:00').getTime();
     const filterCfg = {
@@ -2276,6 +2282,9 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(inferred[2].messageKind).toBe('question');
 
     const insights = aggregateTopicInsights(topics, { warmupTexts: activeWarmups });
+    expect(insights.totalMessages).toBe(1);
+    expect(insights.byDate[0].totalMessages).toBe(1);
+    expect(insights.byStore[0].totalMessages).toBe(1);
     expect(insights.normalBuyerMessageCount).toBe(1);
     expect(insights.totalQuestions).toBe(1);
     expect(insights.warmupAccountMessageCount).toBe(2);
@@ -2332,8 +2341,53 @@ describe('LLM headers, presets, and prompt builders', () => {
       inferred,
       { date: '2026-12-17', bucketMinutes: 30, warmupCtx: { warmupTexts: activeWarmups } },
     );
+    expect(timeline.messageBreakdown.dedupedTotal).toBe(1);
     expect(timeline.messageBreakdown.buyerNormalCount).toBe(1);
     expect(timeline.messageBreakdown.buyerQuestionCount).toBe(1);
     expect(timeline.messageBreakdown.warmupAccountCount).toBe(2);
+
+    // Early warmup-account-only interval must not create phantom timeline buckets
+    const earlyWarmupTopics = inferStoreAnchorRecords(
+      [
+        ...topics,
+        {
+          id: 'tp_w_early',
+          date: '2026-12-17',
+          timestamp: ts - 2 * 3600_000,
+          roomId: 'room_1',
+          roomTitle: '敬杰家具旗舰店',
+          operatorId: 'op1',
+          operatorName: '运营1',
+          author: '芷萱家具',
+          text: '早场暖场自定义试问',
+          topics: ['其他咨询'],
+          isQuestion: true,
+        },
+      ],
+      { warmupTexts: activeWarmups },
+    );
+    const timelineNoPhantom = buildLiveTimelineAnalytics(
+      [
+        {
+          id: 'snap_w',
+          date: '2026-12-17',
+          timestamp: ts + 15_000,
+          roomId: 'room_1',
+          roomTitle: '敬杰家具旗舰店',
+          granularity: 'cumulative',
+          cumulativeGmvYuan: 3200,
+          onlineUserCount: 28,
+          watchPayRatePct: 0.7,
+          uvValueYuan: 9.2,
+          newFansCount: 12,
+          avgWatchDurationSec: 90,
+        },
+      ],
+      earlyWarmupTopics,
+      { date: '2026-12-17', bucketMinutes: 30, warmupCtx: { warmupTexts: activeWarmups } },
+    );
+    expect(timelineNoPhantom.buckets).toHaveLength(1);
+    expect(timelineNoPhantom.messageBreakdown.dedupedTotal).toBe(1);
+    expect(timelineNoPhantom.messageBreakdown.warmupAccountCount).toBe(3);
   });
 });

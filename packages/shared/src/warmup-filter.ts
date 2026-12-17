@@ -56,17 +56,26 @@ export function isLikelyUnmaskedNickname(author?: string): boolean {
 }
 
 export function sanitizeWarmupAccountNicknames(raw?: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
+  const rawEntries: unknown[] =
+    typeof raw === 'string'
+      ? [raw]
+      : Array.isArray(raw)
+        ? raw
+        : [];
+  if (rawEntries.length === 0) return [];
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const entry of raw) {
-    const clean = normalizeWarmupNickname(String(entry ?? ''));
-    if (!clean || clean.length > 40) continue;
-    const key = clean.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(clean);
-    if (out.length >= 100) break;
+  for (const entry of rawEntries) {
+    const parts = String(entry ?? '').split(/[,，;；\r\n]+/);
+    for (const part of parts) {
+      const clean = normalizeWarmupNickname(part);
+      if (!clean || clean.length > 40) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+      if (out.length >= 100) return out;
+    }
   }
   return out;
 }

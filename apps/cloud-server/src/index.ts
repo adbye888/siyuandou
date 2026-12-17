@@ -291,10 +291,6 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     if (startTime) records = records.filter((record) => record.timestamp >= startTime);
     if (endTime) records = records.filter((record) => record.timestamp <= endTime);
     if (dedupe) records = dedupeTopicRecords(records);
-    records = filterTopicRecordsBySender(records, senderType);
-    if (messageKind !== 'all') {
-      records = records.filter((record) => record.messageKind === messageKind);
-    }
     if (keyword) {
       records = records.filter((record) =>
         [
@@ -309,10 +305,25 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           .some((value) => String(value).toLowerCase().includes(keyword)),
       );
     }
+    const insightsSourceRecords =
+      senderType === 'all' && messageKind === 'all'
+        ? records
+        : filterTopicRecordsBySender(records, senderType).filter(
+            (record) => messageKind === 'all' || record.messageKind === messageKind,
+          );
+    let visibleRecords = filterTopicRecordsBySender(records, senderType);
+    if (messageKind !== 'all') {
+      visibleRecords = visibleRecords.filter((record) => record.messageKind === messageKind);
+    } else if (senderType === 'all') {
+      visibleRecords = visibleRecords.filter(
+        (record) => !record.isWarmupAccount && record.messageKind !== 'warmup_account',
+      );
+    }
     return {
       date: date || formatDateKey(),
       dates: store.listTopicDates(),
-      records,
+      records: visibleRecords,
+      insightsSourceRecords,
     };
   };
 
@@ -351,8 +362,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     );
     if (startTime) records = records.filter((record) => record.timestamp >= startTime);
     if (endTime) records = records.filter((record) => record.timestamp <= endTime);
+    const rawCount = records.length;
+    records = records.filter(
+      (record) => !record.isWarmupAccount && record.messageKind !== 'warmup_account',
+    );
     return {
       records,
+      filteredWarmupCount: Math.max(0, rawCount - records.length),
       startDate: useRange
         ? startTime
           ? formatDateKey(startTime)
@@ -1501,8 +1517,10 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
         const warmupCtx = store.getWarmupFilterContext();
-        const { records, date, dates } = queryTopicRecordsForAdmin(reqUrl.searchParams);
-        const insights = aggregateTopicInsights(records, warmupCtx);
+        const { records, insightsSourceRecords, date, dates } = queryTopicRecordsForAdmin(
+          reqUrl.searchParams,
+        );
+        const insights = aggregateTopicInsights(insightsSourceRecords, warmupCtx);
         sendJson(res, 200, {
           ok: true,
           date,
@@ -1862,7 +1880,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             job.updatedAt = Date.now();
             const resolved = resolveAnalysisRecords(body);
             job.progress = 20;
-            job.stage = `已加载 ${resolved.records.length} 条弹幕，准备调用模型`;
+            job.stage = `已加载 ${resolved.records.length} 条买家/主播弹幕${resolved.filteredWarmupCount > 0 ? `（已剔除 ${resolved.filteredWarmupCount} 条己方小号发言）` : ''}，准备调用模型`;
             job.updatedAt = Date.now();
             const analysisState = body.storeId
               ? applyStoreToState(store.getTeamRawState().state, body.storeId)

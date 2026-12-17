@@ -4,6 +4,7 @@ import {
   collectAllWarmupAccountNicknames,
   createDefaultStateBundle,
   DEFAULT_DOUYIN_SELECTORS,
+  isLikelyUnmaskedNickname,
   isWarmupAccountMessage,
   matchFaqs,
   type AssistantStateBundle,
@@ -46,10 +47,14 @@ let warmupKeyListenerBound = false;
 
 function markCommentWarmupStatus(comment: CommentItem): CommentItem {
   if (comment.isSystem || comment.isAnchor) return comment;
-  const matched = isWarmupAccountMessage(comment, {
-    warmupNicknames: collectAllWarmupAccountNicknames(currentState),
-    warmupTexts: collectAllStoreWarmupTexts(currentState),
-  });
+  const isLiveRoomUnmaskedSelf =
+    activePageMode === 'live_room' && isLikelyUnmaskedNickname(comment.author);
+  const matched =
+    isLiveRoomUnmaskedSelf ||
+    isWarmupAccountMessage(comment, {
+      warmupNicknames: collectAllWarmupAccountNicknames(currentState),
+      warmupTexts: collectAllStoreWarmupTexts(currentState),
+    });
   if (!matched) return comment;
   return {
     ...comment,
@@ -107,6 +112,38 @@ function installWarmupEnterListener(): void {
           ? editor.value
           : editor.textContent || '';
       const clean = rawText.replace(/\u200B/g, '').trim();
+      if (clean.length >= 2) {
+        reportWarmupTextSubmitted(clean);
+      }
+    },
+    true,
+  );
+  document.addEventListener(
+    'click',
+    (event) => {
+      if (invalidated || activePageMode !== 'live_room') return;
+      if (currentState.roleMode !== 'warmup' && currentState.roleMode !== 'dual') return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (!target) return;
+      const containerSel =
+        currentState.selectors?.chatInputContainerSelector ||
+        DEFAULT_DOUYIN_SELECTORS.chatInputContainerSelector;
+      const inChatContainer = target.closest(
+        `${containerSel}, #chatInput, [class*="chat-input"]`,
+      );
+      if (!inChatContainer) return;
+      const isSendTrigger = target.closest(
+        'button, [role="button"], [class*="send"], [data-e2e*="send"], svg',
+      );
+      if (!isSendTrigger) return;
+      const editorSel =
+        currentState.selectors?.editorSelector || DEFAULT_DOUYIN_SELECTORS.editorSelector;
+      const editor =
+        document.querySelector<HTMLElement>(editorSel) ||
+        document.querySelector<HTMLElement>('[data-slate-editor="true"][contenteditable="true"]') ||
+        document.querySelector<HTMLElement>('#chatInput [contenteditable="true"]');
+      if (!editor) return;
+      const clean = (editor.textContent || '').replace(/\u200B/g, '').trim();
       if (clean.length >= 2) {
         reportWarmupTextSubmitted(clean);
       }

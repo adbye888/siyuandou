@@ -5,6 +5,7 @@ import {
   extractMentionedLinkNumbers,
   getBuyerTagMeta,
   hasHighIntentTag,
+  isLikelyUnmaskedNickname,
   type CloudLiveTimelineAnalytics,
   type CloudTopicRecord,
   type LiveTimelineBucket,
@@ -54,6 +55,8 @@ interface LiveTimelineChartProps {
   selectedBucketStart: number | null;
   onSelectBucket: (bucketStart: number | null) => void;
   onLocateLink?: (linkNo: string) => void;
+  onMarkWarmupAccount?: (author: string) => Promise<void> | void;
+  reloadNonce?: number;
 }
 
 function formatYuan(val: number): string {
@@ -153,6 +156,8 @@ export function LiveTimelineChart({
   selectedBucketStart,
   onSelectBucket,
   onLocateLink,
+  onMarkWarmupAccount,
+  reloadNonce = 0,
 }: LiveTimelineChartProps) {
   const [initialPrefs] = useState<StoredWarChartPrefs>(() => {
     const saved = readStoredJson<Partial<StoredWarChartPrefs>>(
@@ -284,7 +289,7 @@ export function LiveTimelineChart({
     return () => {
       cancelled = true;
     };
-  }, [lockedItem?.bucket.bucketStart, lockedItem?.bucket.bucketEnd, storeId, roomId]);
+  }, [lockedItem?.bucket.bucketStart, lockedItem?.bucket.bucketEnd, storeId, roomId, reloadNonce]);
 
   const geom = useMemo(() => {
     const plotW = 800;
@@ -1416,7 +1421,24 @@ export function LiveTimelineChart({
                         </>
                       )}
                     </div>
-                    <span className="war-drill-author">{rec.author}</span>
+                    <span className="war-drill-author">
+                      <span>{rec.author}</span>
+                      {!rec.isAnchor &&
+                        !rec.isSystem &&
+                        !isWarmup &&
+                        onMarkWarmupAccount &&
+                        isLikelyUnmaskedNickname(rec.author) && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => void onMarkWarmupAccount(rec.author)}
+                            style={{ marginLeft: 5, padding: '1px 6px', fontSize: 10.5, lineHeight: '15px' }}
+                            title="将该账号标为己方小号并从大屏统计中剔除"
+                          >
+                            标为小号
+                          </button>
+                        )}
+                    </span>
                     <div className="war-drill-content">
                       <div>{rec.text}</div>
                       {(rec.matchedFaqQuestion || rec.filledText || mentioned.length > 0) && (

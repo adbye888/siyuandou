@@ -1678,6 +1678,24 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       ),
       'utf8',
     );
+    mkdirSync(resolve(dataDir, 'topics'), { recursive: true });
+    writeFileSync(
+      resolve(dataDir, 'topics', 'topics-2026-12-15.jsonl'),
+      `${JSON.stringify({
+        id: 'hist_legacy_warmup_1',
+        date: '2026-12-15',
+        timestamp: Date.now() - 86_400_000,
+        roomId: 'live:legacy',
+        roomTitle: '敬杰家具旗舰店的直播间',
+        operatorId: 'op_legacy',
+        operatorName: '老运营',
+        author: '历史己方小号',
+        text: legacyWarmupA,
+        topics: ['售后保障'],
+        isQuestion: true,
+      })}\n`,
+      'utf8',
+    );
 
     const app = createCloudServer({
       host: '127.0.0.1',
@@ -1716,6 +1734,7 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(cfg.state.warmups.some((w) => w.text === legacyWarmupA)).toBe(false);
       expect(cfg.state.warmups.some((w) => w.text === legacyWarmupB)).toBe(false);
       expect(cfg.state.warmups.some((w) => w.text === customWarmup)).toBe(true);
+      expect(cfg.state.filterConfig.warmupAccountNicknames).toContain('历史己方小号');
 
       const store = cfg.state.stores[0];
       const migratedWarmupText =
@@ -1785,22 +1804,44 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       }>(`${base}/api/admin/config`, { token });
       expect(cfgAfterUpload.state.filterConfig.warmupAccountNicknames).toContain('芷萱家具');
 
-      // 3. Insights exclude both 芷萱家具 messages from buyer totals & unmatched questions
+      // 3. Insights exclude both 芷萱家具 messages from totalMessages, default records, buyer totals & unmatched questions
       const insightsRes = await jsonRequest<{
         ok: boolean;
+        records: Array<{ author: string; text: string }>;
         insights: {
+          totalMessages: number;
           normalBuyerMessageCount: number;
           totalQuestions: number;
           warmupAccountMessageCount?: number;
           unmatchedQuestions: Array<{ text: string }>;
         };
       }>(`${base}/api/admin/topics/insights?date=${encodeURIComponent(today)}`, { token });
+      expect(insightsRes.insights.totalMessages).toBe(1);
       expect(insightsRes.insights.normalBuyerMessageCount).toBe(1);
       expect(insightsRes.insights.totalQuestions).toBe(1);
       expect(insightsRes.insights.warmupAccountMessageCount).toBe(2);
+      expect(insightsRes.records).toHaveLength(1);
+      expect(insightsRes.records[0].author).toBe('阿*****');
       expect(insightsRes.insights.unmatchedQuestions.map((q) => q.text)).toEqual([
         '1号还有优惠吗',
       ]);
+
+      // Default CSV export also omits small-account messages; senderType=warmup surfaces them for audit
+      const exportCsv = await fetch(
+        `${base}/api/admin/topics/export?date=${encodeURIComponent(today)}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      ).then((r) => r.text());
+      expect(exportCsv).toContain('1号还有优惠吗');
+      expect(exportCsv).not.toContain('芷萱家具');
+
+      const warmupAuditRes = await jsonRequest<{
+        ok: boolean;
+        records: Array<{ author: string }>;
+      }>(`${base}/api/admin/topics/insights?date=${encodeURIComponent(today)}&senderType=warmup`, {
+        token,
+      });
+      expect(warmupAuditRes.records).toHaveLength(2);
+      expect(warmupAuditRes.records.every((r) => r.author === '芷萱家具')).toBe(true);
 
       // 4. Live product mentions & war-room metrics also exclude 芷萱家具
       await jsonRequest(`${base}/api/client/live-products`, {
@@ -1854,12 +1895,14 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
         ok: boolean;
         analytics: {
           messageBreakdown: {
+            dedupedTotal: number;
             buyerNormalCount: number;
             buyerQuestionCount: number;
             warmupAccountCount?: number;
           };
         };
       }>(`${base}/api/admin/live-metrics?date=${encodeURIComponent(today)}`, { token });
+      expect(metricsRes.analytics.messageBreakdown.dedupedTotal).toBe(1);
       expect(metricsRes.analytics.messageBreakdown.buyerNormalCount).toBe(1);
       expect(metricsRes.analytics.messageBreakdown.buyerQuestionCount).toBe(1);
       expect(metricsRes.analytics.messageBreakdown.warmupAccountCount).toBe(2);

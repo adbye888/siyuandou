@@ -19,6 +19,7 @@ import {
   collectAllWarmupAccountNicknames,
   createDefaultKpiTargets,
   createDefaultStateBundle,
+  detectWarmupAccountNicknameFromMessage,
   exportConfigBundle,
   formatDateKey,
   generateId,
@@ -165,6 +166,7 @@ export class CloudDataStore {
     this.jwtSecret = this.loadOrInitSecret(options?.jwtSecret || process.env.CLOUD_SECRET);
     this.loadOrInitUsers(options?.adminPassword || process.env.ADMIN_PASSWORD);
     this.loadOrInitTeamConfig();
+    this.backfillWarmupAccountNicknamesFromHistory();
     this.loadOverrides();
     this.loadExtensionPackages();
     this.loadExtensionBuilds();
@@ -1812,5 +1814,41 @@ export class CloudDataStore {
       nicknames: sanitized,
       configVersion: this.teamConfig.configVersion,
     };
+  }
+
+  private backfillWarmupAccountNicknamesFromHistory(): void {
+    const dates = this.listTopicDates().slice(0, 7);
+    if (dates.length === 0) return;
+    const warmupCtx = this.getWarmupFilterContext();
+    const existingSet = new Set(
+      (warmupCtx.warmupNicknames || []).map((n) => normalizeWarmupNickname(n).toLowerCase()),
+    );
+    const discovered: string[] = [];
+    for (const d of dates) {
+      const dayRecords = this.queryTopicRecords({ date: d });
+      for (const rec of dayRecords) {
+        if (rec.isSystem || rec.isAnchor) continue;
+        if (!isLikelyUnmaskedNickname(rec.author)) continue;
+        const nick = normalizeWarmupNickname(rec.author);
+        if (!nick || existingSet.has(nick.toLowerCase())) continue;
+        const matched =
+          Boolean(rec.isWarmupAccount) ||
+          rec.messageKind === 'warmup_account' ||
+          Boolean(detectWarmupAccountNicknameFromMessage(rec, warmupCtx.warmupTexts));
+        if (matched) {
+          existingSet.add(nick.toLowerCase());
+          discovered.push(nick);
+        }
+      }
+    }
+    if (discovered.length > 0) {
+      this.updateWarmupAccountNicknames(
+        [...discovered, ...(warmupCtx.warmupNicknames || [])],
+        'system-history-scan',
+      );
+      console.log(
+        `[cloud-server] 已从近期历史弹幕自动识别己方暖场小号: ${discovered.join('、')}`,
+      );
+    }
   }
 }

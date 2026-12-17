@@ -5,6 +5,7 @@ import {
   formatDateKey,
   generateId,
   getBuyerTagMeta,
+  isLikelyUnmaskedNickname,
   normalizeForbiddenPhrases,
   sanitizeWarmupAccountNicknames,
   type AiAnalysisScope,
@@ -293,6 +294,12 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
 
   const removeWarmupNickname = (nick: string) => {
     setWarmupNicknames((prev) => prev.filter((item) => item !== nick));
+  };
+
+  const handleQuickMarkWarmupAccount = async (author: string) => {
+    const clean = author.trim();
+    if (!clean) return;
+    await handleSaveWarmupAccounts([...warmupNicknames, clean]);
   };
 
   const loadData = useCallback(async () => {
@@ -814,10 +821,10 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
               type="button"
               className={`btn ${warmupNicknames.length > 0 ? 'amber' : ''}`}
               onClick={() => setShowWarmupAccountsEditor((v) => !v)}
-              title="管理自动捕获或手动登记的己方暖场账号昵称，以后自动过滤，不计入买家统计与 AI 话术分析"
+              title="管理自动捕获或手动登记的己方小号昵称，以后自动隐藏，不计入买家统计、运营大屏与 AI 话术分析"
             >
               <ShieldAlert size={13} />
-              <span>暖场自发账号过滤名单 ({warmupNicknames.length})</span>
+              <span>己方小号过滤名单 ({warmupNicknames.length})</span>
             </button>
           </div>
         </div>
@@ -827,7 +834,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
           </span>
           {(insights.warmupAccountMessageCount || 0) > 0 && (
             <span className="tag amber">
-              已自动过滤暖场自发 {insights.warmupAccountMessageCount} 条（不计入买家统计与 AI 分析）
+              已自动过滤己方小号/暖场自发 {insights.warmupAccountMessageCount} 条（默认隐藏，不计入总数、看板与 AI 分析）
             </span>
           )}
         </div>
@@ -835,7 +842,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
           <div className="card" style={{ marginTop: 10 }}>
             <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
               <div className="row wrap" style={{ gap: 8 }}>
-                <strong>暖场自发账号过滤名单（自动识别 + 手动维护）</strong>
+                <strong>己方小号 / 暖场自发账号过滤名单（自动识别 + 手动维护）</strong>
                 <span className="tag q">共 {warmupNicknames.length} 个账号</span>
               </div>
               <button
@@ -848,12 +855,12 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
               </button>
             </div>
             <div className="muted" style={{ marginTop: 6 }}>
-              当己方暖场账号在直播间发送暖场库/暖场工作台话术时，系统会自动记录其完整昵称（如 芷萱家具）并过滤该账号的所有发言；也可在此手动增删。
+              己方在直播间登录的小号或发过暖场话术的账号（如 芷萱家具）会自动录入，也可在此手动增删或在下方弹幕行点击「标为小号」，所有看板与 AI 分析都会剔除该账号发言。
             </div>
             <div className="row wrap" style={{ gap: 8, marginTop: 10 }}>
               <input
                 className="input"
-                style={{ maxWidth: 260 }}
+                style={{ maxWidth: 320 }}
                 value={warmupNicknameInput}
                 onChange={(e) => setWarmupNicknameInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -862,7 +869,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
                     addWarmupNickname();
                   }
                 }}
-                placeholder="输入暖场账号完整昵称，例如 芷萱家具"
+                placeholder="输入己方小号昵称（多个用逗号分隔），如 芷萱家具"
               />
               <button type="button" className="btn" onClick={addWarmupNickname}>
                 <Plus size={13} />
@@ -1023,6 +1030,21 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
                       <div>{record.text}</div>
                       <div className="row wrap" style={{ gap: 4, marginTop: 2 }}>
                         <span className="muted">{record.author || '匿名观众'}</span>
+                        {!record.isSystem &&
+                          !record.isAnchor &&
+                          !isWarmup &&
+                          isLikelyUnmaskedNickname(record.author) && (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={savingWarmupAccounts}
+                              onClick={() => void handleQuickMarkWarmupAccount(record.author)}
+                              style={{ padding: '1px 6px', fontSize: 11, lineHeight: '16px' }}
+                              title="将该未脱敏昵称加入己方小号过滤名单，并从统计、看板与 AI 分析中剔除"
+                            >
+                              标为小号
+                            </button>
+                          )}
                         {(record.userTags || []).map((tag) => {
                           const meta = getBuyerTagMeta(tag);
                           const tagCls =

@@ -181,6 +181,12 @@ export function buildLiveTimelineAnalytics(
   const normalizedTopics = dedupeTopicRecords(
     inferStoreAnchorRecords(topics, options?.warmupCtx),
   );
+  const isWarmupRec = (t: CloudTopicRecord) =>
+    Boolean(
+      t.isWarmupAccount ||
+        t.messageKind === 'warmup_account' ||
+        classifyTopicMessage(t, options?.warmupCtx) === 'warmup_account',
+    );
   const actionEvents = (options?.events || []).filter((ev) =>
     INTERACTION_EVENT_TYPES.has(ev.actionType),
   );
@@ -208,6 +214,7 @@ export function buildLiveTimelineAnalytics(
     ensureBucket(snap.timestamp).snaps.push(snap);
   }
   for (const t of normalizedTopics) {
+    if (isWarmupRec(t)) continue;
     ensureBucket(t.timestamp).allTopics.push(t);
   }
   for (const ev of actionEvents) {
@@ -579,6 +586,7 @@ export function buildLiveTimelineAnalytics(
     roomMap.set(rid, cur);
   }
   for (const t of normalizedTopics) {
+    if (isWarmupRec(t)) continue;
     const rid = t.roomId || 'default';
     if (!roomMap.has(rid)) {
       roomMap.set(rid, {
@@ -619,11 +627,7 @@ export function buildLiveTimelineAnalytics(
       else anchorBroadcastCount += 1;
       continue;
     }
-    if (
-      t.isWarmupAccount ||
-      t.messageKind === 'warmup_account' ||
-      classifyTopicMessage(t, options?.warmupCtx) === 'warmup_account'
-    ) {
+    if (isWarmupRec(t)) {
       warmupAccountCount += 1;
       continue;
     }
@@ -641,7 +645,7 @@ export function buildLiveTimelineAnalytics(
 
   const messageBreakdown: LiveMessageBreakdown = {
     totalRaw: topics.length,
-    dedupedTotal: normalizedTopics.length,
+    dedupedTotal: Math.max(0, normalizedTopics.length - warmupAccountCount),
     buyerNormalCount,
     buyerQuestionCount,
     luckyBagSpamCount,

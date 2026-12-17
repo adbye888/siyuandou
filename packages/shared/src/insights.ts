@@ -333,6 +333,11 @@ export function aggregateTopicInsights(
   >();
 
   for (const rec of records) {
+    const kind = classifyTopicMessage(rec, warmupCtx);
+    if (kind === 'warmup_account') {
+      warmupAccountMessageCount += 1;
+      continue;
+    }
     const date = rec.date || '';
     const storeName = rec.storeName || '未绑定店铺';
     const dateStat = dateMap.get(date) || {
@@ -349,13 +354,6 @@ export function aggregateTopicInsights(
     };
     storeStat.totalMessages += 1;
 
-    const kind = classifyTopicMessage(rec, warmupCtx);
-    if (kind === 'warmup_account') {
-      warmupAccountMessageCount += 1;
-      dateMap.set(date, dateStat);
-      storeMap.set(storeName, storeStat);
-      continue;
-    }
     if (kind === 'system') systemMessageCount += 1;
     else if (kind === 'anchor') anchorMessageCount += 1;
     else {
@@ -439,7 +437,7 @@ export function aggregateTopicInsights(
     .map(toInsight);
 
   return {
-    totalMessages: records.length,
+    totalMessages: Math.max(0, records.length - warmupAccountMessageCount),
     totalQuestions,
     normalBuyerMessageCount,
     luckyBagSpamCount,
@@ -660,8 +658,9 @@ export function extractContextualQaExchanges(
 export function extractAnchorReplySamples(
   rawRecords: CloudTopicRecord[],
   limit = 15,
+  warmupCtx?: WarmupFilterContext,
 ): AnchorReplySample[] {
-  const records = inferStoreAnchorRecords(rawRecords);
+  const records = inferStoreAnchorRecords(rawRecords, warmupCtx);
   const map = new Map<
     string,
     { text: string; count: number; storeName: string; isDirectMention: boolean }
