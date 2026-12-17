@@ -153,6 +153,7 @@ fi
 CURRENT_STEP="拉取远程代码"
 COMMIT_BEFORE="$(git rev-parse HEAD 2>/dev/null || true)"
 run_with_timeout 90 git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=15 fetch origin "$BRANCH" --prune
+git checkout -- apps/extension/public/icons/ 2>/dev/null || true
 git checkout "$BRANCH"
 run_with_timeout 90 git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=15 pull --ff-only origin "$BRANCH"
 COMMIT_AFTER="$(git rev-parse HEAD)"
