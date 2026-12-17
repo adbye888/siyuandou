@@ -5,19 +5,14 @@ import {
   buildBlankProductLinkTemplate,
   BUILTIN_STORE_PRESETS,
   convertLiveProductToKnowledgeItem,
-  COURIER_OPTIONS,
   duplicateProductForNextLink,
   FAQ_CATEGORY_OPTIONS,
   formatProductAsTemplateText,
-  FREE_SHIPPING_OPTIONS,
   generateId,
   getProductMissingRecommendedFields,
-  INSTALLATION_OPTIONS,
   KNOWLEDGE_CATEGORY_OPTIONS,
   KNOWLEDGE_DOC_TEMPLATES,
-  LINK_NO_OPTIONS,
   parseProductLinkTemplates,
-  PRODUCT_TYPE_OPTIONS,
   RECOMMENDED_LINK_KNOWLEDGE_FIELDS,
   suggestNextLinkNo,
   WARMUP_CATEGORY_OPTIONS,
@@ -37,8 +32,19 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Tag,
 } from 'lucide-react';
 import { cloudAdminApi } from '../api';
+import {
+  DEFAULT_PRODUCT_FIELD_QUICK_TAGS,
+  DEFAULT_SHIPPING_INFO_VALUE,
+  normalizeClientQuickTags,
+  PRODUCT_QUICK_TAG_FIELD_MAP,
+  type ProductFieldQuickTagsMap,
+  type ProductQuickTagFieldKey,
+} from '../productQuickTags';
+import { QuickTagFieldInput } from './QuickTagFieldInput';
+import { QuickTagManagerModal } from './QuickTagManagerModal';
 
 interface KnowledgeLibraryEditorProps {
   state: AssistantStateBundle;
@@ -74,7 +80,7 @@ function emptyProductDraft(
     afterSales: '',
     specs: '',
     priceInfo: '',
-    shippingInfo: '',
+    shippingInfo: DEFAULT_SHIPPING_INFO_VALUE,
     sellingPoints: '',
   };
 }
@@ -181,7 +187,7 @@ function inferProductDraftFromLiveItem(
     afterSales: text.includes('运费险') ? '含大件运费险' : '',
     specs: base.specs,
     priceInfo: base.priceInfo,
-    shippingInfo: base.shippingInfo,
+    shippingInfo: base.shippingInfo || DEFAULT_SHIPPING_INFO_VALUE,
     sellingPoints: combinedSelling || base.sellingPoints,
   };
 }
@@ -240,6 +246,13 @@ export function KnowledgeLibraryEditor({
   const [liveFilter, setLiveFilter] = useState<'all' | 'missing_kb' | 'in_kb' | 'explaining'>('all');
   const [selectedLivePreview, setSelectedLivePreview] = useState<LiveProductAnalyticsItem | null>(null);
   const addFormRef = useRef<HTMLDivElement | null>(null);
+
+  // Server-persisted Quick Tags for Product Link Fields
+  const [quickTags, setQuickTags] = useState<ProductFieldQuickTagsMap>(
+    DEFAULT_PRODUCT_FIELD_QUICK_TAGS,
+  );
+  const [quickTagsBusy, setQuickTagsBusy] = useState(false);
+  const [tagManagerField, setTagManagerField] = useState<ProductQuickTagFieldKey | null>(null);
 
   // Knowledge Docs
   const [newDocCat, setNewDocCat] = useState(KNOWLEDGE_CATEGORY_OPTIONS[0]);
@@ -328,6 +341,115 @@ export function KnowledgeLibraryEditor({
   useEffect(() => {
     void loadLiveProducts();
   }, [loadLiveProducts]);
+
+  useEffect(() => {
+    let active = true;
+    void cloudAdminApi
+      .getProductQuickTags()
+      .then((res) => {
+        if (!active) return;
+        if (res?.ok && res.tags) {
+          setQuickTags(normalizeClientQuickTags(res.tags));
+        }
+      })
+      .catch(() => {
+        // Fallback to local defaults if server call fails transiently
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSaveFieldQuickTags = async (
+    fieldKey: ProductQuickTagFieldKey,
+    nextTags: string[],
+    successMessage?: string,
+  ): Promise<boolean> => {
+    const prev = quickTags;
+    const normalizedNext = normalizeClientQuickTags({ ...quickTags, [fieldKey]: nextTags });
+    setQuickTags(normalizedNext);
+    setQuickTagsBusy(true);
+    try {
+      const res = await cloudAdminApi.saveProductQuickTags({
+        tags: { [fieldKey]: normalizedNext[fieldKey] },
+      });
+      if (res?.ok && res.tags) {
+        setQuickTags(normalizeClientQuickTags(res.tags));
+        if (successMessage) onNotify(successMessage);
+        return true;
+      }
+      setQuickTags(prev);
+      onNotify(res?.error || '快捷标签保存失败', true);
+      return false;
+    } catch (err) {
+      setQuickTags(prev);
+      onNotify(`快捷标签保存失败：${err instanceof Error ? err.message : String(err)}`, true);
+      return false;
+    } finally {
+      setQuickTagsBusy(false);
+    }
+  };
+
+  const handleAddQuickTag = async (
+    fieldKey: ProductQuickTagFieldKey,
+    rawTag: string,
+  ): Promise<boolean> => {
+    const clean = rawTag.trim().slice(0, 160);
+    if (!clean) return false;
+    const existing = quickTags[fieldKey] || [];
+    const fieldLabel = PRODUCT_QUICK_TAG_FIELD_MAP[fieldKey]?.label || fieldKey;
+    if (existing.includes(clean)) {
+      onNotify(`「${fieldLabel}」已存在该常用标签`);
+      return true;
+    }
+    return handleSaveFieldQuickTags(
+      fieldKey,
+      [clean, ...existing],
+      `已保存常用标签「${clean}」到「${fieldLabel}」`,
+    );
+  };
+
+  const handleRemoveQuickTag = async (
+    fieldKey: ProductQuickTagFieldKey,
+    tag: string,
+  ): Promise<boolean> => {
+    const existing = quickTags[fieldKey] || [];
+    const next = existing.filter((t) => t !== tag);
+    const fieldLabel = PRODUCT_QUICK_TAG_FIELD_MAP[fieldKey]?.label || fieldKey;
+    return handleSaveFieldQuickTags(
+      fieldKey,
+      next,
+      `已从「${fieldLabel}」删除常用标签「${tag}」`,
+    );
+  };
+
+  const handleResetQuickTags = async (
+    fieldKey?: ProductQuickTagFieldKey,
+  ): Promise<boolean> => {
+    setQuickTagsBusy(true);
+    try {
+      const res = await cloudAdminApi.saveProductQuickTags(
+        fieldKey ? { resetField: fieldKey } : { reset: true },
+      );
+      if (res?.ok && res.tags) {
+        setQuickTags(normalizeClientQuickTags(res.tags));
+        const fieldLabel = fieldKey ? PRODUCT_QUICK_TAG_FIELD_MAP[fieldKey]?.label : '';
+        onNotify(
+          fieldKey
+            ? `已将「${fieldLabel}」常用快捷标签恢复默认`
+            : '已将全部商品参数快捷标签恢复默认',
+        );
+        return true;
+      }
+      onNotify(res?.error || '恢复默认失败', true);
+      return false;
+    } catch (err) {
+      onNotify(`恢复默认失败：${err instanceof Error ? err.message : String(err)}`, true);
+      return false;
+    } finally {
+      setQuickTagsBusy(false);
+    }
+  };
 
   const liveMatchMaps = useMemo(() => {
     const byId = new Map<string, LiveProductAnalyticsItem>();
@@ -472,153 +594,97 @@ export function KnowledgeLibraryEditor({
     onNotify(ok ? `已复制「${label}」到剪贴板` : '浏览器未授权剪贴板，请手动选中复制', !ok);
   };
 
-  const renderPresetInput = (options: {
-    value: string;
-    placeholder: string;
-    presets: string[];
-    presetLabel: string;
-    onChange: (val: string) => void;
-  }) => (
-    <div className="field-with-preset">
-      <select
-        className="select"
-        value={options.presets.includes(options.value) ? options.value : ''}
-        onChange={(e) => {
-          if (e.target.value) options.onChange(e.target.value);
-        }}
-      >
-        <option value="">快捷选择：{options.presetLabel}</option>
-        {options.presets.map((item) => (
-          <option key={item} value={item}>
-            {item}
-          </option>
-        ))}
-      </select>
-      <input
-        className="input"
-        placeholder={options.placeholder}
-        value={options.value}
-        onChange={(e) => options.onChange(e.target.value)}
+  const renderQuickField = (
+    fieldKey: ProductQuickTagFieldKey,
+    value: string,
+    onValueChange: (val: string) => void,
+  ) => {
+    const meta = PRODUCT_QUICK_TAG_FIELD_MAP[fieldKey];
+    return (
+      <QuickTagFieldInput
+        fieldKey={fieldKey}
+        label={meta.label}
+        value={value}
+        placeholder={meta.placeholder}
+        tags={quickTags[fieldKey] || DEFAULT_PRODUCT_FIELD_QUICK_TAGS[fieldKey]}
+        joiner={meta.joiner}
+        onChange={onValueChange}
+        onAddTag={handleAddQuickTag}
+        onRemoveTag={handleRemoveQuickTag}
+        onOpenManager={(key) => setTagManagerField(key)}
       />
-    </div>
-  );
+    );
+  };
 
   const renderProductFields = (
     val: Omit<ProductItem, 'id' | 'enabled'>,
     onChange: (patch: Partial<ProductItem>) => void,
   ) => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div className="muted" style={{ fontSize: 11.5 }}>
+        点击任意参数输入框即可弹出常用答案，点击直接填入；支持在弹窗内切换「叠加拼接」、保存自定义常用标签，或点右上角「维护快捷标签」统一整理。
+      </div>
       <div className="grid-3">
-        {renderPresetInput({
-          value: val.linkNo,
-          placeholder: '链接号（如 1号链接）',
-          presets: LINK_NO_OPTIONS,
-          presetLabel: '选几号链接',
-          onChange: (linkNo) => onChange({ linkNo }),
-        })}
-        <div className="field-with-preset">
-          <span className="muted">产品名称 *</span>
-          <input
-            className="input"
-            placeholder="如：实木餐边柜 / 轻奢落地衣帽架"
-            value={val.name}
-            onChange={(e) => onChange({ name: e.target.value })}
-          />
+        {renderQuickField('linkNo', val.linkNo, (linkNo) => onChange({ linkNo }))}
+        <div className="qt-field">
+          <div className="qt-label-row">
+            <span className="qt-label">产品名称 *</span>
+            <span className="muted" style={{ fontSize: 10.5 }}>
+              必填
+            </span>
+          </div>
+          <div className="qt-input-wrap">
+            <input
+              className="input qt-input"
+              placeholder="如：全实木落地衣帽架 / 实木餐边柜"
+              value={val.name}
+              onChange={(e) => onChange({ name: e.target.value })}
+            />
+          </div>
         </div>
-        {renderPresetInput({
-          value: val.productType || '',
-          placeholder: '产品品类（如 餐边柜 / 矮柜）',
-          presets: PRODUCT_TYPE_OPTIONS,
-          presetLabel: '选产品品类',
-          onChange: (productType) => onChange({ productType }),
-        })}
+        {renderQuickField('productType', val.productType || '', (productType) =>
+          onChange({ productType }),
+        )}
       </div>
 
       <div className="grid-3">
-        <input
-          className="input"
-          placeholder="尺寸规格（如 长1.0/1.2/1.4/1.6米×深40cm×高1.75米）"
-          value={val.dimensions || ''}
-          onChange={(e) => onChange({ dimensions: e.target.value })}
-        />
-        <input
-          className="input"
-          placeholder="材质工艺（如 实木框架+1.2cm黑金岩板+电力滑轨）"
-          value={val.material || ''}
-          onChange={(e) => onChange({ material: e.target.value })}
-        />
-        <input
-          className="input"
-          placeholder="可选颜色（如 胡桃色/原木色/奶油白/中古风）"
-          value={val.colors || ''}
-          onChange={(e) => onChange({ colors: e.target.value })}
-        />
+        {renderQuickField('dimensions', val.dimensions || '', (dimensions) =>
+          onChange({ dimensions }),
+        )}
+        {renderQuickField('material', val.material || '', (material) => onChange({ material }))}
+        {renderQuickField('colors', val.colors || '', (colors) => onChange({ colors }))}
       </div>
 
       <div className="grid-3">
-        {renderPresetInput({
-          value: val.courier || '',
-          placeholder: '发货快递（如 顺丰/德邦/大件物流）',
-          presets: COURIER_OPTIONS,
-          presetLabel: '选快递方式',
-          onChange: (courier) => onChange({ courier }),
-        })}
-        {renderPresetInput({
-          value: val.freeShipping || '',
-          placeholder: '是否包邮（如 全国大部分包邮，偏远补差）',
-          presets: FREE_SHIPPING_OPTIONS,
-          presetLabel: '选是否包邮口径',
-          onChange: (freeShipping) => onChange({ freeShipping }),
-        })}
-        {renderPresetInput({
-          value: val.installationInfo || '',
-          placeholder: '是否包安装（如 整装免安装 / 包安装）',
-          presets: INSTALLATION_OPTIONS,
-          presetLabel: '选是否包安装口径',
-          onChange: (installationInfo) => onChange({ installationInfo }),
-        })}
+        {renderQuickField('courier', val.courier || '', (courier) => onChange({ courier }))}
+        {renderQuickField('freeShipping', val.freeShipping || '', (freeShipping) =>
+          onChange({ freeShipping }),
+        )}
+        {renderQuickField('installationInfo', val.installationInfo || '', (installationInfo) =>
+          onChange({ installationInfo }),
+        )}
       </div>
 
       <div className="grid-3">
-        <input
-          className="input"
-          placeholder="发货地（如 广东佛山仓现货直发）"
-          value={val.shipFrom || ''}
-          onChange={(e) => onChange({ shipFrom: e.target.value })}
-        />
-        <input
-          className="input"
-          placeholder="发货时效（如 48小时内发出）"
-          value={val.shipTime || ''}
-          onChange={(e) => onChange({ shipTime: e.target.value })}
-        />
-        <input
-          className="input"
-          placeholder="价格活动（如 券后以小黄车为准）"
-          value={val.priceInfo}
-          onChange={(e) => onChange({ priceInfo: e.target.value })}
-        />
+        {renderQuickField('shipFrom', val.shipFrom || '', (shipFrom) => onChange({ shipFrom }))}
+        {renderQuickField('shipTime', val.shipTime || '', (shipTime) => onChange({ shipTime }))}
+        {renderQuickField('priceInfo', val.priceInfo || '', (priceInfo) =>
+          onChange({ priceInfo }),
+        )}
       </div>
 
       <div className="grid-3">
-        <input
-          className="input"
-          placeholder="售后质保（如 签收破损免费补发）"
-          value={val.afterSales || ''}
-          onChange={(e) => onChange({ afterSales: e.target.value })}
-        />
-        <input
-          className="input"
-          placeholder="核心卖点（如 带灯带、触摸开关、洞洞板收纳）"
-          value={val.sellingPoints}
-          onChange={(e) => onChange({ sellingPoints: e.target.value })}
-        />
-        <input
-          className="input"
-          placeholder="承重 / 物流上楼补充说明"
-          value={val.shippingInfo || val.weightCapacity || ''}
-          onChange={(e) => onChange({ shippingInfo: e.target.value, weightCapacity: e.target.value })}
-        />
+        {renderQuickField('afterSales', val.afterSales || '', (afterSales) =>
+          onChange({ afterSales }),
+        )}
+        {renderQuickField('sellingPoints', val.sellingPoints || '', (sellingPoints) =>
+          onChange({ sellingPoints }),
+        )}
+        {renderQuickField(
+          'shippingInfo',
+          val.shippingInfo || val.weightCapacity || '',
+          (shippingInfo) => onChange({ shippingInfo, weightCapacity: '' }),
+        )}
       </div>
     </div>
   );
@@ -749,6 +815,15 @@ export function KnowledgeLibraryEditor({
           </div>
           {subTab === 'products' && (
             <div className="row wrap">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setTagManagerField('shipFrom')}
+                title="统一编辑、排序或恢复 14 项商品参数的常用快捷标签"
+              >
+                <Tag size={13} />
+                <span>维护快捷标签</span>
+              </button>
               <button
                 type="button"
                 className="btn"
@@ -1310,6 +1385,14 @@ export function KnowledgeLibraryEditor({
                     <div className="muted">
                       <strong>包邮 / 安装：</strong>
                       {prod.freeShipping || '包邮未填'} / {prod.installationInfo || '安装未填'}
+                    </div>
+                    <div className="muted">
+                      <strong>售后质保：</strong>
+                      {prod.afterSales || '未填'}
+                    </div>
+                    <div className="muted">
+                      <strong>承重 / 上楼：</strong>
+                      {prod.shippingInfo || prod.weightCapacity || '未填'}
                     </div>
                   </div>
                 </div>
@@ -2029,6 +2112,16 @@ export function KnowledgeLibraryEditor({
           </>
         )}
       </div>
+
+      <QuickTagManagerModal
+        open={tagManagerField !== null}
+        initialFieldKey={tagManagerField || 'shipFrom'}
+        quickTags={quickTags}
+        saving={quickTagsBusy}
+        onClose={() => setTagManagerField(null)}
+        onUpdateFieldTags={handleSaveFieldQuickTags}
+        onResetTags={handleResetQuickTags}
+      />
     </div>
   );
 }

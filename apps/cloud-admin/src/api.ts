@@ -31,6 +31,10 @@ import type {
   OperatorKpiSummary,
   RemoteNoticeDisplayMode,
 } from '@douyin-assistant/shared';
+import type {
+  ProductFieldQuickTagsMap,
+  ProductQuickTagFieldKey,
+} from './productQuickTags';
 
 const TOKEN_STORAGE_KEY = 'jjzl_cloud_admin_token';
 
@@ -261,6 +265,31 @@ export const cloudAdminApi = {
   }) =>
     apiFetch<{ ok: boolean; configVersion: number; pushedClients: number }>('/api/admin/push-config', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getProductQuickTags: () =>
+    apiFetch<{
+      ok: boolean;
+      tags: ProductFieldQuickTagsMap;
+      defaults: ProductFieldQuickTagsMap;
+      updatedAt: number;
+      updatedBy: string;
+    }>('/api/admin/product-quick-tags'),
+
+  saveProductQuickTags: (payload: {
+    tags?: Partial<ProductFieldQuickTagsMap>;
+    reset?: boolean;
+    resetField?: ProductQuickTagFieldKey;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      tags: ProductFieldQuickTagsMap;
+      updatedAt: number;
+      updatedBy: string;
+      error?: string;
+    }>('/api/admin/product-quick-tags', {
+      method: 'PUT',
       body: JSON.stringify(payload),
     }),
 

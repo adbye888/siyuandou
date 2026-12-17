@@ -71,6 +71,11 @@ import {
   getExtensionDistBuiltAt,
 } from './extension-package.js';
 import { benchmarkLlmChannels } from './llm-benchmark.js';
+import {
+  DEFAULT_PRODUCT_FIELD_QUICK_TAGS,
+  isProductQuickTagFieldKey,
+  type ProductQuickTagFieldKey,
+} from './product-quick-tags.js';
 import { CloudDataStore, SUPER_ADMIN_ID, toPublicUser } from './store.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -1975,6 +1980,55 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           });
         }
         sendJson(res, 200, { ok: true, ...saved, pushedClients });
+        return;
+      }
+
+      if (pathname === '/api/admin/product-quick-tags' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        sendJson(res, 200, {
+          ok: true,
+          ...store.getProductQuickTags(),
+          defaults: DEFAULT_PRODUCT_FIELD_QUICK_TAGS,
+        });
+        return;
+      }
+
+      if (pathname === '/api/admin/product-quick-tags' && req.method === 'PUT') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          tags?: Record<string, unknown>;
+          reset?: boolean;
+          resetField?: string;
+        }>(req);
+
+        if (body.resetField !== undefined) {
+          if (typeof body.resetField !== 'string' || !isProductQuickTagFieldKey(body.resetField)) {
+            sendJson(res, 400, { ok: false, error: '无效的商品参数字段名 resetField' });
+            return;
+          }
+          const saved = store.resetProductQuickTags(
+            body.resetField as ProductQuickTagFieldKey,
+            auth.claims.displayName,
+          );
+          sendJson(res, 200, { ok: true, ...saved });
+          return;
+        }
+
+        if (body.reset === true) {
+          const saved = store.resetProductQuickTags(undefined, auth.claims.displayName);
+          sendJson(res, 200, { ok: true, ...saved });
+          return;
+        }
+
+        if (!body.tags || typeof body.tags !== 'object' || Array.isArray(body.tags)) {
+          sendJson(res, 400, { ok: false, error: '请提供合法的快捷标签映射 tags 对象' });
+          return;
+        }
+
+        const saved = store.updateProductQuickTags(body.tags, auth.claims.displayName);
+        sendJson(res, 200, { ok: true, ...saved });
         return;
       }
 

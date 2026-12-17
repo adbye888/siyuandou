@@ -1317,4 +1317,159 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       await app.close();
     }
   });
+
+  it('persists custom product field quick tags independently without bumping team configVersion or requiring extension changes', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-quick-tags-test-'));
+    cleanupDirs.push(tempRoot);
+    const dataDir = resolve(tempRoot, 'data');
+
+    const startServer = async () => {
+      const app = createCloudServer({
+        host: '127.0.0.1',
+        port: 0,
+        dataDir,
+        adminDistDir: resolve(tempRoot, 'admin-dist'),
+        extensionDistDir: resolve(tempRoot, 'ext-dist'),
+        adminPassword: 'admin-test-pass',
+      });
+      const { port } = await app.start();
+      return { app, base: `http://127.0.0.1:${port}` };
+    };
+
+    const s1 = await startServer();
+    try {
+      const unauth = await fetch(`${s1.base}/api/admin/product-quick-tags`);
+      expect(unauth.status).toBe(401);
+
+      const adminLogin = await jsonRequest<{ ok: boolean; token: string }>(
+        `${s1.base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+        },
+      );
+      const token = adminLogin.token;
+
+      // Record baseline teamConfig version to verify quick-tag updates do not alter plugin configVersion
+      const cfgBefore = await jsonRequest<{ ok: boolean; configVersion: number }>(
+        `${s1.base}/api/admin/config`,
+        { token },
+      );
+
+      // Verify curated defaults requested by store operations
+      const initial = await jsonRequest<{
+        ok: boolean;
+        tags: Record<string, string[]>;
+        defaults: Record<string, string[]>;
+      }>(`${s1.base}/api/admin/product-quick-tags`, { token });
+      expect(initial.ok).toBe(true);
+      expect(initial.tags.shipFrom).toEqual(
+        expect.arrayContaining(['广东佛山仓直发', '江西仓库直发', '河北仓库直发']),
+      );
+      expect(initial.tags.shipTime).toEqual(
+        expect.arrayContaining([
+          '48小时内发货',
+          '72小时内发货',
+          '现货直发',
+          '根据下单顺序排单发货',
+          '预售款式出货后先发货',
+        ]),
+      );
+      expect(initial.tags.afterSales).toEqual(
+        expect.arrayContaining(['质保三年', '质保五年', '质保十年', '签收破损免费补发']),
+      );
+      expect(initial.tags.material).toContain('进口实木材质+环保水性漆');
+      expect(initial.tags.shippingInfo).toEqual(
+        expect.arrayContaining([
+          '快递物流送货上楼，送货送到家',
+          '快递物流送货上楼',
+          '送货送到家',
+        ]),
+      );
+
+      // Invalid resetField is rejected
+      const badReset = await fetch(`${s1.base}/api/admin/product-quick-tags`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ resetField: 'unknown_field' }),
+      });
+      expect(badReset.status).toBe(400);
+
+      // Update shipFrom & afterSales with duplicates/whitespace to verify sanitization
+      const saved = await jsonRequest<{
+        ok: boolean;
+        tags: Record<string, string[]>;
+      }>(`${s1.base}/api/admin/product-quick-tags`, {
+        method: 'PUT',
+        token,
+        body: JSON.stringify({
+          tags: {
+            shipFrom: ['  浙江嘉兴仓直发 ', '广东佛山仓直发', '浙江嘉兴仓直发', ''],
+            afterSales: ['终身维护五金配件', '质保五年'],
+          },
+        }),
+      });
+      expect(saved.ok).toBe(true);
+      expect(saved.tags.shipFrom).toEqual(['浙江嘉兴仓直发', '广东佛山仓直发']);
+      expect(saved.tags.afterSales).toEqual(['终身维护五金配件', '质保五年']);
+
+      // teamConfig version remains unchanged
+      const cfgAfter = await jsonRequest<{ ok: boolean; configVersion: number }>(
+        `${s1.base}/api/admin/config`,
+        { token },
+      );
+      expect(cfgAfter.configVersion).toBe(cfgBefore.configVersion);
+    } finally {
+      await s1.app.close();
+    }
+
+    // Restart server against same dataDir and verify persistence + field/full resets
+    const s2 = await startServer();
+    try {
+      const adminLogin2 = await jsonRequest<{ ok: boolean; token: string }>(
+        `${s2.base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+        },
+      );
+      const token2 = adminLogin2.token;
+
+      const reloaded = await jsonRequest<{
+        ok: boolean;
+        tags: Record<string, string[]>;
+        defaults: Record<string, string[]>;
+      }>(`${s2.base}/api/admin/product-quick-tags`, { token: token2 });
+      expect(reloaded.tags.shipFrom).toEqual(['浙江嘉兴仓直发', '广东佛山仓直发']);
+      expect(reloaded.tags.afterSales).toEqual(['终身维护五金配件', '质保五年']);
+
+      // Reset only shipFrom -> preserves custom afterSales
+      const fieldReset = await jsonRequest<{
+        ok: boolean;
+        tags: Record<string, string[]>;
+      }>(`${s2.base}/api/admin/product-quick-tags`, {
+        method: 'PUT',
+        token: token2,
+        body: JSON.stringify({ resetField: 'shipFrom' }),
+      });
+      expect(fieldReset.tags.shipFrom).toEqual(reloaded.defaults.shipFrom);
+      expect(fieldReset.tags.afterSales).toEqual(['终身维护五金配件', '质保五年']);
+
+      // Full reset restores everything
+      const fullReset = await jsonRequest<{
+        ok: boolean;
+        tags: Record<string, string[]>;
+      }>(`${s2.base}/api/admin/product-quick-tags`, {
+        method: 'PUT',
+        token: token2,
+        body: JSON.stringify({ reset: true }),
+      });
+      expect(fullReset.tags.afterSales).toEqual(reloaded.defaults.afterSales);
+    } finally {
+      await s2.app.close();
+    }
+  });
 });

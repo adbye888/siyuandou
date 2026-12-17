@@ -45,6 +45,16 @@ import {
   type OperatorActionEvent,
 } from '@douyin-assistant/shared';
 import { hashPassword } from './auth.js';
+import {
+  createDefaultProductFieldQuickTags,
+  isProductQuickTagFieldKey,
+  normalizeProductFieldQuickTags,
+  PRODUCT_QUICK_TAG_FIELD_KEYS,
+  sanitizeQuickTagList,
+  type ProductFieldQuickTagsMap,
+  type ProductQuickTagFieldKey,
+  type StoredProductFieldQuickTags,
+} from './product-quick-tags.js';
 import { createZip, type ZipEntryInput } from './zip.js';
 
 export const SUPER_ADMIN_ID = 'user_admin';
@@ -129,6 +139,7 @@ export class CloudDataStore {
     updatedAt: Date.now(),
     updatedBy: 'system',
   };
+  private productQuickTags!: StoredProductFieldQuickTags;
 
   constructor(dataDir: string, options?: { jwtSecret?: string; adminPassword?: string }) {
     this.dataDir = resolve(dataDir);
@@ -150,6 +161,7 @@ export class CloudDataStore {
     this.loadExtensionBuilds();
     this.loadAiAnalyses();
     this.loadOrInitInspectPolicy();
+    this.loadOrInitProductQuickTags();
   }
 
   private get secretPath() {
@@ -175,6 +187,9 @@ export class CloudDataStore {
   }
   private get inspectPolicyPath() {
     return resolve(this.dataDir, 'inspect-policy.json');
+  }
+  private get productQuickTagsPath() {
+    return resolve(this.dataDir, 'product-field-quick-tags.json');
   }
 
   private loadOrInitInspectPolicy(): void {
@@ -210,6 +225,78 @@ export class CloudDataStore {
     };
     writeJsonAtomic(this.inspectPolicyPath, this.inspectPolicy);
     return { ...this.inspectPolicy };
+  }
+
+  private loadOrInitProductQuickTags(): void {
+    const loaded = readJsonOrNull<Partial<StoredProductFieldQuickTags>>(this.productQuickTagsPath);
+    if (loaded && loaded.tags && typeof loaded.tags === 'object') {
+      this.productQuickTags = {
+        tags: normalizeProductFieldQuickTags(loaded.tags as Partial<Record<string, unknown>>),
+        updatedAt: typeof loaded.updatedAt === 'number' ? loaded.updatedAt : Date.now(),
+        updatedBy: typeof loaded.updatedBy === 'string' && loaded.updatedBy ? loaded.updatedBy : 'system',
+      };
+      return;
+    }
+    this.productQuickTags = {
+      tags: createDefaultProductFieldQuickTags(),
+      updatedAt: Date.now(),
+      updatedBy: 'system',
+    };
+    writeJsonAtomic(this.productQuickTagsPath, this.productQuickTags);
+  }
+
+  private cloneProductQuickTags(stored: StoredProductFieldQuickTags): StoredProductFieldQuickTags {
+    const tags = {} as ProductFieldQuickTagsMap;
+    for (const key of PRODUCT_QUICK_TAG_FIELD_KEYS) {
+      tags[key] = [...stored.tags[key]];
+    }
+    return {
+      tags,
+      updatedAt: stored.updatedAt,
+      updatedBy: stored.updatedBy,
+    };
+  }
+
+  getProductQuickTags(): StoredProductFieldQuickTags {
+    return this.cloneProductQuickTags(this.productQuickTags);
+  }
+
+  updateProductQuickTags(
+    patch: Partial<Record<string, unknown>>,
+    updatedBy: string,
+  ): StoredProductFieldQuickTags {
+    const nextTags = normalizeProductFieldQuickTags(this.productQuickTags.tags);
+    for (const [key, val] of Object.entries(patch)) {
+      if (!isProductQuickTagFieldKey(key) || !Array.isArray(val)) continue;
+      nextTags[key] = sanitizeQuickTagList(val);
+    }
+    this.productQuickTags = {
+      tags: nextTags,
+      updatedAt: Date.now(),
+      updatedBy: updatedBy || 'admin',
+    };
+    writeJsonAtomic(this.productQuickTagsPath, this.productQuickTags);
+    return this.cloneProductQuickTags(this.productQuickTags);
+  }
+
+  resetProductQuickTags(
+    fieldKey: ProductQuickTagFieldKey | undefined,
+    updatedBy: string,
+  ): StoredProductFieldQuickTags {
+    const defaults = createDefaultProductFieldQuickTags();
+    const nextTags = fieldKey
+      ? {
+          ...normalizeProductFieldQuickTags(this.productQuickTags.tags),
+          [fieldKey]: defaults[fieldKey],
+        }
+      : defaults;
+    this.productQuickTags = {
+      tags: nextTags,
+      updatedAt: Date.now(),
+      updatedBy: updatedBy || 'admin',
+    };
+    writeJsonAtomic(this.productQuickTagsPath, this.productQuickTags);
+    return this.cloneProductQuickTags(this.productQuickTags);
   }
 
   private eventFilePath(date: string): string {
