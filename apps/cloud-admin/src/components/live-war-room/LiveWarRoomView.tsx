@@ -73,6 +73,11 @@ function formatYuan(val: number): string {
   return `¥${num.toFixed(2).replace(/\.00$/, '')}`;
 }
 
+function formatClockText(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+}
+
 function renderMiniSparkline(values: number[], color: string, gradId: string) {
   if (values.length < 2) {
     return <div className="war-spark-placeholder" />;
@@ -156,6 +161,7 @@ export function LiveWarRoomView({
   const [productSummary, setProductSummary] = useState<CloudLiveProductSummary | null>(null);
   const [selectedBucketStart, setSelectedBucketStart] = useState<number | null>(null);
   const [rightTab, setRightTab] = useState<'operators' | 'spikes'>(initialPrefs.rightTab);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
 
   useEffect(() => {
     writeStoredJson<StoredWarRoomPrefs>(WAR_ROOM_PREFS_KEY, {
@@ -195,6 +201,9 @@ export function LiveWarRoomView({
         if (productsRes.ok) {
           setProductSummary(productsRes.summary);
         }
+        if (metricsRes.ok || productsRes.ok) {
+          setLastSyncedAt(Date.now());
+        }
       } finally {
         if (!silent) setLoading(false);
       }
@@ -210,7 +219,7 @@ export function LiveWarRoomView({
     if (!autoRefresh) return undefined;
     const timer = window.setInterval(() => {
       void loadData(true);
-    }, 30_000);
+    }, 15_000);
     return () => window.clearInterval(timer);
   }, [autoRefresh, loadData]);
 
@@ -295,8 +304,12 @@ export function LiveWarRoomView({
             <span>
               {latestSnap?.liveStatus || (activeConsoleOperators.length > 0 ? '直播中控在线' : '监控待机')}
               {latestSnap?.sourceUpdateTime ? ` · ${latestSnap.sourceUpdateTime}更新` : ''}
+              {lastSyncedAt ? ` · ${formatClockText(lastSyncedAt)}同步` : ''}
             </span>
           </div>
+          {(analytics?.aggregatedRoomCount || 0) > 1 && !roomId && (
+            <span className="tag q">已汇总 {analytics!.aggregatedRoomCount} 个直播间</span>
+          )}
           {latestSnap?.explainingLinkNo && (
             <button
               type="button"
@@ -399,10 +412,10 @@ export function LiveWarRoomView({
             type="button"
             className={`btn ${autoRefresh ? 'primary' : ''}`}
             onClick={() => setAutoRefresh((v) => !v)}
-            title="开启后每 30 秒自动拉取中控台最新成交额与评论"
+            title="开启后每 15 秒自动拉取中控台最新成交额与评论"
           >
             <Activity size={13} />
-            <span>{autoRefresh ? '自动巡检 30s' : '手动刷新'}</span>
+            <span>{autoRefresh ? '自动巡检 15s' : '手动刷新'}</span>
           </button>
 
           <button
@@ -424,6 +437,48 @@ export function LiveWarRoomView({
         </div>
       </div>
 
+      {(analytics?.roomSnapshots?.length || 0) > 0 && (
+        <div className="war-room-strip tabular-nums">
+          {(analytics?.roomSnapshots?.length || 0) > 1 && (
+            <button
+              type="button"
+              className={`war-room-pill ${!roomId ? 'active' : ''}`}
+              onClick={() => {
+                setRoomId('');
+                setSelectedBucketStart(null);
+              }}
+            >
+              <span className="war-room-dot live" />
+              <strong>全部汇总 ({analytics!.roomSnapshots!.length}间)</strong>
+              <span className="muted">
+                {latestSnap ? `${formatYuan(latestSnap.cumulativeGmvYuan)} · ${latestSnap.onlineUserCount}人` : '-'}
+              </span>
+            </button>
+          )}
+          {analytics!.roomSnapshots!.map((rs) => {
+            const active = roomId === rs.roomId;
+            return (
+              <button
+                key={rs.roomKey}
+                type="button"
+                className={`war-room-pill ${active ? 'active' : ''}`}
+                onClick={() => {
+                  setRoomId(active ? '' : rs.roomId);
+                  setSelectedBucketStart(null);
+                }}
+                title={`${rs.storeName || rs.roomTitle} · 点此${active ? '返回汇总' : '单独查看该房数据'}`}
+              >
+                <span className={`war-room-dot ${rs.isRecentLive ? 'live' : ''}`} />
+                <strong>{rs.storeName || rs.roomTitle || rs.roomId}</strong>
+                <span className="muted">
+                  {formatYuan(rs.cumulativeGmvYuan)} · {rs.onlineUserCount}人 · {rs.watchPayRatePct.toFixed(2)}%
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* 6 Hero KPI Cards with Micro Sparklines */}
       <div className="war-hero-grid tabular-nums">
         <div className="war-kpi-card hero">
@@ -431,11 +486,16 @@ export function LiveWarRoomView({
             <span className="war-kpi-label">
               <DollarSign size={14} /> 累计成交金额
             </span>
-            {(analytics?.totalDeltaGmvYuan || 0) > 0 && (
-              <span className="tag ok">
-                采样新增 +{formatYuan(analytics!.totalDeltaGmvYuan)} · {analytics!.totalDeltaOrders} 单
-              </span>
-            )}
+            <div className="row" style={{ gap: 6 }}>
+              {(analytics?.aggregatedRoomCount || 0) > 1 && !roomId && (
+                <span className="tag">汇总{analytics!.aggregatedRoomCount}房</span>
+              )}
+              {(analytics?.totalDeltaGmvYuan || 0) > 0 && (
+                <span className="tag ok">
+                  采样新增 +{formatYuan(analytics!.totalDeltaGmvYuan)} · {analytics!.totalDeltaOrders} 单
+                </span>
+              )}
+            </div>
           </div>
           <div className="war-kpi-value emerald">
             {latestSnap ? formatYuan(latestSnap.cumulativeGmvYuan) : '-'}
@@ -534,8 +594,9 @@ export function LiveWarRoomView({
         </div>
       </div>
 
-      {/* Three Champion Peak Cards + Actionable Full-Chain Diagnostics */}
+      {/* Four Champion Peak Cards + Actionable Full-Chain Diagnostics */}
       {(analytics?.peakGmvBucket ||
+        analytics?.peakOnlineBucket ||
         analytics?.peakCommentBucket ||
         analytics?.peakConversionBucket) && (
         <div className="war-champion-grid tabular-nums">
@@ -556,6 +617,26 @@ export function LiveWarRoomView({
               {analytics?.peakGmvBucket
                 ? `新增 ${formatYuan(analytics.peakGmvBucket.deltaGmvYuan)} · ${analytics.peakGmvBucket.deltaOrders} 单`
                 : '保持中控台开启以捕捉订单波峰'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="war-champion-card"
+            onClick={() => jumpToBucket(analytics?.peakOnlineBucket?.bucketStart)}
+            disabled={!analytics?.peakOnlineBucket?.bucketStart}
+          >
+            <div className="between" style={{ width: '100%' }}>
+              <span className="tag">
+                <Users size={12} /> 人数最多时段
+              </span>
+              <span className="muted">点击下钻</span>
+            </div>
+            <strong>{analytics?.peakOnlineBucket?.label || '暂无在线采样'}</strong>
+            <span className="muted">
+              {analytics?.peakOnlineBucket
+                ? `峰值 ${analytics.peakOnlineBucket.maxOnlineUsers} 人 · 均值 ${analytics.peakOnlineBucket.avgOnlineUsers} 人 · 新增 ${formatYuan(analytics.peakOnlineBucket.deltaGmvYuan)}`
+                : '等待在播人数采样'}
             </span>
           </button>
 

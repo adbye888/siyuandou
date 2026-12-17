@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  analyzeStoreKnowledgeHealth,
   applyBuiltinStorePresetToState,
+  applyBuiltinWarmupsOnlyToState,
   applyStoreToState,
   buildBlankProductLinkTemplate,
   BUILTIN_STORE_PRESETS,
@@ -25,7 +27,10 @@ import {
   type WarmupTopicItem,
 } from '@douyin-assistant/shared';
 import {
+  AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Image as ImageIcon,
   PackageCheck,
   Plus,
@@ -253,6 +258,11 @@ export function KnowledgeLibraryEditor({
   );
   const [quickTagsBusy, setQuickTagsBusy] = useState(false);
   const [tagManagerField, setTagManagerField] = useState<ProductQuickTagFieldKey | null>(null);
+  const [healthExpanded, setHealthExpanded] = useState(false);
+  const healthReport = useMemo(
+    () => analyzeStoreKnowledgeHealth(state.products, state.faqs),
+    [state.products, state.faqs],
+  );
 
   // Knowledge Docs
   const [newDocCat, setNewDocCat] = useState(KNOWLEDGE_CATEGORY_OPTIONS[0]);
@@ -589,6 +599,20 @@ export function KnowledgeLibraryEditor({
     });
   };
 
+  const handleApplyShortWarmups = () => {
+    const preset = BUILTIN_STORE_PRESETS.find((item) => item.key === selectedPresetKey);
+    if (!preset) return;
+    const confirmed = window.confirm(
+      `确认仅将「${preset.label}」的真实买家简短暖场话术（5-16字）套用到当前店铺「${activeStoreName}」？这不会改动商品参数、知识库、FAQ 或 AI 提示词。`,
+    );
+    if (!confirmed) return;
+    const nextState = applyBuiltinWarmupsOnlyToState(state, selectedPresetKey);
+    setEditingWarmup(null);
+    void commitState(nextState, {
+      successMessage: `已为「${activeStoreName}」套用真实买家简短暖场库（共 ${nextState.warmups.length} 条）`,
+    });
+  };
+
   const handleCopyText = async (text: string, label: string) => {
     const ok = await copyTextWithFallback(text);
     onNotify(ok ? `已复制「${label}」到剪贴板` : '浏览器未授权剪贴板，请手动选中复制', !ok);
@@ -779,6 +803,77 @@ export function KnowledgeLibraryEditor({
           </span>
         </div>
       </div>
+
+      {healthReport.issues.length > 0 && (
+        <div className="kb-health-banner">
+          <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <span className="tag amber">
+                <AlertTriangle size={12} />
+                知识库体检发现 {healthReport.issues.length} 项待核对
+              </span>
+              {healthReport.conflictCount > 0 && (
+                <span className="tag danger">冲突 {healthReport.conflictCount}</span>
+              )}
+              {healthReport.gapCount > 0 && (
+                <span className="tag">缺参 {healthReport.gapCount}</span>
+              )}
+              <span className="muted">
+                检查商品参数与 FAQ 之间是否存在安装/包邮/材质口径冲突，或缺失核心字段
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setHealthExpanded((v) => !v)}
+            >
+              {healthExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              <span>{healthExpanded ? '收起详情' : '查看问题明细'}</span>
+            </button>
+          </div>
+          {healthExpanded && (
+            <div className="col" style={{ gap: 6, marginTop: 4 }}>
+              {healthReport.issues.map((issue) => (
+                <div key={issue.id} className="subbox" style={{ padding: '8px 10px' }}>
+                  <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                    <div className="row wrap" style={{ gap: 6 }}>
+                      <span
+                        className={`tag ${issue.severity === 'conflict' ? 'danger' : 'amber'}`}
+                      >
+                        {issue.severity === 'conflict' ? '口径冲突' : '参数待补'}
+                      </span>
+                      <strong>{issue.title}</strong>
+                    </div>
+                    <div className="row" style={{ gap: 6 }}>
+                      {issue.productId && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setSubTab('products')}
+                        >
+                          去核对商品参数
+                        </button>
+                      )}
+                      {issue.faqId && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setSubTab('faqs')}
+                        >
+                          去核对 FAQ
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="muted" style={{ marginTop: 4 }}>
+                    {issue.detail}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Step 2: Library Section Switcher */}
       <div className="card">
@@ -1939,7 +2034,18 @@ export function KnowledgeLibraryEditor({
         {subTab === 'warmups' && (
           <>
             <div className="subbox">
-              <strong>为「{activeStoreName}」新增暖场话术</strong>
+              <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <strong>为「{activeStoreName}」新增暖场话术</strong>
+                <button
+                  type="button"
+                  className="btn amber"
+                  onClick={handleApplyShortWarmups}
+                  title="仅替换暖场库为真实买家简短提问（5-16字），不影响商品库/FAQ/知识库/提示词"
+                >
+                  <Sparkles size={13} />
+                  <span>套用真实买家简短暖场库</span>
+                </button>
+              </div>
               <div className="row wrap">
                 <select
                   className="select"

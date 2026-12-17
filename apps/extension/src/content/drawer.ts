@@ -23,6 +23,7 @@ import {
   LLM_PRESETS,
   MAX_IDLE_WARMUP_SECONDS,
   matchFaqs,
+  normalizeText,
   parseFaqText,
   parseWarmupText,
   pickWarmupSuggestions,
@@ -108,6 +109,19 @@ export interface DrawerCallbacks {
   }>;
   onDownloadUpdate?: () => Promise<{ ok: boolean; error?: string }>;
   onCheckUpdate?: () => Promise<{ ok: boolean; info?: ExtensionUpdateInfo | null }>;
+  onBackfillAutoAi?: () => Promise<{ ok: boolean; queuedCount?: number }>;
+  onSyncCloudProducts?: () => Promise<{ ok: boolean; products?: LiveConsoleProductItem[] }>;
+  onSaveAiMemory?: (payload: {
+    question: string;
+    preferredAnswer: string;
+    wrongAnswer?: string;
+    kind?: 'correction' | 'approved_example';
+  }) => Promise<{
+    ok: boolean;
+    cloudSynced?: boolean;
+    error?: string;
+    state?: AssistantStateBundle;
+  }>;
 }
 
 type DrawerPage = 'workspace' | 'knowledge' | 'settings';
@@ -154,8 +168,18 @@ export class AssistantDrawer {
   private showBlockedInAdmin = false;
 
   private draftsByComment = new Map<string, string[]>();
+  private draftIndexByComment = new Map<string, number>();
   private filledReplies = new Map<string, string>();
   private loadingDraftIds = new Set<string>();
+  private expandedFaqIds = new Set<string>();
+  private openMoreMenuId: string | null = null;
+  private memoryEditState: {
+    commentId: string;
+    question: string;
+    wrongAnswer?: string;
+    preferredAnswer: string;
+  } | null = null;
+  private filterDrawerOpen = false;
   private autoAiQueueStatus: AutoAiQueueStatus | null = null;
   private composerText = '';
   private activeCommentId: string | undefined;
@@ -250,6 +274,8 @@ export class AssistantDrawer {
 
     this.timerHandle = window.setInterval(() => this.onTick(), 1000);
   }
+
+  private consoleMetricsExpanded = false;
 
   destroy(): void {
     if (this.timerHandle !== null) {
@@ -356,12 +382,10 @@ export class AssistantDrawer {
   setLiveProducts(products: LiveConsoleProductItem[]): void {
     this.liveProducts = products;
     this.renderConsoleBar();
-    if (
-      this.page === 'workspace' &&
-      this.pageMode === 'live_control' &&
-      this.consoleSubTab === 'products'
-    ) {
-      this.renderPage();
+    if (this.page === 'workspace') {
+      if (this.consoleSubTab === 'products' || !this.isConsoleMode) {
+        this.renderPage();
+      }
     }
   }
 
@@ -590,6 +614,11 @@ export class AssistantDrawer {
       this.topicRecords.unshift(record);
       if (this.topicRecords.length > 3000) this.topicRecords.length = 3000;
     }
+    if (record.userTags?.length) {
+      this.comments = this.comments.map((c) =>
+        c.id === record.id ? { ...c, userTags: record.userTags } : c,
+      );
+    }
     if (record.aiDrafts?.length) {
       this.draftsByComment.set(record.id, record.aiDrafts);
     }
@@ -625,10 +654,17 @@ export class AssistantDrawer {
     if (!this.queueStatusEl) return;
     const q = this.autoAiQueueStatus;
     if (!q || (!q.processingCommentId && q.pendingCount === 0)) {
+      if (q?.lastDiagnostic) {
+        this.queueStatusEl.classList.remove('hidden');
+        this.queueStatusEl.className = 'diag-banner';
+        this.queueStatusEl.textContent = `⚠️ ${q.lastDiagnostic.message}`;
+        return;
+      }
       this.queueStatusEl.classList.add('hidden');
       this.queueStatusEl.textContent = '';
       return;
     }
+    this.queueStatusEl.className = 'muted';
     this.queueStatusEl.classList.remove('hidden');
     const spacingSec = (q.spacingMs / 1000).toFixed(1);
     const activeLabel = q.processingCommentId ? '正在分析 1 条' : '准备中';
@@ -637,6 +673,24 @@ export class AssistantDrawer {
   }
 
   pushComment(comment: CommentItem, record: TopicRecord): void {
+    const dupExisting = this.comments.slice(0, 35).find(
+      (item) =>
+        item.roomId === comment.roomId &&
+        normalizeText(item.author) === normalizeText(comment.author) &&
+        normalizeText(item.text) === normalizeText(comment.text) &&
+        Math.abs(comment.timestamp - item.timestamp) < 25_000,
+    );
+    if (dupExisting) {
+      const mergedTags = Array.from(
+        new Set([...(dupExisting.userTags || []), ...(comment.userTags || [])]),
+      );
+      if (mergedTags.length > (dupExisting.userTags?.length || 0)) {
+        dupExisting.userTags = mergedTags;
+        this.scheduleIncrementalRefresh();
+      }
+      return;
+    }
+
     this.topicRecords.unshift(record);
     if (this.topicRecords.length > 3000) this.topicRecords.length = 3000;
 
@@ -870,6 +924,10 @@ export class AssistantDrawer {
             : '已切到【双模式 · 独立分区】',
       );
     }
+    if (roleMode === 'admin' || roleMode === 'dual') {
+      void this.callbacks.onSyncCloudProducts?.();
+      void this.callbacks.onBackfillAutoAi?.();
+    }
     this.renderAll();
   }
 
@@ -985,19 +1043,44 @@ export class AssistantDrawer {
         m.cumulativeGmvYuan >= 10_000
           ? `¥${(m.cumulativeGmvYuan / 10_000).toFixed(2)}万`
           : `¥${m.cumulativeGmvYuan.toFixed(0)}`;
-      const strip = el('div', 'console-metrics-strip');
-      const cells: Array<[string, string]> = [
-        ['累计成交', gmvStr],
-        ['在线人数', `${m.onlineUserCount}`],
-        ['观看成交', `${m.watchPayRatePct.toFixed(2)}%`],
-        ['UV价值', `¥${m.uvValueYuan.toFixed(2)}`],
-      ];
-      for (const [label, val] of cells) {
-        const cell = el('div');
-        cell.append(document.createTextNode(label), el('strong', '', val));
-        strip.appendChild(cell);
+      if (!this.consoleMetricsExpanded) {
+        const sumBar = el('button', 'console-summary-bar') as HTMLButtonElement;
+        sumBar.type = 'button';
+        sumBar.append(
+          el(
+            'span',
+            '',
+            `${gmvStr} · ${m.onlineUserCount}人 · ${m.watchPayRatePct.toFixed(2)}% · UV¥${m.uvValueYuan.toFixed(2)}`,
+          ),
+          el('span', 'muted', '详情 ▾'),
+        );
+        sumBar.addEventListener('click', () => {
+          this.consoleMetricsExpanded = true;
+          this.renderConsoleBar();
+        });
+        this.consoleHeaderEl.appendChild(sumBar);
+      } else {
+        const sumBar = el('button', 'console-summary-bar expanded') as HTMLButtonElement;
+        sumBar.type = 'button';
+        sumBar.append(el('span', '', '实时经营指标'), el('span', 'muted', '收起 ▴'));
+        sumBar.addEventListener('click', () => {
+          this.consoleMetricsExpanded = false;
+          this.renderConsoleBar();
+        });
+        const strip = el('div', 'console-metrics-strip');
+        const cells: Array<[string, string]> = [
+          ['累计成交', gmvStr],
+          ['在线人数', `${m.onlineUserCount}`],
+          ['观看成交', `${m.watchPayRatePct.toFixed(2)}%`],
+          ['UV价值', `¥${m.uvValueYuan.toFixed(2)}`],
+        ];
+        for (const [label, val] of cells) {
+          const cell = el('div');
+          cell.append(document.createTextNode(label), el('strong', '', val));
+          strip.appendChild(cell);
+        }
+        this.consoleHeaderEl.append(sumBar, strip);
       }
-      this.consoleHeaderEl.appendChild(strip);
     }
 
     const subtabs = el('div', 'console-subtabs');
@@ -1227,6 +1310,7 @@ export class AssistantDrawer {
 
     if (res.ok && res.replies.length > 0) {
       this.draftsByComment.set(comment.id, res.replies);
+      this.draftIndexByComment.set(comment.id, 0);
       if (!isAuto) {
         this.setComposerValue(res.replies[0], comment.id);
         this.showToast(
@@ -1305,6 +1389,14 @@ export class AssistantDrawer {
         }
         return;
       }
+      if (
+        (this.state.roleMode === 'admin' || this.state.roleMode === 'dual') &&
+        this.liveProducts.length > 0 &&
+        this.consoleSubTab === 'products'
+      ) {
+        this.renderConsoleProductsWorkspace();
+        return;
+      }
       if (this.state.roleMode === 'dual') {
         const originalBody = this.bodyEl;
         const originalFooter = this.footerEl;
@@ -1351,16 +1443,42 @@ export class AssistantDrawer {
   private renderAdminWorkspace(): void {
     const f = this.state.filterConfig;
     const llm = this.state.llmConfig;
-    if (this.state.roleMode === 'dual') {
+    if (this.state.roleMode === 'dual' && !this.isConsoleMode) {
       this.bodyEl.appendChild(
         el('div', 'mode-pane-heading admin', '管理员 · 答疑区（以下按钮仅填入答疑回复）'),
       );
     }
 
+    if (!this.isConsoleMode && this.liveProducts.length > 0) {
+      const subtabs = el('div', 'console-subtabs');
+      subtabs.style.marginBottom = '4px';
+      const commentsTab = el(
+        'button',
+        `console-subtab ${this.consoleSubTab === 'comments' ? 'active' : ''}`,
+        '公屏答疑',
+      ) as HTMLButtonElement;
+      commentsTab.addEventListener('click', () => {
+        this.consoleSubTab = 'comments';
+        this.renderPage();
+      });
+      const productsTab = el(
+        'button',
+        `console-subtab ${this.consoleSubTab === 'products' ? 'active' : ''}`,
+        `直播商品 (${this.liveProducts.length})`,
+      ) as HTMLButtonElement;
+      productsTab.addEventListener('click', () => {
+        this.consoleSubTab = 'products';
+        this.renderPage();
+      });
+      subtabs.append(commentsTab, productsTab);
+      this.bodyEl.appendChild(subtabs);
+    }
+
     const ctrlRow = el('div', 'filter-row');
     ctrlRow.style.flexWrap = 'wrap';
+    const leftGroup = el('div', 'row');
     const autoSel = document.createElement('select');
-    autoSel.style.width = '135px';
+    autoSel.style.width = '128px';
     autoSel.style.padding = '3px 6px';
     autoSel.style.fontSize = '11px';
     for (const [val, lbl] of [
@@ -1384,54 +1502,82 @@ export class AssistantDrawer {
       await this.callbacks.onSaveState(this.state);
     });
 
-    const qOnlyWrap = el('label', 'check-label');
-    const qCb = document.createElement('input');
-    qCb.type = 'checkbox';
-    qCb.checked = f.questionOnly;
-    qCb.addEventListener('change', async () => {
-      this.state = { ...this.state, filterConfig: { ...f, questionOnly: qCb.checked } };
-      await this.callbacks.onSaveState(this.state);
-      this.renderLiveCommentsOnly();
+    const backfillBtn = el('button', 'btn btn-xs', '补分析') as HTMLButtonElement;
+    backfillBtn.title = '立即给最近未生成 AI 建议的提问/追问排入队列';
+    backfillBtn.addEventListener('click', async () => {
+      backfillBtn.disabled = true;
+      const res = await this.callbacks.onBackfillAutoAi?.();
+      backfillBtn.disabled = false;
+      this.showToast(
+        res?.queuedCount
+          ? `已将 ${res.queuedCount} 条未答提问加入自动 AI 队列`
+          : '最近提问均已有 AI 建议或正在队列中',
+      );
     });
-    qOnlyWrap.append(qCb, document.createTextNode('只看提问'));
+    leftGroup.append(autoSel, backfillBtn);
 
-    const blkWrap = el('label', 'check-label');
-    const blkCb = document.createElement('input');
-    blkCb.type = 'checkbox';
-    blkCb.checked = this.showBlockedInAdmin;
-    blkCb.addEventListener('change', () => {
-      this.showBlockedInAdmin = blkCb.checked;
-      this.renderLiveCommentsOnly();
+    const filterToggleBtn = el(
+      'button',
+      'btn btn-xs',
+      `筛选 ${this.filterDrawerOpen ? '▴' : '▾'}`,
+    ) as HTMLButtonElement;
+    filterToggleBtn.addEventListener('click', () => {
+      this.filterDrawerOpen = !this.filterDrawerOpen;
+      this.renderPage();
     });
-    blkWrap.append(blkCb, document.createTextNode('显屏蔽'));
-
-    ctrlRow.append(autoSel, qOnlyWrap, blkWrap);
-    if (this.isConsoleMode) {
-      const replyModeWrap = el('label', 'check-label');
-      const rmCb = document.createElement('input');
-      rmCb.type = 'checkbox';
-      rmCb.checked = this.replyToCommentEnabled;
-      rmCb.addEventListener('change', () => {
-        this.replyToCommentEnabled = rmCb.checked;
-        this.renderPage();
-      });
-      replyModeWrap.append(rmCb, document.createTextNode('自动点选@买家'));
-
-      const keepLatestWrap = el('label', 'check-label');
-      const klCb = document.createElement('input');
-      klCb.type = 'checkbox';
-      klCb.checked = this.autoKeepLatestEnabled;
-      klCb.addEventListener('change', () => {
-        this.autoKeepLatestEnabled = klCb.checked;
-        void this.callbacks.onSetAutoKeepLatest?.(klCb.checked);
-      });
-      keepLatestWrap.append(klCb, document.createTextNode('自动展开新消息'));
-      ctrlRow.append(replyModeWrap, keepLatestWrap);
-    }
+    ctrlRow.append(leftGroup, filterToggleBtn);
     this.bodyEl.appendChild(ctrlRow);
 
+    if (this.filterDrawerOpen) {
+      const drawerBox = el('div', 'filter-drawer');
+      const qOnlyWrap = el('label', 'check-label');
+      const qCb = document.createElement('input');
+      qCb.type = 'checkbox';
+      qCb.checked = f.questionOnly;
+      qCb.addEventListener('change', async () => {
+        this.state = { ...this.state, filterConfig: { ...f, questionOnly: qCb.checked } };
+        await this.callbacks.onSaveState(this.state);
+        this.renderLiveCommentsOnly();
+      });
+      qOnlyWrap.append(qCb, document.createTextNode('只看提问'));
+
+      const blkWrap = el('label', 'check-label');
+      const blkCb = document.createElement('input');
+      blkCb.type = 'checkbox';
+      blkCb.checked = this.showBlockedInAdmin;
+      blkCb.addEventListener('change', () => {
+        this.showBlockedInAdmin = blkCb.checked;
+        this.renderLiveCommentsOnly();
+      });
+      blkWrap.append(blkCb, document.createTextNode('显屏蔽'));
+      drawerBox.append(qOnlyWrap, blkWrap);
+
+      if (this.isConsoleMode) {
+        const replyModeWrap = el('label', 'check-label');
+        const rmCb = document.createElement('input');
+        rmCb.type = 'checkbox';
+        rmCb.checked = this.replyToCommentEnabled;
+        rmCb.addEventListener('change', () => {
+          this.replyToCommentEnabled = rmCb.checked;
+          this.renderPage();
+        });
+        replyModeWrap.append(rmCb, document.createTextNode('点选@买家'));
+
+        const keepLatestWrap = el('label', 'check-label');
+        const klCb = document.createElement('input');
+        klCb.type = 'checkbox';
+        klCb.checked = this.autoKeepLatestEnabled;
+        klCb.addEventListener('change', () => {
+          this.autoKeepLatestEnabled = klCb.checked;
+          void this.callbacks.onSetAutoKeepLatest?.(klCb.checked);
+        });
+        keepLatestWrap.append(klCb, document.createTextNode('展开新消息'));
+        drawerBox.append(replyModeWrap, keepLatestWrap);
+      }
+      this.bodyEl.appendChild(drawerBox);
+    }
+
     if (this.isConsoleMode) {
-      const tagBar = el('div', 'tag-filter-bar');
       const tagCounts = new Map<string, number>();
       let taggedTotal = 0;
       for (const c of this.comments) {
@@ -1443,28 +1589,33 @@ export class AssistantDrawer {
           }
         }
       }
-      const chips: Array<{ key: string; label: string }> = [
-        { key: 'ALL', label: '全部' },
-        { key: '__TAGGED__', label: `有标签(${taggedTotal})` },
-        ...KNOWN_BUYER_TAG_LABELS.map((lbl) => ({
-          key: lbl,
-          label: tagCounts.get(lbl) ? `${lbl}(${tagCounts.get(lbl)})` : lbl,
-        })),
-      ];
-      for (const item of chips) {
-        const chip = el(
-          'button',
-          `tag-chip ${this.selectedTagFilter === item.key ? 'active' : ''}`,
-          item.label,
-        ) as HTMLButtonElement;
-        chip.addEventListener('click', () => {
-          this.selectedTagFilter =
-            this.selectedTagFilter === item.key && item.key !== 'ALL' ? 'ALL' : item.key;
-          this.renderPage();
-        });
-        tagBar.appendChild(chip);
+      if (taggedTotal > 0 || this.selectedTagFilter !== 'ALL') {
+        const tagBar = el('div', 'tag-filter-bar');
+        const chips: Array<{ key: string; label: string }> = [{ key: 'ALL', label: '全部' }];
+        if (taggedTotal > 0) {
+          chips.push({ key: '__TAGGED__', label: `有标签(${taggedTotal})` });
+        }
+        for (const lbl of KNOWN_BUYER_TAG_LABELS) {
+          const cnt = tagCounts.get(lbl) || 0;
+          if (cnt > 0 || this.selectedTagFilter === lbl) {
+            chips.push({ key: lbl, label: cnt ? `${lbl}(${cnt})` : lbl });
+          }
+        }
+        for (const item of chips) {
+          const chip = el(
+            'button',
+            `tag-chip ${this.selectedTagFilter === item.key ? 'active' : ''}`,
+            item.label,
+          ) as HTMLButtonElement;
+          chip.addEventListener('click', () => {
+            this.selectedTagFilter =
+              this.selectedTagFilter === item.key && item.key !== 'ALL' ? 'ALL' : item.key;
+            this.renderPage();
+          });
+          tagBar.appendChild(chip);
+        }
+        this.bodyEl.appendChild(tagBar);
       }
-      this.bodyEl.appendChild(tagBar);
     }
 
     this.deferredBannerEl = el('button', 'btn btn-primary hidden') as HTMLButtonElement;
@@ -1550,6 +1701,22 @@ export class AssistantDrawer {
   }
 
   private renderConsoleProductsWorkspace(): void {
+    if (!this.isConsoleMode && this.liveProducts.length > 0) {
+      const subtabs = el('div', 'console-subtabs');
+      subtabs.style.marginBottom = '4px';
+      const commentsTab = el('button', 'console-subtab', '公屏答疑') as HTMLButtonElement;
+      commentsTab.addEventListener('click', () => {
+        this.consoleSubTab = 'comments';
+        this.renderPage();
+      });
+      const productsTab = el(
+        'button',
+        'console-subtab active',
+        `直播商品 (${this.liveProducts.length})`,
+      ) as HTMLButtonElement;
+      subtabs.append(commentsTab, productsTab);
+      this.bodyEl.appendChild(subtabs);
+    }
     const searchRow = el('div', 'row');
     const inp = el('input') as HTMLInputElement;
     inp.placeholder = '搜索链接编号 / 商品标题 / 商品ID...';
@@ -1560,8 +1727,17 @@ export class AssistantDrawer {
     });
     const refreshBtn = el('button', 'btn btn-primary', '刷新同步') as HTMLButtonElement;
     refreshBtn.addEventListener('click', async () => {
-      await this.callbacks.onRefreshConsoleData?.();
-      this.showToast('正在刷新中控台直播商品列表...');
+      if (this.isConsoleMode) {
+        await this.callbacks.onRefreshConsoleData?.();
+        this.showToast('正在刷新中控台直播商品列表...');
+      } else {
+        const res = await this.callbacks.onSyncCloudProducts?.();
+        if (res?.products) {
+          this.liveProducts = res.products;
+          this.renderPage();
+        }
+        this.showToast('已从云端同步最新直播商品');
+      }
     });
     searchRow.append(inp, refreshBtn);
     this.bodyEl.appendChild(searchRow);
@@ -1773,97 +1949,225 @@ export class AssistantDrawer {
       }
 
       const aiDrafts = this.draftsByComment.get(c.id) || [];
+      const matches = matchFaqs(c.text, this.state.faqs, 1);
+      const draftIdx =
+        aiDrafts.length > 0 ? (this.draftIndexByComment.get(c.id) || 0) % aiDrafts.length : 0;
+      const activeAiReply = aiDrafts.length > 0 ? aiDrafts[draftIdx] : '';
+      const fillLabel =
+        this.isConsoleMode && this.replyToCommentEnabled ? '点选并填入' : '填入答疑';
+      const primaryReply = activeAiReply || matches[0]?.faq.answer || '';
+      const primarySource: 'ai' | 'faq' = activeAiReply ? 'ai' : 'faq';
+
       if (aiDrafts.length > 0) {
-        const reply = aiDrafts[0];
         const box = el('div', 'reply-pill');
         const rHead = el('div', 'row');
         rHead.style.justifyContent = 'space-between';
-        rHead.append(el('span', 'tag q', ctx.length > 0 ? 'AI · 上下文' : 'AI 建议'));
-        const btns = el('div', 'row');
-        const editBtn = el('button', 'btn', '微调');
-        editBtn.addEventListener('click', () => this.setComposerValue(reply, c.id));
-        const fillBtn = el(
-          'button',
-          'btn btn-success',
-          this.isConsoleMode && this.replyToCommentEnabled ? '点选并填入' : '填入答疑',
-        );
-        fillBtn.addEventListener('click', () => void this.handleFillAction(reply, c.id, 'ai'));
-        btns.append(editBtn, fillBtn);
-        if (this.isConsoleMode && this.replyToCommentEnabled) {
-          const directBtn = el('button', 'btn', '直填');
-          directBtn.addEventListener(
-            'click',
-            () => void this.handleFillAction(reply, c.id, 'ai', false, false),
-          );
-          btns.append(directBtn);
+        const leftGrp = el('div', 'row');
+        leftGrp.append(el('span', 'tag q', ctx.length > 0 ? 'AI · 上下文' : 'AI 建议'));
+        if (aiDrafts.length > 1) {
+          const cycleBtn = el('button', 'btn btn-xs', `换一版 ${draftIdx + 1}/${aiDrafts.length}`);
+          cycleBtn.addEventListener('click', () => {
+            this.draftIndexByComment.set(c.id, (draftIdx + 1) % aiDrafts.length);
+            this.renderLiveCommentsOnly();
+          });
+          leftGrp.appendChild(cycleBtn);
         }
-        rHead.appendChild(btns);
-        box.append(rHead, el('div', '', reply));
+        const btns = el('div', 'row');
+        const editBtn = el('button', 'btn btn-xs', '微调');
+        editBtn.addEventListener('click', () => this.setComposerValue(activeAiReply, c.id));
+        const fillBtn = el('button', 'btn btn-xs btn-success', fillLabel);
+        fillBtn.addEventListener('click', () => void this.handleFillAction(activeAiReply, c.id, 'ai'));
+        btns.append(editBtn, fillBtn);
+        rHead.append(leftGrp, btns);
+        box.append(rHead, el('div', '', activeAiReply));
         card.appendChild(box);
       }
 
-      const matches = matchFaqs(c.text, this.state.faqs, 1);
       if (matches.length > 0) {
         const m = matches[0];
-        const box = el('div', 'reply-pill');
-        const rHead = el('div', 'row');
-        rHead.style.justifyContent = 'space-between';
-        rHead.append(el('span', 'tag ok', `FAQ · ${Math.round(m.score * 100)}%`));
-        const btns = el('div', 'row');
-        const editBtn = el('button', 'btn', '微调');
-        editBtn.addEventListener('click', () => this.setComposerValue(m.faq.answer, c.id));
-        const fillBtn = el(
-          'button',
-          'btn btn-success',
-          this.isConsoleMode && this.replyToCommentEnabled ? '点选并填入' : '填入答疑',
-        );
-        fillBtn.addEventListener('click', () =>
-          void this.handleFillAction(m.faq.answer, c.id, 'faq'),
-        );
-        btns.append(editBtn, fillBtn);
-        if (this.isConsoleMode && this.replyToCommentEnabled) {
-          const directBtn = el('button', 'btn', '直填');
-          directBtn.addEventListener(
-            'click',
-            () => void this.handleFillAction(m.faq.answer, c.id, 'faq', false, false),
+        const faqExpanded = this.expandedFaqIds.has(c.id);
+        if (aiDrafts.length > 0 && !faqExpanded) {
+          const bar = el('div', 'faq-collapse-bar');
+          const preview =
+            m.faq.answer.length > 18 ? `${m.faq.answer.slice(0, 18)}…` : m.faq.answer;
+          bar.append(
+            el('span', '', `参考 FAQ · ${Math.round(m.score * 100)}% ${preview}`),
+            el('span', '', '对比 ▾'),
           );
-          btns.append(directBtn);
+          bar.addEventListener('click', () => {
+            this.expandedFaqIds.add(c.id);
+            this.renderLiveCommentsOnly();
+          });
+          card.appendChild(bar);
+        } else {
+          const box = el('div', 'reply-pill');
+          const rHead = el('div', 'row');
+          rHead.style.justifyContent = 'space-between';
+          const leftGrp = el('div', 'row');
+          leftGrp.append(el('span', 'tag ok', `FAQ · ${Math.round(m.score * 100)}%`));
+          if (aiDrafts.length > 0) {
+            const collapseBtn = el('button', 'btn btn-xs', '收起 ▴');
+            collapseBtn.addEventListener('click', () => {
+              this.expandedFaqIds.delete(c.id);
+              this.renderLiveCommentsOnly();
+            });
+            leftGrp.appendChild(collapseBtn);
+          }
+          const btns = el('div', 'row');
+          const editBtn = el('button', 'btn btn-xs', '微调');
+          editBtn.addEventListener('click', () => this.setComposerValue(m.faq.answer, c.id));
+          const fillBtn = el('button', 'btn btn-xs btn-success', fillLabel);
+          fillBtn.addEventListener('click', () =>
+            void this.handleFillAction(m.faq.answer, c.id, 'faq'),
+          );
+          btns.append(editBtn, fillBtn);
+          rHead.append(leftGrp, btns);
+          box.append(rHead, el('div', '', m.faq.answer));
+          card.appendChild(box);
         }
-        rHead.appendChild(btns);
-        box.append(rHead, el('div', '', m.faq.answer));
-        card.appendChild(box);
       }
 
       const actRow = el('div', 'row');
+      actRow.style.justifyContent = 'space-between';
       const isLoading = this.loadingDraftIds.has(c.id) || isAutoProcessing;
-      const btnText = isLoading
-        ? 'AI 分析中...'
-        : queuePos >= 0
-          ? '⚡ 立即起草'
-          : aiDrafts.length > 0
-            ? '🔄 重新起草'
+      const leftAct = el('div', 'row');
+      if (aiDrafts.length === 0 || isLoading) {
+        const btnText = isLoading
+          ? 'AI 分析中...'
+          : queuePos >= 0
+            ? '⚡ 立即起草'
             : '✨ AI 起草';
-      const aiBtn = el('button', 'btn btn-primary', btnText);
-      aiBtn.disabled = isLoading;
-      aiBtn.addEventListener('click', () => void this.triggerAiDraft(c, false));
-      const addWBtn = el('button', 'btn btn-amber', '+加暖场');
-      addWBtn.addEventListener('click', () => void this.addQuestionToWarmup(c.text, c.topics));
-      actRow.append(aiBtn);
-      if (this.isConsoleMode && this.callbacks.onSelectComment) {
-        const pickBtn = el('button', 'btn', '点选提问');
-        pickBtn.addEventListener('click', async () => {
-          const sel = await this.callbacks.onSelectComment!(c);
-          if (sel.ok) {
-            this.activeCommentId = c.id;
-            this.showToast(`已点选「${c.author}」触发 @回复，请输入或填入答疑`);
-          } else {
-            this.showToast(sel.error || '未能点选该评论', true);
+        const aiBtn = el('button', 'btn btn-xs btn-primary', btnText) as HTMLButtonElement;
+        aiBtn.disabled = isLoading;
+        aiBtn.addEventListener('click', () => void this.triggerAiDraft(c, false));
+        leftAct.appendChild(aiBtn);
+      }
+      const isMoreOpen = this.openMoreMenuId === c.id;
+      const moreBtn = el('button', 'btn btn-xs', isMoreOpen ? '··· 收起' : '··· 更多');
+      moreBtn.addEventListener('click', () => {
+        this.openMoreMenuId = isMoreOpen ? null : c.id;
+        this.renderLiveCommentsOnly();
+      });
+      actRow.append(leftAct, moreBtn);
+      card.appendChild(actRow);
+      if (isMoreOpen) {
+        const menu = el('div', 'more-menu');
+        if (this.isConsoleMode && this.replyToCommentEnabled && primaryReply) {
+          const directBtn = el('button', 'btn btn-xs', '直填(不@)');
+          directBtn.addEventListener('click', () => {
+            this.openMoreMenuId = null;
+            void this.handleFillAction(primaryReply, c.id, primarySource, false, false);
+          });
+          menu.appendChild(directBtn);
+        }
+        if (aiDrafts.length > 0) {
+          const redraftBtn = el(
+            'button',
+            'btn btn-xs btn-primary',
+            '🔄 重新起草',
+          ) as HTMLButtonElement;
+          redraftBtn.disabled = isLoading;
+          redraftBtn.addEventListener('click', () => {
+            this.openMoreMenuId = null;
+            void this.triggerAiDraft(c, false);
+          });
+          menu.appendChild(redraftBtn);
+        }
+        if (this.isConsoleMode && this.callbacks.onSelectComment) {
+          const pickBtn = el('button', 'btn btn-xs', '点选提问');
+          pickBtn.addEventListener('click', async () => {
+            this.openMoreMenuId = null;
+            const sel = await this.callbacks.onSelectComment!(c);
+            if (sel.ok) {
+              this.activeCommentId = c.id;
+              this.showToast(`已点选「${c.author}」触发 @回复，请输入或填入答疑`);
+            } else {
+              this.showToast(sel.error || '未能点选该评论', true);
+            }
+          });
+          menu.appendChild(pickBtn);
+        }
+        const addWBtn = el('button', 'btn btn-xs btn-amber', '+加暖场');
+        addWBtn.addEventListener('click', () => {
+          this.openMoreMenuId = null;
+          void this.addQuestionToWarmup(c.text, c.topics);
+        });
+        menu.appendChild(addWBtn);
+        if (this.callbacks.onSaveAiMemory) {
+          const memBtn = el('button', 'btn btn-xs', '✏️ 纠错记住');
+          memBtn.addEventListener('click', () => {
+            this.openMoreMenuId = null;
+            this.memoryEditState = {
+              commentId: c.id,
+              question: c.text,
+              wrongAnswer: primaryReply || undefined,
+              preferredAnswer: primaryReply,
+            };
+            this.renderLiveCommentsOnly();
+          });
+          menu.appendChild(memBtn);
+        }
+        card.appendChild(menu);
+      }
+
+      if (this.memoryEditState && this.memoryEditState.commentId === c.id) {
+        const memSt = this.memoryEditState;
+        const memBox = el('div', 'reply-pill');
+        memBox.style.borderColor = 'rgba(245, 158, 11, 0.45)';
+        memBox.appendChild(
+          el('div', 'muted', '写入店铺 AI 长期纠错记忆（后续同类问题优先遵循）：'),
+        );
+        if (memSt.wrongAnswer) {
+          memBox.appendChild(el('div', 'muted', `原建议：${memSt.wrongAnswer}`));
+        }
+        const memInput = document.createElement('textarea');
+        memInput.rows = 2;
+        memInput.value = memSt.preferredAnswer;
+        memInput.placeholder = '输入正确标准答法，保存后同步团队与当前店铺';
+        memInput.addEventListener('input', () => {
+          if (this.memoryEditState && this.memoryEditState.commentId === c.id) {
+            this.memoryEditState.preferredAnswer = memInput.value;
           }
         });
-        actRow.append(pickBtn);
+        const memBtns = el('div', 'row');
+        const saveMemBtn = el('button', 'btn btn-xs btn-primary', '保存并记住') as HTMLButtonElement;
+        saveMemBtn.addEventListener('click', async () => {
+          const clean = (this.memoryEditState?.preferredAnswer || '').trim();
+          if (!clean) {
+            this.showToast('请先输入标准答法', true);
+            return;
+          }
+          if (!this.callbacks.onSaveAiMemory) return;
+          saveMemBtn.disabled = true;
+          const res = await this.callbacks.onSaveAiMemory({
+            question: memSt.question,
+            preferredAnswer: clean,
+            wrongAnswer: memSt.wrongAnswer,
+            kind: memSt.wrongAnswer ? 'correction' : 'approved_example',
+          });
+          saveMemBtn.disabled = false;
+          if (res.ok) {
+            if (res.state) this.state = res.state;
+            this.memoryEditState = null;
+            this.showToast(
+              res.cloudSynced
+                ? '已记住标准答法并同步云端'
+                : '已本地记住标准答法（未连接云端）',
+            );
+            this.renderLiveCommentsOnly();
+          } else {
+            this.showToast(res.error || '保存纠错失败', true);
+          }
+        });
+        const cancelMemBtn = el('button', 'btn btn-xs', '取消');
+        cancelMemBtn.addEventListener('click', () => {
+          this.memoryEditState = null;
+          this.renderLiveCommentsOnly();
+        });
+        memBtns.append(saveMemBtn, cancelMemBtn);
+        memBox.append(memInput, memBtns);
+        card.appendChild(memBox);
       }
-      actRow.append(addWBtn);
-      card.appendChild(actRow);
 
       this.liveCommentsWrap.appendChild(card);
     }

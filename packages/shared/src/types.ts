@@ -165,6 +165,12 @@ export interface AutoAiQueueStatus {
   pendingCount: number;
   spacingMs: number;
   updatedAt: number;
+  lastDiagnostic?: {
+    level: 'info' | 'warn' | 'error';
+    code: 'no_api_key' | 'bridge_ws' | 'role_warmup' | 'mode_off' | 'llm_error';
+    message: string;
+    at: number;
+  } | null;
 }
 
 export interface UserContextTurn {
@@ -193,6 +199,18 @@ export interface LlmProfile {
   temperature: number;
 }
 
+export interface AiMemoryItem {
+  id: string;
+  kind: 'correction' | 'approved_example';
+  question: string;
+  preferredAnswer: string;
+  wrongAnswer?: string;
+  note?: string;
+  createdAt: number;
+  createdBy?: string;
+  enabled: boolean;
+}
+
 export interface LlmConfig {
   preset: LlmPresetId;
   baseUrl: string;
@@ -208,6 +226,7 @@ export interface LlmConfig {
   warmupUserPromptTemplate: string;
   promptVariables: PromptVariableKey[];
   forbiddenPhrases?: string[];
+  aiMemories?: AiMemoryItem[];
   promptCacheOptimized?: boolean;
   smartProductFilterEnabled?: boolean;
   maxProductsInPrompt?: number;
@@ -277,6 +296,7 @@ export interface StoreLlmOverride {
   warmupUserPromptTemplate: string;
   promptVariables: PromptVariableKey[];
   forbiddenPhrases?: string[];
+  aiMemories?: AiMemoryItem[];
   promptCacheOptimized?: boolean;
   smartProductFilterEnabled?: boolean;
   maxProductsInPrompt?: number;
@@ -398,6 +418,7 @@ export interface ConfigBundleLlmPromptsPayload {
   warmupUserPromptTemplate: string;
   promptVariables: PromptVariableKey[];
   forbiddenPhrases?: string[];
+  aiMemories?: AiMemoryItem[];
   promptCacheOptimized?: boolean;
   smartProductFilterEnabled?: boolean;
   maxProductsInPrompt?: number;
@@ -1535,14 +1556,43 @@ export interface LiveOrderSpikeEvent {
   nearbySampleQuestions: string[];
 }
 
+export interface LiveRoomLatestSummary {
+  roomKey: string;
+  roomId: string;
+  roomTitle: string;
+  storeId?: string;
+  storeName: string;
+  timestamp: number;
+  sourceUpdateTime?: string;
+  liveStatus?: string;
+  cumulativeGmvYuan: number;
+  productTotalGmvYuan: number;
+  productTotalOrders: number;
+  onlineUserCount: number;
+  watchPayRatePct: number;
+  uvValueYuan: number;
+  newFansCount: number;
+  isRecentLive: boolean;
+}
+
 export interface CloudLiveTimelineAnalytics {
   date: string;
   bucketMinutes: number;
   snapshotCount: number;
+  aggregatedRoomCount?: number;
   latestSnapshot?: CloudLiveMetricsRecord;
+  roomSnapshots?: LiveRoomLatestSummary[];
   totalDeltaOrders: number;
   totalDeltaGmvYuan: number;
   peakGmvBucket?: { label: string; bucketStart?: number; deltaGmvYuan: number; deltaOrders: number };
+  peakOnlineBucket?: {
+    label: string;
+    bucketStart?: number;
+    avgOnlineUsers: number;
+    maxOnlineUsers: number;
+    deltaGmvYuan: number;
+    buyerCommentCount: number;
+  };
   peakCommentBucket?: {
     label: string;
     bucketStart?: number;

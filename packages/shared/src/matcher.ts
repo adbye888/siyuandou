@@ -272,13 +272,16 @@ function isMaskedAuthor(author: string): boolean {
 }
 
 export function extractUserContext(
-  target: Pick<ContextHistoryLike, 'id' | 'author' | 'authorKey' | 'timestamp'>,
+  target: Pick<ContextHistoryLike, 'id' | 'author' | 'authorKey' | 'timestamp'> & {
+    text?: string;
+  },
   history: ContextHistoryLike[],
   maxTurns = 5,
   windowMs = 15 * 60_000,
 ): UserContextTurn[] {
   const author = normalizeAuthorText(target.author);
   const authorKey = (target.authorKey || '').trim();
+  const targetNormText = normalizeText(target.text || '');
   if (
     (!authorKey && (!author || author === '观众' || author === '系统提示')) ||
     maxTurns <= 0
@@ -286,7 +289,7 @@ export function extractUserContext(
     return [];
   }
 
-  const turns = history
+  const sorted = history
     .filter((item) => {
       if (item.id === target.id) return false;
       if (item.isSystem || item.isAnchor) return false;
@@ -301,18 +304,36 @@ export function extractUserContext(
         // Without a stable authorKey, do not merge contexts across masked users.
         if (isMaskedAuthor(item.author) || isMaskedAuthor(target.author)) return false;
       }
+      if (
+        targetNormText &&
+        normalizeText(item.text) === targetNormText &&
+        Math.abs(target.timestamp - item.timestamp) <= 60_000
+      ) {
+        return false;
+      }
       if (item.timestamp > target.timestamp) return false;
       return target.timestamp - item.timestamp <= windowMs;
     })
-    .sort((a, b) => a.timestamp - b.timestamp)
-    .slice(-maxTurns)
-    .map((item) => ({
+    .sort((a, b) => a.timestamp - b.timestamp);
+
+  const deduped: UserContextTurn[] = [];
+  for (const item of sorted) {
+    const turn: UserContextTurn = {
       text: item.text,
       timestamp: item.timestamp,
       ...(item.filledText ? { reply: item.filledText } : {}),
-    }));
+    };
+    const prev = deduped[deduped.length - 1];
+    if (prev && normalizeText(prev.text) === normalizeText(turn.text)) {
+      if (!prev.reply && turn.reply) {
+        deduped[deduped.length - 1] = turn;
+      }
+      continue;
+    }
+    deduped.push(turn);
+  }
 
-  return turns;
+  return deduped.slice(-maxTurns);
 }
 
 export function summarizePauseSamples(samples: StreamPauseSample[]): StreamPauseSummary {

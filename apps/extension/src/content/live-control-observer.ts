@@ -308,12 +308,16 @@ export function parseLiveControlBoardMetricsText(
   else if (granSrc.includes('5分钟')) granularity = '5m';
   else if (clean.includes('累计成交金额')) granularity = 'cumulative';
 
-  const gmvMatch = clean.match(/(?:累计成交金额|成交金额)\s*([¥￥]?\s*[\d.,]+\s*(?:万|亿)?)/);
-  const onlineMatch = clean.match(/(?:实时在线人数|平均在线人数)\s*([\d.,]+\s*万?)/);
-  const watchPayMatch = clean.match(/观看成交率\s*([\d.]+)\s*%/);
-  const uvMatch = clean.match(/UV价值\s*([¥￥]?\s*[\d.,]+\s*(?:万|亿)?)/);
-  const fansMatch = clean.match(/新增粉丝数\s*([\d.,]+\s*万?)/);
-  const durationMatch = clean.match(/人均看播时长\s*([^\s]+(?:\s*\d+\s*秒)?)/);
+  const gmvMatch = clean.match(
+    /(?:累计成交金额|成交金额)[^\d¥￥]{0,12}([¥￥]?\s*[\d.,]+\s*(?:万|亿)?)/,
+  );
+  const onlineMatch = clean.match(
+    /(?:实时在线人数|平均在线人数)[^\d]{0,12}([\d.,]+\s*万?)/,
+  );
+  const watchPayMatch = clean.match(/观看成交率[^\d]{0,12}([\d.]+)\s*%/);
+  const uvMatch = clean.match(/UV价值[^\d¥￥]{0,12}([¥￥]?\s*[\d.,]+\s*(?:万|亿)?)/);
+  const fansMatch = clean.match(/新增粉丝数[^\d]{0,12}([\d.,]+\s*万?)/);
+  const durationMatch = clean.match(/人均看播时长[^\d]{0,12}([^\s]+(?:\s*\d+\s*秒)?)/);
   const updateTimeMatch = clean.match(/(\d{1,2}:\d{2})\s*更新/);
   const liveStatus = clean.includes('直播中')
     ? '直播中'
@@ -422,7 +426,7 @@ export class LiveControlObserver {
 
     this.metricsTimer = window.setInterval(() => {
       void this.captureBoardMetrics(false);
-    }, 60_000);
+    }, 20_000);
 
     this.keepLatestTimer = window.setInterval(() => {
       this.keepLatestMessagesIfIdle();
@@ -794,7 +798,7 @@ export class LiveControlObserver {
 
     const dedupKey = `${normalizeText(comment.author)}::${normalizeText(comment.text)}`;
     const prevTs = this.recentDedup.get(dedupKey);
-    if (prevTs && timestamp - prevTs < 12_000) return;
+    if (prevTs !== undefined && Math.abs(timestamp - prevTs) < 25_000) return;
 
     this.recentDedup.set(dedupKey, timestamp);
     if (this.recentDedup.size > 500) this.pruneDedup();

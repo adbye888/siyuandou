@@ -229,6 +229,14 @@ function connectPort(): void {
       drawer?.showRemoteNotice(n);
     } else if (msg.type === 'TOPIC_UPDATED') {
       drawer?.applyTopicUpdate(msg.payload as TopicRecord);
+    } else if (msg.type === 'LIVE_PRODUCTS_UPDATED') {
+      drawer?.setLiveProducts(
+        Array.isArray(msg.payload) ? (msg.payload as LiveConsoleProductItem[]) : [],
+      );
+    } else if (msg.type === 'LIVE_METRICS_UPDATED') {
+      if (msg.payload) {
+        drawer?.setLiveMetrics(msg.payload as LiveConsoleMetricsSnapshot);
+      }
     } else if (msg.type === 'AUTO_AI_QUEUE_STATUS') {
       drawer?.setAutoAiQueueStatus(msg.payload as AutoAiQueueStatus);
     } else if (msg.type === 'AUTO_AI_PREFILL') {
@@ -499,7 +507,27 @@ async function bootstrap(): Promise<void> {
         'CHECK_EXTENSION_UPDATE',
         { force: true },
       ),
+    onBackfillAutoAi: async () =>
+      sendRuntimeMessage<{ ok: boolean; queuedCount?: number }>('BACKFILL_AUTO_AI', { limit: 6 }),
+    onSyncCloudProducts: async () =>
+      sendRuntimeMessage<{ ok: boolean; products?: LiveConsoleProductItem[] }>(
+        'SYNC_CLOUD_LIVE_PRODUCTS',
+      ),
+    onSaveAiMemory: async (payload) =>
+      sendRuntimeMessage<{
+        ok: boolean;
+        cloudSynced?: boolean;
+        error?: string;
+        state?: AssistantStateBundle;
+      }>('SAVE_AI_MEMORY', payload),
   });
+
+  if (init?.liveProducts?.length) {
+    drawer.setLiveProducts(init.liveProducts);
+  }
+  if (init?.liveMetrics) {
+    drawer.setLiveMetrics(init.liveMetrics);
+  }
 
   if (pageMode === 'live_control') {
     liveControlObserver = new LiveControlObserver({

@@ -23,6 +23,7 @@ import type {
   LiveOperatorCorrelation,
   LiveOrderDeltaItem,
   LiveOrderSpikeEvent,
+  LiveRoomLatestSummary,
   LiveRoomOption,
   LiveTimelineBucket,
   LiveUnrepliedHighIntentAlert,
@@ -210,8 +211,9 @@ export function buildLiveTimelineAnalytics(
   }
 
   const bucketStarts = [...bucketMap.keys()].sort((a, b) => a - b);
-  let prevCumulativeGmv: number | null = null;
-  let prevFans: number | null = null;
+  const prevGmvByRoom = new Map<string, number>();
+  const prevFansByRoom = new Map<string, number>();
+  const runningCumByRoom = new Map<string, number>();
 
   const operatorAccum = new Map<
     string,
@@ -238,37 +240,64 @@ export function buildLiveTimelineAnalytics(
     const allTopics = entry.allTopics;
     const bucketEvents = entry.events;
 
-    const lastSnap = snaps[snaps.length - 1];
-    const latestCumGmv = lastSnap ? Number(lastSnap.cumulativeGmvYuan) || 0 : prevCumulativeGmv || 0;
+    const roomSnapsInBucket = new Map<string, CloudLiveMetricsRecord[]>();
+    for (const s of snaps) {
+      const rKey = s.roomId || s.storeId || 'default';
+      const arr = roomSnapsInBucket.get(rKey) || [];
+      arr.push(s);
+      roomSnapsInBucket.set(rKey, arr);
+    }
+
     const snapDeltaOrders = snaps.reduce((sum, s) => sum + (Number(s.deltaOrders) || 0), 0);
-    const snapDeltaGmv = Number(
-      snaps.reduce((sum, s) => sum + (Number(s.deltaGmvYuan) || 0), 0).toFixed(2),
+    let deltaGmvYuan = 0;
+    let newFansDelta = 0;
+    let avgOnlineUsers = 0;
+    let maxOnlineUsers = 0;
+
+    for (const [rKey, rSnaps] of roomSnapsInBucket.entries()) {
+      const rLast = rSnaps[rSnaps.length - 1];
+      const rFirst = rSnaps[0];
+      const rLastGmv =
+        Number(rLast.cumulativeGmvYuan) > 0
+          ? Number(rLast.cumulativeGmvYuan)
+          : Number(rLast.productTotalGmvYuan) || 0;
+      const rFirstGmv =
+        Number(rFirst.cumulativeGmvYuan) > 0
+          ? Number(rFirst.cumulativeGmvYuan)
+          : Number(rFirst.productTotalGmvYuan) || 0;
+
+      const rSnapDelta = Number(
+        rSnaps.reduce((sum, x) => sum + (Number(x.deltaGmvYuan) || 0), 0).toFixed(2),
+      );
+      const prevRoomGmv = prevGmvByRoom.get(rKey);
+      const boardDelta =
+        prevRoomGmv !== undefined
+          ? Math.max(0, Number((rLastGmv - prevRoomGmv).toFixed(2)))
+          : rSnaps.length > 1
+            ? Math.max(0, Number((rLastGmv - rFirstGmv).toFixed(2)))
+            : 0;
+      deltaGmvYuan = Number((deltaGmvYuan + Math.max(rSnapDelta, boardDelta)).toFixed(2));
+      prevGmvByRoom.set(rKey, Math.max(prevRoomGmv || 0, rLastGmv));
+      runningCumByRoom.set(rKey, rLastGmv);
+
+      const rLastFans = Number(rLast.newFansCount) || 0;
+      const prevFans = prevFansByRoom.get(rKey);
+      if (prevFans !== undefined && rLastFans >= prevFans) {
+        newFansDelta += rLastFans - prevFans;
+      }
+      prevFansByRoom.set(rKey, rLastFans);
+
+      const roomAvgOnline = Math.round(
+        rSnaps.reduce((sum, x) => sum + (Number(x.onlineUserCount) || 0), 0) / rSnaps.length,
+      );
+      const roomMaxOnline = Math.max(...rSnaps.map((x) => Number(x.onlineUserCount) || 0));
+      avgOnlineUsers += roomAvgOnline;
+      maxOnlineUsers += roomMaxOnline;
+    }
+
+    const cumulativeGmvYuan = Number(
+      [...runningCumByRoom.values()].reduce((sum, v) => sum + v, 0).toFixed(2),
     );
-    const boardDeltaGmv =
-      lastSnap && prevCumulativeGmv !== null && latestCumGmv > prevCumulativeGmv
-        ? Number((latestCumGmv - prevCumulativeGmv).toFixed(2))
-        : 0;
-    const deltaGmvYuan = snapDeltaGmv > 0 ? snapDeltaGmv : boardDeltaGmv;
-
-    if (lastSnap) {
-      prevCumulativeGmv = latestCumGmv;
-    }
-
-    const latestFans = lastSnap ? Number(lastSnap.newFansCount) || 0 : prevFans || 0;
-    const newFansDelta =
-      lastSnap && prevFans !== null && latestFans >= prevFans ? latestFans - prevFans : 0;
-    if (lastSnap) {
-      prevFans = latestFans;
-    }
-
-    const avgOnlineUsers =
-      snaps.length > 0
-        ? Math.round(snaps.reduce((s, x) => s + (Number(x.onlineUserCount) || 0), 0) / snaps.length)
-        : 0;
-    const maxOnlineUsers =
-      snaps.length > 0
-        ? Math.max(...snaps.map((x) => Number(x.onlineUserCount) || 0))
-        : 0;
     const avgWatchPayRatePct =
       snaps.length > 0
         ? Number(
@@ -446,7 +475,7 @@ export function buildLiveTimelineAnalytics(
       bucketEnd,
       label,
       snapshotCount: snaps.length,
-      cumulativeGmvYuan: latestCumGmv,
+      cumulativeGmvYuan,
       deltaGmvYuan,
       deltaOrders: snapDeltaOrders,
       avgOnlineUsers,
@@ -718,6 +747,86 @@ export function buildLiveTimelineAnalytics(
     (a, b) => b.avgWatchPayRatePct - a.avgWatchPayRatePct || b.avgUvValueYuan - a.avgUvValueYuan,
   )[0];
 
+  const onlineCandidates = buckets.filter(
+    (b) => b.snapshotCount > 0 && (b.maxOnlineUsers > 0 || b.avgOnlineUsers > 0),
+  );
+  const peakOnlineBucketRaw = [...onlineCandidates].sort(
+    (a, b) =>
+      b.maxOnlineUsers - a.maxOnlineUsers ||
+      b.avgOnlineUsers - a.avgOnlineUsers ||
+      b.buyerCommentCount - a.buyerCommentCount,
+  )[0];
+
+  const latestByRoomMap = new Map<string, CloudLiveMetricsRecord>();
+  for (const snap of sortedSnaps) {
+    const rKey = snap.roomId || snap.storeId || 'default';
+    latestByRoomMap.set(rKey, snap);
+  }
+  const newestSnap = sortedSnaps[sortedSnaps.length - 1];
+  const newestTs = newestSnap?.timestamp || 0;
+  const roomSnapshots: LiveRoomLatestSummary[] = [...latestByRoomMap.entries()]
+    .map(([roomKey, snap]) => ({
+      roomKey,
+      roomId: snap.roomId,
+      roomTitle: snap.roomTitle,
+      storeId: snap.storeId,
+      storeName: snap.storeName || '未绑定店铺',
+      timestamp: snap.timestamp,
+      sourceUpdateTime: snap.sourceUpdateTime,
+      liveStatus: snap.liveStatus,
+      cumulativeGmvYuan: Number(snap.cumulativeGmvYuan) || 0,
+      productTotalGmvYuan: Number(snap.productTotalGmvYuan) || 0,
+      productTotalOrders: Number(snap.productTotalOrders) || 0,
+      onlineUserCount: Number(snap.onlineUserCount) || 0,
+      watchPayRatePct: Number(snap.watchPayRatePct) || 0,
+      uvValueYuan: Number(snap.uvValueYuan) || 0,
+      newFansCount: Number(snap.newFansCount) || 0,
+      isRecentLive: newestTs - snap.timestamp <= 20 * 60_000,
+    }))
+    .sort((a, b) => b.cumulativeGmvYuan - a.cumulativeGmvYuan || b.timestamp - a.timestamp);
+
+  let latestSnapshotAggregated: CloudLiveMetricsRecord | undefined = newestSnap;
+  if (roomSnapshots.length > 1 && newestSnap) {
+    const recentRooms = roomSnapshots.filter((r) => r.isRecentLive);
+    const activeRoomsForLive = recentRooms.length > 0 ? recentRooms : roomSnapshots;
+    const avgOf = (vals: number[]) =>
+      vals.length > 0 ? vals.reduce((s, v) => s + v, 0) / vals.length : 0;
+    const totalGmv = Number(
+      roomSnapshots.reduce((s, r) => s + r.cumulativeGmvYuan, 0).toFixed(2),
+    );
+    const totalProdGmv = Number(
+      roomSnapshots.reduce((s, r) => s + r.productTotalGmvYuan, 0).toFixed(2),
+    );
+    const totalProdOrders = roomSnapshots.reduce((s, r) => s + r.productTotalOrders, 0);
+    const totalOnline = activeRoomsForLive.reduce((s, r) => s + r.onlineUserCount, 0);
+    const totalFans = roomSnapshots.reduce((s, r) => s + r.newFansCount, 0);
+    const payRates = activeRoomsForLive.map((r) => r.watchPayRatePct).filter((v) => v > 0);
+    const uvVals = activeRoomsForLive.map((r) => r.uvValueYuan).filter((v) => v > 0);
+    const durVals = [...latestByRoomMap.values()]
+      .filter((s) => activeRoomsForLive.some((r) => (s.roomId || s.storeId || 'default') === r.roomKey))
+      .map((s) => Number(s.avgWatchDurationSec) || 0)
+      .filter((v) => v > 0);
+    const totalDeltaOrdersVal = buckets.reduce((sum, b) => sum + b.deltaOrders, 0);
+    const totalDeltaGmvVal = Number(
+      buckets.reduce((sum, b) => sum + b.deltaGmvYuan, 0).toFixed(2),
+    );
+    latestSnapshotAggregated = {
+      ...newestSnap,
+      roomTitle: `${roomSnapshots.length} 个直播间汇总`,
+      storeName: '全部店铺',
+      cumulativeGmvYuan: totalGmv,
+      productTotalGmvYuan: totalProdGmv,
+      productTotalOrders: totalProdOrders,
+      onlineUserCount: totalOnline,
+      newFansCount: totalFans,
+      watchPayRatePct: Number(avgOf(payRates).toFixed(2)),
+      uvValueYuan: Number(avgOf(uvVals).toFixed(2)),
+      avgWatchDurationSec: Math.round(avgOf(durVals)),
+      deltaOrders: totalDeltaOrdersVal,
+      deltaGmvYuan: totalDeltaGmvVal,
+    };
+  }
+
   // Actionable full-chain diagnostics
   const diagnostics: LiveDiagnosticInsight[] = [];
 
@@ -807,7 +916,9 @@ export function buildLiveTimelineAnalytics(
     date,
     bucketMinutes,
     snapshotCount: sortedSnaps.length,
-    latestSnapshot: sortedSnaps[sortedSnaps.length - 1],
+    aggregatedRoomCount: roomSnapshots.length,
+    latestSnapshot: latestSnapshotAggregated,
+    roomSnapshots,
     totalDeltaOrders: buckets.reduce((sum, b) => sum + b.deltaOrders, 0),
     totalDeltaGmvYuan: Number(buckets.reduce((sum, b) => sum + b.deltaGmvYuan, 0).toFixed(2)),
     peakGmvBucket: peakGmvBucketRaw
@@ -816,6 +927,16 @@ export function buildLiveTimelineAnalytics(
           bucketStart: peakGmvBucketRaw.bucketStart,
           deltaGmvYuan: peakGmvBucketRaw.deltaGmvYuan,
           deltaOrders: peakGmvBucketRaw.deltaOrders,
+        }
+      : undefined,
+    peakOnlineBucket: peakOnlineBucketRaw
+      ? {
+          label: peakOnlineBucketRaw.label,
+          bucketStart: peakOnlineBucketRaw.bucketStart,
+          avgOnlineUsers: peakOnlineBucketRaw.avgOnlineUsers,
+          maxOnlineUsers: peakOnlineBucketRaw.maxOnlineUsers,
+          deltaGmvYuan: peakOnlineBucketRaw.deltaGmvYuan,
+          buyerCommentCount: peakOnlineBucketRaw.buyerCommentCount,
         }
       : undefined,
     peakCommentBucket: peakCommentBucketRaw

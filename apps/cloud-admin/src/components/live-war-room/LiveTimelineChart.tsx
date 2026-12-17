@@ -45,6 +45,8 @@ type DrilldownFilterTab =
   | 'anchor_broadcast'
   | 'all';
 
+type BucketTableSortMode = 'time' | 'gmv' | 'online' | 'comments' | 'conversion';
+
 interface LiveTimelineChartProps {
   analytics: CloudLiveTimelineAnalytics | null;
   storeId: string;
@@ -178,6 +180,7 @@ export function LiveTimelineChart({
   const [filters, setFilters] = useState<ChartScriptFilters>(initialPrefs.filters);
   const [showValueLabels, setShowValueLabels] = useState<boolean>(initialPrefs.showValueLabels);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [tableSort, setTableSort] = useState<BucketTableSortMode>('time');
 
   useEffect(() => {
     writeStoredJson<StoredWarChartPrefs>(WAR_CHART_PREFS_KEY, {
@@ -216,6 +219,41 @@ export function LiveTimelineChart({
     if (lockedItem) return lockedItem;
     return computedSeries.length > 0 ? computedSeries[computedSeries.length - 1] : null;
   }, [computedSeries, hoverIdx, lockedItem]);
+
+  const sortedTableSeries = useMemo(() => {
+    const list = [...computedSeries];
+    if (tableSort === 'gmv') {
+      list.sort(
+        (a, b) =>
+          b.bucket.deltaGmvYuan - a.bucket.deltaGmvYuan ||
+          b.bucket.deltaOrders - a.bucket.deltaOrders,
+      );
+    } else if (tableSort === 'online') {
+      list.sort(
+        (a, b) =>
+          b.bucket.maxOnlineUsers - a.bucket.maxOnlineUsers ||
+          b.bucket.avgOnlineUsers - a.bucket.avgOnlineUsers,
+      );
+    } else if (tableSort === 'comments') {
+      list.sort(
+        (a, b) =>
+          b.buyerPrimary - a.buyerPrimary ||
+          b.bucket.buyerQuestionCount - a.bucket.buyerQuestionCount,
+      );
+    } else if (tableSort === 'conversion') {
+      list.sort(
+        (a, b) =>
+          b.bucket.avgWatchPayRatePct - a.bucket.avgWatchPayRatePct ||
+          b.bucket.avgUvValueYuan - a.bucket.avgUvValueYuan,
+      );
+    }
+    return list;
+  }, [computedSeries, tableSort]);
+
+  const maxTableDeltaGmv = useMemo(
+    () => Math.max(1, ...computedSeries.map((s) => s.bucket.deltaGmvYuan)),
+    [computedSeries],
+  );
 
   useEffect(() => {
     if (!lockedItem) {
@@ -1123,6 +1161,109 @@ export function LiveTimelineChart({
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {buckets.length > 0 && (
+        <div className="war-bucket-section">
+          <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <strong>分时段核心经营对比表</strong>
+              <span className="muted">点击任意时段行即可在下方下钻查看该时段话术与转化明细</span>
+            </div>
+            <div className="war-pill-group">
+              {(
+                [
+                  ['time', '按时间'],
+                  ['gmv', '成交最多 ↓'],
+                  ['online', '人数最多 ↓'],
+                  ['comments', '评论最多 ↓'],
+                  ['conversion', '转化最高 ↓'],
+                ] as Array<[BucketTableSortMode, string]>
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`war-filter-chip ${tableSort === mode ? 'active-blue' : ''}`}
+                  onClick={() => setTableSort(mode)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="war-bucket-table-wrap tabular-nums">
+            <table className="war-bucket-table">
+              <thead>
+                <tr>
+                  <th>时段</th>
+                  <th>新增成交 / 单量</th>
+                  <th>累计成交</th>
+                  <th>在线均 / 峰</th>
+                  <th>买家弹幕 / 提问</th>
+                  <th>有效回复 / 回复率</th>
+                  <th>转化率 / UV</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sortedTableSeries.map((row) => {
+                  const b = row.bucket;
+                  const isSel = selectedBucketStart === b.bucketStart;
+                  const isPeakGmv = analytics?.peakGmvBucket?.bucketStart === b.bucketStart;
+                  const isPeakOnline = analytics?.peakOnlineBucket?.bucketStart === b.bucketStart;
+                  const isPeakComment = analytics?.peakCommentBucket?.bucketStart === b.bucketStart;
+                  const isPeakConv = analytics?.peakConversionBucket?.bucketStart === b.bucketStart;
+                  const gmvPct =
+                    b.deltaGmvYuan > 0
+                      ? Math.max(6, Math.min(100, Math.round((b.deltaGmvYuan / maxTableDeltaGmv) * 100)))
+                      : 0;
+                  return (
+                    <tr
+                      key={`tbl_${b.bucketStart}`}
+                      className={isSel ? 'selected' : ''}
+                      onClick={() => onSelectBucket(isSel ? null : b.bucketStart)}
+                    >
+                      <td>
+                        <div className="row wrap" style={{ gap: 4 }}>
+                          <strong>{b.label}</strong>
+                          {isPeakGmv && <span className="tag ok">成交最多</span>}
+                          {isPeakOnline && <span className="tag">人数最多</span>}
+                          {isPeakComment && <span className="tag q">评论最热</span>}
+                          {isPeakConv && <span className="tag amber">转化最佳</span>}
+                        </div>
+                      </td>
+                      <td>
+                        <div>
+                          <strong>{formatYuan(b.deltaGmvYuan)}</strong>
+                          <span className="muted"> ({b.deltaOrders}单)</span>
+                        </div>
+                        <div className="war-gmv-bar-track">
+                          <div className="war-gmv-bar-fill" style={{ width: `${gmvPct}%` }} />
+                        </div>
+                      </td>
+                      <td>{formatYuan(b.cumulativeGmvYuan)}</td>
+                      <td>
+                        {b.avgOnlineUsers} / <strong>{b.maxOnlineUsers}</strong>
+                      </td>
+                      <td>
+                        <strong>{row.buyerPrimary}</strong>
+                        <span className="muted"> ({b.buyerQuestionCount}问)</span>
+                      </td>
+                      <td>
+                        {row.combinedReplies}
+                        <span className="muted"> ({row.replyRatePct}%)</span>
+                      </td>
+                      <td>
+                        <strong>{b.avgWatchPayRatePct}%</strong>
+                        <span className="muted"> · ¥{b.avgUvValueYuan}</span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 

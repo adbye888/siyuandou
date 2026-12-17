@@ -193,6 +193,28 @@ function SidePanelApp() {
   const [autoKeepLatestEnabled, setAutoKeepLatestEnabled] = useState(true);
   const [selectedTagFilter, setSelectedTagFilter] = useState('ALL');
   const [productSearchQuery, setProductSearchQuery] = useState('');
+  const [consoleDetailsOpen, setConsoleDetailsOpen] = useState(false);
+  const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
+  const [expandedFaqIds, setExpandedFaqIds] = useState<Record<string, boolean>>({});
+  const [openMoreMenuId, setOpenMoreMenuId] = useState<string | null>(null);
+  const [memoryEditState, setMemoryEditState] = useState<{
+    commentId: string;
+    question: string;
+    wrongAnswer?: string;
+    preferredAnswer: string;
+  } | null>(null);
+  const [savingMemory, setSavingMemory] = useState(false);
+  const [editedAiOrigin, setEditedAiOrigin] = useState<{
+    commentId: string;
+    question: string;
+    originalReply: string;
+  } | null>(null);
+  const [learnSuggestion, setLearnSuggestion] = useState<{
+    question: string;
+    wrongAnswer: string;
+    preferredAnswer: string;
+  } | null>(null);
+  const [backfillBusy, setBackfillBusy] = useState(false);
 
   const notify = (msg: string, err = false) => setToast({ msg, err });
 
@@ -296,6 +318,14 @@ function SidePanelApp() {
       if (init?.extensionUpdate) setExtensionUpdate(init.extensionUpdate);
       if (init?.autoAiQueueStatus) setAutoAiQueue(init.autoAiQueueStatus);
       setInitLoaded(true);
+      if (
+        init?.roomStatus?.pageMode === 'live_control' ||
+        init?.state?.roleMode === 'admin' ||
+        init?.state?.roleMode === 'dual'
+      ) {
+        void sendMessage('SYNC_CLOUD_LIVE_PRODUCTS');
+        void sendMessage('BACKFILL_AUTO_AI', { limit: 6 });
+      }
       void sendMessage<{ ok: boolean; info?: ExtensionUpdateInfo | null }>(
         'CHECK_EXTENSION_UPDATE',
         { force: true },
@@ -354,6 +384,11 @@ function SidePanelApp() {
         } else if (msg.type === 'TOPIC_UPDATED') {
           const updated = msg.payload as TopicRecord;
           setTopicRecords((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+          if (updated.userTags?.length) {
+            setComments((prev) =>
+              prev.map((c) => (c.id === updated.id ? { ...c, userTags: updated.userTags } : c)),
+            );
+          }
           if (updated.aiDrafts?.length) {
             setDraftsByComment((prev) => ({ ...prev, [updated.id]: updated.aiDrafts! }));
           }
@@ -450,6 +485,7 @@ function SidePanelApp() {
     });
     if (res?.ok && res.state) {
       setState(res.state);
+      void sendMessage('SYNC_CLOUD_LIVE_PRODUCTS');
       const active = res.state.stores.find((s) => s.id === res.state!.activeStoreId);
       notify(`已切换到店铺「${active?.name || storeId}」`);
     }
@@ -511,6 +547,53 @@ function SidePanelApp() {
     await persistState({ ...state, warmups: [item, ...state.warmups] }, '已加入暖场话术库');
   };
 
+  const triggerBackfillAutoAi = (silent = true) => {
+    setBackfillBusy(true);
+    void sendMessage<{ ok: boolean; queuedCount?: number }>('BACKFILL_AUTO_AI', { limit: 6 }).then(
+      (res) => {
+        setBackfillBusy(false);
+        if (!silent) {
+          notify(
+            res?.queuedCount
+              ? `已将 ${res.queuedCount} 条未答提问加入自动 AI 队列`
+              : '最近提问均已有 AI 建议或正在队列中',
+          );
+        }
+      },
+    );
+  };
+
+  const handleSaveAiMemory = async (payload: {
+    question: string;
+    preferredAnswer: string;
+    wrongAnswer?: string;
+    kind?: 'correction' | 'approved_example';
+  }) => {
+    setSavingMemory(true);
+    try {
+      const res = await sendMessage<{
+        ok: boolean;
+        cloudSynced?: boolean;
+        error?: string;
+        state?: AssistantStateBundle;
+      }>('SAVE_AI_MEMORY', payload);
+      if (res?.ok) {
+        if (res.state) setState(res.state);
+        setMemoryEditState(null);
+        setLearnSuggestion(null);
+        notify(
+          res.cloudSynced
+            ? '已记住标准答法并同步云端，AI 下次会自动按此口径作答'
+            : '已记住标准答法到当前店铺，AI 下次会自动按此口径作答',
+        );
+      } else {
+        notify(res?.error || '保存纠错记忆失败', true);
+      }
+    } finally {
+      setSavingMemory(false);
+    }
+  };
+
   const handleSwitchRole = (roleMode: WorkspaceRoleMode) => {
     setPage('workspace');
     if (state.roleMode !== roleMode) {
@@ -522,6 +605,10 @@ function SidePanelApp() {
             ? '已切到【暖场 · 提问】'
             : '已切到【双模式 · 答疑/暖场独立分区】',
       );
+    }
+    if (roleMode === 'admin' || roleMode === 'dual') {
+      void sendMessage('SYNC_CLOUD_LIVE_PRODUCTS');
+      triggerBackfillAutoAi(true);
     }
   };
 
@@ -548,6 +635,22 @@ function SidePanelApp() {
     if (res?.ok) {
       setLastInteractionAt(Date.now());
       if (commentId) setFilledReplies((prev) => ({ ...prev, [commentId]: text }));
+      if (
+        source === 'composer' &&
+        editedAiOrigin &&
+        (!commentId || editedAiOrigin.commentId === commentId)
+      ) {
+        const cleanNew = text.trim();
+        const cleanOld = editedAiOrigin.originalReply.trim();
+        if (cleanNew.length >= 6 && cleanNew !== cleanOld) {
+          setLearnSuggestion({
+            question: editedAiOrigin.question,
+            wrongAnswer: cleanOld,
+            preferredAnswer: cleanNew,
+          });
+        }
+        setEditedAiOrigin(null);
+      }
       notify(res.message);
     } else {
       notify(res?.message || '填入失败，请先打开抖音直播间或直播中控台标签页', true);
@@ -921,76 +1024,107 @@ function SidePanelApp() {
             {isConsoleMode ? (
               <div className="sp-console-banner">
                 <div className="sp-between">
-                  <div className="sp-row wrap">
-                    <span className="sp-console-pill">直播中控台 · 管理员模式</span>
-                    <span
-                      className={`sp-console-pill ${
-                        roomStatus.consoleVideoMode === 'video' ? 'video' : 'no-video'
-                      }`}
-                    >
-                      {roomStatus.consoleVideoMode === 'video' ? '有画面模式' : '无画面模式'}
-                    </span>
-                    <span
-                      className={`sp-console-pill ${
-                        state.streamKeepaliveConfig.enabled ? 'video' : ''
-                      }`}
-                      title={keepaliveStatus?.lastAction || '自动监测「检测到您长时间未操作」弹窗并点「恢复」'}
-                    >
-                      {!state.streamKeepaliveConfig.enabled
-                        ? '保活已关闭'
-                        : keepaliveStatus?.lastRecoveredAt &&
-                            Date.now() - keepaliveStatus.lastRecoveredAt < 120_000
-                          ? '已自动恢复'
-                          : '防闲置保活中'}
-                    </span>
+                  <div className="sp-row wrap" style={{ gap: 4 }}>
+                    <span className="sp-console-pill">中控台</span>
+                    {liveMetrics ? (
+                      <span className="sp-muted tabular-nums" style={{ fontSize: 11 }}>
+                        <strong style={{ color: '#f8fafc' }}>
+                          {liveMetrics.cumulativeGmvYuan >= 10_000
+                            ? `¥${(liveMetrics.cumulativeGmvYuan / 10_000).toFixed(2)}万`
+                            : `¥${liveMetrics.cumulativeGmvYuan.toFixed(0)}`}
+                        </strong>{' '}
+                        · {liveMetrics.onlineUserCount}人 · {liveMetrics.watchPayRatePct.toFixed(2)}%
+                        · UV¥{liveMetrics.uvValueYuan.toFixed(1)}
+                      </span>
+                    ) : (
+                      <span className="sp-muted">采集中...</span>
+                    )}
                   </div>
-                  <div className="sp-row">
-                    <button
-                      className="sp-btn"
-                      title="手动触发检查保护弹窗并发送防闲置心跳"
-                      onClick={() =>
-                        void sendMessage('STREAM_KEEPALIVE_CMD', { action: 'recover_now' }).then(
-                          () => notify('已检查保护弹窗并刷新中控台消息/指标'),
-                        )
-                      }
-                    >
-                      点恢复
-                    </button>
-                    <button
-                      className="sp-btn"
-                      onClick={() =>
-                        void sendMessage('REFRESH_CONSOLE_DATA').then(() =>
-                          notify('已触发中控台商品与累计指标刷新'),
-                        )
-                      }
-                    >
-                      刷新数据
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    className="sp-btn xs"
+                    onClick={() => setConsoleDetailsOpen((v) => !v)}
+                  >
+                    {consoleDetailsOpen ? '收起 ▴' : '详情 ▾'}
+                  </button>
                 </div>
-                {liveMetrics && (
-                  <div className="sp-console-metrics">
-                    <div>
-                      累计成交
-                      <strong>
-                        {liveMetrics.cumulativeGmvYuan >= 10_000
-                          ? `¥${(liveMetrics.cumulativeGmvYuan / 10_000).toFixed(2)}万`
-                          : `¥${liveMetrics.cumulativeGmvYuan.toFixed(0)}`}
-                      </strong>
+                {consoleDetailsOpen && (
+                  <>
+                    <div className="sp-between" style={{ paddingTop: 2 }}>
+                      <div className="sp-row wrap">
+                        <span
+                          className={`sp-console-pill ${
+                            roomStatus.consoleVideoMode === 'video' ? 'video' : 'no-video'
+                          }`}
+                        >
+                          {roomStatus.consoleVideoMode === 'video' ? '有画面' : '无画面'}
+                        </span>
+                        <span
+                          className={`sp-console-pill ${
+                            state.streamKeepaliveConfig.enabled ? 'video' : ''
+                          }`}
+                          title={
+                            keepaliveStatus?.lastAction ||
+                            '自动监测「检测到您长时间未操作」弹窗并点「恢复」'
+                          }
+                        >
+                          {!state.streamKeepaliveConfig.enabled
+                            ? '保活关'
+                            : keepaliveStatus?.lastRecoveredAt &&
+                                Date.now() - keepaliveStatus.lastRecoveredAt < 120_000
+                              ? '已自动恢复'
+                              : '防闲置中'}
+                        </span>
+                      </div>
+                      <div className="sp-row">
+                        <button
+                          className="sp-btn xs"
+                          title="手动触发检查保护弹窗并发送防闲置心跳"
+                          onClick={() =>
+                            void sendMessage('STREAM_KEEPALIVE_CMD', { action: 'recover_now' }).then(
+                              () => notify('已检查保护弹窗并刷新中控台消息/指标'),
+                            )
+                          }
+                        >
+                          点恢复
+                        </button>
+                        <button
+                          className="sp-btn xs"
+                          onClick={() =>
+                            void sendMessage('REFRESH_CONSOLE_DATA').then(() =>
+                              notify('已触发中控台商品与累计指标刷新'),
+                            )
+                          }
+                        >
+                          刷新数据
+                        </button>
+                      </div>
                     </div>
-                    <div>
-                      在线人数
-                      <strong>{liveMetrics.onlineUserCount}</strong>
-                    </div>
-                    <div>
-                      观看成交
-                      <strong>{liveMetrics.watchPayRatePct.toFixed(2)}%</strong>
-                    </div>
-                    <div>
-                      UV价值
-                      <strong>¥{liveMetrics.uvValueYuan.toFixed(2)}</strong>
-                    </div>
-                  </div>
+                    {liveMetrics && (
+                      <div className="sp-console-metrics">
+                        <div>
+                          累计成交
+                          <strong>
+                            {liveMetrics.cumulativeGmvYuan >= 10_000
+                              ? `¥${(liveMetrics.cumulativeGmvYuan / 10_000).toFixed(2)}万`
+                              : `¥${liveMetrics.cumulativeGmvYuan.toFixed(0)}`}
+                          </strong>
+                        </div>
+                        <div>
+                          在线人数
+                          <strong>{liveMetrics.onlineUserCount}</strong>
+                        </div>
+                        <div>
+                          观看成交
+                          <strong>{liveMetrics.watchPayRatePct.toFixed(2)}%</strong>
+                        </div>
+                        <div>
+                          UV价值
+                          <strong>¥{liveMetrics.uvValueYuan.toFixed(2)}</strong>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
                 <div className="sp-console-subtabs">
                   <button
@@ -1008,26 +1142,44 @@ function SidePanelApp() {
                 </div>
               </div>
             ) : (
-              <div className="sp-role-switch">
-                <button
-                  className={`sp-role-btn ${state.roleMode === 'admin' ? 'admin' : ''}`}
-                  onClick={() => handleSwitchRole('admin')}
-                >
-                  管理员 · 答疑
-                </button>
-                <button
-                  className={`sp-role-btn ${state.roleMode === 'warmup' ? 'warmup' : ''}`}
-                  onClick={() => handleSwitchRole('warmup')}
-                >
-                  暖场 · 提问
-                </button>
-                <button
-                  className={`sp-role-btn ${state.roleMode === 'dual' ? 'dual' : ''}`}
-                  onClick={() => handleSwitchRole('dual')}
-                >
-                  双模式
-                </button>
-              </div>
+              <>
+                <div className="sp-role-switch">
+                  <button
+                    className={`sp-role-btn ${state.roleMode === 'admin' ? 'admin' : ''}`}
+                    onClick={() => handleSwitchRole('admin')}
+                  >
+                    管理员 · 答疑
+                  </button>
+                  <button
+                    className={`sp-role-btn ${state.roleMode === 'warmup' ? 'warmup' : ''}`}
+                    onClick={() => handleSwitchRole('warmup')}
+                  >
+                    暖场 · 提问
+                  </button>
+                  <button
+                    className={`sp-role-btn ${state.roleMode === 'dual' ? 'dual' : ''}`}
+                    onClick={() => handleSwitchRole('dual')}
+                  >
+                    双模式
+                  </button>
+                </div>
+                {showAdminPane && liveProducts.length > 0 && (
+                  <div className="sp-console-subtabs" style={{ marginTop: 2 }}>
+                    <button
+                      className={`sp-console-subtab ${consoleSubTab === 'comments' ? 'active' : ''}`}
+                      onClick={() => setConsoleSubTab('comments')}
+                    >
+                      公屏答疑
+                    </button>
+                    <button
+                      className={`sp-console-subtab ${consoleSubTab === 'products' ? 'active' : ''}`}
+                      onClick={() => setConsoleSubTab('products')}
+                    >
+                      直播商品 ({liveProducts.length})
+                    </button>
+                  </div>
+                )}
+              </>
             )}
             <div className="sp-room">
               <span>{roomStatus.connected ? `🟢 ${roomStatus.roomTitle}` : `⚪ ${roomStatus.roomTitle}`}</span>
@@ -1098,7 +1250,7 @@ function SidePanelApp() {
       )}
 
       <div className="sp-body">
-        {page === 'workspace' && isConsoleMode && consoleSubTab === 'products' && (() => {
+        {page === 'workspace' && showAdminPane && consoleSubTab === 'products' && (() => {
           const q = productSearchQuery.trim().toLowerCase();
           const filteredLiveProducts = liveProducts.filter(
             (p) =>
@@ -1129,7 +1281,9 @@ function SidePanelApp() {
                   className="sp-btn primary"
                   style={{ whiteSpace: 'nowrap' }}
                   onClick={() =>
-                    void sendMessage('REFRESH_CONSOLE_DATA').then(() => notify('已刷新中控台直播商品'))
+                    void sendMessage(
+                      isConsoleMode ? 'REFRESH_CONSOLE_DATA' : 'SYNC_CLOUD_LIVE_PRODUCTS',
+                    ).then(() => notify('已同步最新直播商品'))
                   }
                 >
                   刷新
@@ -1186,7 +1340,7 @@ function SidePanelApp() {
           );
         })()}
 
-        {page === 'workspace' && showAdminPane && (!isConsoleMode || consoleSubTab === 'comments') && (
+        {page === 'workspace' && showAdminPane && consoleSubTab === 'comments' && (
           <>
             {isDualMode && (
               <div className="sp-mode-heading admin">
@@ -1195,28 +1349,53 @@ function SidePanelApp() {
               </div>
             )}
             <div className="sp-between">
-              <select
-                className="sp-select"
-                style={{ width: 145, padding: '4px 6px', fontSize: 11.5 }}
-                value={state.llmConfig.autoDraftMode}
-                onChange={(e) => {
-                  const val = e.target.value as AutoDraftMode;
-                  void persistState({
-                    ...state,
-                    llmConfig: {
-                      ...state.llmConfig,
-                      autoDraftMode: val,
-                      autoDraftUnmatched: val !== 'off',
-                    },
-                  });
-                }}
-              >
-                <option value="all_questions">自动AI: 提问+追问</option>
-                <option value="all_buyer">自动AI: 全部有效买家</option>
-                <option value="unmatched">自动AI: 仅未命中</option>
-                <option value="off">自动AI: 关闭</option>
-              </select>
               <div className="sp-row">
+                <select
+                  className="sp-select"
+                  style={{ width: 138, padding: '4px 6px', fontSize: 11.5 }}
+                  value={state.llmConfig.autoDraftMode}
+                  onChange={(e) => {
+                    const val = e.target.value as AutoDraftMode;
+                    void persistState({
+                      ...state,
+                      llmConfig: {
+                        ...state.llmConfig,
+                        autoDraftMode: val,
+                        autoDraftUnmatched: val !== 'off',
+                      },
+                    });
+                  }}
+                >
+                  <option value="all_questions">自动AI: 提问+追问</option>
+                  <option value="all_buyer">自动AI: 全部有效买家</option>
+                  <option value="unmatched">自动AI: 仅未命中</option>
+                  <option value="off">自动AI: 关闭</option>
+                </select>
+                <button
+                  type="button"
+                  className="sp-btn xs"
+                  disabled={backfillBusy}
+                  title="立即给最近未生成 AI 建议的买家提问/追问排入自动分析队列"
+                  onClick={() => triggerBackfillAutoAi(false)}
+                >
+                  {backfillBusy ? '排队中...' : '补分析'}
+                </button>
+              </div>
+              <button
+                type="button"
+                className="sp-btn xs"
+                onClick={() => setFilterDrawerOpen((v) => !v)}
+              >
+                筛选
+                {noiseFilteredCount > 0 || state.filterConfig.questionOnly
+                  ? `(${noiseFilteredCount > 0 ? `屏${noiseFilteredCount}` : '仅问'})`
+                  : ''}{' '}
+                {filterDrawerOpen ? '▴' : '▾'}
+              </button>
+            </div>
+
+            {filterDrawerOpen && (
+              <div className="sp-filter-drawer">
                 {noiseFilteredCount > 0 && (
                   <label className="sp-row sp-muted">
                     <input
@@ -1265,9 +1444,34 @@ function SidePanelApp() {
                   </>
                 )}
               </div>
-            </div>
+            )}
 
-            {isConsoleMode && (
+            {autoAiQueue?.lastDiagnostic && (
+              <div className="sp-diag-banner">
+                <span>⚠️ {autoAiQueue.lastDiagnostic.message}</span>
+                <div className="sp-row">
+                  {autoAiQueue.lastDiagnostic.code === 'no_api_key' ? (
+                    <button
+                      type="button"
+                      className="sp-btn xs primary"
+                      onClick={() => setPage('settings')}
+                    >
+                      去配置
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="sp-btn xs primary"
+                      onClick={() => triggerBackfillAutoAi(false)}
+                    >
+                      重试
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {isConsoleMode && (taggedTotal > 0 || selectedTagFilter !== 'ALL') && (
               <div className="sp-chips">
                 <button
                   type="button"
@@ -1276,16 +1480,22 @@ function SidePanelApp() {
                 >
                   全部
                 </button>
-                <button
-                  type="button"
-                  className={`sp-chip ${selectedTagFilter === '__TAGGED__' ? 'active' : ''}`}
-                  onClick={() =>
-                    setSelectedTagFilter(selectedTagFilter === '__TAGGED__' ? 'ALL' : '__TAGGED__')
-                  }
-                >
-                  有标签({taggedTotal})
-                </button>
-                {KNOWN_BUYER_TAG_LABELS.map((lbl) => (
+                {taggedTotal > 0 && (
+                  <button
+                    type="button"
+                    className={`sp-chip ${selectedTagFilter === '__TAGGED__' ? 'active' : ''}`}
+                    onClick={() =>
+                      setSelectedTagFilter(
+                        selectedTagFilter === '__TAGGED__' ? 'ALL' : '__TAGGED__',
+                      )
+                    }
+                  >
+                    有标签({taggedTotal})
+                  </button>
+                )}
+                {KNOWN_BUYER_TAG_LABELS.filter(
+                  (lbl) => (tagCounts[lbl] || 0) > 0 || selectedTagFilter === lbl,
+                ).map((lbl) => (
                   <button
                     key={lbl}
                     type="button"
@@ -1295,12 +1505,6 @@ function SidePanelApp() {
                     {tagCounts[lbl] ? `${lbl}(${tagCounts[lbl]})` : lbl}
                   </button>
                 ))}
-              </div>
-            )}
-
-            {llmMetrics.lastTtftMs && (
-              <div className="sp-muted">
-                最近AI：首字 {llmMetrics.lastTtftMs}ms · {llmMetrics.lastTokensPerSec ?? 0} tok/s
               </div>
             )}
 
@@ -1340,6 +1544,11 @@ function SidePanelApp() {
               const activeAiReply = aiDrafts[activeDraftIdx] || '';
               const isAutoProcessing = autoAiQueue?.processingCommentId === c.id;
               const queuePos = autoAiQueue ? autoAiQueue.queuedCommentIds.indexOf(c.id) : -1;
+              const primaryFillLabel =
+                isConsoleMode && replyToCommentEnabled ? '点选并填入' : '填入答疑';
+              const faqExpanded = Boolean(expandedFaqIds[c.id]);
+              const moreOpen = openMoreMenuId === c.id;
+              const editingThisMemory = memoryEditState?.commentId === c.id;
               return (
                 <div key={c.id} className={`sp-card ${c.isQuestion ? 'question' : ''}`}>
                   <div className="sp-between">
@@ -1375,119 +1584,308 @@ function SidePanelApp() {
                     </div>
                   )}
 
-                  {activeAiReply && (
-                    <div className="sp-subbox">
-                      <div className="sp-between">
-                        <span className="sp-tag q">{ctx.length > 0 ? 'AI · 上下文' : 'AI 建议'}</span>
-                        <div className="sp-row">
-                          {aiDrafts.length > 1 && (
+                  {activeAiReply ? (
+                    <>
+                      <div className="sp-subbox">
+                        <div className="sp-between">
+                          <span className="sp-tag q">
+                            {ctx.length > 0 ? 'AI · 上下文' : 'AI 推荐答复'}
+                          </span>
+                          <div className="sp-row">
+                            {aiDrafts.length > 1 && (
+                              <button
+                                type="button"
+                                className="sp-btn xs"
+                                onClick={() =>
+                                  setDraftIndexByComment((prev) => ({
+                                    ...prev,
+                                    [c.id]: (activeDraftIdx + 1) % aiDrafts.length,
+                                  }))
+                                }
+                                title="切换模型生成的另一版答复"
+                              >
+                                换一版 {activeDraftIdx + 1}/{aiDrafts.length}
+                              </button>
+                            )}
                             <button
                               type="button"
-                              className="sp-btn"
-                              onClick={() =>
-                                setDraftIndexByComment((prev) => ({
-                                  ...prev,
-                                  [c.id]: (activeDraftIdx + 1) % aiDrafts.length,
-                                }))
-                              }
-                              title="零消耗切换模型生成的另一版答复"
+                              className="sp-btn xs"
+                              onClick={() => {
+                                setComposerText(activeAiReply);
+                                setActiveCommentId(c.id);
+                                setEditedAiOrigin({
+                                  commentId: c.id,
+                                  question: c.text,
+                                  originalReply: activeAiReply,
+                                });
+                              }}
                             >
-                              换一版 {activeDraftIdx + 1}/{aiDrafts.length}
+                              微调
                             </button>
-                          )}
-                          <button
-                            className="sp-btn"
-                            onClick={() => {
-                              setComposerText(activeAiReply);
-                              setActiveCommentId(c.id);
-                            }}
-                          >
-                            微调
-                          </button>
-                          <button
-                            className="sp-btn success"
-                            onClick={() => void handleFill(activeAiReply, c.id, 'ai')}
-                          >
-                            {isConsoleMode && replyToCommentEnabled ? '点选并填入' : '填入答疑'}
-                          </button>
-                          {isConsoleMode && replyToCommentEnabled && (
                             <button
-                              className="sp-btn"
-                              onClick={() => void handleFill(activeAiReply, c.id, 'ai', false)}
+                              type="button"
+                              className="sp-btn xs success"
+                              onClick={() => void handleFill(activeAiReply, c.id, 'ai')}
                             >
-                              直填
+                              {primaryFillLabel}
                             </button>
-                          )}
-                        </div>
-                      </div>
-                      <div>{activeAiReply}</div>
-                    </div>
-                  )}
-
-                  {matches[0] && (
-                    <div className="sp-subbox">
-                      <div className="sp-between">
-                        <span className="sp-tag ok">
-                          FAQ · {Math.round(matches[0].score * 100)}%
-                        </span>
-                        <div className="sp-row">
-                          <button
-                            className="sp-btn"
-                            onClick={() => {
-                              setComposerText(matches[0].faq.answer);
-                              setActiveCommentId(c.id);
-                            }}
-                          >
-                            微调
-                          </button>
-                          <button
-                            className="sp-btn success"
-                            onClick={() => void handleFill(matches[0].faq.answer, c.id, 'faq')}
-                          >
-                            {isConsoleMode && replyToCommentEnabled ? '点选并填入' : '填入答疑'}
-                          </button>
-                          {isConsoleMode && replyToCommentEnabled && (
                             <button
-                              className="sp-btn"
+                              type="button"
+                              className="sp-btn xs"
+                              title="更多操作（直填/重草/+暖场/纠错记住）"
                               onClick={() =>
-                                void handleFill(matches[0].faq.answer, c.id, 'faq', false)
+                                setOpenMoreMenuId(moreOpen ? null : c.id)
                               }
                             >
-                              直填
+                              ···
                             </button>
-                          )}
+                          </div>
                         </div>
+                        <div>{activeAiReply}</div>
                       </div>
-                      <div>{matches[0].faq.answer}</div>
-                    </div>
-                  )}
-
-                  <div className="sp-row">
-                    <button
-                      className="sp-btn primary"
-                      disabled={loadingCommentId === c.id || isAutoProcessing}
-                      onClick={() => void handleAiDraft(c)}
-                    >
-                      {loadingCommentId === c.id || isAutoProcessing
-                        ? 'AI分析中...'
-                        : queuePos >= 0
-                          ? '⚡ 立即插队起草'
-                          : aiDrafts.length > 0
-                            ? '🔄 重新起草'
+                      {matches[0] && (
+                        <>
+                          <div
+                            className="sp-faq-collapse-bar"
+                            onClick={() =>
+                              setExpandedFaqIds((prev) => ({ ...prev, [c.id]: !faqExpanded }))
+                            }
+                          >
+                            <span>
+                              参考 FAQ · {Math.round(matches[0].score * 100)}%（{matches[0].faq.question.slice(0, 14)}…）
+                            </span>
+                            <span>{faqExpanded ? '收起 ▴' : '对比 ▾'}</span>
+                          </div>
+                          {faqExpanded && (
+                            <div className="sp-subbox">
+                              <div className="sp-between">
+                                <span className="sp-tag ok">
+                                  FAQ · {Math.round(matches[0].score * 100)}%
+                                </span>
+                                <div className="sp-row">
+                                  <button
+                                    type="button"
+                                    className="sp-btn xs"
+                                    onClick={() => {
+                                      setComposerText(matches[0].faq.answer);
+                                      setActiveCommentId(c.id);
+                                    }}
+                                  >
+                                    微调
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="sp-btn xs"
+                                    onClick={() =>
+                                      void handleFill(matches[0].faq.answer, c.id, 'faq')
+                                    }
+                                  >
+                                    改用此FAQ
+                                  </button>
+                                </div>
+                              </div>
+                              <div>{matches[0].faq.answer}</div>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </>
+                  ) : matches[0] ? (
+                    <>
+                      <div className="sp-subbox">
+                        <div className="sp-between">
+                          <span className="sp-tag ok">
+                            FAQ · {Math.round(matches[0].score * 100)}%
+                          </span>
+                          <div className="sp-row">
+                            <button
+                              type="button"
+                              className="sp-btn xs"
+                              onClick={() => {
+                                setComposerText(matches[0].faq.answer);
+                                setActiveCommentId(c.id);
+                              }}
+                            >
+                              微调
+                            </button>
+                            <button
+                              type="button"
+                              className="sp-btn xs success"
+                              onClick={() => void handleFill(matches[0].faq.answer, c.id, 'faq')}
+                            >
+                              {primaryFillLabel}
+                            </button>
+                            <button
+                              type="button"
+                              className="sp-btn xs"
+                              onClick={() =>
+                                setOpenMoreMenuId(moreOpen ? null : c.id)
+                              }
+                            >
+                              ···
+                            </button>
+                          </div>
+                        </div>
+                        <div>{matches[0].faq.answer}</div>
+                      </div>
+                      <div className="sp-row">
+                        <button
+                          type="button"
+                          className="sp-btn xs primary"
+                          disabled={loadingCommentId === c.id || isAutoProcessing}
+                          onClick={() => void handleAiDraft(c)}
+                        >
+                          {loadingCommentId === c.id || isAutoProcessing
+                            ? 'AI分析中...'
+                            : queuePos >= 0
+                              ? '⚡ 立即插队AI'
+                              : '✨ AI 起草'}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="sp-between">
+                      <button
+                        type="button"
+                        className="sp-btn primary"
+                        disabled={loadingCommentId === c.id || isAutoProcessing}
+                        onClick={() => void handleAiDraft(c)}
+                      >
+                        {loadingCommentId === c.id || isAutoProcessing
+                          ? 'AI分析中...'
+                          : queuePos >= 0
+                            ? '⚡ 立即插队起草'
                             : '✨ AI 起草'}
-                    </button>
-                    {isConsoleMode && (
-                      <button className="sp-btn" onClick={() => void handleSelectComment(c)}>
-                        点选提问
                       </button>
-                    )}
-                    <button
-                      className="sp-btn amber"
-                      onClick={() => void handleAddQuestionToWarmup(c.text, c.topics)}
-                    >
-                      +加暖场
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        className="sp-btn xs"
+                        onClick={() => setOpenMoreMenuId(moreOpen ? null : c.id)}
+                      >
+                        更多 ···
+                      </button>
+                    </div>
+                  )}
+
+                  {moreOpen && (
+                    <div className="sp-more-menu">
+                      {isConsoleMode && replyToCommentEnabled && (activeAiReply || matches[0]) && (
+                        <button
+                          type="button"
+                          className="sp-btn xs"
+                          onClick={() => {
+                            const txt = activeAiReply || matches[0]?.faq.answer || '';
+                            if (txt) {
+                              void handleFill(
+                                txt,
+                                c.id,
+                                activeAiReply ? 'ai' : 'faq',
+                                false,
+                              );
+                            }
+                            setOpenMoreMenuId(null);
+                          }}
+                        >
+                          直填(不@)
+                        </button>
+                      )}
+                      {activeAiReply && (
+                        <button
+                          type="button"
+                          className="sp-btn xs"
+                          disabled={loadingCommentId === c.id || isAutoProcessing}
+                          onClick={() => {
+                            setOpenMoreMenuId(null);
+                            void handleAiDraft(c);
+                          }}
+                        >
+                          🔄 重新起草
+                        </button>
+                      )}
+                      {isConsoleMode && (
+                        <button
+                          type="button"
+                          className="sp-btn xs"
+                          onClick={() => {
+                            setOpenMoreMenuId(null);
+                            void handleSelectComment(c);
+                          }}
+                        >
+                          点选提问
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="sp-btn xs amber"
+                        onClick={() => {
+                          setOpenMoreMenuId(null);
+                          void handleAddQuestionToWarmup(c.text, c.topics);
+                        }}
+                      >
+                        +加暖场
+                      </button>
+                      <button
+                        type="button"
+                        className="sp-btn xs primary"
+                        onClick={() => {
+                          setOpenMoreMenuId(null);
+                          setMemoryEditState({
+                            commentId: c.id,
+                            question: c.text,
+                            wrongAnswer: activeAiReply || matches[0]?.faq.answer || '',
+                            preferredAnswer: activeAiReply || matches[0]?.faq.answer || '',
+                          });
+                        }}
+                      >
+                        ✏️ 纠错记住
+                      </button>
+                    </div>
+                  )}
+
+                  {editingThisMemory && memoryEditState && (
+                    <div className="sp-subbox" style={{ borderColor: 'rgba(59, 130, 246, 0.45)' }}>
+                      <div className="sp-between">
+                        <span className="sp-tag q">✏️ 教 AI 记住本店标准答法</span>
+                        <button
+                          type="button"
+                          className="sp-btn xs"
+                          onClick={() => setMemoryEditState(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                      <textarea
+                        className="sp-textarea"
+                        style={{ minHeight: 42 }}
+                        value={memoryEditState.preferredAnswer}
+                        onChange={(e) =>
+                          setMemoryEditState({
+                            ...memoryEditState,
+                            preferredAnswer: e.target.value,
+                          })
+                        }
+                        placeholder="写下以后遇到同类问题 AI 必须怎么回答..."
+                      />
+                      <div className="sp-between">
+                        <span className="sp-muted">保存后会进本店永久规则，云端登录可同步团队</span>
+                        <button
+                          type="button"
+                          className="sp-btn xs primary"
+                          disabled={savingMemory || !memoryEditState.preferredAnswer.trim()}
+                          onClick={() =>
+                            void handleSaveAiMemory({
+                              question: memoryEditState.question,
+                              wrongAnswer: memoryEditState.wrongAnswer,
+                              preferredAnswer: memoryEditState.preferredAnswer,
+                              kind: 'correction',
+                            })
+                          }
+                        >
+                          {savingMemory ? '保存中...' : '保存并记住'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -3391,8 +3789,37 @@ function SidePanelApp() {
         )}
       </div>
 
-      {page === 'workspace' && showAdminPane && (!isConsoleMode || consoleSubTab === 'comments') && (
+      {page === 'workspace' && showAdminPane && consoleSubTab === 'comments' && (
         <div className="sp-footer">
+          {learnSuggestion && (
+            <div className="sp-learn-banner">
+              <span>💡 记住刚才微调的标准答法？AI 下次自动照答</span>
+              <div className="sp-row">
+                <button
+                  type="button"
+                  className="sp-btn xs primary"
+                  disabled={savingMemory}
+                  onClick={() =>
+                    void handleSaveAiMemory({
+                      question: learnSuggestion.question,
+                      wrongAnswer: learnSuggestion.wrongAnswer,
+                      preferredAnswer: learnSuggestion.preferredAnswer,
+                      kind: 'correction',
+                    })
+                  }
+                >
+                  {savingMemory ? '记住中...' : '记住'}
+                </button>
+                <button
+                  type="button"
+                  className="sp-btn xs"
+                  onClick={() => setLearnSuggestion(null)}
+                >
+                  忽略
+                </button>
+              </div>
+            </div>
+          )}
           <div className="sp-between">
             <span className="sp-muted">
               {isDualMode ? '管理员答疑草稿（只填答疑，不发）' : '待确认编辑框（只填不发）'}

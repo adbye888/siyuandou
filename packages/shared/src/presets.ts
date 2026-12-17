@@ -1,5 +1,6 @@
 import type {
   AdminPermissions,
+  AiMemoryItem,
   AssistantStateBundle,
   BlockRule,
   CloudSyncConfig,
@@ -49,6 +50,35 @@ function sanitizeForbiddenPhraseList(raw?: unknown): string[] {
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(clean);
+  }
+  return out;
+}
+
+export function sanitizeAiMemories(raw?: unknown): AiMemoryItem[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: AiMemoryItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<AiMemoryItem>;
+    const question = String(obj.question ?? '').trim().slice(0, 140);
+    const preferredAnswer = String(obj.preferredAnswer ?? '').trim().slice(0, 240);
+    if (!question || !preferredAnswer) continue;
+    const dedupeKey = `${question.toLowerCase()}||${preferredAnswer.toLowerCase()}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push({
+      id: String(obj.id || '').trim() || generateId('aimem'),
+      kind: obj.kind === 'approved_example' ? 'approved_example' : 'correction',
+      question,
+      preferredAnswer,
+      wrongAnswer: obj.wrongAnswer ? String(obj.wrongAnswer).trim().slice(0, 240) : undefined,
+      note: obj.note ? String(obj.note).trim().slice(0, 120) : undefined,
+      createdAt: Number(obj.createdAt) || Date.now(),
+      createdBy: obj.createdBy ? String(obj.createdBy).trim().slice(0, 40) : undefined,
+      enabled: obj.enabled !== false,
+    });
+    if (out.length >= 50) break;
   }
   return out;
 }
@@ -267,10 +297,10 @@ export const DEFAULT_SYSTEM_PROMPT = [
 ].join('\n');
 
 export const DEFAULT_WARMUP_SYSTEM_PROMPT = [
-  '你是家居品牌直播间的暖场互动助手。当前公屏短暂冷场，你需要【扮演真实普通买家 / 意向观众】在公屏向主播或直播间提问，结合当前店铺的【商品资料】【FAQ话术】和【近期观众关注话题】，生成 3 条自然真实的买家发问，方便主播顺着问题自然演示用料、尺寸、安装或售后卖点。',
-  '视角铁律：必须用买家第一人称向主播提问（如「主播能看下这款实木纹理吗？」「墙宽1米2拍哪个尺寸合适？」）；严禁出现主播/场控喊话口吻（禁止「家人们」「亲，」「扣字」「报地址」「主播马上/帮你」「咱家」「点击小黄车」）。',
-  '要求：口语自然、每条不超过字数上限、避免与【最近已使用暖场】重复，不要套用其他店铺的产品材质或参数。',
-  '只返回 JSON 对象：{"replies": ["买家暖场提问1", "买家暖场提问2", "买家暖场提问3"]}，不要输出 Markdown 代码块或额外解释。',
+  '你是家居品牌直播间的暖场互动助手。当前公屏冷场，你需要【扮演刚刷进来的真实普通买家】在公屏向主播发问。',
+  '核心风格：必须极度简短口语化（严格 5~16 个字），一句只问 1 个买家最关心的痛点（如问尺寸/颜色/材质/安装/发货/到手价/赠品），禁止堆砌参数、禁止长篇大论或两个问题塞一句、禁止「主播能近景对比一下……再演示一下……」这种假广告句。',
+  '视角铁律：只能用真实买家口吻发问（如「纯实木的吗」「镜子能转吗」「1米2占地多大」「多久发货」「有运费险吗」）；严禁出现主播/场控喊话口吻（禁止「家人们」「亲」「扣字」「报地址」「咱家」「小黄车」「放心拍」）。',
+  '要求：贴合当前店铺【商品资料】和【近期观众关注话题】，避免与【最近已使用暖场】重复。只返回 JSON 对象：{"replies": ["短问1", "短问2", "短问3"]}，不要输出 Markdown 代码块或额外解释。',
 ].join('\n');
 
 export const DEFAULT_USER_PROMPT_TEMPLATE = [
@@ -305,7 +335,7 @@ export const DEFAULT_WARMUP_USER_PROMPT_TEMPLATE = [
   '【近期公屏关注话题】{{recent_viewer_topics}}',
   '【最近已使用暖场（请勿重复）】{{recent_warmups}}',
   '',
-  '请站在真实普通买家视角向主播提问，生成 3 条自然的公屏暖场弹幕（严禁写成主播/场控让观众扣字或报信息的口吻），只返回 JSON：{"replies": ["买家提问1", "买家提问2", "买家提问3"]}，每条控制在 {{max_chars}} 字以内。',
+  '请站在真实普通买家视角在公屏发问，生成 3 条极简口语化短问题（每条 5~16 字，一句只问 1 个核心点，严禁写成主播/场控或长篇广告句），只返回 JSON：{"replies": ["短问1", "短问2", "短问3"]}。',
 ].join('\n');
 
 export const PROMPT_STYLE_PRESETS: PromptStylePreset[] = [
@@ -328,8 +358,8 @@ export const PROMPT_STYLE_PRESETS: PromptStylePreset[] = [
       '生成 2 条可直接发公屏的短句回复（用「亲」或「宝宝」），每条不超过字数上限。只返回 JSON：{"replies": ["回复1", "回复2"]}。',
     ].join('\n'),
     warmupSystemPrompt: [
-      '你是轻奢家居直播间的暖场互动助手，公屏冷场时需要扮演高意向真实买家向主播发问，抛出让主播正好顺势展示卖点、消除顾虑的高质量问题。',
-      '必须使用买家第一人称口吻发问，严禁写成主播或场控口吻（禁止家人们、扣字、主播帮你等）。避免和最近暖场重复。只返回 JSON：{"replies": ["买家提问1", "买家提问2", "买家提问3"]}。',
+      '你是轻奢家居直播间的暖场助手，冷场时需要扮演高意向真实买家向主播发出简短提问。',
+      '每条必须极简口语化（5~16字，只问1个具体痛点，如材质/颜色/尺寸/发货/售后），严禁主播或场控口吻（禁止家人们、扣字、咱家等），避免和最近暖场重复。只返回 JSON：{"replies": ["短问1", "短问2", "短问3"]}。',
     ].join('\n'),
     maxReplyChars: 40,
     temperature: 0.5,
@@ -344,8 +374,8 @@ export const PROMPT_STYLE_PRESETS: PromptStylePreset[] = [
       '生成 2 条干脆精准的公屏短回复，每条不超过字数上限。只返回 JSON：{"replies": ["回复1", "回复2"]}。',
     ].join('\n'),
     warmupSystemPrompt: [
-      '你是家居直播间的买家视角提问助手，扮演关注细节的真实买家，聚焦材质厚度、尺寸选择、快递包装或实拍细节向主播发出 3 条简短精准的公屏提问。',
-      '严禁使用主播或场控喊话口吻。只返回 JSON：{"replies": ["买家提问1", "买家提问2", "买家提问3"]}。',
+      '你是家居直播间的买家视角提问助手，扮演关注细节的真实买家，发出 3 条 5~14 字的极简真实短问（如厚度、尺寸、颜色实拍、快递破损赔付）。',
+      '严禁长句或主播/场控喊话口吻。只返回 JSON：{"replies": ["短问1", "短问2", "短问3"]}。',
     ].join('\n'),
     maxReplyChars: 32,
     temperature: 0.2,
@@ -407,6 +437,7 @@ export function createDefaultLlmConfig(preset: LlmPresetId = 'opencode-go'): Llm
     warmupUserPromptTemplate: DEFAULT_WARMUP_USER_PROMPT_TEMPLATE,
     promptVariables: [...DEFAULT_PROMPT_VARIABLES],
     forbiddenPhrases: [],
+    aiMemories: [],
     promptCacheOptimized: true,
     smartProductFilterEnabled: true,
     maxProductsInPrompt: 5,
@@ -511,6 +542,7 @@ export function createStoreLlmOverride(
     warmupUserPromptTemplate: config.warmupUserPromptTemplate,
     promptVariables: [...(config.promptVariables || DEFAULT_PROMPT_VARIABLES)],
     forbiddenPhrases: sanitizeForbiddenPhraseList(config.forbiddenPhrases),
+    aiMemories: sanitizeAiMemories(config.aiMemories),
     promptCacheOptimized: config.promptCacheOptimized !== false,
     smartProductFilterEnabled: config.smartProductFilterEnabled !== false,
     maxProductsInPrompt: Math.max(1, Math.min(20, Math.round(config.maxProductsInPrompt ?? 5))),
@@ -584,6 +616,7 @@ export function createStoreProfile(options: {
       ...srcLlmOverride,
       promptVariables: [...(srcLlmOverride.promptVariables || DEFAULT_PROMPT_VARIABLES)],
       forbiddenPhrases: sanitizeForbiddenPhraseList(srcLlmOverride.forbiddenPhrases),
+      aiMemories: sanitizeAiMemories(srcLlmOverride.aiMemories),
       promptCacheOptimized: srcLlmOverride.promptCacheOptimized !== false,
       smartProductFilterEnabled: srcLlmOverride.smartProductFilterEnabled !== false,
       maxProductsInPrompt: Math.max(
@@ -620,6 +653,17 @@ export function extractStoreFromState(
   };
 }
 
+export function syncActiveStoreFromState(state: AssistantStateBundle): AssistantStateBundle {
+  const stores = Array.isArray(state.stores) ? state.stores : [];
+  if (stores.length === 0) return state;
+  return {
+    ...state,
+    stores: stores.map((s) =>
+      s.id === state.activeStoreId ? extractStoreFromState(state, s) : s,
+    ),
+  };
+}
+
 export function applyStoreToState(
   state: AssistantStateBundle,
   targetStoreId: string,
@@ -651,6 +695,9 @@ export function applyStoreToState(
     forbiddenPhrases: Array.isArray(target.llmOverride.forbiddenPhrases)
       ? sanitizeForbiddenPhraseList(target.llmOverride.forbiddenPhrases)
       : sanitizeForbiddenPhraseList(baseLlm.forbiddenPhrases),
+    aiMemories: Array.isArray(target.llmOverride.aiMemories)
+      ? sanitizeAiMemories(target.llmOverride.aiMemories)
+      : sanitizeAiMemories(baseLlm.aiMemories),
     promptCacheOptimized:
       typeof target.llmOverride.promptCacheOptimized === 'boolean'
         ? target.llmOverride.promptCacheOptimized
@@ -1237,66 +1284,18 @@ export function createDefaultStateBundle(): AssistantStateBundle {
       },
     ],
     warmups: [
-      {
-        id: 'warmup_1',
-        category: '价值展示',
-        text: '主播能拉近镜头对比一下不锈钢真空电镀杆和马鞍皮缝线的细节吗？想看看质感~',
-        enabled: true,
-      },
-      {
-        id: 'warmup_2',
-        category: '材质实测',
-        text: '想看主播现场敲一敲底座真岩板，再演示一下湿布擦马鞍皮防污耐不耐刮！',
-        enabled: true,
-      },
-      {
-        id: 'warmup_3',
-        category: '承重测试',
-        text: '主播能帮忙多挂几件厚羊绒大衣和羽绒服试一下满载稳不稳、横杆会不会晃吗？',
-        enabled: true,
-      },
-      {
-        id: 'warmup_4',
-        category: '护衣细节',
-        text: '家里羊绒真丝衣服比较多，主播可以摸一摸挂钩和焊点位置光不光滑、勾不勾丝吗？',
-        enabled: true,
-      },
-      {
-        id: 'warmup_5',
-        category: '长衣净高',
-        text: '想看挂一件 120cm 左右的长款大衣/长裙上去，下面空间留多少、会不会拖地呀~',
-        enabled: true,
-      },
-      {
-        id: 'warmup_6',
-        category: '风格配色',
-        text: '新房是意式轻奢/奶油风，主播能把香槟金、枪灰和奶白色放一起对比下色泽吗？',
-        enabled: true,
-      },
-      {
-        id: 'warmup_7',
-        category: '地板保护',
-        text: '底座岩板这么沉，背面有没有加厚防滑静音垫？放实木地板/柔光砖上会不会刮花呀？',
-        enabled: true,
-      },
-      {
-        id: 'warmup_8',
-        category: '镜子安全',
-        text: '带全身镜款是高清防爆镜吗？照全身显瘦变形不、旋转起来顺不顺滑呀？',
-        enabled: true,
-      },
-      {
-        id: 'warmup_9',
-        category: '安装难度',
-        text: '这款到手自己好不好装？需要用电钻打孔吗，女生大概几分钟能装好？',
-        enabled: true,
-      },
-      {
-        id: 'warmup_10',
-        category: '售后破损',
-        text: '岩板和镜子挺重的，如果快递途中不小心压裂了包不包赔、能不能免费补发呀？',
-        enabled: true,
-      },
+      { id: 'warmup_1', category: '材质工艺', text: '底座是真岩板还是贴皮', enabled: true },
+      { id: 'warmup_2', category: '材质工艺', text: '香槟金时间长了会掉色吗', enabled: true },
+      { id: 'warmup_3', category: '承重稳定', text: '挂满冬天大衣会晃吗', enabled: true },
+      { id: 'warmup_4', category: '护衣细节', text: '挂钩会不会勾坏羊绒衫', enabled: true },
+      { id: 'warmup_5', category: '尺寸规格', text: '长款大衣挂上去拖地不', enabled: true },
+      { id: 'warmup_6', category: '风格配色', text: '奶油风选哪个颜色好看', enabled: true },
+      { id: 'warmup_7', category: '尺寸规格', text: '80和100怎么选', enabled: true },
+      { id: 'warmup_8', category: '镜子功能', text: '镜子能旋转吗', enabled: true },
+      { id: 'warmup_9', category: '安装使用', text: '收到自己好装吗', enabled: true },
+      { id: 'warmup_10', category: '物流售后', text: '岩板路上碎了怎么赔', enabled: true },
+      { id: 'warmup_11', category: '物流售后', text: '多久发货从哪发', enabled: true },
+      { id: 'warmup_12', category: '价格优惠', text: '今天有运费险吗', enabled: true },
     ],
     idleWarmupConfig: {
       enabled: true,
@@ -1365,6 +1364,7 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
         ? [...rawLlm.promptVariables]
         : [...defaultLlm.promptVariables],
     forbiddenPhrases: sanitizeForbiddenPhraseList(rawLlm.forbiddenPhrases),
+    aiMemories: sanitizeAiMemories(rawLlm.aiMemories),
     promptCacheOptimized:
       typeof rawLlm.promptCacheOptimized === 'boolean' ? rawLlm.promptCacheOptimized : true,
     smartProductFilterEnabled:
@@ -1627,6 +1627,8 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
             s.llmOverride.promptVariables.length > 0
               ? [...s.llmOverride.promptVariables]
               : [...DEFAULT_PROMPT_VARIABLES],
+          forbiddenPhrases: sanitizeForbiddenPhraseList(s.llmOverride?.forbiddenPhrases),
+          aiMemories: sanitizeAiMemories(s.llmOverride?.aiMemories),
           promptCacheOptimized:
             typeof s.llmOverride?.promptCacheOptimized === 'boolean'
               ? s.llmOverride.promptCacheOptimized

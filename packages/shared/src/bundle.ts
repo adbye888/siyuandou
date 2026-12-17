@@ -5,6 +5,7 @@ import {
   generateId,
   mergeKeepalivePromptKeywords,
   normalizeStateBundle,
+  sanitizeAiMemories,
 } from './presets.js';
 import type {
   AssistantStateBundle,
@@ -151,6 +152,7 @@ export function extractPromptsPayload(llmConfig: LlmConfig): ConfigBundleLlmProm
     warmupUserPromptTemplate: llmConfig.warmupUserPromptTemplate,
     promptVariables: [...(llmConfig.promptVariables || DEFAULT_PROMPT_VARIABLES)],
     forbiddenPhrases: [...(llmConfig.forbiddenPhrases || [])],
+    aiMemories: sanitizeAiMemories(llmConfig.aiMemories),
     promptCacheOptimized: llmConfig.promptCacheOptimized !== false,
     smartProductFilterEnabled: llmConfig.smartProductFilterEnabled !== false,
     maxProductsInPrompt: Math.max(1, Math.min(20, Math.round(llmConfig.maxProductsInPrompt ?? 5))),
@@ -1050,6 +1052,9 @@ export function applyConfigBundleImport(
           base.llmConfig = {
             ...base.llmConfig,
             ...cloneJson(inc),
+            aiMemories: Array.isArray(inc.aiMemories)
+              ? sanitizeAiMemories(inc.aiMemories)
+              : sanitizeAiMemories(base.llmConfig.aiMemories),
             promptCacheOptimized:
               typeof inc.promptCacheOptimized === 'boolean'
                 ? inc.promptCacheOptimized

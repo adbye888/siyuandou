@@ -6,6 +6,8 @@ import {
   BUILTIN_STORE_PRESETS,
   BUYER_WARMUP_PERSPECTIVE_RULE,
   analyzeLiveProducts,
+  analyzeStoreKnowledgeHealth,
+  applyBuiltinWarmupsOnlyToState,
   applyConfigBundleImport,
   applyStoreToState,
   buildChatCompletionBody,
@@ -45,6 +47,7 @@ import {
   filterRepliesByForbiddenPhrases,
   filterWarmupsByBuyerPerspective,
   findForbiddenPhraseHits,
+  formatDateKey,
   formatEmptyCompletionDiagnostic,
   getWarmupGroups,
   hasQuestionIntentTag,
@@ -1902,5 +1905,231 @@ describe('LLM headers, presets, and prompt builders', () => {
         { autoDraftMode: 'all_buyer' },
       ).eligibleForAutoAi,
     ).toBe(false);
+  });
+
+  it('deduplicates self-context echoes, injects aiMemories/anchorAnnouncements cleanly, checks knowledge health, aggregates multi-room metrics, and applies short buyer warmups', () => {
+    const baseTs = new Date('2026-12-16T10:10:00').getTime();
+
+    // 1. extractUserContext skips identical self-text within 60s and collapses consecutive duplicate turns
+    const echoHistory = [
+      {
+        id: 'e1',
+        author: '梁*****',
+        authorKey: 'uid:liang',
+        text: '白色有现货吗',
+        timestamp: baseTs - 90_000,
+      },
+      {
+        id: 'e2',
+        author: '梁*****',
+        authorKey: 'uid:liang',
+        text: '白色有现货吗',
+        timestamp: baseTs - 80_000,
+      },
+      {
+        id: 'e3',
+        author: '梁*****',
+        authorKey: 'uid:liang',
+        text: '我还在看1.2米和1.4米',
+        timestamp: baseTs - 20_000,
+      },
+      {
+        id: 'e4',
+        author: '梁*****',
+        authorKey: 'uid:liang',
+        text: '我还在看1.2米和1.4米',
+        timestamp: baseTs,
+      },
+    ];
+    const dedupCtx = extractUserContext(echoHistory[3], echoHistory, 5);
+    expect(dedupCtx.map((t) => t.text)).toEqual(['白色有现货吗']);
+
+    // 2. buildModeratorMessages injects aiMemories into static system prefix and recentAnchorAnnouncements into dynamic user message
+    const baseState = createDefaultStateBundle();
+    const cfgWithMem = {
+      ...baseState.llmConfig,
+      aiMemories: [
+        {
+          id: 'mem_1',
+          kind: 'correction' as const,
+          question: '1号能自己装吗？',
+          wrongAnswer: '需要自己看说明书安装',
+          preferredAnswer: '亲，1号全实木整装发货，拆箱就能用不用自己装~',
+          createdAt: baseTs,
+          enabled: true,
+        },
+      ],
+    };
+    const msgsA = buildModeratorMessages(
+      { author: '买家A', text: '1号需要安装吗', topics: ['安装使用'] },
+      baseState.faqs,
+      baseState.products,
+      cfgWithMem,
+      [],
+      baseState.knowledgeDocs,
+      {
+        recentAnchorAnnouncements: ['今天拍1 2 4号免费升级1.2公分黑金岩板'],
+      },
+    );
+    const msgsB = buildModeratorMessages(
+      { author: '买家B', text: '2号尺寸多大', topics: ['尺寸规格'] },
+      baseState.faqs,
+      baseState.products,
+      cfgWithMem,
+      [],
+      baseState.knowledgeDocs,
+      {
+        recentAnchorAnnouncements: ['主播正在重点演示3号旋转镜'],
+      },
+    );
+    expect(msgsA[0].content).toBe(msgsB[0].content);
+    expect(msgsA[0].content).toContain(
+      '【店铺人工纠错记忆与金牌范例（最高优先级，遇到同类问题必须严格遵照此口径）】',
+    );
+    expect(msgsA[0].content).toContain('拆箱就能用不用自己装');
+    expect(msgsA[1].content).toContain('【本场直播间主播/公屏最新活动口播（如与常规说明冲突以本场为准）】');
+    expect(msgsA[1].content).toContain('免费升级1.2公分黑金岩板');
+
+    // 3. analyzeStoreKnowledgeHealth flags product-vs-FAQ conflicts and missing core fields
+    const health = analyzeStoreKnowledgeHealth(
+      [
+        {
+          id: 'p_conflict',
+          linkNo: '1号链接',
+          name: '整装餐边柜',
+          dimensions: '120x40x85cm',
+          specs: '120x40x85cm',
+          material: '北美白蜡木全实木',
+          colors: '原木色/胡桃色',
+          installationInfo: '整装发货，免费上门安装，拆箱即用',
+          freeShipping: '全国大部分地区包邮到家',
+          priceInfo: '以小黄车SKU为准',
+          shippingInfo: '大件物流送货上楼',
+          sellingPoints: '全实木免安装',
+          enabled: true,
+        },
+        {
+          id: 'p_gap',
+          linkNo: '2号链接',
+          name: '待补全餐边柜',
+          specs: '',
+          priceInfo: '',
+          shippingInfo: '',
+          sellingPoints: '',
+          enabled: true,
+        },
+      ],
+      [
+        {
+          id: 'f_conflict',
+          category: '安装使用',
+          question: '收到需要安装吗',
+          keywords: ['安装'],
+          answer: '1号链接需自己安装，收到后不包安装哦',
+          enabled: true,
+        },
+      ],
+    );
+    expect(health.conflictCount).toBeGreaterThanOrEqual(1);
+    expect(health.gapCount).toBeGreaterThanOrEqual(1);
+    expect(health.issues.some((i) => i.severity === 'conflict')).toBe(true);
+    expect(health.issues.some((i) => i.severity === 'gap' && i.linkNo === '2号链接')).toBe(true);
+
+    // 4. Multi-room buildLiveTimelineAnalytics avoids cross-room subtraction, sums latestSnapshot, and finds peakOnlineBucket
+    const b1t1 = new Date('2026-12-16T10:05:00').getTime();
+    const b1t2 = new Date('2026-12-16T10:15:00').getTime();
+    const b2t1 = new Date('2026-12-16T10:40:00').getTime();
+    const b2t2 = new Date('2026-12-16T10:50:00').getTime();
+    const dateKey = formatDateKey(b1t1);
+    const multiRoomTimeline = buildLiveTimelineAnalytics(
+      [
+        {
+          id: 'rA_1',
+          date: dateKey,
+          timestamp: b1t1,
+          roomId: 'room_a',
+          roomTitle: '敬杰主号',
+          storeName: '敬杰家具旗舰店',
+          granularity: 'cumulative',
+          cumulativeGmvYuan: 10000,
+          onlineUserCount: 30,
+          watchPayRatePct: 1.0,
+          uvValueYuan: 10,
+          newFansCount: 20,
+          avgWatchDurationSec: 90,
+        },
+        {
+          id: 'rB_1',
+          date: dateKey,
+          timestamp: b1t2,
+          roomId: 'room_b',
+          roomTitle: '振林主号',
+          storeName: '振林家具旗舰店',
+          granularity: 'cumulative',
+          cumulativeGmvYuan: 4000,
+          onlineUserCount: 25,
+          watchPayRatePct: 0.8,
+          uvValueYuan: 8,
+          newFansCount: 15,
+          avgWatchDurationSec: 80,
+        },
+        {
+          id: 'rA_2',
+          date: dateKey,
+          timestamp: b2t1,
+          roomId: 'room_a',
+          roomTitle: '敬杰主号',
+          storeName: '敬杰家具旗舰店',
+          granularity: 'cumulative',
+          cumulativeGmvYuan: 12000,
+          onlineUserCount: 65,
+          watchPayRatePct: 1.2,
+          uvValueYuan: 12,
+          newFansCount: 28,
+          avgWatchDurationSec: 95,
+        },
+        {
+          id: 'rB_2',
+          date: dateKey,
+          timestamp: b2t2,
+          roomId: 'room_b',
+          roomTitle: '振林主号',
+          storeName: '振林家具旗舰店',
+          granularity: 'cumulative',
+          cumulativeGmvYuan: 5500,
+          onlineUserCount: 45,
+          watchPayRatePct: 1.0,
+          uvValueYuan: 9,
+          newFansCount: 22,
+          avgWatchDurationSec: 85,
+        },
+      ],
+      [],
+      { date: dateKey, bucketMinutes: 30 },
+    );
+    expect(multiRoomTimeline.aggregatedRoomCount).toBe(2);
+    expect(multiRoomTimeline.roomSnapshots).toHaveLength(2);
+    // Bucket 1 delta: 0; Bucket 2 delta: (12000 - 10000) + (5500 - 4000) = 3500 (never subtracted rA vs rB!)
+    expect(multiRoomTimeline.totalDeltaGmvYuan).toBe(3500);
+    // Combined latestSnapshot across both rooms: 12000 + 5500 = 17500 GMV, 65 + 45 = 110 online, 28 + 22 = 50 fans
+    expect(multiRoomTimeline.latestSnapshot?.cumulativeGmvYuan).toBe(17500);
+    expect(multiRoomTimeline.latestSnapshot?.onlineUserCount).toBe(110);
+    expect(multiRoomTimeline.latestSnapshot?.newFansCount).toBe(50);
+    expect(multiRoomTimeline.peakOnlineBucket?.maxOnlineUsers).toBe(110);
+    expect(multiRoomTimeline.peakOnlineBucket?.label).toBe('10:30-11:00');
+
+    // 5. applyBuiltinWarmupsOnlyToState replaces only warmups with realistic short buyer questions (<=16 chars, no host-voice triggers)
+    const prodCountBefore = baseState.products.length;
+    const faqCountBefore = baseState.faqs.length;
+    const promptBefore = baseState.llmConfig.systemPrompt;
+    const warmOnly = applyBuiltinWarmupsOnlyToState(baseState, BUILTIN_STORE_PRESETS[0].key);
+    expect(warmOnly.products).toHaveLength(prodCountBefore);
+    expect(warmOnly.faqs).toHaveLength(faqCountBefore);
+    expect(warmOnly.llmConfig.systemPrompt).toBe(promptBefore);
+    expect(warmOnly.warmups.length).toBeGreaterThanOrEqual(8);
+    for (const w of warmOnly.warmups) {
+      expect(w.text.length).toBeLessThanOrEqual(20);
+      expect(detectHostVoiceWarmupReason(w.text)).toBeNull();
+    }
   });
 });

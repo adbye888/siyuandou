@@ -22,7 +22,9 @@ import {
   generateId,
   normalizeAdminPermissions,
   normalizeStateBundle,
+  sanitizeAiMemories,
   type AdminPermissions,
+  type AiMemoryItem,
   type AssistantStateBundle,
   type CloudAiAnalysisResult,
   type CloudExtensionPackage,
@@ -1454,10 +1456,30 @@ export class CloudDataStore {
     }
 
     const hasOrderChange = Boolean((clean.deltaOrders || 0) > 0 || (clean.deltaGmvYuan || 0) > 0.01);
+    const hasLiveBoardChange = Boolean(
+      prev &&
+        (Math.abs((clean.cumulativeGmvYuan || 0) - (prev.cumulativeGmvYuan || 0)) > 0.01 ||
+          clean.onlineUserCount !== prev.onlineUserCount ||
+          Math.abs((clean.watchPayRatePct || 0) - (prev.watchPayRatePct || 0)) > 0.005 ||
+          Math.abs((clean.uvValueYuan || 0) - (prev.uvValueYuan || 0)) > 0.01 ||
+          clean.newFansCount !== prev.newFansCount ||
+          Math.abs((clean.productTotalGmvYuan || 0) - (prev.productTotalGmvYuan || 0)) > 0.01 ||
+          (clean.productTotalOrders || 0) !== (prev.productTotalOrders || 0) ||
+          (clean.explainingLinkNo || '') !== (prev.explainingLinkNo || '')),
+    );
+    const sameQuarterBucket =
+      Boolean(prev) &&
+      Math.floor(clean.timestamp / 900_000) === Math.floor((prev?.timestamp || 0) / 900_000);
     const jsonlFp = this.liveMetricsJsonlFilePath(date);
     mkdirSync(dirname(jsonlFp), { recursive: true });
 
-    if (prev && !hasOrderChange && clean.timestamp - prev.timestamp < 40_000) {
+    if (
+      prev &&
+      !hasOrderChange &&
+      sameQuarterBucket &&
+      clean.timestamp - prev.timestamp < 15_000 &&
+      !hasLiveBoardChange
+    ) {
       const updated: CloudLiveMetricsRecord = {
         ...clean,
         id: prev.id,
@@ -1615,6 +1637,83 @@ export class CloudDataStore {
       filename: `siyuandou-cloud-data-${formatDateKey()}.zip`,
       fileCount: files.length,
       totalBytes: summary.totalBytes,
+    };
+  }
+
+  appendStoreAiMemory(
+    target: { storeId?: string; storeName?: string },
+    memory: AiMemoryItem,
+    updatedBy: string,
+  ): {
+    ok: boolean;
+    storeId: string;
+    storeName: string;
+    configVersion: number;
+    memoryCount: number;
+    error?: string;
+  } {
+    const baseState = normalizeStateBundle(this.teamConfig.state);
+    const stores = baseState.stores || [];
+    const targetStore =
+      (target.storeId ? stores.find((s) => s.id === target.storeId) : undefined) ||
+      (target.storeName ? stores.find((s) => s.name === target.storeName) : undefined) ||
+      stores.find((s) => s.id === baseState.activeStoreId) ||
+      stores[0];
+
+    if (!targetStore) {
+      return {
+        ok: false,
+        storeId: '',
+        storeName: '',
+        configVersion: this.teamConfig.configVersion,
+        memoryCount: 0,
+        error: '未找到目标店铺配置',
+      };
+    }
+
+    const existing = targetStore.llmOverride?.aiMemories || [];
+    const normQ = memory.question.trim().toLowerCase();
+    const dedupedExisting = existing.filter((m) => m.question.trim().toLowerCase() !== normQ);
+    const nextMemories = sanitizeAiMemories([memory, ...dedupedExisting]);
+    const nextStores = stores.map((s) =>
+      s.id === targetStore.id
+        ? {
+            ...s,
+            llmOverride: {
+              ...s.llmOverride,
+              aiMemories: nextMemories,
+            },
+          }
+        : s,
+    );
+    const nextState: AssistantStateBundle = normalizeStateBundle({
+      ...baseState,
+      stores: nextStores,
+      ...(baseState.activeStoreId === targetStore.id
+        ? {
+            llmConfig: {
+              ...baseState.llmConfig,
+              aiMemories: nextMemories,
+            },
+          }
+        : {}),
+    });
+
+    this.teamConfig = {
+      ...this.teamConfig,
+      configVersion: this.teamConfig.configVersion + 1,
+      updatedAt: Date.now(),
+      updatedBy,
+      state: nextState,
+    };
+    this.saveTeamConfig();
+
+    return {
+      ok: true,
+      storeId: targetStore.id,
+      storeName: targetStore.name,
+      configVersion: this.teamConfig.configVersion,
+      memoryCount: nextMemories.length,
     };
   }
 }

@@ -667,3 +667,75 @@ body {
   flex-shrink: 0;
   border: 1px solid rgba(255, 255, 255, 0.14);
 }
+
+.sp-btn.xs {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  border-radius: 5px;
+}
+
+.sp-more-menu {
+  margin-top: 4px;
+  padding: 6px 7px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.sp-faq-collapse-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px dashed rgba(255, 255, 255, 0.12);
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.sp-faq-collapse-bar:hover {
+  border-color: rgba(134, 239, 172, 0.4);
+  color: #cbd5e1;
+}
+
+.sp-learn-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(37, 99, 235, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.38);
+  font-size: 11px;
+  color: #dbeafe;
+}
+
+.sp-diag-banner {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(217, 119, 6, 0.15);
+  color: #fde68a;
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sp-filter-drawer {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}

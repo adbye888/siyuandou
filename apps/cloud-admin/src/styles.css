@@ -2666,6 +2666,49 @@ table.tbl tr:last-child td {
   transform: translateY(-1px);
 }
 
+.war-room-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.war-room-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.war-room-pill:hover {
+  border-color: var(--primary-border);
+}
+
+.war-room-pill.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--heading);
+}
+
+.war-room-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: 0 0 auto;
+}
+
+.war-room-dot.live {
+  background: #10b981;
+}
+
 .war-spin {
   animation: warSpin 1s linear infinite;
 }
@@ -2777,7 +2820,7 @@ table.tbl tr:last-child td {
 
 .war-champion-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
 }
 
@@ -3268,6 +3311,92 @@ table.tbl tr:last-child td {
   gap: 12px;
 }
 
+.war-bucket-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.war-bucket-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.war-bucket-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  text-align: left;
+}
+
+.war-bucket-table th {
+  padding: 8px 10px;
+  font-weight: 600;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+  white-space: nowrap;
+}
+
+.war-bucket-table td {
+  padding: 8px 10px;
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.war-bucket-table tbody tr {
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.war-bucket-table tbody tr:hover {
+  background: var(--surface-subtle);
+}
+
+.war-bucket-table tbody tr.selected {
+  background: var(--primary-soft);
+}
+
+.war-gmv-bar-track {
+  margin-top: 4px;
+  width: 96px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.war-gmv-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+.ai-memory-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border: 1px solid var(--primary-border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.kb-health-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 14px;
+  border: 1px solid var(--tag-amber-border);
+  border-radius: 10px;
+  background: var(--tag-amber-bg);
+  color: var(--text);
+}
+
 .war-empty-box {
   padding: 28px 16px;
   border: 1px dashed var(--border-strong);
@@ -3632,6 +3761,12 @@ table.tbl tr:last-child td {
 
   .topbar {
     padding: 14px 20px;
+  }
+}
+
+@media (max-width: 1240px) {
+  .war-champion-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

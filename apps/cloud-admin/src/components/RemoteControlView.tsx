@@ -34,6 +34,7 @@ import {
 } from '@douyin-assistant/shared';
 import { CopyCheck, RotateCcw, Sparkles, Store } from 'lucide-react';
 import { cloudAdminApi } from '../api';
+import { AiMemoryEditor } from './AiMemoryEditor';
 import { ForbiddenPhrasesEditor } from './ForbiddenPhrasesEditor';
 import { KnowledgeLibraryEditor } from './KnowledgeLibraryEditor';
 
@@ -979,6 +980,11 @@ export function RemoteControlView({
                   phrases={llm.forbiddenPhrases || []}
                   onChange={(nextPhrases) => updateLlm({ forbiddenPhrases: nextPhrases })}
                   scopeLabel={`当前店铺「${activeStoreName}」（点右上角保存并下发后生效）`}
+                />
+                <AiMemoryEditor
+                  memories={llm.aiMemories || []}
+                  onChange={(nextMemories) => updateLlm({ aiMemories: nextMemories })}
+                  scopeLabel={`当前店铺「${activeStoreName}」（注入静态前缀）`}
                 />
               </div>
             </div>

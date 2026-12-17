@@ -1,6 +1,6 @@
 {
   "name": "@douyin-assistant/extension",
-  "version": "1.1.15",
+  "version": "1.1.16",
   "type": "module",
   "scripts": {
     "build": "node scripts/generate-icons.mjs && node scripts/build.mjs",

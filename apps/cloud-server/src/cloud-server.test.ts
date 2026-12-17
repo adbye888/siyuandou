@@ -1472,4 +1472,158 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       await s2.app.close();
     }
   });
+
+  it('persists client-submitted AI correction memories per store and returns synced live products via GET /api/client/live-products', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-ai-memory-test-'));
+    cleanupDirs.push(tempRoot);
+    const dataDir = resolve(tempRoot, 'data');
+
+    const startServer = async () => {
+      const app = createCloudServer({
+        host: '127.0.0.1',
+        port: 0,
+        dataDir,
+        adminDistDir: resolve(tempRoot, 'admin-dist'),
+        extensionDistDir: resolve(tempRoot, 'ext-dist'),
+        jwtSecret: 'test-secret-that-is-long-enough-777777',
+        adminPassword: 'admin-test-pass',
+      });
+      const { port } = await app.start();
+      return { app, base: `http://127.0.0.1:${port}` };
+    };
+
+    const s1 = await startServer();
+    let targetStoreId = '';
+    const today = formatDateKey();
+    try {
+      const login = await jsonRequest<{ ok: boolean; token: string }>(`${s1.base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      const token = login.token;
+
+      const cfgBefore = await jsonRequest<{
+        ok: boolean;
+        configVersion: number;
+        state: {
+          activeStoreId: string;
+          stores: Array<{ id: string; name: string }>;
+        };
+      }>(`${s1.base}/api/admin/config`, { token });
+      targetStoreId = cfgBefore.state.stores[0].id;
+      const targetStoreName = cfgBefore.state.stores[0].name;
+
+      // 1. Submit AI correction memory from client endpoint
+      const memSave = await jsonRequest<{
+        ok: boolean;
+        configVersion: number;
+        item: { id: string; question: string; preferredAnswer: string };
+      }>(`${s1.base}/api/client/ai-memory`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          storeId: targetStoreId,
+          memory: {
+            kind: 'correction',
+            question: '1号能自己装吗？',
+            wrongAnswer: '需要自己按图纸安装',
+            preferredAnswer: '亲，1号整装发出，拆箱直接就能用不用自己装~',
+          },
+        }),
+      });
+      expect(memSave.ok).toBe(true);
+      expect(memSave.configVersion).toBeGreaterThan(cfgBefore.configVersion);
+      expect(memSave.item.preferredAnswer).toContain('拆箱直接就能用');
+
+      // Updating the same question dedupes cleanly instead of duplicating
+      await jsonRequest(`${s1.base}/api/client/ai-memory`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          storeId: targetStoreId,
+          memory: {
+            kind: 'correction',
+            question: '1号能自己装吗？',
+            preferredAnswer: '亲，1号整装发货免安装，拆箱即用~',
+          },
+        }),
+      });
+
+      // 2. Sync live console products then fetch them via GET /api/client/live-products
+      const prodSync = await jsonRequest<{ ok: boolean; upsertedCount: number }>(
+        `${s1.base}/api/client/live-products`,
+        {
+          method: 'POST',
+          token,
+          body: JSON.stringify({
+            date: today,
+            roomId: `live:${targetStoreName}`,
+            roomTitle: `${targetStoreName}的直播间`,
+            storeName: targetStoreName,
+            products: [
+              {
+                linkIndex: 5,
+                linkNo: '5号链接',
+                productId: 'p_500',
+                title: '实木旋转镜衣帽架5号',
+                minPriceYuan: 1680,
+                payOrderGmvYuan: 3360,
+                payOrderNum: 2,
+              },
+              {
+                linkIndex: 1,
+                linkNo: '1号链接',
+                productId: 'p_100',
+                title: '实木落地衣帽架1号',
+                minPriceYuan: 980,
+                payOrderGmvYuan: 1960,
+                payOrderNum: 2,
+              },
+            ],
+          }),
+        },
+      );
+      expect(prodSync.ok).toBe(true);
+      expect(prodSync.upsertedCount).toBe(2);
+
+      const clientProds = await jsonRequest<{
+        ok: boolean;
+        date: string;
+        products: Array<{ linkIndex: number; linkNo: string; productId: string }>;
+      }>(
+        `${s1.base}/api/client/live-products?date=${encodeURIComponent(today)}&storeId=${encodeURIComponent(targetStoreId)}`,
+        { token },
+      );
+      expect(clientProds.ok).toBe(true);
+      expect(clientProds.products.map((p) => p.linkIndex)).toEqual([1, 5]);
+    } finally {
+      await s1.app.close();
+    }
+
+    // Verify AI memory persisted across server restart
+    const s2 = await startServer();
+    try {
+      const login2 = await jsonRequest<{ ok: boolean; token: string }>(`${s2.base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      const reloaded = await jsonRequest<{
+        ok: boolean;
+        state: {
+          llmConfig: { aiMemories?: Array<{ question: string; preferredAnswer: string }> };
+          stores: Array<{
+            id: string;
+            llmOverride?: { aiMemories?: Array<{ question: string; preferredAnswer: string }> };
+          }>;
+        };
+      }>(`${s2.base}/api/admin/config`, { token: login2.token });
+      const targetStore = reloaded.state.stores.find((st) => st.id === targetStoreId);
+      const savedMems =
+        targetStore?.llmOverride?.aiMemories || reloaded.state.llmConfig.aiMemories || [];
+      expect(savedMems).toHaveLength(1);
+      expect(savedMems[0].preferredAnswer).toBe('亲，1号整装发货免安装，拆箱即用~');
+    } finally {
+      await s2.app.close();
+    }
+  });
 });

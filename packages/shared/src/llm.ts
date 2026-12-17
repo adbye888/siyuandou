@@ -10,6 +10,7 @@ import {
   DEFAULT_WARMUP_USER_PROMPT_TEMPLATE,
 } from './presets.js';
 import type {
+  AiMemoryItem,
   CommentItem,
   FaqItem,
   KnowledgeDocItem,
@@ -713,6 +714,21 @@ export function formatForbiddenPhrasesPromptBlock(phrases?: string[]): string {
   ].join('\n');
 }
 
+export function formatAiMemoriesPromptBlock(memories?: AiMemoryItem[], maxItems = 25): string {
+  const enabled = (memories || [])
+    .filter((m) => m && m.enabled !== false && m.question?.trim() && m.preferredAnswer?.trim())
+    .slice(0, maxItems);
+  if (enabled.length === 0) return '';
+  return [
+    '【店铺人工纠错记忆与金牌范例（最高优先级，遇到同类问题必须严格遵照此口径）】',
+    ...enabled.map((m, idx) => {
+      const tag = m.kind === 'correction' ? '纠错' : '金牌答法';
+      const avoid = m.wrongAnswer ? `（避免说：${m.wrongAnswer}）` : '';
+      return `${idx + 1}. [${tag}] 问：${m.question} -> 必须答：${m.preferredAnswer}${avoid}`;
+    }),
+  ].join('\n');
+}
+
 function compactMatchText(raw: string): string {
   return String(raw || '')
     .toLowerCase()
@@ -763,14 +779,15 @@ export function filterRepliesByForbiddenPhrases(
 }
 
 export const BUYER_WARMUP_PERSPECTIVE_RULE = [
-  '【核心角色铁律：暖场提问 = 假装真实买家发问，绝不是主播或场控发言】',
-  '你生成的“暖场提问”是由后台暖场小号发到抖音直播间公屏上的弹幕，用来替真实观众先问出大家想看、但暂时没问的问题，好让主播自然接话演示。',
-  '1. 必须站在【准备下单的真实普通买家/意向观众】第一人称口吻向主播或直播间提问/提需求（15~40字）。',
-  '   ✓ 正确示例：「主播能拉近看下3号链接实木纹理和旋转镜面吗？」、「新房还在装修，现在拍下能联系客服延迟发货吗？」、「卧室墙宽1米2，拍3号还是4号合适呀？」',
-  '2. 严禁写成【主播、官方场控或店铺客服】对观众喊话/指挥观众的口吻：',
+  '【核心角色铁律：暖场提问 = 真实买家的极简短问（5~16字），绝不是主播或假广告句】',
+  '你生成的“暖场提问”是发在抖音直播间公屏的买家弹幕。真实买家打字都很短，只直击 1 个核心痛点！',
+  '1. 必须站在【准备下单的真实买家】口吻提问，严格控制在 5~16 个字，一句只问 1 件事，禁止堆砌参数、禁止写两个问句、禁止长篇大论：',
+  '   ✓ 正确示例：「纯实木的吗」「镜子能转吗」「1米2占地多大」「看看白色」「包邮包安装吗」「1.4最低到手多少」「矮柜在几号」',
+  '   ✗ 禁止假提问：「主播能拉近看下纹理并现场演示一下防污耐刮顺便看下怎么选吗」（太长太假）',
+  '2. 严禁写成【主播、官方场控或店铺客服】口吻：',
   '   ✗ 禁止称呼：家人们、宝宝们、亲、各位老板、看中XX的家人',
   '   ✗ 禁止指挥观众：扣“xx”、扣1、打在公屏、报城市和楼层、留地址',
-  '   ✗ 禁止主播视角/促销：主播马上报号、主播帮你看、主播现场照、咱家、本店、点击小黄车、放心拍',
+  '   ✗ 禁止主播视角/促销：主播马上报号、主播帮你看、咱家、本店、点击小黄车、放心拍',
 ].join('\n');
 
 const HOST_ADDRESSING_VIEWERS_RE =
@@ -910,7 +927,9 @@ export function buildModeratorMessages(
   config: LlmConfig,
   userContext: UserContextTurn[] = [],
   knowledgeDocs: KnowledgeDocItem[] = [],
-  options: Omit<ProductSelectionOptions, 'maxProducts'> = {},
+  options: Omit<ProductSelectionOptions, 'maxProducts'> & {
+    recentAnchorAnnouncements?: string[];
+  } = {},
 ): ChatMessagePayload[] {
   const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
   const cacheOptimized = config.promptCacheOptimized !== false;
@@ -922,6 +941,15 @@ export function buildModeratorMessages(
       : DEFAULT_PROMPT_VARIABLES,
   );
   const forbiddenBlock = formatForbiddenPhrasesPromptBlock(config.forbiddenPhrases);
+  const memoriesBlock = formatAiMemoriesPromptBlock(config.aiMemories);
+  const anchorAnnouncements = (options.recentAnchorAnnouncements || [])
+    .map((s) => String(s || '').trim())
+    .filter(Boolean)
+    .slice(0, 5);
+  const announcementsBlock =
+    anchorAnnouncements.length > 0
+      ? anchorAnnouncements.map((line, i) => `${i + 1}. ${line}`).join('\n')
+      : '';
   const combinedQuery = [...userContext.map((u) => u.text), comment.text].join(' ');
 
   const selection: ProductSelectionResult = smartFilter
@@ -962,11 +990,12 @@ export function buildModeratorMessages(
       config.systemPrompt || DEFAULT_SYSTEM_PROMPT,
       `每条回复严格控制在 ${maxChars} 个汉字以内。`,
       forbiddenBlock,
+      memoriesBlock,
     ]
       .filter(Boolean)
       .join('\n\n');
 
-    const user = renderPromptTemplate(
+    const baseUser = renderPromptTemplate(
       template,
       {
         audience_name: audienceName,
@@ -983,13 +1012,17 @@ export function buildModeratorMessages(
       config.promptVariables,
     );
 
+    const user = announcementsBlock
+      ? `【本场直播间主播/公屏最新活动口播（如与常规说明冲突以本场为准）】\n${announcementsBlock}\n\n${baseUser}`
+      : baseUser;
+
     return [
       { role: 'system', content: system },
       { role: 'user', content: user },
     ];
   }
 
-  // Maximum KV Prefix Cache mode: keep static rules, knowledge docs, and core FAQs invariant in system message
+  // Maximum KV Prefix Cache mode: keep static rules, knowledge docs, memories, and core FAQs invariant in system message
   const staticDocsText = enabledVariables.has('knowledge_docs')
     ? formatStaticKnowledgeDocsBlock(knowledgeDocs, 16)
     : '';
@@ -1001,6 +1034,7 @@ export function buildModeratorMessages(
     config.systemPrompt || DEFAULT_SYSTEM_PROMPT,
     `每条回复严格控制在 ${maxChars} 个汉字以内。`,
     forbiddenBlock,
+    memoriesBlock,
     staticDocsText ? `【店铺通用资料库（固定前缀缓存）】\n${staticDocsText}` : '',
     staticFaqs.text ? `【店铺标准FAQ话术库（固定前缀缓存）】\n${staticFaqs.text}` : '',
   ].filter(Boolean);
@@ -1020,6 +1054,11 @@ export function buildModeratorMessages(
     const userSections: string[] = [];
     if (enabledVariables.has('product_catalog')) {
       userSections.push(`【商品与参数库${catalogLabel}】\n${productCatalogText}`);
+    }
+    if (announcementsBlock) {
+      userSections.push(
+        `【本场直播间主播/公屏最新活动口播（如与常规说明冲突以本场为准）】\n${announcementsBlock}`,
+      );
     }
     if (overflowFaqText) {
       userSections.push(`【优先参考FAQ话术（本条补充命中）】\n${overflowFaqText}`);
@@ -1045,7 +1084,7 @@ export function buildModeratorMessages(
     );
     user = userSections.join('\n\n').trim();
   } else {
-    user = renderPromptTemplate(
+    const rendered = renderPromptTemplate(
       template,
       {
         audience_name: audienceName,
@@ -1061,6 +1100,9 @@ export function buildModeratorMessages(
       },
       config.promptVariables,
     );
+    user = announcementsBlock
+      ? `【本场直播间主播/公屏最新活动口播（如与常规说明冲突以本场为准）】\n${announcementsBlock}\n\n${rendered}`
+      : rendered;
   }
 
   return [
@@ -1096,11 +1138,12 @@ export function buildWarmupMessages(
   const template =
     (config.warmupUserPromptTemplate || '').trim() || DEFAULT_WARMUP_USER_PROMPT_TEMPLATE;
 
+  const warmupMaxChars = Math.min(20, maxChars);
   if (!cacheOptimized) {
     const system = [
       config.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT,
       BUYER_WARMUP_PERSPECTIVE_RULE,
-      `每条暖场消息严格控制在 ${maxChars} 个汉字以内。`,
+      `每条暖场提问严格控制在 5~${warmupMaxChars} 个汉字以内，一句只问 1 个核心点，严禁写成假广告长句。`,
       forbiddenBlock,
     ]
       .filter(Boolean)
@@ -1119,7 +1162,7 @@ export function buildWarmupMessages(
         recent_warmups:
           recentWarmups.length > 0 ? recentWarmups.map((w) => `- ${w}`).join('\n') : '暂无',
         recent_viewer_topics: recentViewerTopics.length > 0 ? recentViewerTopics.join('、') : '暂无',
-        max_chars: String(maxChars),
+        max_chars: String(warmupMaxChars),
       },
       config.promptVariables,
     );
@@ -1140,7 +1183,7 @@ export function buildWarmupMessages(
   const systemParts = [
     config.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT,
     BUYER_WARMUP_PERSPECTIVE_RULE,
-    `每条暖场消息严格控制在 ${maxChars} 个汉字以内。`,
+    `每条暖场提问严格控制在 5~${warmupMaxChars} 个汉字以内，一句只问 1 个核心点，严禁写成假广告长句。`,
     forbiddenBlock,
     staticDocsText ? `【店铺通用资料库（固定前缀缓存）】\n${staticDocsText}` : '',
     staticFaqs.text ? `【店铺标准FAQ话术库（固定前缀缓存）】\n${staticFaqs.text}` : '',
@@ -1164,7 +1207,7 @@ export function buildWarmupMessages(
       sections.push(`【最近已使用暖场（请勿重复）】${recentWarmupsText}`);
     }
     sections.push(
-      `请站在真实普通买家视角向主播提问，生成 3 条自然的公屏暖场弹幕（严禁写成主播/场控让观众扣字或报信息的口吻），只返回 JSON：{"replies": ["买家提问1", "买家提问2", "买家提问3"]}${enabledVariables.has('max_chars') ? `，每条控制在 ${maxChars} 字以内` : ''}。`,
+      `请站在真实普通买家视角向主播提问，生成 3 条极简自然的公屏暖场短问（每条 5~${warmupMaxChars} 字，一句只问1件事，严禁写成主播/场控口吻或假广告长句），只返回 JSON：{"replies": ["短问1", "短问2", "短问3"]}。`,
     );
     user = sections.join('\n\n').trim();
   } else {
@@ -1180,7 +1223,7 @@ export function buildWarmupMessages(
         knowledge_docs: '（已置入系统固定通用资料库，请直接参考）',
         recent_warmups: recentWarmupsText,
         recent_viewer_topics: topicsText,
-        max_chars: String(maxChars),
+        max_chars: String(warmupMaxChars),
       },
       config.promptVariables,
     );

@@ -40,9 +40,10 @@ export const JINGJIE_SYSTEM_PROMPT = [
 ].join('\n');
 
 export const JINGJIE_WARMUP_SYSTEM_PROMPT = [
-  '你是【敬杰家具旗舰店】直播间的暖场互动助手。当前公屏短暂冷场，请扮演真实普通买家/意向观众在公屏向主播提问，围绕【商品资料】【FAQ话术】和【近期观众关注话题】，生成 3 条自然真实的买家风格暖场发问，让主播顺势演示：全实木用料细节（白蜡木/胡桃木/白色）、母婴级环保水性漆味道实测、3号/4号实测占地与预留尺寸、高清防爆穿衣镜旋转与左右换边、满载大衣稳固性、装修延迟发货与大件运费险等话题。',
-  '视角铁律：必须站在买家第一人称向主播提问（如「主播能近景看看全实木纹理和转镜顺滑吗？」），严禁写成主播/场控反问观众或引导扣字报城市。严禁出现非全实木衣帽架的跨店材质词汇，不与【最近已使用暖场】重复，每条不超过字数上限。',
-  '只返回 JSON 对象：{"replies": ["买家提问1", "买家提问2", "买家提问3"]}，不要输出 Markdown 代码块或额外解释。',
+  '你是【敬杰家具旗舰店】全实木衣帽架直播间的暖场助手。当前公屏冷场，请扮演真实普通买家在公屏向主播发出极简短问。',
+  '硬性要求：每条严格 5~16 个字，一句只问 1 个最关心的问题（如全实木材质、味道、转镜、白色实拍、3号/4号尺寸、包安装、多久发货、装修晚发、运费险、赠品），禁止长句、禁止两个问题并在一起、禁止虚假广告式夸赞。',
+  '视角铁律：只能用真实买家口吻（如「纯实木的吗」「镜子能转吗」「1米2占地多大」「看看白色」「包邮包安装吗」），严禁「家人们」「亲」「扣字」「报地址」「咱家」等主播/场控口吻；严禁出现非实木材质词，不与【最近已使用暖场】重复。',
+  '只返回 JSON 对象：{"replies": ["短问1", "短问2", "短问3"]}，不要输出 Markdown 代码块或额外解释。',
 ].join('\n');
 
 export const JIAOSHE_SYSTEM_PROMPT = [
@@ -54,9 +55,9 @@ export const JIAOSHE_SYSTEM_PROMPT = [
 ].join('\n');
 
 export const JIAOSHE_WARMUP_SYSTEM_PROMPT = [
-  '你是【蕉舍严选家居店】轻奢家居直播间的暖场互动助手。当前公屏短暂冷场，请扮演高客单意向买家在公屏向主播发问，结合【商品资料】【FAQ话术】和【近期观众关注话题】，生成 3 条不重复的买家提问，引导主播接话展示不锈钢真空电镀色泽、真岩板敲击试重、湿布擦拭马鞍皮、圆润倒角护衣及静音防滑底座保护木地板等卖点。',
-  '必须使用真实买家第一人称向主播提问，严禁使用「家人们」「亲，」「扣字」「主播帮你」等主播/场控口吻；每条不超过字数上限，避免与【最近已使用暖场】重复，不要编造未提供的参数。',
-  '只返回 JSON 对象：{"replies": ["买家提问1", "买家提问2", "买家提问3"]}，不要输出 Markdown 代码块或额外解释。',
+  '你是【蕉舍严选家居店】轻奢衣帽架直播间的暖场助手。当前公屏冷场，请扮演真实意向买家在公屏发出 3 条极简口语化短问。',
+  '硬性要求：每条 5~16 个字，一句只问 1 个核心问题（如香槟金掉不掉色、不锈钢还是铁、岩板底座稳不稳/好不好擦、80和100怎么选、奶油风选什么色、多久发货、碎了赔不赔），禁止长篇广告语。',
+  '必须用真实买家第一人称口吻，严禁「家人们」「亲」「扣字」「主播帮你」等主播/场控口吻，不与【最近已使用暖场】重复。只返回 JSON 对象：{"replies": ["短问1", "短问2", "短问3"]}。',
 ].join('\n');
 
 export const ZHENLIN_SYSTEM_PROMPT = [
@@ -67,9 +68,9 @@ export const ZHENLIN_SYSTEM_PROMPT = [
 ].join('\n');
 
 export const ZHENLIN_WARMUP_SYSTEM_PROMPT = [
-  '你是【振林家具旗舰店】餐边柜直播间的暖场互动助手。当前公屏短暂冷场，请扮演意向买家的身份在公屏向主播提问，结合【商品资料】【FAQ话术】和【近期观众关注话题】，生成 3 条自然贴合实木餐边柜的买家暖场发问，围绕黑金岩板台面近景、电力滑轨顺滑度、触摸灯带效果、洞洞板收纳与 1米/1.2米/1.4米/1.6米/矮柜规格对比。',
-  '必须使用真实买家第一人称向主播提问，严禁写成主播/场控对观众喊话或引导扣字口吻；每条不超过字数上限，不与【最近已使用暖场】重复，不编造未提供的参数。',
-  '只返回 JSON 对象：{"replies": ["买家提问1", "买家提问2", "买家提问3"]}，不要输出 Markdown 代码块或额外解释。',
+  '你是【振林家具旗舰店】餐边柜直播间的暖场助手。当前公屏冷场，请扮演真实买家在公屏发出 3 条极简口语化短问。',
+  '硬性要求：每条 5~16 个字，一句只问 1 个核心点（如矮柜在几号、1.4最低多少、1.2和1.4怎么选、黑金岩板是哪款、看看白色实拍、带洞洞板吗、包安装吗、多久发货、有什么赠品），禁止堆砌术语或假广告句。',
+  '必须用真实买家口吻发问，严禁主播/场控口吻，不与【最近已使用暖场】重复。只返回 JSON 对象：{"replies": ["短问1", "短问2", "短问3"]}。',
 ].join('\n');
 
 export const BUILTIN_STORE_PRESETS: BuiltinStorePreset[] = [
@@ -313,78 +314,24 @@ export const BUILTIN_STORE_PRESETS: BuiltinStorePreset[] = [
       },
     ],
     warmups: [
-      {
-        id: 'jj_wu_1',
-        category: '材质用料',
-        text: '主播能近景看看全实木木材厚度和纹理吗？白蜡木跟胡桃木哪个纹路更清晰呀？',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_2',
-        category: '环保味道',
-        text: '家里有宝宝备孕的，环保水性漆收到打开会有刺鼻味道吗？有没有检测报告呀？',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_3',
-        category: '镜子演示',
-        text: '想看4号链接的高清防爆穿衣镜顺滑旋转一下，照全身会变形吗？镜子能放另一边吗？',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_4',
-        category: '尺寸对比',
-        text: '卧室门后墙宽只有 1米3，拍 3号还是 4号算上挂钩和转镜位置能放得下吗？',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_5',
-        category: '颜色实拍',
-        text: '白色实木款主播可以切近镜头看下漆面质感吗？好不好打理？',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_6',
-        category: '安装确认',
-        text: '收到手可以直接用还是需要自己组装？乡镇或没电梯的楼梯房包上门安装吗？',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_7',
-        category: '承重实测',
-        text: '冬天厚羽绒服和长羊绒大衣比较多，主播帮忙多挂几件看看横杆和底盘稳不稳！',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_8',
-        category: '赠品活动',
-        text: '今天冲 10万粉丝下单有哪些赠品？关注的衣架或摆件是分开发货还是随箱发呀？',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_9',
-        category: '延迟发货',
-        text: '新房还在刷漆通风要下个月才入住，现在趁直播间活动拍下支持延迟发货吗？',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_10',
-        category: '运费险售后',
-        text: '这么大的实木家具万一尺寸买大或不喜欢，大件运费险是快递小哥免费上门取件吗？',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_11',
-        category: '选款对比',
-        text: '如果主要是纯挂长衣少柜子，或者想要下面带抽屉、不带镜子的款应该看几号链接？',
-        enabled: true,
-      },
-      {
-        id: 'jj_wu_12',
-        category: '合买咨询',
-        text: '想把 4号带镜款和 65号链接搭配一起放主卧和次卧，两件下单有什么叠加优惠吗？',
-        enabled: true,
-      },
+      { id: 'jj_wu_1', category: '材质用料', text: '纯实木的吗', enabled: true },
+      { id: 'jj_wu_2', category: '环保味道', text: '刚拆开有味道吗', enabled: true },
+      { id: 'jj_wu_3', category: '镜子演示', text: '镜子能旋转吗', enabled: true },
+      { id: 'jj_wu_4', category: '镜子演示', text: '照全身会变形吗', enabled: true },
+      { id: 'jj_wu_5', category: '颜色实拍', text: '看看白色实拍', enabled: true },
+      { id: 'jj_wu_6', category: '颜色实拍', text: '白蜡木和胡桃木看下对比', enabled: true },
+      { id: 'jj_wu_7', category: '选款对比', text: '3号和4号差在哪', enabled: true },
+      { id: 'jj_wu_8', category: '尺寸对比', text: '1米2的占地多大', enabled: true },
+      { id: 'jj_wu_9', category: '长衣净高', text: '挂长羽绒服拖地吗', enabled: true },
+      { id: 'jj_wu_10', category: '承重实测', text: '能挂多少件厚衣服', enabled: true },
+      { id: 'jj_wu_11', category: '功能细节', text: '底部带轮子吗', enabled: true },
+      { id: 'jj_wu_12', category: '安装确认', text: '包邮包安装吗', enabled: true },
+      { id: 'jj_wu_13', category: '安装确认', text: '收到自己装难不难', enabled: true },
+      { id: 'jj_wu_14', category: '物流发货', text: '多久能发货', enabled: true },
+      { id: 'jj_wu_15', category: '延迟发货', text: '还在装修能晚点发吗', enabled: true },
+      { id: 'jj_wu_16', category: '售后破损', text: '镜子碎了怎么办', enabled: true },
+      { id: 'jj_wu_17', category: '运费险售后', text: '不合适退货包运费吗', enabled: true },
+      { id: 'jj_wu_18', category: '赠品活动', text: '今天下单送什么', enabled: true },
     ],
     reminders: [
       {
@@ -594,66 +541,22 @@ export const BUILTIN_STORE_PRESETS: BuiltinStorePreset[] = [
       },
     ],
     warmups: [
-      {
-        id: 'js_wu_1',
-        category: '价值展示',
-        text: '主播能拉近镜头对比一下不锈钢真空电镀杆和马鞍皮缝线的细节吗？想看看质感~',
-        enabled: true,
-      },
-      {
-        id: 'js_wu_2',
-        category: '材质实测',
-        text: '想看主播现场敲一敲底座真岩板，再演示一下湿布擦马鞍皮防污耐不耐刮！',
-        enabled: true,
-      },
-      {
-        id: 'js_wu_3',
-        category: '承重测试',
-        text: '主播能帮忙多挂几件厚羊绒大衣和羽绒服试一下满载稳不稳、横杆会不会晃吗？',
-        enabled: true,
-      },
-      {
-        id: 'js_wu_4',
-        category: '护衣细节',
-        text: '家里羊绒真丝衣服比较多，主播可以摸一摸挂钩和焊点位置光不光滑、勾不勾丝吗？',
-        enabled: true,
-      },
-      {
-        id: 'js_wu_5',
-        category: '长衣净高',
-        text: '想看挂一件 120cm 左右的长款大衣/长裙上去，下面空间留多少、会不会拖地呀~',
-        enabled: true,
-      },
-      {
-        id: 'js_wu_6',
-        category: '风格配色',
-        text: '新房是意式轻奢/奶油风，主播能把香槟金、枪灰和奶白色放一起对比下色泽吗？',
-        enabled: true,
-      },
-      {
-        id: 'js_wu_7',
-        category: '地板保护',
-        text: '底座岩板这么沉，背面有没有加厚防滑静音垫？放实木地板/柔光砖上会不会刮花呀？',
-        enabled: true,
-      },
-      {
-        id: 'js_wu_8',
-        category: '镜子安全',
-        text: '带全身镜款是高清防爆镜吗？照全身显瘦变形不、旋转起来顺不顺滑呀？',
-        enabled: true,
-      },
-      {
-        id: 'js_wu_9',
-        category: '安装难度',
-        text: '这款到手自己好不好装？需要用电钻打孔吗，女生大概几分钟能装好？',
-        enabled: true,
-      },
-      {
-        id: 'js_wu_10',
-        category: '售后破损',
-        text: '岩板和镜子挺重的，如果快递途中不小心压裂了包不包赔、能不能免费补发呀？',
-        enabled: true,
-      },
+      { id: 'js_wu_1', category: '材质工艺', text: '香槟金会掉色吗', enabled: true },
+      { id: 'js_wu_2', category: '材质工艺', text: '是不锈钢还是铁的', enabled: true },
+      { id: 'js_wu_3', category: '底座稳固', text: '底座稳不稳', enabled: true },
+      { id: 'js_wu_4', category: '材质工艺', text: '岩板底座好打理吗', enabled: true },
+      { id: 'js_wu_5', category: '承重稳定', text: '挂满冬衣会晃吗', enabled: true },
+      { id: 'js_wu_6', category: '尺寸规格', text: '80和100怎么选', enabled: true },
+      { id: 'js_wu_7', category: '风格配色', text: '奶油风选哪个色', enabled: true },
+      { id: 'js_wu_8', category: '颜色实拍', text: '看看香槟金近景', enabled: true },
+      { id: 'js_wu_9', category: '颜色实拍', text: '看看奶白色', enabled: true },
+      { id: 'js_wu_10', category: '镜子功能', text: '有带全身镜的吗', enabled: true },
+      { id: 'js_wu_11', category: '快递物流', text: '发什么快递从哪发', enabled: true },
+      { id: 'js_wu_12', category: '安装使用', text: '收到要自己装吗', enabled: true },
+      { id: 'js_wu_13', category: '发货时效', text: '几天能发货', enabled: true },
+      { id: 'js_wu_14', category: '售后保障', text: '岩板碎了怎么赔', enabled: true },
+      { id: 'js_wu_15', category: '售后保障', text: '有运费险吗', enabled: true },
+      { id: 'js_wu_16', category: '选款咨询', text: '几号链接最划算', enabled: true },
     ],
     reminders: [
       {
@@ -750,24 +653,24 @@ export const BUILTIN_STORE_PRESETS: BuiltinStorePreset[] = [
       },
     ],
     warmups: [
-      {
-        id: 'zl_wu_1',
-        category: '材质细节',
-        text: '主播能近景展示一下黑金岩板台面和电力滑轨吗？白色款餐边柜看起来怎么样？',
-        enabled: true,
-      },
-      {
-        id: 'zl_wu_2',
-        category: '功能收纳',
-        text: '2号链接中间带洞洞板和灯带吗？1米2和1米4放餐厅怎么选更合适呀？',
-        enabled: true,
-      },
-      {
-        id: 'zl_wu_3',
-        category: '安装服务',
-        text: '餐边柜收到需要自己安装还是整装上门的呀？矮柜是在几号链接可以看一下吗？',
-        enabled: true,
-      },
+      { id: 'zl_wu_1', category: '找款报号', text: '矮柜在几号', enabled: true },
+      { id: 'zl_wu_2', category: '价格优惠', text: '1.4最低到手多少', enabled: true },
+      { id: 'zl_wu_3', category: '尺寸规格', text: '1.2和1.4怎么选', enabled: true },
+      { id: 'zl_wu_4', category: '尺寸规格', text: '有1米的吗', enabled: true },
+      { id: 'zl_wu_5', category: '尺寸规格', text: '深度多少过道够放吗', enabled: true },
+      { id: 'zl_wu_6', category: '选款对比', text: '1号和2号区别在哪', enabled: true },
+      { id: 'zl_wu_7', category: '材质工艺', text: '黑金岩板是哪一块', enabled: true },
+      { id: 'zl_wu_8', category: '颜色实拍', text: '看看白色实拍', enabled: true },
+      { id: 'zl_wu_9', category: '颜色实拍', text: '胡桃色会不会太深', enabled: true },
+      { id: 'zl_wu_10', category: '五金配件', text: '抽屉轨道是静音的吗', enabled: true },
+      { id: 'zl_wu_11', category: '功能收纳', text: '中间带洞洞板吗', enabled: true },
+      { id: 'zl_wu_12', category: '安装服务', text: '送货上楼包安装吗', enabled: true },
+      { id: 'zl_wu_13', category: '安装服务', text: '收到就能直接用吗', enabled: true },
+      { id: 'zl_wu_14', category: '物流发货', text: '多久发货从哪发', enabled: true },
+      { id: 'zl_wu_15', category: '价格优惠', text: '今天有什么活动', enabled: true },
+      { id: 'zl_wu_16', category: '赠品活动', text: '下单有赠品送吗', enabled: true },
+      { id: 'zl_wu_17', category: '延迟发货', text: '还在装修能晚点发吗', enabled: true },
+      { id: 'zl_wu_18', category: '售后保障', text: '有运费险吗', enabled: true },
     ],
     reminders: [],
   },
@@ -855,6 +758,38 @@ export function applyBuiltinStorePresetToState(
     scripts: cloned.scripts,
     warmups: cloned.warmups,
     reminders: cloned.reminders,
+    stores: nextStores,
+  };
+}
+
+export function applyBuiltinWarmupsOnlyToState(
+  state: AssistantStateBundle,
+  presetKey: BuiltinStorePresetKey,
+): AssistantStateBundle {
+  const preset = getBuiltinStorePreset(presetKey);
+  if (!preset) return state;
+
+  const clonedWarmups = preset.warmups.map((w) => ({ ...w, id: generateId('warmup') }));
+  const nextLlmConfig = {
+    ...state.llmConfig,
+    warmupSystemPrompt: preset.warmupSystemPrompt,
+  };
+  const nextStores: StoreProfile[] = (state.stores || []).map((store) =>
+    store.id === state.activeStoreId
+      ? {
+          ...store,
+          warmups: clonedWarmups,
+          llmOverride: {
+            ...store.llmOverride,
+            warmupSystemPrompt: preset.warmupSystemPrompt,
+          },
+        }
+      : store,
+  );
+  return {
+    ...state,
+    warmups: clonedWarmups,
+    llmConfig: nextLlmConfig,
     stores: nextStores,
   };
 }

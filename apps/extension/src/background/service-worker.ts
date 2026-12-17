@@ -14,6 +14,7 @@ import {
   computeOperatorKpi,
   computePromptPrefixSignature,
   convertLiveProductToKnowledgeItem,
+  detectQuestion,
   evaluateCommentFilter,
   exportConfigBundle,
   extractUserContext,
@@ -26,10 +27,14 @@ import {
   matchFaqs,
   matchStoreForRoom,
   normalizeStateBundle,
+  normalizeText,
   parseConfigBundle,
   parseDraftReplies,
   parseSseStream,
+  sanitizeAiMemories,
   selectRelevantProductsForComment,
+  syncActiveStoreFromState,
+  type AiMemoryItem,
   type AssistantStateBundle,
   type AutoAiQueueStatus,
   type BridgeWsMessage,
@@ -244,7 +249,10 @@ async function ensureLiveConsoleCachesLoaded(): Promise<void> {
 }
 let lastCloudProductsSyncKey = '';
 let lastCloudProductsSyncAt = 0;
+let lastCloudProductsFetchStoreId = '';
+let lastCloudProductsFetchAt = 0;
 let latestKeepaliveStatus: StreamKeepaliveStatus | null = null;
+let lastAutoAiDiagnostic: AutoAiQueueStatus['lastDiagnostic'] = null;
 let lastCommentAt = Date.now();
 const swSessionId = generateId('ext_sess');
 const sidepanelPorts = new Set<chrome.runtime.Port>();
@@ -485,6 +493,8 @@ async function applyRemoteCloudConfig(payload: {
   if (!payload.assignedStoreId) {
     saved = await ensureActiveStoreMatchesRoom(await getRoomStatus(), saved);
   }
+  void syncLiveProductsFromCloudIfNeeded(saved);
+  void backfillAutoAiForRecentComments(saved, 6);
   sendCloudWs({
     type: 'CONFIG_ACK',
     payload: { configVersion: payload.configVersion, appliedAt: Date.now() },
@@ -923,6 +933,8 @@ async function bootstrapPreconfiguredExtension(): Promise<void> {
     broadcastCloudStatus(await computeExtCloudStatus(saved));
     void ensureCloudConnection(saved);
     void checkExtensionUpdate(true);
+    void syncLiveProductsFromCloudIfNeeded(saved);
+    void backfillAutoAiForRecentComments(saved, 6);
   } catch {
     // A regular unpacked build does not include preconfig.json; retry on next service-worker wake.
     preconfigChecked = false;
@@ -1313,7 +1325,120 @@ async function ensureActiveStoreMatchesRoom(
   if (!matched || matched.store.id === state.activeStoreId) return state;
   const switched = await saveState(applyStoreToState(state, matched.store.id));
   await pushStateToServerIfBridge(switched);
+  void syncLiveProductsFromCloudIfNeeded(switched);
   return switched;
+}
+
+async function syncLiveProductsFromCloudIfNeeded(
+  currentState?: AssistantStateBundle,
+  force = false,
+): Promise<void> {
+  const state = currentState || (await getState());
+  if (state.mode !== 'standalone' || !state.cloudConfig?.enabled) return;
+  const room = await getRoomStatus();
+  if (room.pageMode === 'live_control' && !force) return;
+  const auth = await getCloudAuth();
+  const base = (state.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
+  if (!auth.token || !base) return;
+  const now = Date.now();
+  const storeKey = state.activeStoreId || '';
+  if (
+    !force &&
+    liveProductsCache &&
+    liveProductsCache.products.length > 0 &&
+    lastCloudProductsFetchStoreId === storeKey &&
+    now - lastCloudProductsFetchAt < 180_000
+  ) {
+    return;
+  }
+  lastCloudProductsFetchStoreId = storeKey;
+  lastCloudProductsFetchAt = now;
+  try {
+    const qs = new URLSearchParams({ date: formatDateKey() });
+    if (storeKey) qs.set('storeId', storeKey);
+    const resp = await fetch(`${base}/api/client/live-products?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${auth.token}` },
+    });
+    if (!resp.ok) return;
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      products?: LiveConsoleProductItem[];
+    };
+    if (data.ok && Array.isArray(data.products) && data.products.length > 0) {
+      liveProductsCache = {
+        roomId: room.roomId || 'cloud-live',
+        roomTitle: room.roomTitle || '云端直播商品',
+        products: data.products,
+        updatedAt: Date.now(),
+      };
+      await saveLiveProductsCache(liveProductsCache);
+      const prodMsg = { type: 'LIVE_PRODUCTS_UPDATED', payload: liveProductsCache.products };
+      broadcastToUi(prodMsg);
+      broadcastToLiveTabs(prodMsg);
+    }
+  } catch {
+    // non-fatal background sync
+  }
+}
+
+function collectRecentAnchorAnnouncements(
+  topics: TopicRecord[],
+  now = Date.now(),
+): string[] {
+  const cutoff = now - 30 * 60_000;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of topics) {
+    if (t.timestamp < cutoff) continue;
+    if (!t.isAnchor) continue;
+    const clean = String(t.text || '').replace(/\s+/g, ' ').trim();
+    if (clean.length < 10 || clean.startsWith('@')) continue;
+    const norm = normalizeText(clean);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(clean.slice(0, 90));
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+function resolveEffectiveLlmConfig(state: AssistantStateBundle): LlmConfig {
+  const cfg = state.llmConfig;
+  if ((cfg.apiKey || '').trim()) return cfg;
+  const activeProfile = state.llmProfiles.find(
+    (p) => p.id === state.activeLlmProfileId && Boolean((p.apiKey || '').trim()),
+  );
+  if (activeProfile) {
+    return {
+      ...cfg,
+      apiKey: activeProfile.apiKey.trim(),
+      baseUrl: cfg.baseUrl || activeProfile.baseUrl,
+      model: cfg.model || activeProfile.model,
+    };
+  }
+  const samePresetProfile = state.llmProfiles.find(
+    (p) => p.preset === cfg.preset && Boolean((p.apiKey || '').trim()),
+  );
+  if (samePresetProfile) {
+    return {
+      ...cfg,
+      apiKey: samePresetProfile.apiKey.trim(),
+    };
+  }
+  return cfg;
+}
+
+function getAutoAiQueueStatusWithDiag(): AutoAiQueueStatus {
+  return {
+    ...autoAiQueue.getStatus(),
+    lastDiagnostic: lastAutoAiDiagnostic,
+  };
+}
+
+function emitAutoAiQueueStatus(): void {
+  const payload = { type: 'AUTO_AI_QUEUE_STATUS', payload: getAutoAiQueueStatusWithDiag() };
+  broadcastToUi(payload);
+  broadcastToLiveTabs(payload);
 }
 
 async function setRoomStatus(status: RoomStatus): Promise<void> {
@@ -1359,17 +1484,45 @@ const autoAiQueue = new AutoAiDraftQueue<AutoAiQueuedWorkItem>({
   maxQueueSize: 15,
   maxAgeMs: 90_000,
   onStatusChange: (status: AutoAiQueueStatus) => {
-    const payload = { type: 'AUTO_AI_QUEUE_STATUS', payload: status };
+    const payload = {
+      type: 'AUTO_AI_QUEUE_STATUS',
+      payload: { ...status, lastDiagnostic: lastAutoAiDiagnostic },
+    };
     broadcastToUi(payload);
     broadcastToLiveTabs(payload);
   },
   processor: async (item) => {
     const state = await getState();
-    latestAutoDraftSpacingMs = state.llmConfig.autoDraftCooldownMs || 1500;
+    const effectiveLlm = resolveEffectiveLlmConfig(state);
+    latestAutoDraftSpacingMs = effectiveLlm.autoDraftCooldownMs || 1500;
     if (state.mode === 'bridge' && wsConnected) return;
-    if (state.llmConfig.autoDraftMode === 'off' || !state.llmConfig.apiKey.trim()) return;
+    if (effectiveLlm.autoDraftMode === 'off') return;
+    if (!effectiveLlm.apiKey.trim()) {
+      lastAutoAiDiagnostic = {
+        level: 'warn',
+        code: 'no_api_key',
+        message: '未检测到可用 AI Key，请点击“同步”拉取云端团队配置或在设置中填写',
+        at: Date.now(),
+      };
+      emitAutoAiQueueStatus();
+      return;
+    }
     const res = await handleLlmDraft({ comment: item.comment });
-    if (res.ok && res.replies.length > 0 && state.llmConfig.autoPrefillAiReply) {
+    if (!res.ok) {
+      lastAutoAiDiagnostic = {
+        level: 'error',
+        code: 'llm_error',
+        message: res.error || '自动 AI 分析请求失败，请检查模型配置或网络授权',
+        at: Date.now(),
+      };
+      emitAutoAiQueueStatus();
+      return;
+    }
+    if (lastAutoAiDiagnostic) {
+      lastAutoAiDiagnostic = null;
+      emitAutoAiQueueStatus();
+    }
+    if (res.replies.length > 0 && effectiveLlm.autoPrefillAiReply) {
       const targetPort =
         (typeof item.senderTabId === 'number' ? liveTabPorts.get(item.senderTabId) : undefined) ||
         activeLiveTabPort;
@@ -1397,33 +1550,75 @@ async function maybeEnqueueAutoAi(
   matches: ReturnType<typeof matchFaqs>,
   state: AssistantStateBundle,
   senderTabId?: number,
-): Promise<void> {
-  if (comment.isSystem || comment.isAnchor) return;
-  if (state.mode === 'bridge' && wsConnected) return;
+): Promise<boolean> {
+  if (comment.isSystem || comment.isAnchor) return false;
+  if (state.mode === 'bridge' && wsConnected) return false;
 
   const tabMeta = typeof senderTabId === 'number' ? liveTabMeta.get(senderTabId) : undefined;
   const isConsole =
     tabMeta?.pageMode === 'live_control' || (await getRoomStatus()).pageMode === 'live_control';
-  if (!isConsole && state.roleMode !== 'admin' && state.roleMode !== 'dual') return;
+  if (!isConsole && state.roleMode !== 'admin' && state.roleMode !== 'dual') return false;
 
-  const llm = state.llmConfig;
-  latestAutoDraftSpacingMs = llm.autoDraftCooldownMs || 1500;
-  if (llm.autoDraftMode === 'off' || !llm.apiKey.trim()) return;
+  const effectiveLlm = resolveEffectiveLlmConfig(state);
+  latestAutoDraftSpacingMs = effectiveLlm.autoDraftCooldownMs || 1500;
+  if (effectiveLlm.autoDraftMode === 'off') return false;
 
   const topics = await getTopics();
-  const userContext = extractUserContext(comment, topics, llm.contextWindowSize || 5);
+  const userContext = extractUserContext(comment, topics, effectiveLlm.contextWindowSize || 5);
   const verdict = evaluateCommentFilter(comment, state.filterConfig, {
     hasUserContext: userContext.length > 0,
-    autoDraftMode: llm.autoDraftMode,
+    autoDraftMode: effectiveLlm.autoDraftMode,
   });
-  if (!verdict.eligibleForAutoAi) return;
-  if (llm.autoDraftMode === 'unmatched' && matches.length > 0) return;
+  if (!verdict.eligibleForAutoAi) return false;
+  if (effectiveLlm.autoDraftMode === 'unmatched' && matches.length > 0) return false;
 
-  autoAiQueue.enqueue({
+  if (!effectiveLlm.apiKey.trim()) {
+    lastAutoAiDiagnostic = {
+      level: 'warn',
+      code: 'no_api_key',
+      message: '当前暂无可用 AI Key（自动AI未触发），请在设置同步云端或填写 Key',
+      at: Date.now(),
+    };
+    emitAutoAiQueueStatus();
+    return false;
+  }
+
+  return autoAiQueue.enqueue({
     comment,
     senderTabId,
     priority: computeAutoAiPriority(comment, userContext.length > 0),
   });
+}
+
+async function backfillAutoAiForRecentComments(
+  currentState?: AssistantStateBundle,
+  limit = 6,
+): Promise<number> {
+  const state = currentState || (await getState());
+  if (state.mode === 'bridge' && wsConnected) return 0;
+  const room = await getRoomStatus();
+  const isConsole = room.pageMode === 'live_control';
+  if (!isConsole && state.roleMode !== 'admin' && state.roleMode !== 'dual') return 0;
+
+  const effectiveLlm = resolveEffectiveLlmConfig(state);
+  if (effectiveLlm.autoDraftMode === 'off') return 0;
+
+  const [recentComments, topics] = await Promise.all([getRecentComments(), getTopics()]);
+  const topicById = new Map(topics.map((t) => [t.id, t]));
+  const cutoff = Date.now() - 10 * 60_000;
+  let queued = 0;
+
+  for (const c of recentComments) {
+    if (queued >= limit) break;
+    if (c.timestamp < cutoff) continue;
+    if (c.isSystem || c.isAnchor) continue;
+    const rec = topicById.get(c.id);
+    if (rec?.aiDrafts?.length || rec?.filledText) continue;
+    const matches = matchFaqs(c.text, state.faqs);
+    const added = await maybeEnqueueAutoAi(c, matches, state, activeLiveTabId ?? undefined);
+    if (added) queued += 1;
+  }
+  return queued;
 }
 
 function sendWs(msg: BridgeWsMessage): boolean {
@@ -2091,19 +2286,23 @@ async function handleLlmDraft(
   await ensureLiveConsoleCachesLoaded();
   const comment = 'comment' in input ? input.comment : input;
   const state = await getState();
+  await syncLiveProductsFromCloudIfNeeded(state);
+  const effectiveLlm = resolveEffectiveLlmConfig(state);
+  const allTopics = await getTopics();
   const providedCtx = 'comment' in input ? input.userContext : undefined;
   const userContext =
     providedCtx && providedCtx.length > 0
       ? providedCtx
       : extractUserContext(
           comment,
-          await getTopics(),
-          state.llmConfig.contextWindowSize || 5,
+          allTopics,
+          effectiveLlm.contextWindowSize || 5,
         );
+  const recentAnchorAnnouncements = collectRecentAnchorAnnouncements(allTopics);
   const catalogMeta = buildLiveDraftCatalog(state.products);
   const combinedQuery = [...userContext.map((u) => u.text), comment.text].join(' ');
-  const smartEnabled = state.llmConfig.smartProductFilterEnabled !== false;
-  const maxProducts = Math.max(1, Math.min(20, Math.round(state.llmConfig.maxProductsInPrompt ?? 5)));
+  const smartEnabled = effectiveLlm.smartProductFilterEnabled !== false;
+  const maxProducts = Math.max(1, Math.min(20, Math.round(effectiveLlm.maxProductsInPrompt ?? 5)));
   const selectionPreview = smartEnabled
     ? selectRelevantProductsForComment(catalogMeta.products, combinedQuery, {
         maxProducts,
@@ -2124,9 +2323,10 @@ async function handleLlmDraft(
       faqs: state.faqs,
       products: selectionPreview.selected,
       knowledgeDocs: state.knowledgeDocs,
-      llmConfig: state.llmConfig,
+      llmConfig: effectiveLlm,
       llmProfiles: state.llmProfiles,
       userContext,
+      recentAnchorAnnouncements,
     });
     if (proxied) {
       if (proxied.logEntry) {
@@ -2151,24 +2351,25 @@ async function handleLlmDraft(
     comment,
     state.faqs,
     catalogMeta.products,
-    state.llmConfig,
+    effectiveLlm,
     userContext,
     state.knowledgeDocs,
     {
       explainingProductIds: catalogMeta.explainingProductIds,
       explainingLinkIndices: catalogMeta.explainingLinkIndices,
       hotProductIds: catalogMeta.hotProductIds,
+      recentAnchorAnnouncements,
     },
   );
   const res = await executeDirectLlmRequest(
     'draft',
-    state.llmConfig,
+    effectiveLlm,
     messages,
     state.llmProfiles,
     { matchedProductCount, totalCatalogProductCount },
   );
-  const rawReplies = parseDraftReplies(res.rawText, state.llmConfig.maxReplyChars);
-  const filtered = filterRepliesByForbiddenPhrases(rawReplies, state.llmConfig.forbiddenPhrases);
+  const rawReplies = parseDraftReplies(res.rawText, effectiveLlm.maxReplyChars);
+  const filtered = filterRepliesByForbiddenPhrases(rawReplies, effectiveLlm.forbiddenPhrases);
   const replies = filtered.safe;
   const blockedError =
     filtered.blocked.length > 0 && replies.length === 0
@@ -2690,7 +2891,7 @@ chrome.runtime.onConnect.addListener((port) => {
         }
       }
     });
-    const queueStatus = autoAiQueue.getStatus();
+    const queueStatus = getAutoAiQueueStatusWithDiag();
     if (queueStatus.processingCommentId || queueStatus.pendingCount > 0) {
       try {
         port.postMessage({ type: 'AUTO_AI_QUEUE_STATUS', payload: queueStatus });
@@ -2726,7 +2927,10 @@ chrome.runtime.onConnect.addListener((port) => {
           liveTabMeta.set(senderTabId, roomStatusPayload);
         }
         await setRoomStatus(roomStatusPayload);
-        await ensureActiveStoreMatchesRoom(roomStatusPayload);
+        const matchedState = await ensureActiveStoreMatchesRoom(roomStatusPayload);
+        if (roomStatusPayload.pageMode !== 'live_control') {
+          void syncLiveProductsFromCloudIfNeeded(matchedState);
+        }
       } else if (msg.type === 'LIVE_PRODUCTS_SYNC') {
         const syncPayload = msg.payload as {
           roomId: string;
@@ -2786,10 +2990,35 @@ chrome.runtime.onConnect.addListener((port) => {
           });
         }
       } else if (msg.type === 'COMMENT_CAPTURED') {
-        const capturedComment = msg.payload as CommentItem;
+        const rawComment = msg.payload as CommentItem;
+        const capturedComment: CommentItem = {
+          ...rawComment,
+          isQuestion:
+            Boolean(rawComment.isQuestion) ||
+            (!rawComment.isSystem && !rawComment.isAnchor && detectQuestion(rawComment.text)),
+        };
         commentCaptureChain = commentCaptureChain
           .then(async () => {
             if (!capturedComment.isSystem && !capturedComment.isAnchor) lastCommentAt = Date.now();
+            const recentList = await getRecentComments();
+            const dupExisting = recentList.slice(0, 35).find(
+              (item) =>
+                item.roomId === capturedComment.roomId &&
+                normalizeText(item.author) === normalizeText(capturedComment.author) &&
+                normalizeText(item.text) === normalizeText(capturedComment.text) &&
+                Math.abs(capturedComment.timestamp - item.timestamp) < 25_000,
+            );
+            if (dupExisting) {
+              const mergedTags = Array.from(
+                new Set([...(dupExisting.userTags || []), ...(capturedComment.userTags || [])]),
+              );
+              if (mergedTags.length > (dupExisting.userTags?.length || 0)) {
+                dupExisting.userTags = mergedTags;
+                await chrome.storage.local.set({ [STORAGE_KEYS.comments]: recentList });
+                await updateTopicRecord(dupExisting.id, { userTags: mergedTags });
+              }
+              return;
+            }
             const state = await getState();
             const matches = matchFaqs(capturedComment.text, state.faqs);
             const record = buildTopicRecordFromComment(capturedComment, matches);
@@ -2881,7 +3110,7 @@ chrome.runtime.onConnect.addListener((port) => {
         // port may have closed
       }
     }
-    const queueStatus = autoAiQueue.getStatus();
+    const queueStatus = getAutoAiQueueStatusWithDiag();
     if (queueStatus.processingCommentId || queueStatus.pendingCount > 0) {
       try {
         port.postMessage({ type: 'AUTO_AI_QUEUE_STATUS', payload: queueStatus });
@@ -2931,7 +3160,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         bridgeConnected: wsConnected,
         todayDate: formatDateKey(),
         extensionUpdate: extensionUpdateInfo,
-        autoAiQueueStatus: autoAiQueue.getStatus(),
+        autoAiQueueStatus: getAutoAiQueueStatusWithDiag(),
         liveProducts: liveProductsCache?.products || [],
         liveMetrics: liveMetricsCache?.snapshot || null,
       });
@@ -3197,9 +3426,101 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'SAVE_STATE') {
+      const prev = await getState();
       const next = await saveState(payload as AssistantStateBundle);
       await pushStateToServerIfBridge(next);
+      if (
+        (next.roleMode !== 'warmup' && prev.roleMode === 'warmup') ||
+        (next.llmConfig.autoDraftMode !== 'off' && prev.llmConfig.autoDraftMode === 'off') ||
+        Boolean(next.llmConfig.apiKey.trim() && !prev.llmConfig.apiKey.trim())
+      ) {
+        if (next.llmConfig.apiKey.trim() && lastAutoAiDiagnostic?.code === 'no_api_key') {
+          lastAutoAiDiagnostic = null;
+          emitAutoAiQueueStatus();
+        }
+        void backfillAutoAiForRecentComments(next, 6);
+      }
       sendResponse({ ok: true, state: next });
+      return;
+    }
+
+    if (type === 'BACKFILL_AUTO_AI') {
+      const limit = Math.max(
+        1,
+        Math.min(10, Number((payload as { limit?: number } | undefined)?.limit) || 6),
+      );
+      const queuedCount = await backfillAutoAiForRecentComments(undefined, limit);
+      sendResponse({ ok: true, queuedCount, queueStatus: getAutoAiQueueStatusWithDiag() });
+      return;
+    }
+
+    if (type === 'SYNC_CLOUD_LIVE_PRODUCTS') {
+      await syncLiveProductsFromCloudIfNeeded(undefined, true);
+      sendResponse({ ok: true, products: liveProductsCache?.products || [] });
+      return;
+    }
+
+    if (type === 'SAVE_AI_MEMORY') {
+      const raw = (payload || {}) as {
+        question?: string;
+        preferredAnswer?: string;
+        wrongAnswer?: string;
+        kind?: 'correction' | 'approved_example';
+        note?: string;
+      };
+      const question = String(raw.question || '').trim().slice(0, 140);
+      const preferredAnswer = String(raw.preferredAnswer || '').trim().slice(0, 240);
+      if (!question || !preferredAnswer) {
+        sendResponse({ ok: false, error: '问题与标准答复不能为空' });
+        return;
+      }
+      const st = await getState();
+      const auth = await getCloudAuth();
+      const item: AiMemoryItem = {
+        id: generateId('aimem'),
+        kind: raw.kind === 'approved_example' ? 'approved_example' : 'correction',
+        question,
+        preferredAnswer,
+        wrongAnswer: raw.wrongAnswer ? String(raw.wrongAnswer).trim().slice(0, 240) : undefined,
+        note: raw.note ? String(raw.note).trim().slice(0, 120) : undefined,
+        createdAt: Date.now(),
+        createdBy: auth.user?.displayName || st.cloudConfig?.displayName || '中控操作员',
+        enabled: true,
+      };
+      const nextMemories = sanitizeAiMemories([item, ...(st.llmConfig.aiMemories || [])]);
+      const nextState = syncActiveStoreFromState({
+        ...st,
+        llmConfig: {
+          ...st.llmConfig,
+          aiMemories: nextMemories,
+        },
+      });
+      const saved = await saveState(nextState);
+      await pushStateToServerIfBridge(saved);
+
+      let cloudSynced = false;
+      const base = (saved.cloudConfig?.serverUrl || '').trim().replace(/\/+$/, '');
+      if (saved.mode === 'standalone' && saved.cloudConfig?.enabled && auth.token && base) {
+        try {
+          const activeStore = saved.stores.find((s) => s.id === saved.activeStoreId);
+          const resp = await fetch(`${base}/api/client/ai-memory`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${auth.token}`,
+            },
+            body: JSON.stringify({
+              storeId: activeStore?.id,
+              storeName: activeStore?.name,
+              memory: item,
+            }),
+          });
+          cloudSynced = resp.ok;
+        } catch {
+          // Local memory saved; cloud sync is best-effort
+        }
+      }
+      sendResponse({ ok: true, item, cloudSynced, state: saved });
       return;
     }
 

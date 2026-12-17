@@ -269,7 +269,7 @@ export class DouyinChatObserver {
 
     const dedupKey = `${normalizeText(parsed.author)}::${normalizeText(parsed.text)}`;
     const prevTs = this.recentDedup.get(dedupKey);
-    if (prevTs && timestamp - prevTs < 12_000) return;
+    if (prevTs !== undefined && Math.abs(timestamp - prevTs) < 25_000) return;
 
     this.recentDedup.set(dedupKey, timestamp);
     if (this.recentDedup.size > 500) this.pruneDedup();

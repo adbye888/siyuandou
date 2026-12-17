@@ -937,4 +937,86 @@ pre.diag {
   color: #bfdbfe;
   font-weight: 600;
 }
+
+.btn-xs {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  border-radius: 5px;
+}
+
+.more-menu {
+  margin-top: 3px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.faq-collapse-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  font-size: 10.5px;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.faq-collapse-bar:hover {
+  border-color: rgba(134, 239, 172, 0.42);
+  color: #e2e8f0;
+}
+
+.diag-banner {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(217, 119, 6, 0.16);
+  color: #fde68a;
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.filter-drawer {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.console-summary-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  background: rgba(15, 23, 42, 0.72);
+  color: #e2e8f0;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.console-summary-bar:hover {
+  border-color: rgba(96, 165, 250, 0.55);
+}
+
+.console-summary-bar.expanded {
+  margin-bottom: 4px;
+}
 `;

@@ -31,6 +31,7 @@ import {
   parseConfigBundle,
   type AdminPermissions,
   type AiAnalysisScope,
+  type AiMemoryItem,
   type AssistantStateBundle,
   type CloudAiAnalysisJob,
   type CloudExtensionPackage,
@@ -886,6 +887,103 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           });
         const result = store.appendTopicRecords(records);
         sendJson(res, 200, { ok: true, acceptedCount: result.acceptedCount });
+        return;
+      }
+
+      if (pathname === '/api/client/live-products' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const user = store.findUserById(auth.claims.sub);
+        if (!user) {
+          sendJson(res, 401, { ok: false, error: '用户不存在' });
+          return;
+        }
+        const date = reqUrl.searchParams.get('date') || formatDateKey();
+        const storeIdParam = (reqUrl.searchParams.get('storeId') || '').trim();
+        const teamState = store.getTeamRawState().state;
+        const targetStore =
+          (storeIdParam ? teamState.stores.find((s) => s.id === storeIdParam) : undefined) ||
+          (user.boundStoreId ? teamState.stores.find((s) => s.id === user.boundStoreId) : undefined);
+
+        let rawList = store.queryLiveProducts({
+          date,
+          storeId: targetStore?.id || (storeIdParam || undefined),
+          storeName: targetStore?.name,
+        });
+        if (rawList.length === 0 && targetStore) {
+          rawList = store.queryLiveProducts({ date, storeName: targetStore.name });
+        }
+        const byProdKey = new Map<string, CloudLiveProductRecord>();
+        for (const item of rawList) {
+          const key = item.productId || `${item.linkIndex}_${item.title}`;
+          const prev = byProdKey.get(key);
+          if (!prev || (item.syncedAt || 0) >= (prev.syncedAt || 0)) {
+            byProdKey.set(key, item);
+          }
+        }
+        const products = [...byProdKey.values()]
+          .sort((a, b) => a.linkIndex - b.linkIndex)
+          .slice(0, 250);
+        sendJson(res, 200, { ok: true, date, products });
+        return;
+      }
+
+      if (pathname === '/api/client/ai-memory' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const user = store.findUserById(auth.claims.sub);
+        if (!user) {
+          sendJson(res, 401, { ok: false, error: '用户不存在' });
+          return;
+        }
+        const body = await readJsonBody<{
+          storeId?: string;
+          storeName?: string;
+          memory?: {
+            kind?: 'correction' | 'approved_example';
+            question?: string;
+            preferredAnswer?: string;
+            wrongAnswer?: string;
+            note?: string;
+          };
+        }>(req);
+        const question = String(body.memory?.question || '').trim().slice(0, 140);
+        const preferredAnswer = String(body.memory?.preferredAnswer || '').trim().slice(0, 240);
+        if (!question || !preferredAnswer) {
+          sendJson(res, 400, { ok: false, error: '问题和标准答复不能为空' });
+          return;
+        }
+        const item: AiMemoryItem = {
+          id: generateId('aimem'),
+          kind: body.memory?.kind === 'approved_example' ? 'approved_example' : 'correction',
+          question,
+          preferredAnswer,
+          wrongAnswer: body.memory?.wrongAnswer
+            ? String(body.memory.wrongAnswer).trim().slice(0, 240)
+            : undefined,
+          note: body.memory?.note ? String(body.memory.note).trim().slice(0, 120) : undefined,
+          createdAt: Date.now(),
+          createdBy: user.displayName || user.username,
+          enabled: true,
+        };
+        const result = store.appendStoreAiMemory(
+          {
+            storeId: body.storeId || user.boundStoreId,
+            storeName: body.storeName,
+          },
+          item,
+          user.displayName || user.username,
+        );
+        if (!result.ok) {
+          sendJson(res, 400, { ok: false, error: result.error || '保存 AI 纠错记忆失败' });
+          return;
+        }
+        const pushedClients = pushConfigToConnectedUsers({
+          sections: ['llmPrompts', 'stores'],
+          mode: 'overwrite',
+          pushedBy: user.displayName || user.username,
+        });
+        sendJson(res, 200, { ...result, item, pushedClients });
         return;
       }
 
