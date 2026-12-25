@@ -1,9 +1,13 @@
 import type {
   AdminPermissions,
   AiMemoryItem,
+  AsrAccountQuotas,
+  AsrRoutingConfig,
   AssistantStateBundle,
   BlockRule,
   CloudSyncConfig,
+  CloudUserPublic,
+  CloudUserRole,
   FaqItem,
   FilterConfig,
   IdleWarmupConfig,
@@ -21,6 +25,7 @@ import type {
   StoreMatchRules,
   StoreProfile,
   StreamKeepaliveConfig,
+  UserFeaturePermissions,
   WarmupTopicItem,
 } from './types.js';
 import { sanitizeWarmupAccountNicknames } from './warmup-filter.js';
@@ -110,12 +115,81 @@ export function normalizeAdminPermissions(
       canInspectScreen: true,
       canInspectTabs: true,
       inspectDouyinOnly: raw?.inspectDouyinOnly !== false,
+      canManageAudioScripts: true,
+      canManageAsrAccounts: true,
     };
   }
   return {
     canInspectScreen: Boolean(raw?.canInspectScreen),
     canInspectTabs: Boolean(raw?.canInspectTabs),
     inspectDouyinOnly: raw?.inspectDouyinOnly !== false,
+    canManageAudioScripts: raw?.canManageAudioScripts !== false,
+    canManageAsrAccounts: Boolean(raw?.canManageAsrAccounts),
+  };
+}
+
+export function normalizeUserFeaturePermissions(
+  raw: Partial<UserFeaturePermissions> | null | undefined,
+  role: CloudUserRole,
+  isSuperAdmin = false,
+): UserFeaturePermissions {
+  if (isSuperAdmin) {
+    return { canRecordLiveAudio: true };
+  }
+  if (role === 'admin') {
+    return {
+      canRecordLiveAudio: raw?.canRecordLiveAudio !== false,
+    };
+  }
+  return {
+    canRecordLiveAudio: Boolean(raw?.canRecordLiveAudio),
+  };
+}
+
+export function canUserRecordLiveAudio(user?: CloudUserPublic | null): boolean {
+  if (!user || !user.enabled) return false;
+  return normalizeUserFeaturePermissions(
+    user.featurePermissions,
+    user.role,
+    user.isSuperAdmin,
+  ).canRecordLiveAudio;
+}
+
+export function canAdminManageAudioScripts(user?: CloudUserPublic | null): boolean {
+  if (!user || !user.enabled || user.role !== 'admin') return false;
+  if (user.isSuperAdmin) return true;
+  return normalizeAdminPermissions(user.adminPermissions, false).canManageAudioScripts;
+}
+
+export function canAdminManageAsrAccounts(user?: CloudUserPublic | null): boolean {
+  if (!user || !user.enabled || user.role !== 'admin') return false;
+  if (user.isSuperAdmin) return true;
+  return normalizeAdminPermissions(user.adminPermissions, false).canManageAsrAccounts;
+}
+
+export function formatChinaMonthKey(ts = Date.now()): string {
+  const chinaDate = new Date(ts + 8 * 3600_000);
+  const year = chinaDate.getUTCFullYear();
+  const month = String(chinaDate.getUTCMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+export function createDefaultAsrAccountQuotas(): AsrAccountQuotas {
+  return {
+    flashMonthlyFreeSec: 18000,
+    flashExtraPackSec: 0,
+    recFileMonthlyFreeSec: 36000,
+    recFileExtraPackSec: 0,
+  };
+}
+
+export function createDefaultAsrRoutingConfig(): AsrRoutingConfig {
+  return {
+    strategy: 'priority_cascade',
+    warningThresholdPct: 85,
+    reserveBufferSec: 60,
+    maxSessionDurationMin: 180,
+    autoStopSilenceMin: 10,
   };
 }
 

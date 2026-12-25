@@ -616,6 +616,11 @@ export interface OperatorKpiSummary {
   }>;
 }
 
+export interface UserFeaturePermissions {
+  /** 允许在插件端开启直播间音频录制并提交转写（默认：管理员 true，员工 false） */
+  canRecordLiveAudio: boolean;
+}
+
 export interface AdminPermissions {
   /** 允许查看在线员工的浏览器画面（截图） */
   canInspectScreen: boolean;
@@ -623,6 +628,10 @@ export interface AdminPermissions {
   canInspectTabs: boolean;
   /** 仅限查看抖音页面（开启时非抖音页面由插件自动屏蔽，禁止查看） */
   inspectDouyinOnly: boolean;
+  /** 允许在后台查看/分析直播间录音逐字稿并生成优化话术（默认：管理员 true） */
+  canManageAudioScripts: boolean;
+  /** 允许管理腾讯云多账号 ASR 密钥、轮询策略与额度校准（默认：仅超管 true，普通管理员 false） */
+  canManageAsrAccounts: boolean;
 }
 
 export interface CloudInspectPolicy {
@@ -638,6 +647,7 @@ export interface CloudUserPublic {
   role: CloudUserRole;
   isSuperAdmin: boolean;
   adminPermissions?: AdminPermissions;
+  featurePermissions?: UserFeaturePermissions;
   enabled: boolean;
   boundStoreId?: string;
   notes?: string;
@@ -1019,6 +1029,7 @@ export type CloudWsServerMessage =
     }
   | { type: 'ONLINE_SNAPSHOT'; payload: CloudOnlineOperator[] }
   | { type: 'EVENT_LIVE'; payload: OperatorActionEvent }
+  | { type: 'USER_PERMISSIONS_UPDATED'; payload: { user: CloudUserPublic } }
   | { type: 'PONG'; payload?: number };
 
 export type CloudWsClientMessage =
@@ -1940,4 +1951,303 @@ export interface AutoExplainUiSnapshot {
   lastVerifyResult: VisionVerifyResult | null;
   logs: AutoExplainLogEntry[];
   videoReady: boolean;
+}
+
+// ============================================================================
+// Live Audio Recording, Multi-Account Tencent ASR & AI Script Studio
+// ============================================================================
+
+export type AsrEngineKind = 'flash' | 'rec_file';
+
+export type AsrRoutingStrategy =
+  | 'priority_cascade'
+  | 'flash_first_round_robin'
+  | 'balanced_round_robin';
+
+export type AsrAccountHealth = 'healthy' | 'warning' | 'exhausted' | 'auth_error' | 'disabled';
+
+export interface AsrAccountQuotas {
+  flashMonthlyFreeSec: number;
+  flashExtraPackSec: number;
+  recFileMonthlyFreeSec: number;
+  recFileExtraPackSec: number;
+}
+
+export interface AsrAccountMonthlyState {
+  monthKey: string;
+  flashUsedSec: number;
+  flashManualOffsetSec: number;
+  flashExhausted: boolean;
+  flashCooldownUntil?: number;
+  recFileUsedSec: number;
+  recFileManualOffsetSec: number;
+  recFileExhausted: boolean;
+  recFileCooldownUntil?: number;
+  authError?: string;
+  lastError?: {
+    code: string;
+    message: string;
+    engine: AsrEngineKind;
+    at: number;
+  };
+  lastSuccessAt?: number;
+}
+
+export interface AsrAccountPublic {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  notes?: string;
+  appId: string;
+  secretIdMasked: string;
+  hasSecretKey: boolean;
+  engines: {
+    flash: boolean;
+    recFile: boolean;
+  };
+  quotas: AsrAccountQuotas;
+  monthly: AsrAccountMonthlyState;
+  health: AsrAccountHealth;
+  flashTotalSec: number;
+  flashUsedTotalSec: number;
+  flashRemainingSec: number;
+  flashUsagePct: number;
+  recFileTotalSec: number;
+  recFileUsedTotalSec: number;
+  recFileRemainingSec: number;
+  recFileUsagePct: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AsrRoutingConfig {
+  strategy: AsrRoutingStrategy;
+  warningThresholdPct: number;
+  reserveBufferSec: number;
+  maxSessionDurationMin: number;
+  autoStopSilenceMin: number;
+}
+
+export type AudioRecordingMode = 'own_review' | 'competitor_deconstruct';
+
+export type AudioSessionStatus =
+  | 'recording'
+  | 'completed'
+  | 'stopped_quota_exhausted'
+  | 'stopped_silence'
+  | 'stopped_max_duration'
+  | 'failed';
+
+export interface AsrUsageLogEntry {
+  id: string;
+  timestamp: number;
+  monthKey: string;
+  sessionId: string;
+  userId: string;
+  displayName: string;
+  mode: AudioRecordingMode;
+  chunkIndex: number;
+  accountId: string;
+  accountName: string;
+  engine: AsrEngineKind;
+  audioDurationSec: number;
+  latencyMs: number;
+  ok: boolean;
+  failoverCount: number;
+  failoverReason?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface AsrPoolOverview {
+  monthKey: string;
+  generatedAt: number;
+  routing: AsrRoutingConfig;
+  accounts: AsrAccountPublic[];
+  summary: {
+    totalAccounts: number;
+    enabledAccounts: number;
+    healthyAccounts: number;
+    warningAccounts: number;
+    exhaustedAccounts: number;
+    authErrorAccounts: number;
+    totalFlashRemainingSec: number;
+    totalFlashQuotaSec: number;
+    totalRecFileRemainingSec: number;
+    totalRecFileQuotaSec: number;
+    totalRemainingSec: number;
+    totalUsedSecThisMonth: number;
+    todayUsedSec: number;
+    poolStatus: 'available' | 'warning' | 'exhausted';
+  };
+  recentLogs: AsrUsageLogEntry[];
+}
+
+export interface ClientAudioQuotaSummary {
+  status: 'available' | 'warning' | 'exhausted';
+  monthKey: string;
+  totalRemainingSec: number;
+  flashRemainingSec: number;
+  recFileRemainingSec: number;
+  activeAccountCount: number;
+  maxSessionDurationMin: number;
+  autoStopSilenceMin: number;
+}
+
+export interface AudioExplainingProductMeta {
+  linkIndex?: number;
+  linkNo: string;
+  productId?: string;
+  title?: string;
+}
+
+export interface AudioChunkRecord {
+  chunkIndex: number;
+  startOffsetSec: number;
+  endOffsetSec: number;
+  durationSec: number;
+  transcriptText: string;
+  editedText?: string;
+  explainingProduct?: AudioExplainingProductMeta;
+  asrAccountId: string;
+  asrAccountName: string;
+  asrEngine: AsrEngineKind;
+  failoverCount?: number;
+  failoverReason?: string;
+  latencyMs?: number;
+  status: 'transcribed' | 'edited' | 'failed';
+  createdAt: number;
+  updatedAt?: number;
+}
+
+export interface AudioSessionSummary {
+  id: string;
+  mode: AudioRecordingMode;
+  status: AudioSessionStatus;
+  createdByUserId: string;
+  createdByName: string;
+  storeId?: string;
+  storeName?: string;
+  competitorLabel?: string;
+  roomId: string;
+  roomTitle: string;
+  roomUrl?: string;
+  startedAt: number;
+  endedAt?: number;
+  totalDurationSec: number;
+  chunkCount: number;
+  totalCharCount: number;
+  explainingLinks: string[];
+  stopReason?: string;
+  updatedAt: number;
+}
+
+export interface AudioSessionRecord extends AudioSessionSummary {
+  chunks: AudioChunkRecord[];
+}
+
+export interface AudioScriptStructureItem {
+  stage: string;
+  originalExcerpt: string;
+  technique: string;
+  strengthOrIssue: string;
+}
+
+export interface AudioScriptDiagnosisItem {
+  category: string;
+  title: string;
+  detail: string;
+  evidence?: string;
+}
+
+export interface AudioRewrittenScriptItem {
+  id: string;
+  title: string;
+  productLinkNo?: string;
+  productName?: string;
+  scenarioTag: string;
+  durationHint: string;
+  scriptBody: string;
+  deliveryTips?: string;
+  comparisonFromOriginal?: string;
+  complianceWarnings?: string[];
+}
+
+export interface AudioScriptShortcutSuggestion {
+  id: string;
+  category: string;
+  title: string;
+  content: string;
+  reason?: string;
+}
+
+export interface AudioScriptAnalysisResult {
+  id: string;
+  sessionId: string;
+  mode: AudioRecordingMode;
+  pipelineMode: 'single_shot' | 'two_stage_map_reduce';
+  createdAt: number;
+  createdBy: string;
+  model: string;
+  llmProfileId?: string;
+  targetStoreId: string;
+  targetStoreName: string;
+  targetProductIds: string[];
+  selectedChunkIndexes: number[];
+  totalAudioDurationSec: number;
+  summary: string;
+  structureBreakdown: AudioScriptStructureItem[];
+  diagnosis: AudioScriptDiagnosisItem[];
+  rewrittenScripts: AudioRewrittenScriptItem[];
+  suggestedFaqs: AiFaqSuggestion[];
+  suggestedShortcuts: AudioScriptShortcutSuggestion[];
+  blockedComplianceCount: number;
+  appliedAt?: number;
+  appliedBy?: string;
+}
+
+export interface AudioScriptAnalysisJob {
+  id: string;
+  sessionId: string;
+  mode: AudioRecordingMode;
+  status: 'running' | 'success' | 'failed';
+  progress: number;
+  stage: string;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  result?: AudioScriptAnalysisResult;
+  error?: string;
+}
+
+export interface AudioRecordingStateSnapshot {
+  phase: 'idle' | 'starting' | 'recording' | 'stopping';
+  sessionId?: string;
+  mode?: AudioRecordingMode;
+  storeId?: string;
+  storeName?: string;
+  competitorLabel?: string;
+  targetTabId?: number;
+  targetTabTitle?: string;
+  roomId?: string;
+  roomTitle?: string;
+  startedAt?: number;
+  elapsedSec: number;
+  chunkCount: number;
+  uploadedChunks: number;
+  mutedMonitor: boolean;
+  rmsLevel: number;
+  silenceWarning: boolean;
+  explainingProduct?: AudioExplainingProductMeta;
+  recentTranscripts: Array<{
+    chunkIndex: number;
+    text: string;
+    engine: AsrEngineKind;
+    accountName: string;
+    at: number;
+  }>;
+  lastError?: string;
+  stopReason?: string;
+  updatedAt: number;
 }

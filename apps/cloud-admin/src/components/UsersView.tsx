@@ -23,11 +23,7 @@ interface UsersViewProps {
   onNotify: (msg: string, err?: boolean) => void;
 }
 
-const DEFAULT_CREATE_ADMIN_PERMS: AdminPermissions = {
-  canInspectScreen: false,
-  canInspectTabs: false,
-  inspectDouyinOnly: true,
-};
+const DEFAULT_CREATE_ADMIN_PERMS: AdminPermissions = normalizeAdminPermissions(undefined, false);
 
 export function UsersView({
   currentUser,
