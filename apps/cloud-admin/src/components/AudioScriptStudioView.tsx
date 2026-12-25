@@ -250,11 +250,15 @@ export function AudioScriptStudioView({
   }, [targetStoreId, activeSession, teamState?.activeStoreId, stores]);
 
   const loadTeamConfig = useCallback(async () => {
-    const res = await cloudAdminApi.getTeamConfig();
-    if (res.ok && res.state) {
-      setTeamState(res.state);
+    try {
+      const res = await cloudAdminApi.getTeamConfig();
+      if (res.ok && res.state) {
+        setTeamState(res.state);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '加载团队配置失败', true);
     }
-  }, []);
+  }, [onNotify]);
 
   const loadSessions = useCallback(async () => {
     if (!canScripts) return;
@@ -278,6 +282,8 @@ export function AudioScriptStudioView({
       } else {
         onNotify(res.error || '加载录音记录失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '加载录音记录失败', true);
     } finally {
       setLoadingSessions(false);
     }
@@ -317,6 +323,11 @@ export function AudioScriptStudioView({
           const running = jobsRes.jobs.find((j) => j.status === 'running');
           setAnalyzeJob(running || null);
         }
+      } catch (err) {
+        if (seq === detailRequestSeqRef.current) {
+          setActiveSession(null);
+          onNotify(err instanceof Error ? err.message : '加载录音详情失败', true);
+        }
       } finally {
         if (seq === detailRequestSeqRef.current) {
           setLoadingDetail(false);
@@ -340,6 +351,8 @@ export function AudioScriptStudioView({
       } else {
         onNotify(res.error || '加载 AI 脚本库失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '加载 AI 脚本库失败', true);
     } finally {
       setLoadingAnalyses(false);
     }
@@ -371,30 +384,47 @@ export function AudioScriptStudioView({
     }
   }, [selectedSessionId, loadSessionDetail]);
 
-  // Poll running analysis job
+  // Poll running analysis job sequentially (no overlapping intervals or 1s toast storms)
   useEffect(() => {
     if (!analyzeJob || analyzeJob.status !== 'running') return;
     const jobId = analyzeJob.id;
     let cancelled = false;
+    let timer: number | undefined;
+    let consecutiveErrors = 0;
+
+    const scheduleNext = () => {
+      if (!cancelled) {
+        timer = window.setTimeout(() => {
+          void poll();
+        }, 1000);
+      }
+    };
 
     const poll = async () => {
       try {
         const res = await cloudAdminApi.getAudioAnalyzeJob(jobId);
         if (cancelled) return;
         if (!res.ok || !res.job) {
-          setAnalyzeJob((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  status: 'failed',
-                  stage: '分析任务查询失败',
-                  error: res.error || '任务不存在，可能服务端已重启',
-                }
-              : prev,
-          );
-          onNotify(res.error || 'AI 拆解任务查询失败', true);
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 3) {
+            const errMsg = res.error || 'AI 拆解任务查询失败，已停止轮询';
+            setAnalyzeJob((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: 'failed',
+                    stage: '分析任务查询失败',
+                    error: errMsg,
+                  }
+                : prev,
+            );
+            onNotify(errMsg, true);
+            return;
+          }
+          scheduleNext();
           return;
         }
+        consecutiveErrors = 0;
         const job = res.job;
         setAnalyzeJob(job);
         if (job.status === 'success' && job.result) {
@@ -403,20 +433,42 @@ export function AudioScriptStudioView({
           setSelectedAnalysisId(report.id);
           setSubTab('analyses');
           onNotify('AI 话术拆解完成，已自动生成合规口播脚本');
-        } else if (job.status === 'failed') {
-          onNotify(job.error || 'AI 话术拆解失败', true);
+          return;
         }
+        if (job.status === 'failed') {
+          onNotify(job.error || 'AI 话术拆解失败', true);
+          return;
+        }
+        scheduleNext();
       } catch (err) {
         if (cancelled) return;
-        onNotify(err instanceof Error ? err.message : '查询拆解进度失败', true);
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 3) {
+          const errMsg =
+            err instanceof Error ? err.message : '查询拆解进度连续失败，请稍后刷新重试';
+          setAnalyzeJob((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'failed',
+                  stage: '分析任务查询失败',
+                  error: errMsg,
+                }
+              : prev,
+          );
+          onNotify(errMsg, true);
+          return;
+        }
+        scheduleNext();
       }
     };
 
     void poll();
-    const timer = window.setInterval(() => void poll(), 1000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
     };
   }, [analyzeJob?.id, analyzeJob?.status, onNotify]);
 
@@ -506,6 +558,8 @@ export function AudioScriptStudioView({
       } else {
         onNotify(res.error || '保存逐字稿校对失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存逐字稿校对失败', true);
     } finally {
       setSavingChunk(false);
     }
@@ -545,6 +599,8 @@ export function AudioScriptStudioView({
       } else {
         onNotify(res.error || '启动 AI 拆解任务失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '启动 AI 拆解任务失败', true);
     } finally {
       setStartingAnalyze(false);
     }
@@ -567,6 +623,8 @@ export function AudioScriptStudioView({
           } else {
             onNotify(res.error || '删除失败', true);
           }
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : '删除录音记录失败', true);
         } finally {
           setConfirmBusy(false);
         }
@@ -591,6 +649,8 @@ export function AudioScriptStudioView({
           } else {
             onNotify(res.error || '删除失败', true);
           }
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : '删除 AI 拆解报告失败', true);
         } finally {
           setConfirmBusy(false);
         }
@@ -648,6 +708,8 @@ export function AudioScriptStudioView({
       } else {
         onNotify(res.error || '导入店铺知识库失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '导入店铺知识库失败', true);
     } finally {
       setApplyingLibrary(false);
     }

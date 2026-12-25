@@ -602,17 +602,30 @@ async function handleAdminAudioRoutes(ctx: AudioRoutesContext): Promise<boolean>
 
     const body = await readJsonBody<{
       storeId?: string;
-      faqIndexes?: number[];
-      shortcutIndexes?: number[];
+      faqIndexes?: unknown;
+      shortcutIndexes?: unknown;
       pushToClients?: boolean;
     }>(req);
+
+    if (
+      (body.faqIndexes !== undefined && !Array.isArray(body.faqIndexes)) ||
+      (body.shortcutIndexes !== undefined && !Array.isArray(body.shortcutIndexes))
+    ) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'faqIndexes / shortcutIndexes 必须为数组',
+      });
+      return true;
+    }
 
     const applied = store.applyAudioSuggestionsToStore(
       {
         analysis,
         storeId: body.storeId,
-        faqIndexes: Array.isArray(body.faqIndexes) ? body.faqIndexes : undefined,
-        shortcutIndexes: Array.isArray(body.shortcutIndexes) ? body.shortcutIndexes : undefined,
+        faqIndexes: Array.isArray(body.faqIndexes) ? (body.faqIndexes as number[]) : undefined,
+        shortcutIndexes: Array.isArray(body.shortcutIndexes)
+          ? (body.shortcutIndexes as number[])
+          : undefined,
       },
       actor.user.displayName || actor.user.username,
     );

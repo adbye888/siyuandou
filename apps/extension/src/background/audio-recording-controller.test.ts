@@ -958,4 +958,250 @@ describe('AudioRecordingController', () => {
       }
     }
   });
+
+  it('returns needsDesktopPicker cleanly in idle on tabCapture failure when preferSidePanelDesktopPicker is true, then succeeds with preAcquiredStreamId', async () => {
+    const activeTab = {
+      id: 601,
+      url: 'https://live.douyin.com/777888',
+      title: '抖音直播间',
+    };
+    const h = createHarness({
+      activeTab,
+      tabCaptureError: new Error('Extension has not been invoked for the current page'),
+    });
+
+    const first = await h.controller.start({
+      mode: 'own_review',
+      preferSidePanelDesktopPicker: true,
+    });
+
+    expect(first.ok).toBe(false);
+    expect(first.needsDesktopPicker).toBe(true);
+    expect(first.state.phase).toBe('idle');
+    expect(first.error).toContain('勾选标签页并共享音频');
+    expect(h.chooseDesktopMedia).not.toHaveBeenCalled();
+    expect(h.fetchMock).not.toHaveBeenCalled();
+
+    const retry = await h.controller.start({
+      mode: 'own_review',
+      preferSidePanelDesktopPicker: true,
+      preAcquiredStreamId: { streamId: 'sidepanel_origin_stream_99', mediaSource: 'desktop' },
+    });
+
+    expect(retry.ok).toBe(true);
+    expect(retry.state.phase).toBe('recording');
+    const startCmd = h.offscreenCommands.find((c) => c.type === 'OFFSCREEN_START_RECORDING');
+    expect(startCmd?.payload).toMatchObject({
+      streamId: 'sidepanel_origin_stream_99',
+      mediaSource: 'desktop',
+    });
+  });
+
+  it('never wedges in stopping when stop(manual) interleaves with handleQuotaExhaustedDuringUpload', async () => {
+    let resolveFinish!: (resp: Response) => void;
+    const finishBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: { id: 'sess_race_429', startedAt: 1000 },
+            quotaSummary: {
+              status: 'warning',
+              monthKey: '2026-12',
+              totalRemainingSec: 60,
+              flashRemainingSec: 60,
+              recFileRemainingSec: 0,
+              activeAccountCount: 1,
+              maxSessionDurationMin: 180,
+              autoStopSilenceMin: 10,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/chunks')) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            code: 'ASR_POOL_EXHAUSTED',
+            error: '本月额度已耗尽',
+          }),
+          { status: 429 },
+        );
+      }
+      if (url.includes('/finish')) {
+        finishBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Promise<Response>((resolve) => {
+          resolveFinish = resolve;
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const h = createHarness({ fetchImpl: fetchSpy });
+    const started = await h.controller.start({ mode: 'own_review' });
+    expect(started.ok).toBe(true);
+
+    const chunkPromise = h.controller.handleChunkFromOffscreen({
+      chunkIndex: 0,
+      startOffsetSec: 0,
+      endOffsetSec: 60,
+      durationSec: 60,
+      wavBase64: 'UklGRg==',
+    });
+
+    await vi.waitFor(() => {
+      expect(typeof resolveFinish).toBe('function');
+    });
+
+    const manualStopPromise = h.controller.stop('manual');
+    resolveFinish(
+      new Response(JSON.stringify({ ok: true, session: { id: 'sess_race_429' } }), {
+        status: 200,
+      }),
+    );
+
+    const [, stopRes] = await Promise.all([chunkPromise, manualStopPromise]);
+    expect(stopRes.ok).toBe(true);
+    expect(stopRes.state.phase).toBe('idle');
+    expect(h.controller.getState().phase).toBe('idle');
+    expect(h.controller.getState().stopReason).toBe('quota_exhausted');
+    expect(finishBodies).toHaveLength(1);
+    expect(finishBodies[0]?.status).toBe('stopped_quota_exhausted');
+  });
+
+  it('hydrates cold controller in handleLevelFromOffscreen and updates rmsLevel/elapsedSec/silenceWarning', async () => {
+    const storageMap = new Map<string, unknown>([
+      [
+        AUDIO_RECORDING_STATE_STORAGE_KEY,
+        {
+          phase: 'recording',
+          sessionId: 'sess_cold_lvl',
+          mode: 'own_review',
+          elapsedSec: 12,
+          chunkCount: 0,
+          uploadedChunks: 0,
+          mutedMonitor: false,
+          rmsLevel: 0.01,
+          silenceWarning: false,
+          recentTranscripts: [],
+          updatedAt: 500,
+        },
+      ],
+    ]);
+
+    const coldController = new AudioRecordingController({
+      sessionStorage: {
+        get: async (keys) => {
+          const list = Array.isArray(keys) ? keys : [keys];
+          const out: Record<string, unknown> = {};
+          for (const k of list) {
+            if (storageMap.has(k)) out[k] = storageMap.get(k);
+          }
+          return out;
+        },
+        set: async (items) => {
+          for (const [k, v] of Object.entries(items)) storageMap.set(k, v);
+        },
+      },
+      tabCapture: { getMediaStreamId: vi.fn(async () => 's1') },
+      desktopCapture: { chooseDesktopMedia: vi.fn() },
+      offscreen: {
+        ensureCreated: vi.fn(async () => undefined),
+        hasDocument: vi.fn(async () => true),
+        sendCommand: vi.fn(async () => ({ ok: true })) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'],
+      },
+      tabs: { queryActive: vi.fn(async () => null) },
+      fetch: vi.fn() as unknown as typeof fetch,
+      getAuth: vi.fn(async () => ({ serverUrl: '', token: '', user: makeUser(true) })),
+      retryDelaysMs: [0, 0],
+    });
+
+    await coldController.handleLevelFromOffscreen({
+      rmsLevel: 0.42,
+      elapsedSec: 38,
+      silenceWarning: true,
+    });
+
+    const state = coldController.getState();
+    expect(state.phase).toBe('recording');
+    expect(state.rmsLevel).toBe(0.42);
+    expect(state.elapsedSec).toBe(38);
+    expect(state.silenceWarning).toBe(true);
+  });
+
+  it('treats generic HTTP 429 without ASR_POOL_EXHAUSTED as retryable transient failure without stopping recording', async () => {
+    let chunkAttempts = 0;
+    const finishCalls: string[] = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: { id: 'sess_generic_429', startedAt: 1000 },
+            quotaSummary: {
+              status: 'available',
+              monthKey: '2026-12',
+              totalRemainingSec: 18000,
+              flashRemainingSec: 18000,
+              recFileRemainingSec: 36000,
+              activeAccountCount: 1,
+              maxSessionDurationMin: 180,
+              autoStopSilenceMin: 10,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/chunks')) {
+        chunkAttempts += 1;
+        if (chunkAttempts <= 2) {
+          return new Response(JSON.stringify({ ok: false, error: 'Too Many Requests' }), {
+            status: 429,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            chunk: {
+              chunkIndex: 0,
+              transcriptText: '通用429重试成功',
+              asrAccountName: '主账号',
+              asrEngine: 'flash',
+              status: 'transcribed',
+              createdAt: 3000,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/finish')) {
+        finishCalls.push(url);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const h = createHarness({ fetchImpl: fetchSpy });
+    const started = await h.controller.start({ mode: 'own_review' });
+    expect(started.ok).toBe(true);
+
+    await h.controller.handleChunkFromOffscreen({
+      chunkIndex: 0,
+      startOffsetSec: 0,
+      endOffsetSec: 60,
+      durationSec: 60,
+      wavBase64: 'UklGRg==',
+    });
+
+    expect(chunkAttempts).toBe(3);
+    expect(finishCalls).toHaveLength(0);
+    const state = h.controller.getState();
+    expect(state.phase).toBe('recording');
+    expect(state.uploadedChunks).toBe(1);
+    expect(state.recentTranscripts[0]?.text).toBe('通用429重试成功');
+  });
 });

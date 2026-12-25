@@ -480,4 +480,58 @@ describe('AsrPoolManager multi-account routing, monthly reset, and failover', ()
     expect(delRes.text).toBe('已完成');
     expect(mgr2.listPublicAccounts()).toHaveLength(0);
   });
+
+  it('computes getClientQuotaSummary without scanning JSONL logs and includes manualOffsetSec in summary.totalUsedSecThisMonth', async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), 'asr-pool-summary-'));
+    tempDirs.push(dir);
+    const executor = vi.fn().mockResolvedValue({
+      ok: true,
+      engine: 'flash',
+      text: '测试',
+      audioDurationSec: 45,
+      latencyMs: 20,
+    });
+    const mgr = new AsrPoolManager(dir, 'master-secret', { executor });
+    const created = mgr.createAccount({
+      name: '统计测试号',
+      appId: '1001',
+      secretId: 'AKIDSUM1111',
+      secretKey: 'SECRET_SUM',
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    await mgr.transcribeWithFailover(generateSilentWav16k(1), {
+      sessionId: 's-sum',
+      userId: 'u1',
+      displayName: '管理员',
+      mode: 'own_review',
+      chunkIndex: 0,
+    });
+
+    mgr.calibrateAccount(created.account.id, {
+      flashManualOffsetSec: 120,
+      recFileManualOffsetSec: 300,
+    });
+
+    const overview = mgr.getOverview();
+    expect(overview.accounts[0].flashUsedTotalSec).toBe(165);
+    expect(overview.accounts[0].recFileUsedTotalSec).toBe(300);
+    expect(overview.summary.totalUsedSecThisMonth).toBe(465);
+
+    const readLogsSpy = vi.spyOn(
+      mgr as unknown as { readMonthlyLogs: (monthKey: string) => unknown[] },
+      'readMonthlyLogs',
+    );
+    const quotaSummary = mgr.getClientQuotaSummary();
+    expect(readLogsSpy).not.toHaveBeenCalled();
+    expect(quotaSummary).toMatchObject({
+      status: overview.summary.poolStatus,
+      monthKey: overview.monthKey,
+      totalRemainingSec: overview.summary.totalRemainingSec,
+      flashRemainingSec: overview.summary.totalFlashRemainingSec,
+      recFileRemainingSec: overview.summary.totalRecFileRemainingSec,
+      activeAccountCount: overview.summary.healthyAccounts + overview.summary.warningAccounts,
+    });
+  });
 });

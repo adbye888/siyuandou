@@ -3430,13 +3430,15 @@ chrome.runtime.onConnect.addListener((port) => {
         // port may have closed
       }
     }
-    if (audioRecordingController.getState().phase === 'recording') {
-      try {
-        port.postMessage({ type: 'AUDIO_RECORDING_KEEPALIVE_GUARD', payload: { active: true } });
-      } catch {
-        // port may have closed
+    void audioRecordingController.ensureHydrated().then(() => {
+      if (audioRecordingController.getState().phase === 'recording') {
+        try {
+          port.postMessage({ type: 'AUDIO_RECORDING_KEEPALIVE_GUARD', payload: { active: true } });
+        } catch {
+          // port may have closed
+        }
       }
-    }
+    });
 
     void ensureBridgeSocket();
 

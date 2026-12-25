@@ -803,6 +803,31 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
         expect(analysesRes.status).toBe(200);
         expect(analysesRes.body.analyses.some((a) => a.id === analysisId)).toBe(true);
 
+        // Non-array faqIndexes / shortcutIndexes must return 400
+        const badFaqIdxRes = await apiRequest<{ ok: boolean; error: string }>(
+          `${base}/api/admin/audio/analyses/${analysisId}/apply-to-library`,
+          {
+            method: 'POST',
+            token: normalAdminToken,
+            body: JSON.stringify({ storeId: activeStoreId, faqIndexes: '0' }),
+          },
+        );
+        expect(badFaqIdxRes.status).toBe(400);
+        expect(badFaqIdxRes.body.ok).toBe(false);
+        expect(badFaqIdxRes.body.error).toContain('数组');
+
+        const badShortcutIdxRes = await apiRequest<{ ok: boolean; error: string }>(
+          `${base}/api/admin/audio/analyses/${analysisId}/apply-to-library`,
+          {
+            method: 'POST',
+            token: normalAdminToken,
+            body: JSON.stringify({ storeId: activeStoreId, shortcutIndexes: 123 }),
+          },
+        );
+        expect(badShortcutIdxRes.status).toBe(400);
+        expect(badShortcutIdxRes.body.ok).toBe(false);
+        expect(badShortcutIdxRes.body.error).toContain('数组');
+
         // Add '包退全款' to forbiddenPhrases BEFORE apply-to-library to test server-side re-validation
         await apiRequest(`${base}/api/admin/config`, {
           method: 'PUT',

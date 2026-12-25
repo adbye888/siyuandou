@@ -30,6 +30,7 @@ export interface AudioRecordingStartParams {
   storeName?: string;
   competitorLabel?: string;
   mutedMonitor?: boolean;
+  preferSidePanelDesktopPicker?: boolean;
   preAcquiredStreamId?: {
     streamId: string;
     mediaSource: 'desktop';
@@ -173,9 +174,11 @@ export class AudioRecordingController {
   private startPromise: Promise<{
     ok: boolean;
     error?: string;
+    needsDesktopPicker?: boolean;
     state: ExtensionAudioRecordingState;
   }> | null = null;
   private stopPromise: Promise<{ ok: boolean; state: ExtensionAudioRecordingState }> | null = null;
+  private quotaStopPromise: Promise<void> | null = null;
   private uploadQueue: Promise<void> = Promise.resolve();
   private quotaExhaustedStopTriggered = false;
   private latestExplainingProduct: AudioExplainingProductMeta | undefined;
@@ -315,7 +318,12 @@ export class AudioRecordingController {
 
   async start(
     params: AudioRecordingStartParams,
-  ): Promise<{ ok: boolean; error?: string; state: ExtensionAudioRecordingState }> {
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    needsDesktopPicker?: boolean;
+    state: ExtensionAudioRecordingState;
+  }> {
     if (this.inFlightTransition) {
       return { ok: false, error: '操作进行中，请稍候', state: this.getState() };
     }
@@ -347,7 +355,12 @@ export class AudioRecordingController {
   private async runStart(
     params: AudioRecordingStartParams,
     gen: number,
-  ): Promise<{ ok: boolean; error?: string; state: ExtensionAudioRecordingState }> {
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    needsDesktopPicker?: boolean;
+    state: ExtensionAudioRecordingState;
+  }> {
     let acquiredTabId: number | undefined;
     let createdSessionId: string | undefined;
     let offscreenStarted = false;
@@ -478,6 +491,20 @@ export class AudioRecordingController {
           streamId = await this.deps.tabCapture.getMediaStreamId({ targetTabId: activeTab.id });
           mediaSource = 'tab';
         } catch {
+          if (params.preferSidePanelDesktopPicker) {
+            const abortAfterStream = this.getStartAbortInfo(gen);
+            if (abortAfterStream) return abortAndCleanup(abortAfterStream);
+            const msg = '当前页面需通过浏览器选择标签页音频，请在弹窗中勾选标签页并共享音频';
+            const state = await this.persistState({
+              phase: 'idle',
+              sessionId: undefined,
+              targetTabId: undefined,
+              rmsLevel: 0,
+              silenceWarning: false,
+              lastError: msg,
+            });
+            return { ok: false, needsDesktopPicker: true, error: msg, state };
+          }
           const picked = await this.chooseDesktopTabStream(activeTab);
           streamId = picked.streamId;
           if (picked.error) streamAcquireError = picked.error;
@@ -685,10 +712,31 @@ export class AudioRecordingController {
     });
   }
 
+  private async normalizeToIdleState(): Promise<void> {
+    if (this.state.phase !== 'idle') {
+      await this.persistState({
+        phase: 'idle',
+        sessionId: undefined,
+        targetTabId: undefined,
+        rmsLevel: 0,
+        silenceWarning: false,
+      });
+    }
+  }
+
   async stop(
     reason: AudioRecordingStopReason = 'manual',
     alertMessage?: string,
   ): Promise<{ ok: boolean; state: ExtensionAudioRecordingState }> {
+    if (this.quotaStopPromise) {
+      try {
+        await this.quotaStopPromise;
+      } catch {
+        // ignore
+      }
+      await this.normalizeToIdleState();
+      return { ok: true, state: this.getState() };
+    }
     if (this.inFlightTransition === 'starting' && this.startPromise) {
       this.pendingStartAbort = {
         generation: this.startGeneration,
@@ -706,6 +754,15 @@ export class AudioRecordingController {
 
     await this.ensureHydrated();
 
+    if (this.quotaStopPromise) {
+      try {
+        await this.quotaStopPromise;
+      } catch {
+        // ignore
+      }
+      await this.normalizeToIdleState();
+      return { ok: true, state: this.getState() };
+    }
     if (this.inFlightTransition === 'starting' && this.startPromise) {
       this.pendingStartAbort = {
         generation: this.startGeneration,
@@ -747,6 +804,19 @@ export class AudioRecordingController {
     const explainingSnapshot =
       currentMode === 'own_review' ? this.state.explainingProduct : undefined;
 
+    if (this.quotaExhaustedStopTriggered || this.quotaStopPromise) {
+      try {
+        if (this.quotaStopPromise) {
+          await this.quotaStopPromise;
+        }
+        await this.uploadQueue;
+      } catch {
+        // ignore
+      }
+      await this.normalizeToIdleState();
+      return { ok: true, state: this.getState() };
+    }
+
     await this.persistState({ phase: 'stopping' });
 
     const stopRes = await this.deps.offscreen
@@ -760,9 +830,17 @@ export class AudioRecordingController {
       this.enqueueChunkUpload(stopRes.flushedChunk, explainingSnapshot);
     }
 
-    await this.uploadQueue;
+    try {
+      if (this.quotaStopPromise) {
+        await this.quotaStopPromise;
+      }
+      await this.uploadQueue;
+    } catch {
+      // ignore
+    }
 
     if (this.quotaExhaustedStopTriggered) {
+      await this.normalizeToIdleState();
       return { ok: true, state: this.getState() };
     }
 
@@ -818,6 +896,7 @@ export class AudioRecordingController {
   }
 
   async handleLevelFromOffscreen(payload: OffscreenAudioLevelPayload): Promise<void> {
+    await this.ensureHydrated();
     if (this.state.phase !== 'recording') return;
     const now = Date.now();
     const shouldWriteStorage = now - this.lastLevelPersistAt >= 5000;
@@ -980,19 +1059,7 @@ export class AudioRecordingController {
           return;
         }
 
-        if (resp.status === 429) {
-          await this.handleQuotaExhaustedDuringUpload(
-            base,
-            auth.token,
-            sessionId,
-            targetTabId,
-            data.error || '云端 ASR 额度受限，录音已自动停止',
-            data.quotaSummary,
-          );
-          return;
-        }
-
-        if ((resp.status === 503 || resp.status >= 500) && attempt < maxAttempts - 1) {
+        if ((resp.status === 429 || resp.status === 503 || resp.status >= 500) && attempt < maxAttempts - 1) {
           await sleep(this.retryDelaysMs[attempt] ?? 800);
           continue;
         }
@@ -1047,42 +1114,53 @@ export class AudioRecordingController {
     alertMsg: string,
     quotaSummary?: ClientAudioQuotaSummary,
   ): Promise<void> {
-    this.quotaExhaustedStopTriggered = true;
-    try {
-      await this.deps.offscreen.sendCommand('OFFSCREEN_STOP_RECORDING', { flush: false });
-    } catch {
-      // ignore
+    if (this.quotaStopPromise) {
+      return this.quotaStopPromise;
     }
-    await this.finishSessionOnServer(
-      base,
-      token,
-      sessionId,
-      'stopped_quota_exhausted',
-      'quota_exhausted',
-    );
-    if (targetTabId !== undefined) {
+    this.quotaExhaustedStopTriggered = true;
+    const exec = (async () => {
       try {
-        await this.deps.notifyKeepaliveGuard?.(targetTabId, false);
+        await this.deps.offscreen.sendCommand('OFFSCREEN_STOP_RECORDING', { flush: false });
       } catch {
         // ignore
       }
-    }
-    try {
-      await this.deps.offscreen.close?.();
-    } catch {
-      // ignore
-    }
-    await this.persistState({
-      phase: 'idle',
-      sessionId: undefined,
-      targetTabId: undefined,
-      rmsLevel: 0,
-      silenceWarning: false,
-      stopReason: 'quota_exhausted',
-      lastError: alertMsg,
-      lastAlert: alertMsg,
-      ...(quotaSummary ? { quotaSummary } : {}),
+      await this.finishSessionOnServer(
+        base,
+        token,
+        sessionId,
+        'stopped_quota_exhausted',
+        'quota_exhausted',
+      );
+      if (targetTabId !== undefined) {
+        try {
+          await this.deps.notifyKeepaliveGuard?.(targetTabId, false);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        await this.deps.offscreen.close?.();
+      } catch {
+        // ignore
+      }
+      await this.persistState({
+        phase: 'idle',
+        sessionId: undefined,
+        targetTabId: undefined,
+        rmsLevel: 0,
+        silenceWarning: false,
+        stopReason: 'quota_exhausted',
+        lastError: alertMsg,
+        lastAlert: alertMsg,
+        ...(quotaSummary ? { quotaSummary } : {}),
+      });
+    })().finally(() => {
+      if (this.quotaStopPromise === exec) {
+        this.quotaStopPromise = null;
+      }
     });
+    this.quotaStopPromise = exec;
+    return exec;
   }
 
   private async finishSessionOnServer(

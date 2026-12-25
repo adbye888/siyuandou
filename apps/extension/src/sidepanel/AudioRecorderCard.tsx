@@ -15,7 +15,11 @@ interface AudioRecorderCardProps {
   cloudStatus: CloudClientStatus | null;
   stores: StoreProfile[];
   activeStoreId: string;
-  onStart: (params: AudioRecordingStartParams) => Promise<{ ok: boolean; error?: string }>;
+  onStart: (params: AudioRecordingStartParams) => Promise<{
+    ok: boolean;
+    error?: string;
+    needsDesktopPicker?: boolean;
+  }>;
   onStop: () => Promise<void>;
   onToggleMute: (muted: boolean) => Promise<void>;
   onRefreshQuota: () => Promise<void>;
@@ -155,6 +159,22 @@ export function AudioRecorderCard({
 
   const handleStartClick = async () => {
     setLocalError(null);
+    if (recordingState.quotaSummary?.status === 'exhausted') {
+      const msg = '云端 ASR 本月可用额度已耗尽，无法开启录制';
+      setLocalError(msg);
+      onNotify?.(msg, true);
+      return;
+    }
+
+    const baseParams: AudioRecordingStartParams = {
+      mode,
+      storeId: mode === 'own_review' ? activeStore?.id : undefined,
+      storeName: mode === 'own_review' ? activeStore?.name : undefined,
+      competitorLabel: mode === 'competitor_deconstruct' ? competitorLabel.trim() : undefined,
+      mutedMonitor,
+      preferSidePanelDesktopPicker: true,
+    };
+
     let preAcquiredStreamId: AudioRecordingStartParams['preAcquiredStreamId'];
 
     try {
@@ -169,8 +189,9 @@ export function AudioRecorderCard({
         typeof chrome.desktopCapture?.chooseDesktopMedia === 'function'
       ) {
         setPickingStream(true);
-        const picked = await pickDesktopTabAudioStream();
-        setPickingStream(false);
+        const picked = await pickDesktopTabAudioStream().finally(() => {
+          setPickingStream(false);
+        });
         if (!picked.streamId) {
           const msg = picked.error || '已取消选择录制标签页';
           setLocalError(msg);
@@ -186,14 +207,38 @@ export function AudioRecorderCard({
       setPickingStream(false);
     }
 
-    await onStart({
-      mode,
-      storeId: mode === 'own_review' ? activeStore?.id : undefined,
-      storeName: mode === 'own_review' ? activeStore?.name : undefined,
-      competitorLabel: mode === 'competitor_deconstruct' ? competitorLabel.trim() : undefined,
-      mutedMonitor,
+    const firstRes = await onStart({
+      ...baseParams,
       ...(preAcquiredStreamId ? { preAcquiredStreamId } : {}),
     });
+
+    if (!firstRes.ok && firstRes.needsDesktopPicker) {
+      if (
+        typeof chrome !== 'undefined' &&
+        typeof chrome.desktopCapture?.chooseDesktopMedia === 'function'
+      ) {
+        setPickingStream(true);
+        const picked = await pickDesktopTabAudioStream().finally(() => {
+          setPickingStream(false);
+        });
+        if (!picked.streamId) {
+          const msg = picked.error || '已取消选择录制标签页';
+          setLocalError(msg);
+          onNotify?.(msg, true);
+          return;
+        }
+        await onStart({
+          ...baseParams,
+          preAcquiredStreamId: {
+            streamId: picked.streamId,
+            mediaSource: 'desktop',
+          },
+        });
+      } else if (firstRes.error) {
+        setLocalError(firstRes.error);
+        onNotify?.(firstRes.error, true);
+      }
+    }
   };
 
   return (
@@ -344,9 +389,9 @@ export function AudioRecorderCard({
             </div>
           )}
 
-          {(recordingState.lastAlert || recordingState.lastError || localError) && (
+          {(recordingState.lastAlert || localError || recordingState.lastError) && (
             <div className="sp-rec-alert danger">
-              {recordingState.lastAlert || recordingState.lastError || localError}
+              {recordingState.lastAlert || localError || recordingState.lastError}
             </div>
           )}
 

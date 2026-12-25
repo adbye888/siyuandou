@@ -172,6 +172,8 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
       } else {
         onNotify(res.error || '读取腾讯云 ASR 池状态失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '读取腾讯云 ASR 池状态失败', true);
     } finally {
       setLoading(false);
     }
@@ -207,6 +209,8 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
       } else {
         onNotify(res.error || '保存调度配置失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存调度配置失败', true);
     } finally {
       setSavingRouting(false);
     }
@@ -291,18 +295,24 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
           onNotify(res.error || '新增 ASR 账号失败', true);
         }
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存 ASR 账号失败', true);
     } finally {
       setSavingAccount(false);
     }
   };
 
   const handleToggleEnabled = async (acc: AsrAccountPublic) => {
-    const res = await cloudAdminApi.updateAsrAccount(acc.id, { enabled: !acc.enabled });
-    if (res.ok && res.overview) {
-      setOverview(res.overview);
-      onNotify(`已${acc.enabled ? '停用' : '启用'}账号「${acc.name}」`);
-    } else {
-      onNotify(res.error || '切换账号状态失败', true);
+    try {
+      const res = await cloudAdminApi.updateAsrAccount(acc.id, { enabled: !acc.enabled });
+      if (res.ok && res.overview) {
+        setOverview(res.overview);
+        onNotify(`已${acc.enabled ? '停用' : '启用'}账号「${acc.name}」`);
+      } else {
+        onNotify(res.error || '切换账号状态失败', true);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '切换账号状态失败', true);
     }
   };
 
@@ -334,6 +344,8 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
       } else {
         onNotify(res.error || '连通性测试失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '连通性测试失败', true);
     } finally {
       setTestingKey(null);
     }
@@ -374,6 +386,8 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
       } else {
         onNotify(res.error || '校准失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '校准失败', true);
     } finally {
       setSavingCalibrate(false);
     }
@@ -401,6 +415,8 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
           } else {
             onNotify(res.error || '删除失败', true);
           }
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : '删除 ASR 账号失败', true);
         } finally {
           setConfirmBusy(false);
         }

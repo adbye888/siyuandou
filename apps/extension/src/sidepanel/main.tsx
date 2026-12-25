@@ -1331,11 +1331,16 @@ function SidePanelApp() {
                 const res = await sendMessage<{
                   ok: boolean;
                   error?: string;
+                  needsDesktopPicker?: boolean;
                   state?: ExtensionAudioRecordingState;
                 }>('AUDIO_RECORDING_START', params);
                 if (res?.state) setAudioRecState(res.state);
-                if (!res?.ok && res?.error) notify(res.error, true);
-                return { ok: Boolean(res?.ok), error: res?.error };
+                if (!res?.ok && res?.error && !res?.needsDesktopPicker) notify(res.error, true);
+                return {
+                  ok: Boolean(res?.ok),
+                  error: res?.error,
+                  needsDesktopPicker: res?.needsDesktopPicker,
+                };
               }}
               onStop={async () => {
                 const res = await sendMessage<{

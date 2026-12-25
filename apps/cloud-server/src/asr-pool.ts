@@ -851,16 +851,7 @@ export class AsrPoolManager {
     };
   }
 
-  getOverview(recentLimit = 50): AsrPoolOverview {
-    const nowMs = this.now();
-    this.rolloverAccountsIfNeeded(nowMs);
-
-    const monthKey = formatChinaMonthKey(nowMs);
-    const todayKey = formatChinaDateKey(nowMs);
-    const publicAccounts = this.sortByPriority(this.accounts).map((acc) =>
-      this.toPublicAccount(acc),
-    );
-
+  private computePoolMetricsSummary() {
     let enabledAccounts = 0;
     let healthyAccounts = 0;
     let warningAccounts = 0;
@@ -872,23 +863,24 @@ export class AsrPoolManager {
     let totalRecFileQuotaSec = 0;
     let totalUsedSecThisMonth = 0;
 
-    for (const acc of publicAccounts) {
-      totalUsedSecThisMonth += acc.monthly.flashUsedSec + acc.monthly.recFileUsedSec;
+    for (const acc of this.accounts) {
+      const m = this.computeMetrics(acc);
+      totalUsedSecThisMonth += m.flashUsedTotalSec + m.recFileUsedTotalSec;
       if (!acc.enabled) continue;
       enabledAccounts += 1;
-      if (acc.health === 'healthy') healthyAccounts += 1;
-      else if (acc.health === 'warning') warningAccounts += 1;
-      else if (acc.health === 'exhausted') exhaustedAccounts += 1;
-      else if (acc.health === 'auth_error') authErrorAccounts += 1;
+      if (m.health === 'healthy') healthyAccounts += 1;
+      else if (m.health === 'warning') warningAccounts += 1;
+      else if (m.health === 'exhausted') exhaustedAccounts += 1;
+      else if (m.health === 'auth_error') authErrorAccounts += 1;
 
-      if (acc.health !== 'auth_error') {
+      if (m.health !== 'auth_error') {
         if (acc.engines.flash) {
-          totalFlashQuotaSec += acc.flashTotalSec;
-          totalFlashRemainingSec += acc.flashRemainingSec;
+          totalFlashQuotaSec += m.flashTotalSec;
+          totalFlashRemainingSec += m.flashRemainingSec;
         }
         if (acc.engines.recFile) {
-          totalRecFileQuotaSec += acc.recFileTotalSec;
-          totalRecFileRemainingSec += acc.recFileRemainingSec;
+          totalRecFileQuotaSec += m.recFileTotalSec;
+          totalRecFileRemainingSec += m.recFileRemainingSec;
         }
       }
     }
@@ -901,6 +893,34 @@ export class AsrPoolManager {
       totalFlashQuotaSec + totalRecFileQuotaSec,
       totalRemainingSec,
     );
+
+    return {
+      totalAccounts: this.accounts.length,
+      enabledAccounts,
+      healthyAccounts,
+      warningAccounts,
+      exhaustedAccounts,
+      authErrorAccounts,
+      totalFlashRemainingSec,
+      totalFlashQuotaSec,
+      totalRecFileRemainingSec,
+      totalRecFileQuotaSec,
+      totalRemainingSec,
+      totalUsedSecThisMonth,
+      poolStatus,
+    };
+  }
+
+  getOverview(recentLimit = 50): AsrPoolOverview {
+    const nowMs = this.now();
+    this.rolloverAccountsIfNeeded(nowMs);
+
+    const monthKey = formatChinaMonthKey(nowMs);
+    const todayKey = formatChinaDateKey(nowMs);
+    const publicAccounts = this.sortByPriority(this.accounts).map((acc) =>
+      this.toPublicAccount(acc),
+    );
+    const stats = this.computePoolMetricsSummary();
 
     const allLogs = this.readMonthlyLogs(monthKey);
     let todayUsedSec = 0;
@@ -919,20 +939,8 @@ export class AsrPoolManager {
       routing: this.getRoutingConfig(),
       accounts: publicAccounts,
       summary: {
-        totalAccounts: publicAccounts.length,
-        enabledAccounts,
-        healthyAccounts,
-        warningAccounts,
-        exhaustedAccounts,
-        authErrorAccounts,
-        totalFlashRemainingSec,
-        totalFlashQuotaSec,
-        totalRecFileRemainingSec,
-        totalRecFileQuotaSec,
-        totalRemainingSec,
-        totalUsedSecThisMonth,
+        ...stats,
         todayUsedSec,
-        poolStatus,
       },
       recentLogs,
     };
@@ -954,16 +962,18 @@ export class AsrPoolManager {
   }
 
   getClientQuotaSummary(): ClientAudioQuotaSummary {
-    const overview = this.getOverview(0);
+    const nowMs = this.now();
+    this.rolloverAccountsIfNeeded(nowMs);
+    const stats = this.computePoolMetricsSummary();
     return {
-      status: overview.summary.poolStatus,
-      monthKey: overview.monthKey,
-      totalRemainingSec: overview.summary.totalRemainingSec,
-      flashRemainingSec: overview.summary.totalFlashRemainingSec,
-      recFileRemainingSec: overview.summary.totalRecFileRemainingSec,
-      activeAccountCount: overview.summary.healthyAccounts + overview.summary.warningAccounts,
-      maxSessionDurationMin: overview.routing.maxSessionDurationMin,
-      autoStopSilenceMin: overview.routing.autoStopSilenceMin,
+      status: stats.poolStatus,
+      monthKey: formatChinaMonthKey(nowMs),
+      totalRemainingSec: stats.totalRemainingSec,
+      flashRemainingSec: stats.totalFlashRemainingSec,
+      recFileRemainingSec: stats.totalRecFileRemainingSec,
+      activeAccountCount: stats.healthyAccounts + stats.warningAccounts,
+      maxSessionDurationMin: this.routing.maxSessionDurationMin,
+      autoStopSilenceMin: this.routing.autoStopSilenceMin,
     };
   }
 
