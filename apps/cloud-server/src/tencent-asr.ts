@@ -39,6 +39,7 @@ export type TencentAsrResult =
     };
 
 const DEFAULT_MAX_WAV_BYTES = 5 * 1024 * 1024;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const FLASH_ASR_HOST = 'asr.cloud.tencent.com';
 const TC3_ASR_HOST = 'asr.tencentcloudapi.com';
 const TC3_ASR_SERVICE = 'asr';
@@ -102,6 +103,33 @@ function hmacSha256(key: Buffer | string, data: string): Buffer {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
+function createTimeoutSignal(timeoutMs: number): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const safeMs = Math.max(1, timeoutMs);
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Request timed out after ${safeMs}ms`));
+  }, safeMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => clearTimeout(timer),
+  };
+}
+
+function classifyWithHttpFallback(
+  code: string,
+  message: string,
+  httpStatus: number,
+): TencentAsrErrorClass {
+  const primary = classifyTencentAsrError(code, message);
+  if (primary !== 'transient') {
+    return primary;
+  }
+  if (httpStatus === 401 || httpStatus === 403 || httpStatus === 429) {
+    return classifyTencentAsrError(`HTTP_${httpStatus}`, message);
+  }
+  return primary;
 }
 
 function parseJsonSafe<T>(raw: string): T | null {
@@ -374,16 +402,21 @@ export function classifyTencentAsrError(code: string, message: string): TencentA
   const combined = `${codeText} ${msgText}`.toLowerCase();
 
   if (
+    codeText === '4004' ||
+    codeText === '4005' ||
     codeText.includes('UserHasNoAmount') ||
     codeText.includes('UserHasNoFreeAmount') ||
     codeText.includes('ResourcePackageExhausted') ||
     codeText.includes('InsufficientBalance') ||
     combined.includes('userhasnoamount') ||
     combined.includes('userhasnofreeamount') ||
+    combined.includes('资源包耗尽') ||
+    combined.includes('资源包已耗尽') ||
     combined.includes('资源包已用尽') ||
     combined.includes('资源包用尽') ||
     combined.includes('免费额度已用尽') ||
     combined.includes('额度已用尽') ||
+    combined.includes('额度耗尽') ||
     combined.includes('无可用资源包') ||
     combined.includes('余额不足') ||
     combined.includes('欠费') ||
@@ -395,6 +428,8 @@ export function classifyTencentAsrError(code: string, message: string): TencentA
   }
 
   if (
+    codeText === '4002' ||
+    codeText === '4003' ||
     codeText.startsWith('AuthFailure') ||
     codeText.includes('SignatureFailure') ||
     codeText.includes('UnauthorizedOperation') ||
@@ -410,17 +445,21 @@ export function classifyTencentAsrError(code: string, message: string): TencentA
     combined.includes('签名失败') ||
     combined.includes('鉴权失败') ||
     combined.includes('认证失败') ||
+    combined.includes('服务未开通') ||
     combined.includes('authentication failed')
   ) {
     return 'auth_error';
   }
 
   if (
+    codeText === '4006' ||
     codeText.includes('RequestLimitExceeded') ||
     codeText.includes('LimitExceeded') ||
     codeText.includes('TooManyRequests') ||
     codeText === 'HTTP_429' ||
     codeText === '429' ||
+    combined.includes('并发超限') ||
+    combined.includes('超过并发') ||
     combined.includes('限频') ||
     combined.includes('频率限制') ||
     combined.includes('请求过于频繁') ||
@@ -431,6 +470,7 @@ export function classifyTencentAsrError(code: string, message: string): TencentA
   }
 
   if (
+    codeText === '4007' ||
     codeText === 'INVALID_WAV' ||
     codeText.includes('InvalidAudio') ||
     codeText.includes('UnsupportedAudio') ||
@@ -454,6 +494,7 @@ export async function callTencentFlashAsr(
   creds: TencentAsrCredentials,
   wavBuffer: Buffer,
   fetchImpl: typeof fetch = fetch,
+  options?: { timeoutMs?: number },
 ): Promise<TencentAsrResult> {
   const startedAt = Date.now();
   const wavCheck = validateWavBuffer(wavBuffer);
@@ -466,6 +507,8 @@ export async function callTencentFlashAsr(
   }
 
   const { url, authorization } = buildFlashAsrRequest(creds);
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const { signal, cleanup } = createTimeoutSignal(timeoutMs);
   try {
     const res = await fetchImpl(url, {
       method: 'POST',
@@ -474,6 +517,7 @@ export async function callTencentFlashAsr(
         'Content-Type': 'application/octet-stream',
       },
       body: new Uint8Array(wavBuffer),
+      signal,
     });
 
     const rawBody = await res.text();
@@ -488,7 +532,7 @@ export async function callTencentFlashAsr(
     if (parsed.code !== 0) {
       const code = parsed.code !== undefined ? String(parsed.code) : `HTTP_${res.status}`;
       const msg = parsed.message || `Flash ASR 请求失败 (${code})`;
-      return failureResult('flash', classifyTencentAsrError(code, msg), code, msg, startedAt);
+      return failureResult('flash', classifyWithHttpFallback(code, msg, res.status), code, msg, startedAt);
     }
 
     if (!res.ok) {
@@ -518,8 +562,19 @@ export async function callTencentFlashAsr(
       requestId: parsed.request_id,
     };
   } catch (err) {
+    if (signal.aborted) {
+      return failureResult(
+        'flash',
+        'transient',
+        'REQUEST_TIMEOUT',
+        `Flash ASR 请求超时 (${timeoutMs}ms)`,
+        startedAt,
+      );
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return failureResult('flash', 'transient', 'NETWORK_ERROR', msg, startedAt);
+  } finally {
+    cleanup();
   }
 }
 
@@ -530,6 +585,7 @@ export async function callTencentRecFileAsr(
     fetchImpl?: typeof fetch;
     pollIntervalMs?: number;
     maxWaitMs?: number;
+    requestTimeoutMs?: number;
   },
 ): Promise<TencentAsrResult> {
   const startedAt = Date.now();
@@ -545,7 +601,9 @@ export async function callTencentRecFileAsr(
   const fetchImpl = options?.fetchImpl ?? fetch;
   const pollIntervalMs = options?.pollIntervalMs ?? 1500;
   const maxWaitMs = options?.maxWaitMs ?? 90_000;
+  const requestTimeoutMs = options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const endpoint = `https://${TC3_ASR_HOST}`;
+  const deadline = startedAt + maxWaitMs;
 
   const createPayloadJson = JSON.stringify({
     EngineModelType: '16k_zh',
@@ -557,11 +615,14 @@ export async function callTencentRecFileAsr(
   });
 
   let taskId: number | undefined;
+  const createTimeoutMs = Math.max(1, Math.min(requestTimeoutMs, maxWaitMs));
+  const createAbort = createTimeoutSignal(createTimeoutMs);
   try {
     const createRes = await fetchImpl(endpoint, {
       method: 'POST',
       headers: buildTc3Headers(creds, 'CreateRecTask', createPayloadJson),
       body: createPayloadJson,
+      signal: createAbort.signal,
     });
     const rawCreate = await createRes.text();
     const parsedCreate = parseJsonSafe<Tc3CreateRecTaskResponse>(rawCreate);
@@ -575,7 +636,13 @@ export async function callTencentRecFileAsr(
     if (parsedCreate.Response.Error) {
       const code = parsedCreate.Response.Error.Code || 'TC3_ERROR';
       const msg = parsedCreate.Response.Error.Message || code;
-      return failureResult('rec_file', classifyTencentAsrError(code, msg), code, msg, startedAt);
+      return failureResult(
+        'rec_file',
+        classifyWithHttpFallback(code, msg, createRes.status),
+        code,
+        msg,
+        startedAt,
+      );
     }
 
     if (!createRes.ok) {
@@ -588,11 +655,21 @@ export async function callTencentRecFileAsr(
       return failureResult('rec_file', 'transient', 'MISSING_TASK_ID', 'CreateRecTask 未返回 TaskId', startedAt);
     }
   } catch (err) {
+    if (createAbort.signal.aborted) {
+      return failureResult(
+        'rec_file',
+        'transient',
+        'REQUEST_TIMEOUT',
+        `CreateRecTask 请求超时 (${createTimeoutMs}ms)`,
+        startedAt,
+      );
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return failureResult('rec_file', 'transient', 'NETWORK_ERROR', msg, startedAt);
+  } finally {
+    createAbort.cleanup();
   }
 
-  const deadline = startedAt + maxWaitMs;
   const statusPayloadJson = JSON.stringify({ TaskId: taskId });
 
   while (Date.now() < deadline) {
@@ -600,11 +677,17 @@ export async function callTencentRecFileAsr(
     if (remaining <= 0) break;
     await sleep(Math.min(pollIntervalMs, remaining));
 
+    const remainingAfterSleep = deadline - Date.now();
+    if (remainingAfterSleep <= 0) break;
+
+    const pollTimeoutMs = Math.max(1, Math.min(requestTimeoutMs, remainingAfterSleep));
+    const pollAbort = createTimeoutSignal(pollTimeoutMs);
     try {
       const statusRes = await fetchImpl(endpoint, {
         method: 'POST',
         headers: buildTc3Headers(creds, 'DescribeTaskStatus', statusPayloadJson),
         body: statusPayloadJson,
+        signal: pollAbort.signal,
       });
       const rawStatus = await statusRes.text();
       const parsedStatus = parseJsonSafe<Tc3DescribeTaskStatusResponse>(rawStatus);
@@ -618,7 +701,13 @@ export async function callTencentRecFileAsr(
       if (parsedStatus.Response.Error) {
         const code = parsedStatus.Response.Error.Code || 'TC3_ERROR';
         const msg = parsedStatus.Response.Error.Message || code;
-        return failureResult('rec_file', classifyTencentAsrError(code, msg), code, msg, startedAt);
+        return failureResult(
+          'rec_file',
+          classifyWithHttpFallback(code, msg, statusRes.status),
+          code,
+          msg,
+          startedAt,
+        );
       }
 
       if (!statusRes.ok) {
@@ -656,8 +745,22 @@ export async function callTencentRecFileAsr(
         );
       }
     } catch (err) {
+      if (pollAbort.signal.aborted) {
+        if (Date.now() >= deadline) {
+          break;
+        }
+        return failureResult(
+          'rec_file',
+          'transient',
+          'REQUEST_TIMEOUT',
+          `DescribeTaskStatus 请求超时 (${pollTimeoutMs}ms)`,
+          startedAt,
+        );
+      }
       const msg = err instanceof Error ? err.message : String(err);
       return failureResult('rec_file', 'transient', 'NETWORK_ERROR', msg, startedAt);
+    } finally {
+      pollAbort.cleanup();
     }
   }
 

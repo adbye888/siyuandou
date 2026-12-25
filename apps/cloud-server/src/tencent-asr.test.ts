@@ -97,6 +97,16 @@ describe('tencent-asr crypto, signatures, wav validation, and dual engines', () 
     expect(classifyTencentAsrError('RequestLimitExceeded', '限频')).toBe('rate_limited');
     expect(classifyTencentAsrError('InvalidParameter.InvalidAudio', '音频格式不支持')).toBe('invalid_audio');
     expect(classifyTencentAsrError('InternalError', '服务内部错误')).toBe('transient');
+
+    // Live Flash ASR numeric error codes & Chinese phrases
+    expect(classifyTencentAsrError('4004', '资源包耗尽，请开通后付费或者购买资源包')).toBe('quota_exhausted');
+    expect(classifyTencentAsrError('4005', '')).toBe('quota_exhausted');
+    expect(classifyTencentAsrError('9999', '资源包耗尽')).toBe('quota_exhausted');
+    expect(classifyTencentAsrError('4002', '鉴权失败')).toBe('auth_error');
+    expect(classifyTencentAsrError('4003', 'AppID 服务未开通')).toBe('auth_error');
+    expect(classifyTencentAsrError('4006', '并发超限')).toBe('rate_limited');
+    expect(classifyTencentAsrError('9999', '并发超限')).toBe('rate_limited');
+    expect(classifyTencentAsrError('4007', '音频解码失败')).toBe('invalid_audio');
   });
 
   it('parses Flash success, empty-speech silence, and Flash error responses', async () => {
@@ -124,11 +134,53 @@ describe('tencent-asr crypto, signatures, wav validation, and dual engines', () 
     const quotaRes = await callTencentFlashAsr(creds, wav, quotaFetch as unknown as typeof fetch);
     expect(quotaRes).toMatchObject({ ok: false, engine: 'flash', errorClass: 'quota_exhausted' });
 
+    // HTTP 429 / 403 fallback when JSON error code is unrecognized
+    const http429Fetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 9001, message: 'busy' }), { status: 429 }),
+    );
+    expect(await callTencentFlashAsr(creds, wav, http429Fetch as unknown as typeof fetch)).toMatchObject({
+      ok: false,
+      engine: 'flash',
+      errorClass: 'rate_limited',
+    });
+
+    const http403Fetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 9002, message: 'denied' }), { status: 403 }),
+    );
+    expect(await callTencentFlashAsr(creds, wav, http403Fetch as unknown as typeof fetch)).toMatchObject({
+      ok: false,
+      engine: 'flash',
+      errorClass: 'auth_error',
+    });
+
     // Invalid WAV must short-circuit without network calls
     const neverCalledFetch = vi.fn();
     const invalidRes = await callTencentFlashAsr(creds, Buffer.from('bad'), neverCalledFetch as unknown as typeof fetch);
     expect(invalidRes).toMatchObject({ ok: false, engine: 'flash', errorClass: 'invalid_audio' });
     expect(neverCalledFetch).not.toHaveBeenCalled();
+
+    // Flash stalled request must abort via AbortSignal
+    let seenSignal: AbortSignal | undefined;
+    const stalledFlashFetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      seenSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')));
+      });
+    });
+    const flashTimeoutRes = await callTencentFlashAsr(
+      creds,
+      wav,
+      stalledFlashFetch as unknown as typeof fetch,
+      { timeoutMs: 20 },
+    );
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+    expect(seenSignal?.aborted).toBe(true);
+    expect(flashTimeoutRes).toMatchObject({
+      ok: false,
+      engine: 'flash',
+      errorClass: 'transient',
+      errorCode: 'REQUEST_TIMEOUT',
+    });
   });
 
   it('parses RecFile polling lifecycle, ResultDetail fallback, failures, and timeout', async () => {
@@ -211,5 +263,61 @@ describe('tencent-asr crypto, signatures, wav validation, and dual engines', () 
       maxWaitMs: 15,
     });
     expect(timeoutRes).toMatchObject({ ok: false, engine: 'rec_file', errorClass: 'transient', errorCode: 'TASK_TIMEOUT' });
+
+    // RecFile HTTP 429 fallback on unrecognized TC3 error code
+    const rec429Fetch = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ Response: { Error: { Code: 'UnknownGatewayCode', Message: 'busy' } } }),
+        { status: 429 },
+      ),
+    );
+    expect(
+      await callTencentRecFileAsr(creds, wav, { fetchImpl: rec429Fetch as unknown as typeof fetch }),
+    ).toMatchObject({ ok: false, engine: 'rec_file', errorClass: 'rate_limited' });
+
+    // RecFile stalled DescribeTaskStatus must abort via AbortSignal and enforce maxWaitMs
+    let recPollIdx = 0;
+    let pollSignal: AbortSignal | undefined;
+    const stalledPollFetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      recPollIdx += 1;
+      if (recPollIdx === 1) {
+        return Promise.resolve(new Response(JSON.stringify({ Response: { Data: { TaskId: 9984 } } })));
+      }
+      pollSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')));
+      });
+    });
+    const stalledPollRes = await callTencentRecFileAsr(creds, wav, {
+      fetchImpl: stalledPollFetch as unknown as typeof fetch,
+      pollIntervalMs: 5,
+      maxWaitMs: 30,
+    });
+    expect(pollSignal).toBeInstanceOf(AbortSignal);
+    expect(pollSignal?.aborted).toBe(true);
+    expect(stalledPollRes).toMatchObject({
+      ok: false,
+      engine: 'rec_file',
+      errorClass: 'transient',
+      errorCode: 'TASK_TIMEOUT',
+    });
+
+    // RecFile stalled CreateRecTask must abort within requestTimeoutMs
+    const stalledCreateFetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')));
+      });
+    });
+    const stalledCreateRes = await callTencentRecFileAsr(creds, wav, {
+      fetchImpl: stalledCreateFetch as unknown as typeof fetch,
+      requestTimeoutMs: 20,
+      maxWaitMs: 500,
+    });
+    expect(stalledCreateRes).toMatchObject({
+      ok: false,
+      engine: 'rec_file',
+      errorClass: 'transient',
+      errorCode: 'REQUEST_TIMEOUT',
+    });
   });
 });
