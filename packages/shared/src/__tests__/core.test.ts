@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ALL_BUNDLE_SECTION_KEYS,
   APP_BRAND_NAME,
   APP_FULL_TITLE,
   APP_VERSION_TAG,
@@ -2001,6 +2002,97 @@ describe('LLM headers, presets, and prompt builders', () => {
       expect(res.nextState.warmups).toHaveLength(1);
       expect(res.nextState.warmups[0].text).toBe('蕉舍衣帽架承重测试');
       expect(res.nextState.stores[0].warmups).toHaveLength(1);
+    }
+  });
+
+  it('isolates per-store llmPrompts across ALL_BUNDLE_SECTION_KEYS and [llmPrompts, stores] in both merge and overwrite modes', () => {
+    const baseClient = createDefaultStateBundle();
+    const clientJiaoshe = createStoreProfile({ id: 'store_jiaoshe', name: '蕉舍旗舰店' });
+    clientJiaoshe.llmOverride = {
+      ...clientJiaoshe.llmOverride,
+      systemPrompt: '蕉舍旧系统提示词',
+      warmupSystemPrompt: '蕉舍旧暖场提示词',
+      forbiddenPhrases: ['蕉舍旧红线'],
+    };
+    const clientZhenlin = createStoreProfile({ id: 'store_zhenlin', name: '振林家具旗舰店' });
+    clientZhenlin.llmOverride = {
+      ...clientZhenlin.llmOverride,
+      systemPrompt: '振林旧系统提示词',
+      warmupSystemPrompt: '振林旧暖场提示词',
+      forbiddenPhrases: ['振林旧红线'],
+    };
+    const client = normalizeStateBundle({
+      ...baseClient,
+      stores: [clientJiaoshe, clientZhenlin],
+      activeStoreId: 'store_jiaoshe',
+      llmConfig: {
+        ...baseClient.llmConfig,
+        apiKey: 'sk-local-keep',
+        systemPrompt: clientJiaoshe.llmOverride.systemPrompt,
+        warmupSystemPrompt: clientJiaoshe.llmOverride.warmupSystemPrompt,
+        forbiddenPhrases: clientJiaoshe.llmOverride.forbiddenPhrases,
+      },
+    });
+
+    const serverJiaoshe = createStoreProfile({ id: 'store_jiaoshe', name: '蕉舍旗舰店' });
+    serverJiaoshe.llmOverride = {
+      ...serverJiaoshe.llmOverride,
+      systemPrompt: '蕉舍新系统提示词（衣帽架专属）',
+      warmupSystemPrompt: '蕉舍新暖场提示词（衣帽架）',
+      forbiddenPhrases: ['蕉舍禁止词'],
+    };
+    const serverZhenlin = createStoreProfile({ id: 'store_zhenlin', name: '振林家具旗舰店' });
+    serverZhenlin.llmOverride = {
+      ...serverZhenlin.llmOverride,
+      systemPrompt: '振林新系统提示词（矮柜专属）',
+      warmupSystemPrompt: '振林新暖场提示词（矮柜在几号链接）',
+      forbiddenPhrases: ['振林矮柜红线'],
+    };
+    const server = normalizeStateBundle({
+      ...createDefaultStateBundle(),
+      stores: [serverJiaoshe, serverZhenlin],
+      activeStoreId: 'store_zhenlin',
+      llmConfig: {
+        ...createDefaultStateBundle().llmConfig,
+        systemPrompt: serverZhenlin.llmOverride.systemPrompt,
+        warmupSystemPrompt: serverZhenlin.llmOverride.warmupSystemPrompt,
+        forbiddenPhrases: serverZhenlin.llmOverride.forbiddenPhrases,
+      },
+    });
+
+    for (const sections of [ALL_BUNDLE_SECTION_KEYS, ['llmPrompts', 'stores']] as const) {
+      const bundle = exportConfigBundle(server, {
+        sections: [...sections],
+        includeApiKeys: false,
+      });
+
+      for (const mode of ['merge', 'overwrite'] as const) {
+        const res = applyConfigBundleImport(client, bundle, {
+          mode,
+          preserveLocalApiKeys: true,
+        });
+        expect(res.nextState.activeStoreId).toBe('store_jiaoshe');
+        expect(res.nextState.llmConfig.apiKey).toBe('sk-local-keep');
+
+        // Client active store (蕉舍) MUST receive 蕉舍's prompts, NEVER 振林's
+        expect(res.nextState.llmConfig.systemPrompt).toBe('蕉舍新系统提示词（衣帽架专属）');
+        expect(res.nextState.llmConfig.warmupSystemPrompt).toBe('蕉舍新暖场提示词（衣帽架）');
+        expect(res.nextState.llmConfig.forbiddenPhrases).toEqual(['蕉舍禁止词']);
+
+        const savedJiaoshe = res.nextState.stores.find((s) => s.id === 'store_jiaoshe');
+        expect(savedJiaoshe?.llmOverride.systemPrompt).toBe('蕉舍新系统提示词（衣帽架专属）');
+        expect(savedJiaoshe?.llmOverride.warmupSystemPrompt).toBe('蕉舍新暖场提示词（衣帽架）');
+        expect(savedJiaoshe?.llmOverride.forbiddenPhrases).toEqual(['蕉舍禁止词']);
+
+        // Sibling store (振林) inside client.stores MUST still receive 振林's updated llmOverride
+        const savedZhenlin = res.nextState.stores.find((s) => s.id === 'store_zhenlin');
+        expect(savedZhenlin?.llmOverride.systemPrompt).toBe('振林新系统提示词（矮柜专属）');
+        expect(savedZhenlin?.llmOverride.warmupSystemPrompt).toBe('振林新暖场提示词（矮柜在几号链接）');
+        expect(savedZhenlin?.llmOverride.forbiddenPhrases).toEqual(['振林矮柜红线']);
+
+        // Previews should include llmPrompts
+        expect(res.summary.previews.some((p) => p.section === 'llmPrompts')).toBe(true);
+      }
     }
   });
 

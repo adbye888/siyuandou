@@ -1,3 +1,4 @@
+import { normalizeForbiddenPhrases } from './llm.js';
 import { normalizeText } from './matcher.js';
 import {
   applyStoreToState,
@@ -27,6 +28,7 @@ import type {
   ProductItem,
   QuickScriptItem,
   ReminderRule,
+  StoreLlmOverride,
   StoreProfile,
   WarmupTopicItem,
 } from './types.js';
@@ -212,6 +214,7 @@ const STORE_SCOPED_SECTIONS = new Set<ConfigBundleSectionKey>([
   'filterConfig',
   'idleWarmupConfig',
   'streamKeepaliveConfig',
+  'llmPrompts',
 ]);
 
 export function exportConfigBundle(
@@ -701,6 +704,38 @@ function mergeProvidersPayload(
   };
 }
 
+function mergeStoreLlmOverride(
+  existing: StoreLlmOverride,
+  incoming: StoreLlmOverride,
+): StoreLlmOverride {
+  return {
+    ...existing,
+    ...incoming,
+    promptVariables:
+      Array.isArray(incoming.promptVariables) && incoming.promptVariables.length > 0
+        ? [...incoming.promptVariables]
+        : [...(existing.promptVariables || DEFAULT_PROMPT_VARIABLES)],
+    forbiddenPhrases: Array.isArray(incoming.forbiddenPhrases)
+      ? normalizeForbiddenPhrases(incoming.forbiddenPhrases)
+      : normalizeForbiddenPhrases(existing.forbiddenPhrases),
+    aiMemories: Array.isArray(incoming.aiMemories)
+      ? sanitizeAiMemories(incoming.aiMemories)
+      : sanitizeAiMemories(existing.aiMemories),
+    promptCacheOptimized:
+      typeof incoming.promptCacheOptimized === 'boolean'
+        ? incoming.promptCacheOptimized
+        : existing.promptCacheOptimized !== false,
+    smartProductFilterEnabled:
+      typeof incoming.smartProductFilterEnabled === 'boolean'
+        ? incoming.smartProductFilterEnabled
+        : existing.smartProductFilterEnabled !== false,
+    maxProductsInPrompt:
+      typeof incoming.maxProductsInPrompt === 'number'
+        ? Math.max(1, Math.min(20, Math.round(incoming.maxProductsInPrompt)))
+        : Math.max(1, Math.min(20, Math.round(existing.maxProductsInPrompt ?? 5))),
+  };
+}
+
 function mergeSingleStore(
   existing: StoreProfile,
   incoming: StoreProfile,
@@ -765,6 +800,10 @@ function mergeSingleStore(
         ),
       }
     : existing.streamKeepaliveConfig;
+  const llmOverride =
+    has('llmPrompts') && incoming.llmOverride
+      ? mergeStoreLlmOverride(existing.llmOverride, incoming.llmOverride)
+      : existing.llmOverride;
 
   const mergedMatchRules = {
     roomIds: [
@@ -798,6 +837,7 @@ function mergeSingleStore(
       filterConfig,
       idleWarmupConfig,
       streamKeepaliveConfig,
+      llmOverride,
     };
   }
 
@@ -815,10 +855,7 @@ function mergeSingleStore(
     filterConfig,
     idleWarmupConfig,
     streamKeepaliveConfig,
-    llmOverride: {
-      ...existing.llmOverride,
-      ...(incoming.llmOverride || {}),
-    },
+    llmOverride,
   };
 }
 
@@ -852,6 +889,10 @@ function overwriteStoreScopedFields(
       scopedFilter.has('streamKeepaliveConfig') && incoming.streamKeepaliveConfig
         ? cloneJson(incoming.streamKeepaliveConfig)
         : existing.streamKeepaliveConfig,
+    llmOverride:
+      scopedFilter.has('llmPrompts') && incoming.llmOverride
+        ? cloneJson(incoming.llmOverride)
+        : existing.llmOverride,
   };
 }
 
@@ -936,6 +977,9 @@ function buildScopedStorePreview(
     }
     case 'streamKeepaliveConfig': {
       if (!incStore?.streamKeepaliveConfig) return null;
+      return { section, label, existingCount: 1, incomingCount: 1, addedCount: 0, updatedCount: 1, mode };
+    }
+    case 'llmPrompts': {
       return { section, label, existingCount: 1, incomingCount: 1, addedCount: 0, updatedCount: 1, mode };
     }
     default:
@@ -1449,7 +1493,7 @@ export function applyConfigBundleImport(
           base.idleWarmupConfig = cloneJson(activeStore.idleWarmupConfig);
           base.filterConfig = cloneJson(activeStore.filterConfig);
           base.streamKeepaliveConfig = cloneJson(activeStore.streamKeepaliveConfig);
-          if (!selected.includes('llmPrompts') && activeStore.llmOverride) {
+          if (activeStore.llmOverride) {
             base.llmConfig = {
               ...base.llmConfig,
               systemPrompt: activeStore.llmOverride.systemPrompt,
@@ -1460,7 +1504,7 @@ export function applyConfigBundleImport(
                 ...(activeStore.llmOverride.promptVariables || DEFAULT_PROMPT_VARIABLES),
               ],
               forbiddenPhrases: Array.isArray(activeStore.llmOverride.forbiddenPhrases)
-                ? [...activeStore.llmOverride.forbiddenPhrases]
+                ? normalizeForbiddenPhrases(activeStore.llmOverride.forbiddenPhrases)
                 : base.llmConfig.forbiddenPhrases,
               aiMemories: Array.isArray(activeStore.llmOverride.aiMemories)
                 ? sanitizeAiMemories(activeStore.llmOverride.aiMemories)
