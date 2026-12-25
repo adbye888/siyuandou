@@ -27,11 +27,48 @@ interface AudioRecorderCardProps {
     error?: string;
     needsDesktopPicker?: boolean;
     quotaSummary?: ClientAudioQuotaSummary;
+    maxDurationSec?: number;
   }>;
   onStop: (flushedChunk?: OffscreenAudioChunkPayload | null) => Promise<void>;
   onToggleMute: (muted: boolean) => Promise<void>;
   onRefreshQuota: () => Promise<void>;
   onNotify?: (msg: string, err?: boolean) => void;
+}
+
+const DURATION_PREF_STORAGE_KEY = 'jjzl_audio_duration_pref_v1';
+const DURATION_PRESET_MINUTES = [5, 10, 15, 30, 60] as const;
+
+type DurationPrefMode = 'default' | 'preset' | 'custom';
+
+interface StoredDurationPref {
+  mode: DurationPrefMode;
+  minutes: number;
+}
+
+function loadDurationPref(): StoredDurationPref {
+  try {
+    const raw = window.localStorage.getItem(DURATION_PREF_STORAGE_KEY);
+    if (!raw) return { mode: 'default', minutes: 30 };
+    const parsed = JSON.parse(raw) as Partial<StoredDurationPref>;
+    const minutes =
+      typeof parsed.minutes === 'number' && Number.isFinite(parsed.minutes) && parsed.minutes >= 1
+        ? Math.round(parsed.minutes)
+        : 30;
+    if (parsed.mode === 'preset' || parsed.mode === 'custom' || parsed.mode === 'default') {
+      return { mode: parsed.mode, minutes };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { mode: 'default', minutes: 30 };
+}
+
+function saveDurationPref(pref: StoredDurationPref): void {
+  try {
+    window.localStorage.setItem(DURATION_PREF_STORAGE_KEY, JSON.stringify(pref));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function isDouyinLivePageUrl(url?: string): boolean {
@@ -94,7 +131,19 @@ export function AudioRecorderCard({
     recordingState.competitorLabel || '',
   );
   const [mutedMonitor, setMutedMonitor] = useState<boolean>(recordingState.mutedMonitor);
+  const [durationPref, setDurationPref] = useState<StoredDurationPref>(() => loadDurationPref());
   const [localError, setLocalError] = useState<string | null>(null);
+
+  const serverMaxMin = Math.max(1, Math.floor(recordingState.quotaSummary?.maxSessionDurationMin ?? 180));
+  const selectedMaxDurationMin =
+    durationPref.mode === 'default'
+      ? undefined
+      : Math.max(1, Math.min(Math.round(durationPref.minutes) || 1, serverMaxMin));
+
+  const updateDurationPref = (next: StoredDurationPref) => {
+    setDurationPref(next);
+    saveDurationPref(next);
+  };
 
   const captureRef = useRef<SidePanelAudioCapture | null>(null);
   const lastExplainingKeyRef = useRef<string>('');
@@ -230,6 +279,7 @@ export function AudioRecorderCard({
     competitorLabel: mode === 'competitor_deconstruct' ? competitorLabel.trim() : undefined,
     mutedMonitor,
     preferSidePanelDesktopPicker: true,
+    ...(selectedMaxDurationMin !== undefined ? { maxDurationMin: selectedMaxDurationMin } : {}),
   });
 
   const handlePickAndStartClick = () => {
@@ -261,6 +311,7 @@ export function AudioRecorderCard({
           ok: boolean;
           error?: string;
           quotaSummary?: ClientAudioQuotaSummary;
+          maxDurationSec?: number;
         };
         try {
           startRes = await onStart({
@@ -287,14 +338,16 @@ export function AudioRecorderCard({
           captureRef.current = new SidePanelAudioCapture();
         }
         const effectiveQuota = startRes.quotaSummary ?? recordingState.quotaSummary;
+        const effectiveMaxDurationSec =
+          startRes.maxDurationSec ??
+          (selectedMaxDurationMin !== undefined
+            ? selectedMaxDurationMin * 60
+            : Math.max(60, (effectiveQuota?.maxSessionDurationMin ?? 180) * 60));
         const captureRes = await captureRef.current.start(
           acquired,
           {
             autoStopSilenceSec: Math.max(60, (effectiveQuota?.autoStopSilenceMin ?? 10) * 60),
-            maxSessionDurationSec: Math.max(
-              60,
-              (effectiveQuota?.maxSessionDurationMin ?? 180) * 60,
-            ),
+            maxSessionDurationSec: effectiveMaxDurationSec,
           },
           {
             onChunk: (chunk) => sendRuntimeEvent('OFFSCREEN_AUDIO_CHUNK', chunk),
@@ -386,6 +439,9 @@ export function AudioRecorderCard({
               <span className="sp-rec-dot" />
               <strong className="tabular-nums">
                 REC {formatRecDuration(recordingState.elapsedSec)}
+                {recordingState.maxDurationSec
+                  ? ` / ${formatRecDuration(recordingState.maxDurationSec)}`
+                  : ''}
               </strong>
               <span>· 已传 {recordingState.uploadedChunks} 段</span>
             </>
@@ -506,12 +562,87 @@ export function AudioRecorderCard({
             )}
           </div>
 
+          {recordingState.phase !== 'recording' && (
+            <div className="sp-row" style={{ gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span
+                className="sp-muted"
+                style={{ fontSize: 10.5 }}
+                title="仅录制直播音频并实时转文字，不保存视频文件；到点自动上传尾段并停录"
+              >
+                定时停录：
+              </span>
+              <button
+                type="button"
+                className={`sp-btn xs ${durationPref.mode === 'default' ? 'primary' : ''}`}
+                disabled={isBusy}
+                onClick={() => updateDurationPref({ mode: 'default', minutes: durationPref.minutes })}
+                title={`使用后台全局上限（当前 ${serverMaxMin} 分钟）`}
+              >
+                默认({serverMaxMin}分)
+              </button>
+              {DURATION_PRESET_MINUTES.map((mins) => (
+                <button
+                  key={mins}
+                  type="button"
+                  className={`sp-btn xs ${durationPref.mode === 'preset' && durationPref.minutes === mins ? 'primary' : ''}`}
+                  disabled={isBusy || mins > serverMaxMin}
+                  title={
+                    mins > serverMaxMin
+                      ? `超过后台全局上限 ${serverMaxMin} 分钟`
+                      : `录制满 ${mins} 分钟自动停止并上传尾段`
+                  }
+                  onClick={() => updateDurationPref({ mode: 'preset', minutes: mins })}
+                >
+                  {mins}分
+                </button>
+              ))}
+              <button
+                type="button"
+                className={`sp-btn xs ${durationPref.mode === 'custom' ? 'primary' : ''}`}
+                disabled={isBusy}
+                onClick={() =>
+                  updateDurationPref({
+                    mode: 'custom',
+                    minutes: Math.max(1, Math.min(durationPref.minutes || 30, serverMaxMin)),
+                  })
+                }
+              >
+                自定义
+              </button>
+              {durationPref.mode === 'custom' && (
+                <span className="sp-row" style={{ gap: 3, fontSize: 10.5 }}>
+                  <input
+                    type="number"
+                    min={1}
+                    max={serverMaxMin}
+                    disabled={isBusy}
+                    value={durationPref.minutes}
+                    onChange={(e) => {
+                      const raw = Math.round(Number(e.target.value) || 1);
+                      updateDurationPref({
+                        mode: 'custom',
+                        minutes: Math.max(1, Math.min(raw, serverMaxMin)),
+                      });
+                    }}
+                    style={{ width: 48, fontSize: 11, padding: '2px 4px' }}
+                  />
+                  <span className="sp-muted">分</span>
+                </span>
+              )}
+            </div>
+          )}
+
           {recordingState.phase === 'recording' && (
             <>
               <div className="sp-between" style={{ fontSize: 10.5 }}>
                 <span className="sp-muted tabular-nums">
-                  音量电平 · 已转写 {recordingState.uploadedChunks}/{recordingState.chunkCount} 段
+                  已转写 {recordingState.uploadedChunks}/{recordingState.chunkCount} 段
                   {recordingState.captureHost === 'sidepanel' ? ' · 侧边栏直采' : ''}
+                  {recordingState.maxDurationSec
+                    ? ` · 剩 ${formatRecDuration(
+                        Math.max(0, recordingState.maxDurationSec - recordingState.elapsedSec),
+                      )}`
+                    : ''}
                 </span>
                 {recordingState.mode === 'own_review' && recordingState.explainingProduct?.linkNo && (
                   <span className="sp-explaining-pill">

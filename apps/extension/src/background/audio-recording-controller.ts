@@ -23,6 +23,7 @@ export interface ExtensionAudioRecordingState extends AudioRecordingStateSnapsho
   lastAlert?: string;
   quotaSummary?: ClientAudioQuotaSummary;
   captureHost?: 'offscreen' | 'sidepanel';
+  maxDurationSec?: number;
 }
 
 export interface AudioRecordingStartParams {
@@ -33,6 +34,8 @@ export interface AudioRecordingStartParams {
   mutedMonitor?: boolean;
   preferSidePanelDesktopPicker?: boolean;
   captureHost?: 'offscreen' | 'sidepanel';
+  /** Optional per-session recording limit in minutes, clamped to [1, serverMaxSessionDurationMin]. */
+  maxDurationMin?: number;
   preAcquiredStreamId?: {
     streamId: string;
     mediaSource: 'desktop';
@@ -153,6 +156,21 @@ function mapStopReasonToServerStatus(
   if (reason === 'silence_timeout') return 'stopped_silence';
   if (reason === 'max_duration') return 'stopped_max_duration';
   return 'completed';
+}
+
+function resolveEffectiveMaxDurationSec(
+  requestedMin: number | undefined,
+  serverMaxMin: number | undefined,
+): number {
+  const policyMaxMin =
+    typeof serverMaxMin === 'number' && Number.isFinite(serverMaxMin) && serverMaxMin >= 1
+      ? Math.floor(serverMaxMin)
+      : 180;
+  if (typeof requestedMin === 'number' && Number.isFinite(requestedMin) && requestedMin > 0) {
+    const clampedMin = Math.max(1, Math.min(Math.round(requestedMin), policyMaxMin));
+    return clampedMin * 60;
+  }
+  return Math.max(60, policyMaxMin * 60);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -574,9 +592,15 @@ export class AudioRecordingController {
         const abortAfterCreate = this.getStartAbortInfo(gen);
         if (abortAfterCreate) return abortAndCleanup(abortAfterCreate);
 
+        const effectiveMaxDurationSec = resolveEffectiveMaxDurationSec(
+          params.maxDurationMin,
+          quotaSummary?.maxSessionDurationMin,
+        );
+
         const recordingState = await this.persistState({
           phase: 'recording',
           captureHost: 'sidepanel',
+          maxDurationSec: effectiveMaxDurationSec,
           sessionId: session.id,
           mode: params.mode,
           storeId: session.storeId ?? resolvedStoreId,
@@ -762,6 +786,11 @@ export class AudioRecordingController {
         if (abortAfterEnsure) return abortAndCleanup(abortAfterEnsure);
       }
 
+      const effectiveMaxDurationSec = resolveEffectiveMaxDurationSec(
+        params.maxDurationMin,
+        quotaSummary?.maxSessionDurationMin,
+      );
+
       const buildStartRecordingPayload = (
         targetStreamId: string,
         includeDummyVideo: boolean,
@@ -771,7 +800,7 @@ export class AudioRecordingController {
         ...(mediaSource === 'tab' ? { includeDummyVideo } : {}),
         mutedMonitor: Boolean(params.mutedMonitor),
         autoStopSilenceSec: Math.max(60, (quotaSummary?.autoStopSilenceMin ?? 10) * 60),
-        maxSessionDurationSec: Math.max(60, (quotaSummary?.maxSessionDurationMin ?? 180) * 60),
+        maxSessionDurationSec: effectiveMaxDurationSec,
       });
 
       let offscreenRes = await this.deps.offscreen.sendCommand<{ ok?: boolean; error?: string }>(
@@ -845,6 +874,7 @@ export class AudioRecordingController {
       const recordingState = await this.persistState({
         phase: 'recording',
         captureHost: 'offscreen',
+        maxDurationSec: effectiveMaxDurationSec,
         sessionId: session.id,
         mode: params.mode,
         storeId: session.storeId ?? resolvedStoreId,
@@ -938,6 +968,7 @@ export class AudioRecordingController {
       await this.persistState({
         phase: 'idle',
         captureHost: undefined,
+        maxDurationSec: undefined,
         sessionId: undefined,
         targetTabId: undefined,
         rmsLevel: 0,
@@ -1106,6 +1137,7 @@ export class AudioRecordingController {
     const finalState = await this.persistState({
       phase: 'idle',
       captureHost: undefined,
+      maxDurationSec: undefined,
       sessionId: undefined,
       targetTabId: undefined,
       rmsLevel: 0,
@@ -1173,11 +1205,14 @@ export class AudioRecordingController {
           : undefined;
       this.enqueueChunkUpload(flushedChunk, explainingSnapshot);
     }
-    const alertByReason: Partial<Record<AudioRecordingStopReason, string>> = {
-      silence_timeout: '直播间连续静音已达上限，录音已自动停止',
-      max_duration: '单场录音已达最大时长上限，录音已自动停止',
-      track_ended: '采集标签页音频流已结束，录音已自动停止',
-    };
+      const maxLabel = this.state.maxDurationSec
+        ? `已达设定录制时长（${Math.round(this.state.maxDurationSec / 60)} 分钟），录音已自动停止`
+        : '单场录音已达最大时长上限，录音已自动停止';
+      const alertByReason: Partial<Record<AudioRecordingStopReason, string>> = {
+        silence_timeout: '直播间连续静音已达上限，录音已自动停止',
+        max_duration: maxLabel,
+        track_ended: '采集标签页音频流已结束，录音已自动停止',
+      };
     return this.stop(reason, alertByReason[reason]);
   }
 
@@ -1391,6 +1426,7 @@ export class AudioRecordingController {
       await this.persistState({
         phase: 'idle',
         captureHost: undefined,
+        maxDurationSec: undefined,
         sessionId: undefined,
         targetTabId: undefined,
         rmsLevel: 0,

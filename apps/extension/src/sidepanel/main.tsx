@@ -1376,6 +1376,7 @@ function SidePanelApp() {
                   error: res?.error,
                   needsDesktopPicker: res?.needsDesktopPicker,
                   quotaSummary: res?.state?.quotaSummary,
+                  maxDurationSec: res?.state?.maxDurationSec,
                 };
               }}
               onStop={async (flushedChunk) => {

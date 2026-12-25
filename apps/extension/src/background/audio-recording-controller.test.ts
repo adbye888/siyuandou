@@ -1373,6 +1373,80 @@ describe('AudioRecordingController', () => {
     expect(callOrder).toEqual(['create_session', 'upload_chunk_0', 'finish_session']);
   });
 
+  it('applies and clamps per-session maxDurationMin against server policy for both sidepanel and offscreen hosts, and reports minutes on auto-stop', async () => {
+    const startPayloads: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          session: { id: 'sess_dur', startedAt: 1000 },
+          quotaSummary: {
+            status: 'available',
+            monthKey: '2026-12',
+            totalRemainingSec: 18000,
+            flashRemainingSec: 18000,
+            recFileRemainingSec: 36000,
+            activeAccountCount: 1,
+            maxSessionDurationMin: 60,
+            autoStopSilenceMin: 10,
+          },
+        }),
+        { status: 200 },
+      ),
+    ) as unknown as typeof fetch;
+
+    const controller = new AudioRecordingController({
+      sessionStorage: { get: async () => ({}), set: async () => undefined },
+      tabCapture: { getMediaStreamId: vi.fn(async () => 'tab_dur_1') },
+      desktopCapture: { chooseDesktopMedia: vi.fn() },
+      offscreen: {
+        ensureCreated: vi.fn(async () => undefined),
+        sendCommand: vi.fn(async (type: string, payload?: unknown) => {
+          if (type === 'OFFSCREEN_START_RECORDING') {
+            startPayloads.push((payload || {}) as Record<string, unknown>);
+          }
+          return { ok: true };
+        }) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'],
+        close: vi.fn(async () => undefined),
+      },
+      tabs: {
+        queryActive: vi.fn(
+          async () =>
+            ({ id: 301, url: 'https://live.douyin.com/999', title: 'Live' }) as chrome.tabs.Tab,
+        ),
+      },
+      fetch: fetchSpy,
+      getAuth: async () => ({
+        serverUrl: 'http://127.0.0.1:3900',
+        token: 'jwt_test',
+        user: makeUser(true),
+      }),
+      retryDelaysMs: [0, 0],
+    });
+
+    const spRes = await controller.start({
+      mode: 'own_review',
+      captureHost: 'sidepanel',
+      maxDurationMin: 15,
+    });
+    expect(spRes.ok).toBe(true);
+    expect(spRes.state.maxDurationSec).toBe(900);
+
+    const autoStopRes = await controller.handleAutoStopFromOffscreen('max_duration', null);
+    expect(autoStopRes.ok).toBe(true);
+    expect(autoStopRes.state.lastAlert).toContain('15 分钟');
+    expect(autoStopRes.state.maxDurationSec).toBeUndefined();
+
+    // Over-limit request clamps down to server policy (60 min = 3600s)
+    const offRes = await controller.start({
+      mode: 'own_review',
+      maxDurationMin: 999,
+    });
+    expect(offRes.ok).toBe(true);
+    expect(offRes.state.maxDurationSec).toBe(3600);
+    expect(startPayloads[0]?.maxSessionDurationSec).toBe(3600);
+  });
+
   it('runs POST /sessions and offscreen.ensureCreated concurrently for preAcquiredStreamId and cleans up session if ensureCreated rejects', async () => {
     let ensureCalledBeforeSessionResolved = false;
     let resolveSessionFetch!: (resp: Response) => void;
