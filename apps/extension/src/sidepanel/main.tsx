@@ -1375,13 +1375,17 @@ function SidePanelApp() {
                   ok: Boolean(res?.ok),
                   error: res?.error,
                   needsDesktopPicker: res?.needsDesktopPicker,
+                  quotaSummary: res?.state?.quotaSummary,
                 };
               }}
-              onStop={async () => {
+              onStop={async (flushedChunk) => {
                 const res = await sendMessage<{
                   ok: boolean;
                   state?: ExtensionAudioRecordingState;
-                }>('AUDIO_RECORDING_STOP', { reason: 'manual' });
+                }>('AUDIO_RECORDING_STOP', {
+                  reason: 'manual',
+                  ...(flushedChunk ? { flushedChunk } : {}),
+                });
                 if (res?.state) setAudioRecState(res.state);
               }}
               onToggleMute={async (muted: boolean) => {

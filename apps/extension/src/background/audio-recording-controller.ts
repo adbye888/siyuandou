@@ -22,6 +22,7 @@ export type AudioRecordingStopReason =
 export interface ExtensionAudioRecordingState extends AudioRecordingStateSnapshot {
   lastAlert?: string;
   quotaSummary?: ClientAudioQuotaSummary;
+  captureHost?: 'offscreen' | 'sidepanel';
 }
 
 export interface AudioRecordingStartParams {
@@ -31,6 +32,7 @@ export interface AudioRecordingStartParams {
   competitorLabel?: string;
   mutedMonitor?: boolean;
   preferSidePanelDesktopPicker?: boolean;
+  captureHost?: 'offscreen' | 'sidepanel';
   preAcquiredStreamId?: {
     streamId: string;
     mediaSource: 'desktop';
@@ -471,13 +473,13 @@ export class AudioRecordingController {
       const abortAfterTab = this.getStartAbortInfo(gen);
       if (abortAfterTab) return abortAndCleanup(abortAfterTab);
 
-      if (!activeTab?.id) {
+      if (!activeTab?.id && params.captureHost !== 'sidepanel') {
         const msg = '未检测到可录制的浏览器标签页';
         const state = await this.persistState({ phase: 'idle', lastError: msg });
         return { ok: false, error: msg, state };
       }
-      acquiredTabId = activeTab.id;
-      const tabUrl = String(activeTab.url || '');
+      acquiredTabId = activeTab?.id;
+      const tabUrl = String(activeTab?.url || '');
 
       let streamId = '';
       let mediaSource: 'tab' | 'desktop' = 'tab';
@@ -487,7 +489,7 @@ export class AudioRecordingController {
       authToken = auth.token;
       const roomId = String(auth.roomMeta?.roomId || '').trim() || 'unknown';
       const roomTitle =
-        String(auth.roomMeta?.roomTitle || activeTab.title || '').trim() || '抖音直播间';
+        String(auth.roomMeta?.roomTitle || activeTab?.title || '').trim() || '抖音直播间';
       const roomUrl = String(auth.roomMeta?.url || tabUrl || '').trim();
       const startedAt = Date.now();
 
@@ -555,6 +557,67 @@ export class AudioRecordingController {
 
       let session: AudioSessionRecord;
       let quotaSummary: ClientAudioQuotaSummary | undefined;
+
+      if (params.captureHost === 'sidepanel') {
+        const createResp = await createSessionRequest();
+        const parsedCreate = await parseCreateSessionResponse(createResp);
+        if (!parsedCreate.ok) {
+          const abortAfterCreateFail = this.getStartAbortInfo(gen);
+          if (abortAfterCreateFail) return abortAndCleanup(abortAfterCreateFail);
+          return { ok: false, error: parsedCreate.error, state: parsedCreate.state };
+        }
+
+        session = parsedCreate.session;
+        quotaSummary = parsedCreate.quotaSummary;
+        initCreatedSession(session);
+
+        const abortAfterCreate = this.getStartAbortInfo(gen);
+        if (abortAfterCreate) return abortAndCleanup(abortAfterCreate);
+
+        const recordingState = await this.persistState({
+          phase: 'recording',
+          captureHost: 'sidepanel',
+          sessionId: session.id,
+          mode: params.mode,
+          storeId: session.storeId ?? resolvedStoreId,
+          storeName: session.storeName ?? resolvedStoreName,
+          competitorLabel: session.competitorLabel ?? params.competitorLabel?.trim(),
+          targetTabId: activeTab?.id,
+          targetTabTitle: activeTab?.title || roomTitle,
+          roomId: session.roomId || roomId,
+          roomTitle: session.roomTitle || roomTitle,
+          startedAt: session.startedAt || startedAt,
+          elapsedSec: 0,
+          chunkCount: 0,
+          uploadedChunks: 0,
+          mutedMonitor: Boolean(params.mutedMonitor),
+          rmsLevel: 0,
+          silenceWarning: false,
+          explainingProduct: params.mode === 'own_review' ? this.latestExplainingProduct : undefined,
+          recentTranscripts: [],
+          lastError: undefined,
+          lastAlert: undefined,
+          stopReason: undefined,
+          quotaSummary,
+        });
+
+        const abortAfterPersist = this.getStartAbortInfo(gen);
+        if (abortAfterPersist) return abortAndCleanup(abortAfterPersist);
+
+        if (activeTab?.id !== undefined) {
+          await this.deps.notifyKeepaliveGuard?.(activeTab.id, true);
+          const abortAfterKeepalive = this.getStartAbortInfo(gen);
+          if (abortAfterKeepalive) return abortAndCleanup(abortAfterKeepalive);
+        }
+
+        return { ok: true, state: recordingState };
+      }
+
+      if (!activeTab?.id) {
+        const msg = '未检测到可录制的浏览器标签页';
+        const state = await this.persistState({ phase: 'idle', lastError: msg });
+        return { ok: false, error: msg, state };
+      }
 
       if (params.preAcquiredStreamId?.streamId) {
         streamId = params.preAcquiredStreamId.streamId;
@@ -755,10 +818,10 @@ export class AudioRecordingController {
           await this.finishSessionOnServer(authBase, authToken, sid, 'failed', errMsg);
         }
         if (mediaSource === 'tab' && params.preferSidePanelDesktopPicker) {
-          const pickerMsg =
-            '当前浏览器静默采集标签页失败，请在弹窗中选择抖音直播间标签页并勾选「共享标签页音频」';
+          const pickerMsg = `当前浏览器静默采集标签页失败（${errMsg}），请点击右侧「选标签页录」直接选择直播间标签页并勾选「同时共享标签页音频」`;
           const state = await this.persistState({
             phase: 'idle',
+            captureHost: undefined,
             sessionId: undefined,
             targetTabId: undefined,
             rmsLevel: 0,
@@ -769,6 +832,7 @@ export class AudioRecordingController {
         }
         const state = await this.persistState({
           phase: 'idle',
+          captureHost: undefined,
           sessionId: undefined,
           targetTabId: undefined,
           rmsLevel: 0,
@@ -780,6 +844,7 @@ export class AudioRecordingController {
 
       const recordingState = await this.persistState({
         phase: 'recording',
+        captureHost: 'offscreen',
         sessionId: session.id,
         mode: params.mode,
         storeId: session.storeId ?? resolvedStoreId,
@@ -872,6 +937,7 @@ export class AudioRecordingController {
     if (this.state.phase !== 'idle') {
       await this.persistState({
         phase: 'idle',
+        captureHost: undefined,
         sessionId: undefined,
         targetTabId: undefined,
         rmsLevel: 0,
@@ -883,6 +949,7 @@ export class AudioRecordingController {
   async stop(
     reason: AudioRecordingStopReason = 'manual',
     alertMessage?: string,
+    flushedChunk?: OffscreenAudioChunkPayload | null,
   ): Promise<{ ok: boolean; state: ExtensionAudioRecordingState }> {
     if (this.quotaStopPromise) {
       try {
@@ -938,7 +1005,7 @@ export class AudioRecordingController {
     }
 
     this.inFlightTransition = 'stopping';
-    const exec = this.runStop(reason, alertMessage).finally(() => {
+    const exec = this.runStop(reason, alertMessage, flushedChunk).finally(() => {
       if (this.stopPromise === exec) {
         this.stopPromise = null;
       }
@@ -953,10 +1020,12 @@ export class AudioRecordingController {
   private async runStop(
     reason: AudioRecordingStopReason,
     alertMessage?: string,
+    externalFlushedChunk?: OffscreenAudioChunkPayload | null,
   ): Promise<{ ok: boolean; state: ExtensionAudioRecordingState }> {
     const sessionId = this.state.sessionId;
     const targetTabId = this.state.targetTabId;
     const currentMode = this.state.mode;
+    const isSidePanelHost = this.state.captureHost === 'sidepanel';
     const explainingSnapshot =
       currentMode === 'own_review' ? this.state.explainingProduct : undefined;
 
@@ -975,15 +1044,19 @@ export class AudioRecordingController {
 
     await this.persistState({ phase: 'stopping' });
 
-    const stopRes = await this.deps.offscreen
-      .sendCommand<{ ok?: boolean; flushedChunk?: OffscreenAudioChunkPayload | null }>(
-        'OFFSCREEN_STOP_RECORDING',
-        { flush: reason !== 'quota_exhausted' },
-      )
-      .catch(() => ({ ok: false, flushedChunk: null }));
+    const finalChunk = isSidePanelHost
+      ? externalFlushedChunk ?? null
+      : (
+          await this.deps.offscreen
+            .sendCommand<{ ok?: boolean; flushedChunk?: OffscreenAudioChunkPayload | null }>(
+              'OFFSCREEN_STOP_RECORDING',
+              { flush: reason !== 'quota_exhausted' },
+            )
+            .catch(() => ({ ok: false, flushedChunk: null }))
+        )?.flushedChunk ?? null;
 
-    if (stopRes?.flushedChunk && reason !== 'quota_exhausted' && !this.quotaExhaustedStopTriggered) {
-      this.enqueueChunkUpload(stopRes.flushedChunk, explainingSnapshot);
+    if (finalChunk && reason !== 'quota_exhausted' && !this.quotaExhaustedStopTriggered) {
+      this.enqueueChunkUpload(finalChunk, explainingSnapshot);
     }
 
     try {
@@ -1022,14 +1095,17 @@ export class AudioRecordingController {
       }
     }
 
-    try {
-      await this.deps.offscreen.close?.();
-    } catch {
-      // ignore
+    if (!isSidePanelHost) {
+      try {
+        await this.deps.offscreen.close?.();
+      } catch {
+        // ignore
+      }
     }
 
     const finalState = await this.persistState({
       phase: 'idle',
+      captureHost: undefined,
       sessionId: undefined,
       targetTabId: undefined,
       rmsLevel: 0,
@@ -1043,7 +1119,10 @@ export class AudioRecordingController {
   async setMutedMonitor(muted: boolean): Promise<ExtensionAudioRecordingState> {
     await this.ensureHydrated();
     const next = await this.persistState({ mutedMonitor: Boolean(muted) });
-    if (this.state.phase === 'recording' || this.state.phase === 'starting') {
+    if (
+      this.state.captureHost !== 'sidepanel' &&
+      (this.state.phase === 'recording' || this.state.phase === 'starting')
+    ) {
       await this.deps.offscreen
         .sendCommand('OFFSCREEN_SET_MUTE', { muted: Boolean(muted) })
         .catch(() => undefined);
@@ -1109,6 +1188,11 @@ export class AudioRecordingController {
       return;
     }
     if (isSameExplainingProduct(this.state.explainingProduct, meta)) {
+      return;
+    }
+
+    if (this.state.captureHost === 'sidepanel') {
+      await this.persistState({ explainingProduct: meta });
       return;
     }
 
@@ -1274,11 +1358,14 @@ export class AudioRecordingController {
       return this.quotaStopPromise;
     }
     this.quotaExhaustedStopTriggered = true;
+    const isSidePanelHost = this.state.captureHost === 'sidepanel';
     const exec = (async () => {
-      try {
-        await this.deps.offscreen.sendCommand('OFFSCREEN_STOP_RECORDING', { flush: false });
-      } catch {
-        // ignore
+      if (!isSidePanelHost) {
+        try {
+          await this.deps.offscreen.sendCommand('OFFSCREEN_STOP_RECORDING', { flush: false });
+        } catch {
+          // ignore
+        }
       }
       await this.finishSessionOnServer(
         base,
@@ -1294,13 +1381,16 @@ export class AudioRecordingController {
           // ignore
         }
       }
-      try {
-        await this.deps.offscreen.close?.();
-      } catch {
-        // ignore
+      if (!isSidePanelHost) {
+        try {
+          await this.deps.offscreen.close?.();
+        } catch {
+          // ignore
+        }
       }
       await this.persistState({
         phase: 'idle',
+        captureHost: undefined,
         sessionId: undefined,
         targetTabId: undefined,
         rmsLevel: 0,

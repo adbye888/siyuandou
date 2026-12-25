@@ -4501,8 +4501,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'AUDIO_RECORDING_STOP') {
-      const reason = ((payload as { reason?: AudioRecordingStopReason } | undefined)?.reason) || 'manual';
-      const res = await audioRecordingController.stop(reason);
+      const data = (payload || {}) as {
+        reason?: AudioRecordingStopReason;
+        flushedChunk?: OffscreenAudioChunkPayload | null;
+      };
+      const res = await audioRecordingController.stop(
+        data.reason || 'manual',
+        undefined,
+        data.flushedChunk,
+      );
       sendResponse(res);
       return;
     }

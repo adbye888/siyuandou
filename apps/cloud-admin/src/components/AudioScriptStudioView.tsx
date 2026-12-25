@@ -86,6 +86,73 @@ function formatDurationReadable(totalSec: number): string {
   return s > 0 ? `${m}m ${s}s` : `${m}m`;
 }
 
+function buildSessionTranscriptPlainText(
+  session: AudioSessionRecord,
+  chunks: AudioChunkRecord[],
+): string {
+  const lines: string[] = [];
+  lines.push(`场次：${session.competitorLabel ? `${session.competitorLabel} · ` : ''}${session.roomTitle}`);
+  lines.push(`模式：${session.mode === 'own_review' ? '自家复盘' : '同行拆解'}`);
+  if (session.storeName) lines.push(`关联店铺：${session.storeName}`);
+  lines.push(`录制人：${session.createdByName}`);
+  lines.push(`开始时间：${new Date(session.startedAt).toLocaleString('zh-CN', { hour12: false })}`);
+  lines.push(
+    `片段统计：${chunks.length} 段 / 总时长 ${formatDurationReadable(
+      chunks.reduce((sum, c) => sum + Math.max(0, c.durationSec || 0), 0),
+    )}`,
+  );
+  lines.push('');
+  chunks.forEach((chunk) => {
+    const text = (chunk.editedText ?? chunk.transcriptText).trim() || '（本段未识别到人声）';
+    const prodTag = chunk.explainingProduct
+      ? ` [讲解：${chunk.explainingProduct.linkNo}${chunk.explainingProduct.title ? ` ${chunk.explainingProduct.title}` : ''}]`
+      : '';
+    lines.push(`[${formatOffsetClock(chunk.startOffsetSec)} - ${formatOffsetClock(chunk.endOffsetSec)}]${prodTag}`);
+    lines.push(text);
+    lines.push('');
+  });
+  return lines.join('\n').trim() + '\n';
+}
+
+function buildSessionTranscriptMarkdown(
+  session: AudioSessionRecord,
+  chunks: AudioChunkRecord[],
+): string {
+  const totalSec = chunks.reduce((sum, c) => sum + Math.max(0, c.durationSec || 0), 0);
+  const totalChars = chunks.reduce((sum, c) => sum + (c.editedText ?? c.transcriptText).length, 0);
+  const lines: string[] = [];
+  lines.push(`# 直播间录音逐字稿：${session.competitorLabel ? `${session.competitorLabel} · ` : ''}${session.roomTitle}`);
+  lines.push('');
+  lines.push(`- **模式**：${session.mode === 'own_review' ? '自家复盘' : '同行拆解'}`);
+  if (session.storeName) lines.push(`- **关联店铺**：${session.storeName}`);
+  if (session.competitorLabel) lines.push(`- **同行标识**：${session.competitorLabel}`);
+  lines.push(`- **录制人**：${session.createdByName}`);
+  lines.push(`- **开始时间**：${new Date(session.startedAt).toLocaleString('zh-CN', { hour12: false })}`);
+  lines.push(`- **导出范围**：${chunks.length} / ${session.chunks.length} 段（约 ${formatDurationReadable(totalSec)} · ${totalChars} 字）`);
+  if (session.explainingLinks.length > 0) {
+    lines.push(`- **涉及讲解链接**：${session.explainingLinks.join('、')}`);
+  }
+  lines.push('');
+  lines.push('## 逐字稿明细');
+  lines.push('');
+  chunks.forEach((chunk) => {
+    const prodTag = chunk.explainingProduct
+      ? ` · 讲解：${chunk.explainingProduct.linkNo}${chunk.explainingProduct.title ? ` ${chunk.explainingProduct.title}` : ''}`
+      : '';
+    const editedTag =
+      typeof chunk.editedText === 'string' && chunk.editedText !== chunk.transcriptText
+        ? ' · 已校对'
+        : '';
+    lines.push(
+      `### #${chunk.chunkIndex + 1} [${formatOffsetClock(chunk.startOffsetSec)} - ${formatOffsetClock(chunk.endOffsetSec)}]${prodTag}${editedTag}`,
+    );
+    lines.push('');
+    lines.push((chunk.editedText ?? chunk.transcriptText).trim() || '（本段未识别到人声）');
+    lines.push('');
+  });
+  return lines.join('\n');
+}
+
 function buildMarkdownReport(analysis: AudioScriptAnalysisResult): string {
   const lines: string[] = [];
   lines.push(`# 主播优化口播脚本提词稿`);
@@ -667,6 +734,61 @@ export function AudioScriptStudioView({
     }
   };
 
+  const getExportableSessionChunks = (session: AudioSessionRecord): {
+    chunks: AudioChunkRecord[];
+    isSubset: boolean;
+  } => {
+    const selectedSet = new Set(selectedChunkIndexes);
+    const chosen = session.chunks.filter((c) => selectedSet.has(c.chunkIndex));
+    if (chosen.length > 0 && chosen.length < session.chunks.length) {
+      return { chunks: chosen, isSubset: true };
+    }
+    return { chunks: session.chunks, isSubset: false };
+  };
+
+  const downloadTextFile = (filename: string, content: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadSessionTranscript = (
+    session: AudioSessionRecord,
+    format: 'txt' | 'md',
+  ) => {
+    const { chunks, isSubset } = getExportableSessionChunks(session);
+    if (chunks.length === 0) {
+      onNotify('当前会话暂无可导出的逐字稿', true);
+      return;
+    }
+    const dateTag = new Date(session.startedAt).toISOString().slice(0, 10);
+    const safeTitle = (session.competitorLabel || session.storeName || session.roomTitle || '直播间')
+      .replace(/[\\/:*?"<>|\s]+/g, '_')
+      .slice(0, 40);
+    const scopeTag = isSubset ? `-已选${chunks.length}段` : '';
+    if (format === 'txt') {
+      downloadTextFile(
+        `直播逐字稿-${safeTitle}-${dateTag}${scopeTag}.txt`,
+        buildSessionTranscriptPlainText(session, chunks),
+        'text/plain;charset=utf-8',
+      );
+      onNotify(`已导出 TXT 逐字稿（${chunks.length} 段）`);
+    } else {
+      downloadTextFile(
+        `直播逐字稿-${safeTitle}-${dateTag}${scopeTag}.md`,
+        buildSessionTranscriptMarkdown(session, chunks),
+        'text/markdown;charset=utf-8',
+      );
+      onNotify(`已导出 Markdown 逐字稿（${chunks.length} 段）`);
+    }
+  };
+
   const handleDownloadMarkdown = (analysis: AudioScriptAnalysisResult) => {
     const md = buildMarkdownReport(analysis);
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
@@ -989,6 +1111,48 @@ export function AudioScriptStudioView({
                             停录说明：{activeSession.stopReason}
                           </div>
                         )}
+                      </div>
+                      <div className="row wrap" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={activeSession.chunks.length === 0}
+                          title="有部分勾选时仅复制勾选切片，否则复制整场原文"
+                          onClick={() => {
+                            const { chunks } = getExportableSessionChunks(activeSession);
+                            void handleCopyText(
+                              buildSessionTranscriptPlainText(activeSession, chunks),
+                              `原始逐字稿（${chunks.length} 段）`,
+                            );
+                          }}
+                        >
+                          <Copy size={13} />
+                          复制原文
+                          {selectedChunkIndexes.length > 0 &&
+                          selectedChunkIndexes.length < activeSession.chunks.length
+                            ? ` (${selectedChunkIndexes.length})`
+                            : ''}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={activeSession.chunks.length === 0}
+                          title="导出纯文本 .txt（可直接投喂任意大模型）"
+                          onClick={() => handleDownloadSessionTranscript(activeSession, 'txt')}
+                        >
+                          <Download size={13} />
+                          导出 .txt
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={activeSession.chunks.length === 0}
+                          title="导出带元数据与时间戳的 Markdown .md（适合喂给 Claude/GPT/Gemini/DeepSeek）"
+                          onClick={() => handleDownloadSessionTranscript(activeSession, 'md')}
+                        >
+                          <Download size={13} />
+                          导出 .md
+                        </button>
                       </div>
                     </div>
 

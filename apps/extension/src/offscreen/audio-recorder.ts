@@ -180,8 +180,6 @@ async function startRecording(payload: StartRecordingPayload): Promise<{ ok: boo
             mandatory: {
               chromeMediaSource: 'desktop',
               chromeMediaSourceId: streamId,
-              maxWidth: 1,
-              maxHeight: 1,
             },
           },
         }
@@ -197,8 +195,6 @@ async function startRecording(payload: StartRecordingPayload): Promise<{ ok: boo
               mandatory: {
                 chromeMediaSource: 'tab',
                 chromeMediaSourceId: streamId,
-                maxWidth: 1,
-                maxHeight: 1,
               },
             },
           }

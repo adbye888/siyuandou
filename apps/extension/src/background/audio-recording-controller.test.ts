@@ -1269,10 +1269,108 @@ describe('AudioRecordingController', () => {
     expect(res.needsDesktopPicker).toBe(true);
     expect(res.state.phase).toBe('idle');
     expect(res.state.sessionId).toBeUndefined();
+    expect(res.error).toContain('选标签页录');
+    expect(res.error).toContain('Error starting tab capture');
     expect(res.error).toContain('共享标签页音频');
     expect(getMediaStreamId).toHaveBeenCalledTimes(2);
     expect(finishBodies).toHaveLength(1);
     expect(finishBodies[0]?.status).toBe('failed');
+  });
+
+  it('supports captureHost: sidepanel without touching tabCapture/desktopCapture/offscreen and uploads flushedChunk on stop', async () => {
+    const callOrder: string[] = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        callOrder.push('create_session');
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: { id: 'sess_sidepanel', startedAt: 1000 },
+            quotaSummary: {
+              status: 'available',
+              monthKey: '2026-12',
+              totalRemainingSec: 18000,
+              flashRemainingSec: 18000,
+              recFileRemainingSec: 36000,
+              activeAccountCount: 1,
+              maxSessionDurationMin: 180,
+              autoStopSilenceMin: 10,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/chunks')) {
+        const body = JSON.parse(String(init?.body || '{}')) as { chunkIndex?: number };
+        callOrder.push(`upload_chunk_${body.chunkIndex}`);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            chunk: {
+              chunkIndex: body.chunkIndex ?? 0,
+              transcriptText: '侧边栏直采测试转写',
+              asrAccountName: '账号A',
+              asrEngine: 'flash',
+              createdAt: 2000,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/finish')) {
+        callOrder.push('finish_session');
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const getMediaStreamId = vi.fn(async () => 'unused');
+    const chooseDesktopMedia = vi.fn();
+    const ensureCreated = vi.fn(async () => undefined);
+    const sendCommand = vi.fn(async () => ({ ok: true })) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'];
+    const closeOffscreen = vi.fn(async () => undefined);
+
+    const controller = new AudioRecordingController({
+      sessionStorage: { get: async () => ({}), set: async () => undefined },
+      tabCapture: { getMediaStreamId },
+      desktopCapture: { chooseDesktopMedia },
+      offscreen: { ensureCreated, sendCommand, close: closeOffscreen },
+      tabs: { queryActive: vi.fn(async () => null) },
+      fetch: fetchSpy,
+      getAuth: async () => ({
+        serverUrl: 'http://127.0.0.1:3900',
+        token: 'jwt_test',
+        user: makeUser(true),
+      }),
+      retryDelaysMs: [0, 0],
+    });
+
+    const startRes = await controller.start({
+      mode: 'own_review',
+      captureHost: 'sidepanel',
+    });
+    expect(startRes.ok).toBe(true);
+    expect(startRes.state.phase).toBe('recording');
+    expect(startRes.state.captureHost).toBe('sidepanel');
+    expect(getMediaStreamId).not.toHaveBeenCalled();
+    expect(chooseDesktopMedia).not.toHaveBeenCalled();
+    expect(ensureCreated).not.toHaveBeenCalled();
+    expect(sendCommand).not.toHaveBeenCalled();
+
+    const stopRes = await controller.stop('manual', undefined, {
+      chunkIndex: 0,
+      startOffsetSec: 0,
+      endOffsetSec: 12,
+      durationSec: 12,
+      wavBase64: 'UklGRg==',
+    });
+    expect(stopRes.ok).toBe(true);
+    expect(stopRes.state.phase).toBe('idle');
+    expect(stopRes.state.captureHost).toBeUndefined();
+    expect(closeOffscreen).not.toHaveBeenCalled();
+    expect(sendCommand).not.toHaveBeenCalled();
+    expect(callOrder).toEqual(['create_session', 'upload_chunk_0', 'finish_session']);
   });
 
   it('runs POST /sessions and offscreen.ensureCreated concurrently for preAcquiredStreamId and cleans up session if ensureCreated rejects', async () => {

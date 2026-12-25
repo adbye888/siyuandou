@@ -1,14 +1,21 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   canUserRecordLiveAudio,
   type AudioRecordingMode,
+  type ClientAudioQuotaSummary,
   type CloudClientStatus,
   type StoreProfile,
 } from '@douyin-assistant/shared';
 import type {
   AudioRecordingStartParams,
   ExtensionAudioRecordingState,
+  OffscreenAudioChunkPayload,
 } from '../background/audio-recording-controller.js';
+import {
+  acquireSidePanelAudioStream,
+  releaseAcquiredSidePanelStream,
+  SidePanelAudioCapture,
+} from './sidepanel-audio-capture.js';
 
 interface AudioRecorderCardProps {
   recordingState: ExtensionAudioRecordingState;
@@ -19,8 +26,9 @@ interface AudioRecorderCardProps {
     ok: boolean;
     error?: string;
     needsDesktopPicker?: boolean;
+    quotaSummary?: ClientAudioQuotaSummary;
   }>;
-  onStop: () => Promise<void>;
+  onStop: (flushedChunk?: OffscreenAudioChunkPayload | null) => Promise<void>;
   onToggleMute: (muted: boolean) => Promise<void>;
   onRefreshQuota: () => Promise<void>;
   onNotify?: (msg: string, err?: boolean) => void;
@@ -36,30 +44,15 @@ function isDouyinLivePageUrl(url?: string): boolean {
   }
 }
 
-function pickDesktopTabAudioStream(): Promise<{
-  streamId: string;
-  error?: string;
-}> {
-  return new Promise((resolve) => {
-    try {
-      chrome.desktopCapture.chooseDesktopMedia(['tab', 'audio'], (streamId, options) => {
-        if (!streamId) {
-          resolve({ streamId: '', error: '已取消选择录制标签页' });
-          return;
-        }
-        if (options?.canRequestAudioTrack === false) {
-          resolve({
-            streamId: '',
-            error: '请在共享弹窗中勾选「同时共享标签页音频」',
-          });
-          return;
-        }
-        resolve({ streamId });
-      });
-    } catch {
-      resolve({ streamId: '', error: '无法打开标签页音频选择器' });
+function sendRuntimeEvent(type: string, payload?: unknown): void {
+  try {
+    const maybePromise = chrome.runtime.sendMessage({ type, payload });
+    if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+      void (maybePromise as Promise<unknown>).catch(() => {});
     }
-  });
+  } catch {
+    // ignore if service worker temporarily inactive
+  }
 }
 
 function formatRecDuration(totalSec: number): string {
@@ -86,6 +79,7 @@ export function AudioRecorderCard({
   const authorized = canUserRecordLiveAudio(cloudStatus?.user);
   const isActive = recordingState.phase === 'recording' || recordingState.phase === 'starting';
   const [pickingStream, setPickingStream] = useState(false);
+  const [highlightPickerBtn, setHighlightPickerBtn] = useState(false);
   const isBusy =
     pickingStream ||
     recordingState.phase === 'starting' ||
@@ -101,6 +95,10 @@ export function AudioRecorderCard({
   );
   const [mutedMonitor, setMutedMonitor] = useState<boolean>(recordingState.mutedMonitor);
   const [localError, setLocalError] = useState<string | null>(null);
+
+  const captureRef = useRef<SidePanelAudioCapture | null>(null);
+  const lastExplainingKeyRef = useRef<string>('');
+  const prevPhaseRef = useRef(recordingState.phase);
 
   useEffect(() => {
     if (recordingState.phase !== 'idle') {
@@ -129,6 +127,7 @@ export function AudioRecorderCard({
 
   useEffect(() => {
     setMutedMonitor(recordingState.mutedMonitor);
+    captureRef.current?.setMuted(recordingState.mutedMonitor);
   }, [recordingState.mutedMonitor]);
 
   useEffect(() => {
@@ -136,6 +135,73 @@ export function AudioRecorderCard({
       setExpanded(true);
     }
   }, [isActive, recordingState.lastAlert]);
+
+  // If background SW stops recording (e.g. quota_exhausted or permission_revoked), tear down local sidepanel stream.
+  useEffect(() => {
+    const prevPhase = prevPhaseRef.current;
+    prevPhaseRef.current = recordingState.phase;
+    if (
+      prevPhase !== 'idle' &&
+      recordingState.phase === 'idle' &&
+      captureRef.current?.isActive()
+    ) {
+      captureRef.current.stop(false);
+    }
+  }, [recordingState.phase]);
+
+  // Flush chunk on explaining product switch when capturing directly in side panel.
+  useEffect(() => {
+    if (
+      recordingState.phase !== 'recording' ||
+      recordingState.captureHost !== 'sidepanel' ||
+      recordingState.mode !== 'own_review' ||
+      !captureRef.current?.isActive()
+    ) {
+      lastExplainingKeyRef.current = '';
+      return;
+    }
+    const p = recordingState.explainingProduct;
+    const key = p ? `${p.linkNo || ''}|${p.linkIndex ?? 0}|${p.productId || ''}|${p.title || ''}` : '';
+    if (!lastExplainingKeyRef.current) {
+      lastExplainingKeyRef.current = key;
+      return;
+    }
+    if (lastExplainingKeyRef.current !== key) {
+      lastExplainingKeyRef.current = key;
+      const chunk = captureRef.current.flushProductSwitch();
+      if (chunk) {
+        sendRuntimeEvent('OFFSCREEN_AUDIO_CHUNK', chunk);
+      }
+    }
+  }, [
+    recordingState.phase,
+    recordingState.captureHost,
+    recordingState.mode,
+    recordingState.explainingProduct,
+  ]);
+
+  useEffect(() => {
+    const handlePageHide = () => {
+      if (captureRef.current?.isActive()) {
+        const flushed = captureRef.current.stop(true);
+        sendRuntimeEvent('AUDIO_RECORDING_STOP', {
+          reason: 'track_ended',
+          flushedChunk: flushed,
+        });
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      if (captureRef.current?.isActive()) {
+        const flushed = captureRef.current.stop(true);
+        sendRuntimeEvent('AUDIO_RECORDING_STOP', {
+          reason: 'track_ended',
+          flushedChunk: flushed,
+        });
+      }
+    };
+  }, []);
 
   if (!authorized) {
     return (
@@ -157,8 +223,18 @@ export function AudioRecorderCard({
       ? Math.max(0, Math.floor(recordingState.quotaSummary.totalRemainingSec / 60))
       : null;
 
-  const handleStartClick = async () => {
+  const buildBaseParams = (): AudioRecordingStartParams => ({
+    mode,
+    storeId: mode === 'own_review' ? activeStore?.id : undefined,
+    storeName: mode === 'own_review' ? activeStore?.name : undefined,
+    competitorLabel: mode === 'competitor_deconstruct' ? competitorLabel.trim() : undefined,
+    mutedMonitor,
+    preferSidePanelDesktopPicker: true,
+  });
+
+  const handlePickAndStartClick = () => {
     setLocalError(null);
+    setHighlightPickerBtn(false);
     if (recordingState.quotaSummary?.status === 'exhausted') {
       const msg = '云端 ASR 本月可用额度已耗尽，无法开启录制';
       setLocalError(msg);
@@ -166,16 +242,93 @@ export function AudioRecorderCard({
       return;
     }
 
-    const baseParams: AudioRecordingStartParams = {
-      mode,
-      storeId: mode === 'own_review' ? activeStore?.id : undefined,
-      storeName: mode === 'own_review' ? activeStore?.name : undefined,
-      competitorLabel: mode === 'competitor_deconstruct' ? competitorLabel.trim() : undefined,
-      mutedMonitor,
-      preferSidePanelDesktopPicker: true,
-    };
+    const baseParams = buildBaseParams();
 
-    let preAcquiredStreamId: AudioRecordingStartParams['preAcquiredStreamId'];
+    // Must call getDisplayMedia / chooseDesktopMedia synchronously inside the click gesture.
+    // Audio is consumed directly inside the side panel to avoid offscreen/RenderFrameHost failures.
+    setPickingStream(true);
+    void acquireSidePanelAudioStream(mutedMonitor)
+      .then(async (acquireRes) => {
+        if (!acquireRes.ok || !acquireRes.acquired) {
+          const msg = acquireRes.error || '未完成标签页选择';
+          setLocalError(msg);
+          onNotify?.(msg, true);
+          return;
+        }
+
+        const acquired = acquireRes.acquired;
+        let startRes: {
+          ok: boolean;
+          error?: string;
+          quotaSummary?: ClientAudioQuotaSummary;
+        };
+        try {
+          startRes = await onStart({
+            ...baseParams,
+            captureHost: 'sidepanel',
+          });
+        } catch (err) {
+          releaseAcquiredSidePanelStream(acquired);
+          const msg = err instanceof Error ? err.message : '启动录音会话失败，请重试';
+          setLocalError(msg);
+          onNotify?.(msg, true);
+          return;
+        }
+
+        if (!startRes.ok) {
+          releaseAcquiredSidePanelStream(acquired);
+          if (startRes.error) {
+            setLocalError(startRes.error);
+          }
+          return;
+        }
+
+        if (!captureRef.current) {
+          captureRef.current = new SidePanelAudioCapture();
+        }
+        const effectiveQuota = startRes.quotaSummary ?? recordingState.quotaSummary;
+        const captureRes = await captureRef.current.start(
+          acquired,
+          {
+            autoStopSilenceSec: Math.max(60, (effectiveQuota?.autoStopSilenceMin ?? 10) * 60),
+            maxSessionDurationSec: Math.max(
+              60,
+              (effectiveQuota?.maxSessionDurationMin ?? 180) * 60,
+            ),
+          },
+          {
+            onChunk: (chunk) => sendRuntimeEvent('OFFSCREEN_AUDIO_CHUNK', chunk),
+            onLevel: (level) => sendRuntimeEvent('OFFSCREEN_AUDIO_LEVEL', level),
+            onAutoStop: (reason, flushedChunk) =>
+              sendRuntimeEvent('OFFSCREEN_AUTO_STOP', { reason, flushedChunk }),
+          },
+        );
+        if (!captureRes.ok) {
+          const msg = captureRes.error || '启动侧边栏音频处理失败';
+          setLocalError(msg);
+          onNotify?.(msg, true);
+          await onStop(null);
+        }
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : '启动标签页录制失败';
+        setLocalError(msg);
+        onNotify?.(msg, true);
+      })
+      .finally(() => {
+        setPickingStream(false);
+      });
+  };
+
+  const handleStartClick = async () => {
+    setLocalError(null);
+    setHighlightPickerBtn(false);
+    if (recordingState.quotaSummary?.status === 'exhausted') {
+      const msg = '云端 ASR 本月可用额度已耗尽，无法开启录制';
+      setLocalError(msg);
+      onNotify?.(msg, true);
+      return;
+    }
 
     try {
       let activeUrl = '';
@@ -183,112 +336,35 @@ export function AudioRecorderCard({
         const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         activeUrl = String(activeTab?.url || '');
       }
-      if (
-        !isDouyinLivePageUrl(activeUrl) &&
-        typeof chrome !== 'undefined' &&
-        typeof chrome.desktopCapture?.chooseDesktopMedia === 'function'
-      ) {
-        setPickingStream(true);
-        const picked = await pickDesktopTabAudioStream().finally(() => {
-          setPickingStream(false);
-        });
-        if (!picked.streamId) {
-          const msg = picked.error || '已取消选择录制标签页';
-          setLocalError(msg);
-          onNotify?.(msg, true);
-          return;
-        }
-        preAcquiredStreamId = {
-          streamId: picked.streamId,
-          mediaSource: 'desktop',
-        };
+      if (!isDouyinLivePageUrl(activeUrl)) {
+        const msg = '当前不在抖音直播页，请点击右侧「选标签页录」直接选择要录制的直播间标签页';
+        setHighlightPickerBtn(true);
+        setLocalError(msg);
+        onNotify?.(msg, true);
+        return;
       }
     } catch {
-      setPickingStream(false);
+      // fall through to silent tabCapture
     }
 
-    const firstRes = await onStart({
-      ...baseParams,
-      ...(preAcquiredStreamId ? { preAcquiredStreamId } : {}),
-    });
+    const firstRes = await onStart(buildBaseParams());
 
     if (!firstRes.ok && firstRes.needsDesktopPicker) {
-      if (
-        typeof chrome !== 'undefined' &&
-        typeof chrome.desktopCapture?.chooseDesktopMedia === 'function'
-      ) {
-        setPickingStream(true);
-        const picked = await pickDesktopTabAudioStream().finally(() => {
-          setPickingStream(false);
-        });
-        if (!picked.streamId) {
-          const msg =
-            picked.error && picked.error !== '已取消选择录制标签页'
-              ? picked.error
-              : '未完成标签页选择，请点击「选标签页录」手动选择直播间标签页并勾选「同时共享标签页音频」';
-          setLocalError(msg);
-          onNotify?.(msg, true);
-          return;
-        }
-        await onStart({
-          ...baseParams,
-          preAcquiredStreamId: {
-            streamId: picked.streamId,
-            mediaSource: 'desktop',
-          },
-        });
-      } else if (firstRes.error) {
-        setLocalError(firstRes.error);
-        onNotify?.(firstRes.error, true);
-      }
+      const msg =
+        firstRes.error ||
+        '当前浏览器静默采集标签页失败，请点击右侧「选标签页录」选择直播间标签页并勾选「同时共享标签页音频」';
+      setHighlightPickerBtn(true);
+      setLocalError(msg);
+      onNotify?.(msg, true);
     }
   };
 
-  const handlePickAndStartClick = () => {
-    setLocalError(null);
-    if (recordingState.quotaSummary?.status === 'exhausted') {
-      const msg = '云端 ASR 本月可用额度已耗尽，无法开启录制';
-      setLocalError(msg);
-      onNotify?.(msg, true);
-      return;
+  const handleStopClick = async () => {
+    let flushedChunk: OffscreenAudioChunkPayload | null = null;
+    if (captureRef.current?.isActive()) {
+      flushedChunk = captureRef.current.stop(true);
     }
-
-    const baseParams: AudioRecordingStartParams = {
-      mode,
-      storeId: mode === 'own_review' ? activeStore?.id : undefined,
-      storeName: mode === 'own_review' ? activeStore?.name : undefined,
-      competitorLabel: mode === 'competitor_deconstruct' ? competitorLabel.trim() : undefined,
-      mutedMonitor,
-      preferSidePanelDesktopPicker: true,
-    };
-
-    // Invoke chooseDesktopMedia synchronously inside the click gesture so strict Chromium forks preserve user activation.
-    setPickingStream(true);
-    void pickDesktopTabAudioStream()
-      .finally(() => {
-        setPickingStream(false);
-      })
-      .then(async (picked) => {
-        if (!picked.streamId) {
-          const msg = picked.error || '已取消选择录制标签页';
-          setLocalError(msg);
-          onNotify?.(msg, true);
-          return;
-        }
-        try {
-          await onStart({
-            ...baseParams,
-            preAcquiredStreamId: {
-              streamId: picked.streamId,
-              mediaSource: 'desktop',
-            },
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : '启动录音失败，请重试';
-          setLocalError(msg);
-          onNotify?.(msg, true);
-        }
-      });
+    await onStop(flushedChunk);
   };
 
   return (
@@ -357,6 +433,7 @@ export function AudioRecorderCard({
                   const next = e.target.checked;
                   setMutedMonitor(next);
                   if (isActive) {
+                    captureRef.current?.setMuted(next);
                     void onToggleMute(next);
                   }
                 }}
@@ -396,7 +473,7 @@ export function AudioRecorderCard({
                 className="sp-btn xs danger"
                 style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
                 disabled={isBusy}
-                onClick={() => void onStop()}
+                onClick={() => void handleStopClick()}
               >
                 停止录制
               </button>
@@ -417,9 +494,9 @@ export function AudioRecorderCard({
                 </button>
                 <button
                   type="button"
-                  className="sp-btn xs"
+                  className={`sp-btn xs ${highlightPickerBtn ? 'amber' : ''}`}
                   style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
-                  title="直接弹出标签页音频选择器（静默采集失败或切换其它标签页时使用）"
+                  title="通过浏览器标准共享弹窗直接采集标签页音频（在 ego-lite 或静默采集失败时推荐）"
                   disabled={isBusy || (mode === 'competitor_deconstruct' && !competitorLabel.trim())}
                   onClick={handlePickAndStartClick}
                 >
@@ -434,6 +511,7 @@ export function AudioRecorderCard({
               <div className="sp-between" style={{ fontSize: 10.5 }}>
                 <span className="sp-muted tabular-nums">
                   音量电平 · 已转写 {recordingState.uploadedChunks}/{recordingState.chunkCount} 段
+                  {recordingState.captureHost === 'sidepanel' ? ' · 侧边栏直采' : ''}
                 </span>
                 {recordingState.mode === 'own_review' && recordingState.explainingProduct?.linkNo && (
                   <span className="sp-explaining-pill">
