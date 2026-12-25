@@ -279,6 +279,35 @@ async function handleClientAudioRoutes(ctx: AudioRoutesContext): Promise<boolean
     const actor = requireAudioRecorderUser(ctx);
     if (!actor) return true;
 
+    let sessionId: string;
+    try {
+      sessionId = decodeURIComponent(chunkMatch[1]).trim();
+    } catch {
+      sendJson(res, 400, { ok: false, error: '无效的录音会话 ID' });
+      return true;
+    }
+    if (!sessionId) {
+      sendJson(res, 400, { ok: false, error: '缺少录音会话 ID' });
+      return true;
+    }
+
+    const session = audioSessionsStore.getSession(sessionId);
+    if (!session) {
+      sendJson(res, 404, { ok: false, error: '录音会话不存在' });
+      return true;
+    }
+    if (session.createdByUserId !== actor.user.id && actor.user.role !== 'admin') {
+      sendJson(res, 403, { ok: false, error: '无权向他人录音会话上传音频切片' });
+      return true;
+    }
+    if (session.status !== 'recording') {
+      sendJson(res, 409, {
+        ok: false,
+        error: `录音会话已结束（状态：${session.status}），无法继续上传切片`,
+      });
+      return true;
+    }
+
     let body: {
       chunkIndex?: number;
       startOffsetSec?: number;
@@ -295,24 +324,6 @@ async function handleClientAudioRoutes(ctx: AudioRoutesContext): Promise<boolean
         return true;
       }
       sendJson(res, 400, { ok: false, error: '音频切片请求体不是合法 JSON' });
-      return true;
-    }
-
-    const sessionId = decodeURIComponent(chunkMatch[1]);
-    const session = audioSessionsStore.getSession(sessionId);
-    if (!session) {
-      sendJson(res, 404, { ok: false, error: '录音会话不存在' });
-      return true;
-    }
-    if (session.createdByUserId !== actor.user.id && actor.user.role !== 'admin') {
-      sendJson(res, 403, { ok: false, error: '无权向他人录音会话上传音频切片' });
-      return true;
-    }
-    if (session.status !== 'recording') {
-      sendJson(res, 409, {
-        ok: false,
-        error: `录音会话已结束（状态：${session.status}），无法继续上传切片`,
-      });
       return true;
     }
 
@@ -345,6 +356,16 @@ async function handleClientAudioRoutes(ctx: AudioRoutesContext): Promise<boolean
         mode: session.mode,
         chunkIndex: body.chunkIndex,
       });
+
+      const latestSession = audioSessionsStore.getSession(session.id);
+      if (!latestSession) {
+        sendJson(res, 404, { ok: false, error: '录音会话不存在或已被删除' });
+        return true;
+      }
+      if (latestSession.status !== 'recording') {
+        sendJson(res, 409, { ok: false, error: '录音会话已结束，无法追加切片' });
+        return true;
+      }
 
       const startOffsetSec =
         typeof body.startOffsetSec === 'number' &&
@@ -383,7 +404,11 @@ async function handleClientAudioRoutes(ctx: AudioRoutesContext): Promise<boolean
         createdAt: Date.now(),
       };
 
-      audioSessionsStore.appendChunk(session.id, chunk);
+      const updatedSession = audioSessionsStore.appendChunk(session.id, chunk);
+      if (!updatedSession) {
+        sendJson(res, 404, { ok: false, error: '录音会话不存在或已被删除' });
+        return true;
+      }
       sendJson(res, 200, {
         ok: true,
         chunk,

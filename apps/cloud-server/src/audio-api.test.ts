@@ -882,4 +882,245 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
       await app.close();
     }
   });
+
+  it('validates session existence/ownership/status before buffering 6MB and handles session deletion/finish while ASR is in flight', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-audio-race-'));
+    cleanupDirs.push(tempRoot);
+    const dataDir = resolve(tempRoot, 'cloud-data');
+
+    let inFlightArrived: (() => void) | null = null;
+    let resolveGateRef: (() => void) | null = null;
+
+    const gatedAsrExecutor: AsrExecutorFn = async (engine) => {
+      if (inFlightArrived) {
+        inFlightArrived();
+        inFlightArrived = null;
+      }
+      await new Promise<void>((resolveGate) => {
+        resolveGateRef = resolveGate;
+      });
+      return {
+        ok: true,
+        engine,
+        text: '延迟返回的转写文本',
+        audioDurationSec: 1,
+        latencyMs: 20,
+      };
+    };
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'extension-dist'),
+      jwtSecret: 'audio-race-test-secret-key-123456',
+      adminPassword: 'super-admin-pass',
+      asrExecutor: gatedAsrExecutor,
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const superLogin = await apiRequest<{ ok: boolean; token: string }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'admin', password: 'super-admin-pass' }),
+        },
+      );
+      const superToken = superLogin.body.token;
+
+      // Seed one ASR account directly via API (unblocked testAccount not needed; add via pool)
+      const accRes = await apiRequest<{ ok: boolean }>(
+        `${base}/api/admin/asr/accounts`,
+        {
+          method: 'POST',
+          token: superToken,
+          body: JSON.stringify({
+            name: '主账号',
+            appId: '1300001111',
+            secretId: 'AKIDRACE11112222',
+            secretKey: 'RACE_SECRET_KEY',
+            priority: 1,
+          }),
+        },
+      );
+      expect(accRes.status).toBe(200);
+
+      // Create two operators with recording permission
+      const op1Res = await apiRequest<{ ok: boolean; user: CloudUserPublic }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: superToken,
+          body: JSON.stringify({
+            username: 'race_op1',
+            password: 'op1-pass',
+            displayName: '录制员1',
+            role: 'operator',
+            featurePermissions: { canRecordLiveAudio: true },
+          }),
+        },
+      );
+      expect(op1Res.status).toBe(200);
+
+      const op2Res = await apiRequest<{ ok: boolean; user: CloudUserPublic }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: superToken,
+          body: JSON.stringify({
+            username: 'race_op2',
+            password: 'op2-pass',
+            displayName: '录制员2',
+            role: 'operator',
+            featurePermissions: { canRecordLiveAudio: true },
+          }),
+        },
+      );
+      expect(op2Res.status).toBe(200);
+
+      const op1Token = (
+        await apiRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+          method: 'POST',
+          body: JSON.stringify({ username: 'race_op1', password: 'op1-pass' }),
+        })
+      ).body.token;
+      const op2Token = (
+        await apiRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+          method: 'POST',
+          body: JSON.stringify({ username: 'race_op2', password: 'op2-pass' }),
+        })
+      ).body.token;
+
+      const validWavBase64 = generateSilentWav16k(1).toString('base64');
+      const hugeBody = JSON.stringify({
+        chunkIndex: 0,
+        wavBase64: 'A'.repeat(6 * 1024 * 1024 + 1024),
+      });
+
+      // 1. Missing session with >6MB body returns 404 (not 413)
+      const missingHugeRes = await apiRequest(
+        `${base}/api/client/audio/sessions/audio_sess_missing_999/chunks`,
+        { method: 'POST', token: op1Token, body: hugeBody },
+      );
+      expect(missingHugeRes.status).toBe(404);
+
+      // Start session A for ownership + finished pre-body checks + delete-in-flight race
+      const sessARes = await apiRequest<{ ok: boolean; session: AudioSessionRecord }>(
+        `${base}/api/client/audio/sessions`,
+        {
+          method: 'POST',
+          token: op1Token,
+          body: JSON.stringify({ mode: 'own_review', roomId: 'r_a', roomTitle: '房间A' }),
+        },
+      );
+      expect(sessARes.status).toBe(200);
+      const sessAId = sessARes.body.session.id;
+
+      // 2. Unauthorized operator with >6MB body returns 403 (not 413)
+      const unauthHugeRes = await apiRequest(
+        `${base}/api/client/audio/sessions/${sessAId}/chunks`,
+        { method: 'POST', token: op2Token, body: hugeBody },
+      );
+      expect(unauthHugeRes.status).toBe(403);
+
+      // 3. (a) Session deleted while ASR is in flight -> returns 404
+      const asrEnteredA = new Promise<void>((r) => {
+        inFlightArrived = r;
+      });
+      const uploadPromiseA = apiRequest<{ ok: boolean; error: string }>(
+        `${base}/api/client/audio/sessions/${sessAId}/chunks`,
+        {
+          method: 'POST',
+          token: op1Token,
+          body: JSON.stringify({
+            chunkIndex: 0,
+            startOffsetSec: 0,
+            endOffsetSec: 1,
+            durationSec: 1,
+            wavBase64: validWavBase64,
+          }),
+        },
+      );
+      await asrEnteredA;
+
+      const delRes = await apiRequest(`${base}/api/admin/audio/sessions/${sessAId}`, {
+        method: 'DELETE',
+        token: superToken,
+      });
+      expect(delRes.status).toBe(200);
+      resolveGateRef!();
+      resolveGateRef = null;
+
+      const uploadResultA = await uploadPromiseA;
+      expect(uploadResultA.status).toBe(404);
+      expect(uploadResultA.body.ok).toBe(false);
+
+      // 4. (b) Session finished while ASR is in flight -> returns 409 without appending late chunk
+      const sessBRes = await apiRequest<{ ok: boolean; session: AudioSessionRecord }>(
+        `${base}/api/client/audio/sessions`,
+        {
+          method: 'POST',
+          token: op1Token,
+          body: JSON.stringify({ mode: 'own_review', roomId: 'r_b', roomTitle: '房间B' }),
+        },
+      );
+      expect(sessBRes.status).toBe(200);
+      const sessBId = sessBRes.body.session.id;
+
+      const asrEnteredB = new Promise<void>((r) => {
+        inFlightArrived = r;
+      });
+      const uploadPromiseB = apiRequest<{ ok: boolean; error: string }>(
+        `${base}/api/client/audio/sessions/${sessBId}/chunks`,
+        {
+          method: 'POST',
+          token: op1Token,
+          body: JSON.stringify({
+            chunkIndex: 0,
+            startOffsetSec: 0,
+            endOffsetSec: 1,
+            durationSec: 1,
+            wavBase64: validWavBase64,
+          }),
+        },
+      );
+      await asrEnteredB;
+
+      const finRes = await apiRequest(`${base}/api/client/audio/sessions/${sessBId}/finish`, {
+        method: 'POST',
+        token: op1Token,
+        body: JSON.stringify({ status: 'completed', stopReason: '主动结束' }),
+      });
+      expect(finRes.status).toBe(200);
+      resolveGateRef!();
+      resolveGateRef = null;
+
+      const uploadResultB = await uploadPromiseB;
+      expect(uploadResultB.status).toBe(409);
+      expect(uploadResultB.body.ok).toBe(false);
+
+      const getBRes = await apiRequest<{ ok: boolean; session: AudioSessionRecord }>(
+        `${base}/api/admin/audio/sessions/${sessBId}`,
+        { token: superToken },
+      );
+      expect(getBRes.status).toBe(200);
+      expect(getBRes.body.session.status).toBe('completed');
+      expect(getBRes.body.session.chunks).toHaveLength(0);
+
+      // 5. Finished session with >6MB body returns 409 (not 413)
+      const finishedHugeRes = await apiRequest(
+        `${base}/api/client/audio/sessions/${sessBId}/chunks`,
+        { method: 'POST', token: op1Token, body: hugeBody },
+      );
+      expect(finishedHugeRes.status).toBe(409);
+    } finally {
+      if (resolveGateRef) {
+        (resolveGateRef as () => void)();
+      }
+      await app.close();
+    }
+  });
 });
