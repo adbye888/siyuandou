@@ -321,6 +321,18 @@ export class AudioSessionsStore {
     return this.persistSessionAndIndex(record);
   }
 
+  private quarantineCorruptSessionFile(
+    sessionId: string,
+    filePath: string,
+    reason: string,
+  ): void {
+    this.quarantineCorruptFile(filePath, `audio-sessions/${sessionId}.json`, reason);
+    if (this.summaries.some((s) => s.id === sessionId)) {
+      this.summaries = this.summaries.filter((s) => s.id !== sessionId);
+      this.persistSummaries();
+    }
+  }
+
   getSession(sessionId: string): AudioSessionRecord | null {
     const filePath = this.sessionFilePath(sessionId);
     if (!filePath || !existsSync(filePath)) return null;
@@ -329,22 +341,22 @@ export class AudioSessionsStore {
       parsed = JSON.parse(readFileSync(filePath, 'utf8'));
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      this.quarantineCorruptFile(filePath, `audio-sessions/${sessionId}.json`, `JSON parse failed: ${reason}`);
+      this.quarantineCorruptSessionFile(sessionId, filePath, `JSON parse failed: ${reason}`);
       return null;
     }
     if (!isPlainObject(parsed) || typeof parsed.id !== 'string' || !Array.isArray(parsed.chunks)) {
-      this.quarantineCorruptFile(
+      this.quarantineCorruptSessionFile(
+        sessionId,
         filePath,
-        `audio-sessions/${sessionId}.json`,
         'invalid session record structure',
       );
       return null;
     }
     const baseSummary = sanitizeSummaryEntry(parsed);
     if (!baseSummary) {
-      this.quarantineCorruptFile(
+      this.quarantineCorruptSessionFile(
+        sessionId,
         filePath,
-        `audio-sessions/${sessionId}.json`,
         'invalid session metadata',
       );
       return null;

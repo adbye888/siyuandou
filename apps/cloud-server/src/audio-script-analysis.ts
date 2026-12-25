@@ -30,9 +30,15 @@ import { parseAnalysisJson } from './ai-analysis.js';
 import { executeCloudChatCompletion, sleep } from './llm-executor.js';
 
 export const LONG_AUDIO_SINGLE_SHOT_MAX_SEC = 1800;
+export const MAX_MAP_GROUPS = 10;
 const MAP_STAGE_WINDOW_MAX_SEC = 1200;
+const MIN_PRODUCT_GROUP_DURATION_SEC = 180;
 
 export type ChatMessage = { role: 'system' | 'user'; content: string };
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 function cleanString(value: unknown, max = 500): string {
   return String(value ?? '').trim().slice(0, max);
@@ -247,24 +253,87 @@ function getChunkProductKey(chunk: AudioChunkRecord): string {
   return pid || linkNo || '';
 }
 
-function groupChunksForMapStage(chunks: AudioChunkRecord[]): ChunkGroup[] {
+function formatGroupExplainingLabel(chunks: AudioChunkRecord[]): string | undefined {
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  for (const chunk of chunks) {
+    const linkNo = chunk.explainingProduct?.linkNo?.trim();
+    if (!linkNo) continue;
+    const label = chunk.explainingProduct?.title
+      ? `${linkNo} ${chunk.explainingProduct.title}`
+      : linkNo;
+    if (!seen.has(label)) {
+      seen.add(label);
+      labels.push(label);
+    }
+  }
+  return labels.length > 0 ? labels.slice(0, 3).join(' / ') : undefined;
+}
+
+function makeChunkGroup(groupIndex: number, chunks: AudioChunkRecord[]): ChunkGroup {
+  const durationSec = chunks.reduce(
+    (sum, c) => sum + Math.max(0, Number(c.durationSec) || 0),
+    0,
+  );
+  return {
+    groupIndex,
+    explainingLabel: formatGroupExplainingLabel(chunks),
+    chunks,
+    durationSec,
+  };
+}
+
+function buildEvenTimeGroups(chunks: AudioChunkRecord[], maxGroups: number): ChunkGroup[] {
+  const totalDuration = chunks.reduce(
+    (sum, c) => sum + Math.max(0, Number(c.durationSec) || 0),
+    0,
+  );
   const groups: ChunkGroup[] = [];
+  let cursor = 0;
+  let remainingDuration = totalDuration;
+
+  while (cursor < chunks.length) {
+    const remainingSlots = Math.max(1, maxGroups - groups.length);
+    if (remainingSlots === 1) {
+      groups.push(makeChunkGroup(groups.length + 1, chunks.slice(cursor)));
+      break;
+    }
+    const targetDuration = remainingDuration / remainingSlots;
+    const bucket: AudioChunkRecord[] = [];
+    let bucketDuration = 0;
+    while (cursor < chunks.length) {
+      const remainingChunks = chunks.length - cursor;
+      const dur = Math.max(0, Number(chunks[cursor].durationSec) || 0);
+      if (
+        bucket.length > 0 &&
+        bucketDuration + dur > targetDuration &&
+        remainingChunks >= remainingSlots
+      ) {
+        break;
+      }
+      bucket.push(chunks[cursor]);
+      bucketDuration += dur;
+      cursor += 1;
+      if (bucketDuration >= targetDuration) {
+        break;
+      }
+    }
+    remainingDuration = Math.max(0, remainingDuration - bucketDuration);
+    groups.push(makeChunkGroup(groups.length + 1, bucket));
+  }
+
+  return groups;
+}
+
+function groupChunksForMapStage(chunks: AudioChunkRecord[]): ChunkGroup[] {
+  const rawBuckets: AudioChunkRecord[][] = [];
   let currentChunks: AudioChunkRecord[] = [];
   let currentKey = '';
   let currentDuration = 0;
 
   const flush = () => {
     if (currentChunks.length === 0) return;
-    const first = currentChunks[0];
-    const explainingLabel = first.explainingProduct?.linkNo
-      ? `${first.explainingProduct.linkNo}${first.explainingProduct.title ? ` ${first.explainingProduct.title}` : ''}`
-      : undefined;
-    groups.push({
-      groupIndex: groups.length + 1,
-      explainingLabel,
-      chunks: currentChunks,
-      durationSec: currentDuration,
-    });
+    rawBuckets.push(currentChunks);
     currentChunks = [];
     currentDuration = 0;
   };
@@ -287,7 +356,32 @@ function groupChunksForMapStage(chunks: AudioChunkRecord[]): ChunkGroup[] {
   }
   flush();
 
-  return groups;
+  // Coalesce tiny bursts (< MIN_PRODUCT_GROUP_DURATION_SEC) into adjacent groups up to MAP_STAGE_WINDOW_MAX_SEC
+  const bucketDur = (b: AudioChunkRecord[]) =>
+    b.reduce((sum, c) => sum + Math.max(0, Number(c.durationSec) || 0), 0);
+
+  const coalesced: AudioChunkRecord[][] = [];
+  for (let i = 0; i < rawBuckets.length; i += 1) {
+    const cur = rawBuckets[i];
+    const curDur = bucketDur(cur);
+    if (curDur < MIN_PRODUCT_GROUP_DURATION_SEC) {
+      if (coalesced.length > 0 && bucketDur(coalesced[coalesced.length - 1]) + curDur <= MAP_STAGE_WINDOW_MAX_SEC) {
+        coalesced[coalesced.length - 1] = [...coalesced[coalesced.length - 1], ...cur];
+        continue;
+      }
+      if (i + 1 < rawBuckets.length && curDur + bucketDur(rawBuckets[i + 1]) <= MAP_STAGE_WINDOW_MAX_SEC) {
+        rawBuckets[i + 1] = [...cur, ...rawBuckets[i + 1]];
+        continue;
+      }
+    }
+    coalesced.push(cur);
+  }
+
+  if (coalesced.length > MAX_MAP_GROUPS) {
+    return buildEvenTimeGroups(chunks, MAX_MAP_GROUPS);
+  }
+
+  return coalesced.map((bucket, idx) => makeChunkGroup(idx + 1, bucket));
 }
 
 function buildMapStagePrompt(options: {
@@ -487,39 +581,35 @@ function normalizeAudioScriptAnalysis(
 
   const structureBreakdown: AudioScriptStructureItem[] = Array.isArray(parsed.structureBreakdown)
     ? parsed.structureBreakdown
+        .filter(isPlainObject)
         .slice(0, 10)
-        .map((item) => {
-          const raw = item as Record<string, unknown>;
-          return {
-            stage: cleanString(raw.stage, 60) || '关键环节',
-            originalExcerpt: cleanString(raw.originalExcerpt, 300),
-            technique: cleanString(raw.technique, 180),
-            strengthOrIssue: cleanString(raw.strengthOrIssue, 260),
-          };
-        })
+        .map((raw) => ({
+          stage: cleanString(raw.stage, 60) || '关键环节',
+          originalExcerpt: cleanString(raw.originalExcerpt, 300),
+          technique: cleanString(raw.technique, 180),
+          strengthOrIssue: cleanString(raw.strengthOrIssue, 260),
+        }))
         .filter((item) => item.originalExcerpt || item.technique || item.strengthOrIssue)
     : [];
 
   const diagnosis: AudioScriptDiagnosisItem[] = Array.isArray(parsed.diagnosis)
     ? parsed.diagnosis
+        .filter(isPlainObject)
         .slice(0, 10)
-        .map((item) => {
-          const raw = item as Record<string, unknown>;
-          return {
-            category: cleanString(raw.category, 60) || 'general',
-            title: cleanString(raw.title, 100) || '待优化点',
-            detail: cleanString(raw.detail, 400),
-            ...(cleanString(raw.evidence, 240) ? { evidence: cleanString(raw.evidence, 240) } : {}),
-          };
-        })
+        .map((raw) => ({
+          category: cleanString(raw.category, 60) || 'general',
+          title: cleanString(raw.title, 100) || '待优化点',
+          detail: cleanString(raw.detail, 400),
+          ...(cleanString(raw.evidence, 240) ? { evidence: cleanString(raw.evidence, 240) } : {}),
+        }))
         .filter((item) => item.detail)
     : [];
 
   const rewrittenScripts: AudioRewrittenScriptItem[] = Array.isArray(parsed.rewrittenScripts)
     ? parsed.rewrittenScripts
+        .filter(isPlainObject)
         .slice(0, 8)
-        .map((item) => {
-          const raw = item as Record<string, unknown>;
+        .map((raw) => {
           const scriptBody = cleanString(raw.scriptBody, 2500);
           const guard = filterRepliesByForbiddenPhrases([scriptBody], meta.forbiddenPhrases);
           const complianceWarnings = guard.blocked.length > 0 ? guard.blocked[0].hits : undefined;
@@ -548,18 +638,16 @@ function normalizeAudioScriptAnalysis(
 
   const suggestedFaqs: AiFaqSuggestion[] = Array.isArray(parsed.suggestedFaqs)
     ? parsed.suggestedFaqs
+        .filter(isPlainObject)
         .slice(0, 10)
-        .map((item) => {
-          const raw = item as Record<string, unknown>;
-          return {
-            id: generateId('ai_faq'),
-            category: cleanString(raw.category, 30) || 'AI录音沉淀',
-            question: cleanString(raw.question, 180),
-            keywords: cleanStringArray(raw.keywords, 10, 30),
-            answer: cleanString(raw.answer, 360),
-            reason: cleanString(raw.reason, 240),
-          };
-        })
+        .map((raw) => ({
+          id: generateId('ai_faq'),
+          category: cleanString(raw.category, 30) || 'AI录音沉淀',
+          question: cleanString(raw.question, 180),
+          keywords: cleanStringArray(raw.keywords, 10, 30),
+          answer: cleanString(raw.answer, 360),
+          reason: cleanString(raw.reason, 240),
+        }))
         .filter((item) => {
           if (!item.question || !item.answer) return false;
           const guard = filterRepliesByForbiddenPhrases([item.answer], meta.forbiddenPhrases);
@@ -573,9 +661,9 @@ function normalizeAudioScriptAnalysis(
 
   const suggestedShortcuts: AudioScriptShortcutSuggestion[] = Array.isArray(parsed.suggestedShortcuts)
     ? parsed.suggestedShortcuts
+        .filter(isPlainObject)
         .slice(0, 10)
-        .map((item) => {
-          const raw = item as Record<string, unknown>;
+        .map((raw) => {
           const reason = cleanString(raw.reason, 240);
           return {
             id: generateId('audio_shortcut'),
@@ -790,7 +878,7 @@ export async function analyzeAudioSessionWithLlm(options: {
     pipelineMode,
     createdBy: options.createdBy,
     model: reduceRes.model,
-    llmProfileId: overrideProfile?.id ?? (options.llmProfileId || undefined),
+    llmProfileId: overrideProfile?.id,
     targetStoreId: resolvedStoreId,
     targetStoreName,
     targetProductIds: targetProducts.map((p) => p.id),

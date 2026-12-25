@@ -17,6 +17,7 @@ import {
   analyzeAudioSessionWithLlm,
   buildAudioScriptPrompt,
   LONG_AUDIO_SINGLE_SHOT_MAX_SEC,
+  MAX_MAP_GROUPS,
 } from './audio-script-analysis.js';
 
 const tempDirs: string[] = [];
@@ -719,5 +720,221 @@ describe('AudioSessionsStore and dual-mode AI script analyzer', () => {
     expect(chatExecutor).toHaveBeenCalledTimes(3);
     expect(chatExecutor.mock.calls[0][0].messages[1].content).toContain('1号链接');
     expect(chatExecutor.mock.calls[1][0].messages[1].content).toContain('2号链接');
+  });
+
+  it('safely ignores null/non-object elements in LLM output arrays and omits unknown llmProfileId', async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), 'audio-malformed-'));
+    tempDirs.push(dir);
+    const store = new AudioSessionsStore(dir);
+    const session = store.createSession({
+      mode: 'own_review',
+      createdByUserId: 'u1',
+      createdByName: '管理员',
+      roomId: 'r1',
+      roomTitle: '测试场',
+    });
+    store.appendChunk(session.id, {
+      chunkIndex: 0,
+      startOffsetSec: 0,
+      endOffsetSec: 90,
+      durationSec: 90,
+      transcriptText: '实木衣帽架承重很好',
+      asrAccountId: 'a1',
+      asrAccountName: '号1',
+      asrEngine: 'flash',
+      status: 'transcribed',
+      createdAt: Date.now(),
+    });
+
+    const state = createDefaultStateBundle();
+    state.llmConfig.apiKey = 'test-key';
+
+    const chatExecutor = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      latencyMs: 20,
+      thinkingEnabled: false,
+      streamed: false,
+      url: 'http://mock',
+      rawText: JSON.stringify({
+        summary: '容错测试通过',
+        structureBreakdown: [
+          null,
+          'bad-string',
+          ['nested-array'],
+          { stage: '开场', originalExcerpt: '承重很好', technique: '卖点前置', strengthOrIssue: '有效' },
+        ],
+        diagnosis: [null, 123, { category: 'pacing_issue', title: '节奏好', detail: '继续保持' }],
+        rewrittenScripts: [
+          null,
+          ['bad'],
+          { title: '精简版', scenarioTag: '过款', durationHint: '30秒', scriptBody: '实木稳固不摇晃' },
+        ],
+        suggestedFaqs: [
+          null,
+          { category: '材质', question: '稳不稳', keywords: ['稳'], answer: '亲，很稳不晃。', reason: '高频' },
+        ],
+        suggestedShortcuts: [
+          null,
+          'bad',
+          { category: '过款', title: '稳固', content: '实木底盘稳固不摇晃', reason: '核心卖点' },
+        ],
+      }),
+    });
+
+    const result = await analyzeAudioSessionWithLlm({
+      session: store.getSession(session.id)!,
+      state,
+      targetStoreId: state.activeStoreId,
+      llmProfileId: 'non_existent_profile_id',
+      createdBy: '管理员',
+      chatExecutor,
+    });
+
+    expect(result.structureBreakdown).toHaveLength(1);
+    expect(result.diagnosis).toHaveLength(1);
+    expect(result.rewrittenScripts).toHaveLength(1);
+    expect(result.suggestedFaqs).toHaveLength(1);
+    expect(result.suggestedShortcuts).toHaveLength(1);
+    expect(result.llmProfileId).toBeUndefined();
+  });
+
+  it('coalesces tiny explainingProduct bursts and caps Map-stage calls at MAX_MAP_GROUPS on rapid switching', async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), 'audio-cap-'));
+    tempDirs.push(dir);
+    const store = new AudioSessionsStore(dir);
+    const session = store.createSession({
+      mode: 'own_review',
+      createdByUserId: 'u1',
+      createdByName: '管理员',
+      roomId: 'r1',
+      roomTitle: '3小时高频切品场',
+    });
+
+    // 36 chunks x 300s = 10800s (3 hours), alternating product every chunk (>=180s each so coalescing alone would leave 36 groups)
+    for (let i = 0; i < 36; i += 1) {
+      store.appendChunk(session.id, {
+        chunkIndex: i,
+        startOffsetSec: i * 300,
+        endOffsetSec: (i + 1) * 300,
+        durationSec: 300,
+        transcriptText: `第${i + 1}段切品讲解`,
+        explainingProduct: { linkNo: `${(i % 5) + 1}号链接`, title: `商品${(i % 5) + 1}` },
+        asrAccountId: 'a1',
+        asrAccountName: '号1',
+        asrEngine: 'flash',
+        status: 'transcribed',
+        createdAt: Date.now(),
+      });
+    }
+
+    const state = createDefaultStateBundle();
+    state.llmConfig.apiKey = 'test-key';
+
+    const chatExecutor = vi.fn().mockImplementation(async ({ messages }) => {
+      const sys = messages[0]?.content || '';
+      if (sys.includes('分段提炼')) {
+        return {
+          ok: true,
+          status: 200,
+          latencyMs: 5,
+          thinkingEnabled: false,
+          streamed: false,
+          url: 'http://mock',
+          rawText: '阶段摘要',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        latencyMs: 5,
+        thinkingEnabled: false,
+        streamed: false,
+        url: 'http://mock',
+        rawText: JSON.stringify({
+          summary: '长音频封顶完成',
+          structureBreakdown: [],
+          diagnosis: [],
+          rewrittenScripts: [],
+          suggestedFaqs: [],
+          suggestedShortcuts: [],
+        }),
+      };
+    });
+
+    const result = await analyzeAudioSessionWithLlm({
+      session: store.getSession(session.id)!,
+      state,
+      targetStoreId: state.activeStoreId,
+      createdBy: '管理员',
+      chatExecutor,
+    });
+
+    expect(result.pipelineMode).toBe('two_stage_map_reduce');
+    // At most MAX_MAP_GROUPS map calls + 1 reduce call
+    expect(chatExecutor.mock.calls.length).toBeLessThanOrEqual(MAX_MAP_GROUPS + 1);
+    expect(chatExecutor.mock.calls.length).toBe(MAX_MAP_GROUPS + 1);
+
+    // Also test tiny burst coalescing (<180s groups merge together instead of producing 1 call per chunk)
+    const burstSession = store.createSession({
+      mode: 'own_review',
+      createdByUserId: 'u1',
+      createdByName: '管理员',
+      roomId: 'r2',
+      roomTitle: '短片段切品场',
+    });
+    for (let i = 0; i < 20; i += 1) {
+      store.appendChunk(burstSession.id, {
+        chunkIndex: i,
+        startOffsetSec: i * 100,
+        endOffsetSec: (i + 1) * 100,
+        durationSec: 100,
+        transcriptText: `短切品${i + 1}`,
+        explainingProduct: { linkNo: `${i + 1}号链接` },
+        asrAccountId: 'a1',
+        asrAccountName: '号1',
+        asrEngine: 'flash',
+        status: 'transcribed',
+        createdAt: Date.now(),
+      });
+    }
+    chatExecutor.mockClear();
+    await analyzeAudioSessionWithLlm({
+      session: store.getSession(burstSession.id)!,
+      state,
+      targetStoreId: state.activeStoreId,
+      createdBy: '管理员',
+      chatExecutor,
+    });
+    // 20 * 100s = 2000s coalesced into 2 x ~1000-1200s groups => 2 map + 1 reduce = 3 calls
+    expect(chatExecutor).toHaveBeenCalledTimes(3);
+  });
+
+  it('removes ghost summary from index.json when getSession quarantines a corrupt session file', () => {
+    const dir = mkdtempSync(resolve(tmpdir(), 'audio-ghost-'));
+    tempDirs.push(dir);
+    const store = new AudioSessionsStore(dir);
+    const s1 = store.createSession({
+      mode: 'own_review',
+      createdByUserId: 'u1',
+      createdByName: '管理员',
+      roomId: 'r1',
+      roomTitle: '待损坏场次',
+    });
+    expect(store.listSessions().map((s) => s.id)).toEqual([s1.id]);
+
+    // Corrupt the individual session file
+    writeFileSync(resolve(dir, 'audio-sessions', `${s1.id}.json`), '{broken-json', 'utf8');
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const loaded = store.getSession(s1.id);
+    warnSpy.mockRestore();
+
+    expect(loaded).toBeNull();
+    expect(store.listSessions()).toEqual([]);
+    const persistedIndex = JSON.parse(readFileSync(resolve(dir, 'audio-sessions', 'index.json'), 'utf8'));
+    expect(persistedIndex).toEqual([]);
+    expect(
+      readdirSync(resolve(dir, 'audio-sessions')).some((f) => f.startsWith(`${s1.id}.json.corrupt-`)),
+    ).toBe(true);
   });
 });
