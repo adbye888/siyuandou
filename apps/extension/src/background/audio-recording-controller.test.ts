@@ -965,9 +965,39 @@ describe('AudioRecordingController', () => {
       url: 'https://live.douyin.com/777888',
       title: '抖音直播间',
     };
+    const finishBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: { id: 'sess_picker_fallback', startedAt: 1000 },
+            quotaSummary: {
+              status: 'available',
+              monthKey: '2026-12',
+              totalRemainingSec: 18000,
+              flashRemainingSec: 18000,
+              recFileRemainingSec: 36000,
+              activeAccountCount: 1,
+              maxSessionDurationMin: 180,
+              autoStopSilenceMin: 10,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/finish')) {
+        finishBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
     const h = createHarness({
       activeTab,
       tabCaptureError: new Error('Extension has not been invoked for the current page'),
+      fetchImpl: fetchSpy,
     });
 
     const first = await h.controller.start({
@@ -980,7 +1010,9 @@ describe('AudioRecordingController', () => {
     expect(first.state.phase).toBe('idle');
     expect(first.error).toContain('勾选标签页并共享音频');
     expect(h.chooseDesktopMedia).not.toHaveBeenCalled();
-    expect(h.fetchMock).not.toHaveBeenCalled();
+    expect(finishBodies).toHaveLength(1);
+    expect(finishBodies[0]?.status).toBe('failed');
+    expect(h.offscreenCommands.some((c) => c.type === 'OFFSCREEN_START_RECORDING')).toBe(false);
 
     const retry = await h.controller.start({
       mode: 'own_review',
@@ -995,6 +1027,339 @@ describe('AudioRecordingController', () => {
       streamId: 'sidepanel_origin_stream_99',
       mediaSource: 'desktop',
     });
+  });
+
+  it('creates session and offscreen BEFORE tabCapture.getMediaStreamId so single-use streamId is consumed immediately, and skips tabCapture on 429', async () => {
+    const callOrder: string[] = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        callOrder.push('create_session');
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: { id: 'sess_order', startedAt: 1000 },
+            quotaSummary: {
+              status: 'available',
+              monthKey: '2026-12',
+              totalRemainingSec: 18000,
+              flashRemainingSec: 18000,
+              recFileRemainingSec: 36000,
+              activeAccountCount: 1,
+              maxSessionDurationMin: 180,
+              autoStopSilenceMin: 10,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const getMediaStreamId = vi.fn(async () => {
+      callOrder.push('get_media_stream_id');
+      return 'fresh_stream_1';
+    });
+    const ensureCreated = vi.fn(async () => {
+      callOrder.push('ensure_created');
+    });
+    const sendCommand = vi.fn(async (type: string) => {
+      if (type === 'OFFSCREEN_START_RECORDING') {
+        callOrder.push('offscreen_start');
+      }
+      return { ok: true };
+    }) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'];
+
+    const controller = new AudioRecordingController({
+      sessionStorage: { get: async () => ({}), set: async () => undefined },
+      tabCapture: { getMediaStreamId },
+      desktopCapture: { chooseDesktopMedia: vi.fn() },
+      offscreen: { ensureCreated, sendCommand },
+      tabs: {
+        queryActive: vi.fn(
+          async () =>
+            ({ id: 101, url: 'https://live.douyin.com/123456', title: 'Live' }) as chrome.tabs.Tab,
+        ),
+      },
+      fetch: fetchSpy,
+      getAuth: async () => ({
+        serverUrl: 'http://127.0.0.1:3900',
+        token: 'jwt_test',
+        user: makeUser(true),
+      }),
+      retryDelaysMs: [0, 0],
+    });
+
+    const res = await controller.start({ mode: 'own_review' });
+    expect(res.ok).toBe(true);
+    expect(callOrder).toEqual([
+      'create_session',
+      'ensure_created',
+      'get_media_stream_id',
+      'offscreen_start',
+    ]);
+
+    // Verify 429 quota exhausted never touches ensureCreated or tabCapture
+    const getStream429 = vi.fn(async () => 'never');
+    const ensure429 = vi.fn(async () => undefined);
+    const controller429 = new AudioRecordingController({
+      sessionStorage: { get: async () => ({}), set: async () => undefined },
+      tabCapture: { getMediaStreamId: getStream429 },
+      desktopCapture: { chooseDesktopMedia: vi.fn() },
+      offscreen: {
+        ensureCreated: ensure429,
+        sendCommand: vi.fn(async () => ({ ok: true })) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'],
+      },
+      tabs: {
+        queryActive: vi.fn(
+          async () =>
+            ({ id: 101, url: 'https://live.douyin.com/123456', title: 'Live' }) as chrome.tabs.Tab,
+        ),
+      },
+      fetch: vi.fn(async () =>
+        new Response(
+          JSON.stringify({ ok: false, code: 'ASR_POOL_EXHAUSTED', error: '额度已耗尽' }),
+          { status: 429 },
+        ),
+      ) as unknown as typeof fetch,
+      getAuth: async () => ({
+        serverUrl: 'http://127.0.0.1:3900',
+        token: 'jwt_test',
+        user: makeUser(true),
+      }),
+      retryDelaysMs: [0, 0],
+    });
+    const res429 = await controller429.start({ mode: 'own_review' });
+    expect(res429.ok).toBe(false);
+    expect(res429.state.stopReason).toBe('quota_exhausted');
+    expect(ensure429).not.toHaveBeenCalled();
+    expect(getStream429).not.toHaveBeenCalled();
+  });
+
+  it('retries tabCapture once with fresh streamId and includeDummyVideo: true when first OFFSCREEN_START_RECORDING fails with "Error starting tab capture"', async () => {
+    let streamSeq = 0;
+    const getMediaStreamId = vi.fn(async () => {
+      streamSeq += 1;
+      return `tab_stream_${streamSeq}`;
+    });
+    const startPayloads: Array<Record<string, unknown>> = [];
+    const sendCommand = vi.fn(async (type: string, payload?: unknown) => {
+      if (type === 'OFFSCREEN_START_RECORDING') {
+        const p = (payload || {}) as Record<string, unknown>;
+        startPayloads.push(p);
+        if (startPayloads.length === 1) {
+          return { ok: false, error: 'Error starting tab capture' };
+        }
+      }
+      return { ok: true };
+    }) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'];
+
+    const h = createHarness();
+    const controller = new AudioRecordingController({
+      sessionStorage: { get: async () => ({}), set: async () => undefined },
+      tabCapture: { getMediaStreamId },
+      desktopCapture: { chooseDesktopMedia: h.chooseDesktopMedia },
+      offscreen: {
+        ensureCreated: vi.fn(async () => undefined),
+        sendCommand,
+      },
+      tabs: {
+        queryActive: vi.fn(
+          async () =>
+            ({ id: 101, url: 'https://live.douyin.com/123456', title: 'Live' }) as chrome.tabs.Tab,
+        ),
+      },
+      fetch: h.fetchMock,
+      getAuth: async () => ({
+        serverUrl: 'http://127.0.0.1:3900',
+        token: 'jwt_test',
+        user: makeUser(true),
+      }),
+      retryDelaysMs: [0, 0],
+    });
+
+    const res = await controller.start({ mode: 'own_review', preferSidePanelDesktopPicker: true });
+
+    expect(res.ok).toBe(true);
+    expect(res.state.phase).toBe('recording');
+    expect(getMediaStreamId).toHaveBeenCalledTimes(2);
+    expect(startPayloads).toHaveLength(2);
+    expect(startPayloads[0]).toMatchObject({
+      streamId: 'tab_stream_1',
+      mediaSource: 'tab',
+      includeDummyVideo: false,
+    });
+    expect(startPayloads[1]).toMatchObject({
+      streamId: 'tab_stream_2',
+      mediaSource: 'tab',
+      includeDummyVideo: true,
+    });
+    expect(h.chooseDesktopMedia).not.toHaveBeenCalled();
+  });
+
+  it('finishes server session as failed, resets to idle, and returns needsDesktopPicker when both tabCapture attempts fail with preferSidePanelDesktopPicker: true', async () => {
+    let streamSeq = 0;
+    const getMediaStreamId = vi.fn(async () => {
+      streamSeq += 1;
+      return `tab_fail_${streamSeq}`;
+    });
+    const finishBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: { id: 'sess_both_fail', startedAt: 1000 },
+            quotaSummary: {
+              status: 'available',
+              monthKey: '2026-12',
+              totalRemainingSec: 18000,
+              flashRemainingSec: 18000,
+              recFileRemainingSec: 36000,
+              activeAccountCount: 1,
+              maxSessionDurationMin: 180,
+              autoStopSilenceMin: 10,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/finish')) {
+        finishBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const sendCommand = vi.fn(async () => ({
+      ok: false,
+      error: 'Error starting tab capture',
+    })) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'];
+
+    const controller = new AudioRecordingController({
+      sessionStorage: { get: async () => ({}), set: async () => undefined },
+      tabCapture: { getMediaStreamId },
+      desktopCapture: { chooseDesktopMedia: vi.fn() },
+      offscreen: {
+        ensureCreated: vi.fn(async () => undefined),
+        sendCommand,
+      },
+      tabs: {
+        queryActive: vi.fn(
+          async () =>
+            ({ id: 101, url: 'https://live.douyin.com/123456', title: 'Live' }) as chrome.tabs.Tab,
+        ),
+      },
+      fetch: fetchSpy,
+      getAuth: async () => ({
+        serverUrl: 'http://127.0.0.1:3900',
+        token: 'jwt_test',
+        user: makeUser(true),
+      }),
+      retryDelaysMs: [0, 0],
+    });
+
+    const res = await controller.start({
+      mode: 'own_review',
+      preferSidePanelDesktopPicker: true,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.needsDesktopPicker).toBe(true);
+    expect(res.state.phase).toBe('idle');
+    expect(res.state.sessionId).toBeUndefined();
+    expect(res.error).toContain('共享标签页音频');
+    expect(getMediaStreamId).toHaveBeenCalledTimes(2);
+    expect(finishBodies).toHaveLength(1);
+    expect(finishBodies[0]?.status).toBe('failed');
+  });
+
+  it('runs POST /sessions and offscreen.ensureCreated concurrently for preAcquiredStreamId and cleans up session if ensureCreated rejects', async () => {
+    let ensureCalledBeforeSessionResolved = false;
+    let resolveSessionFetch!: (resp: Response) => void;
+    const finishBodies: Array<Record<string, unknown>> = [];
+
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        return new Promise<Response>((resolve) => {
+          resolveSessionFetch = resolve;
+        });
+      }
+      if (url.includes('/finish')) {
+        finishBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    let sessionResolved = false;
+    const ensureCreated = vi.fn(async () => {
+      ensureCalledBeforeSessionResolved = !sessionResolved;
+      throw new Error('Offscreen init error');
+    });
+
+    const controller = new AudioRecordingController({
+      sessionStorage: { get: async () => ({}), set: async () => undefined },
+      tabCapture: { getMediaStreamId: vi.fn(async () => 'unused') },
+      desktopCapture: { chooseDesktopMedia: vi.fn() },
+      offscreen: {
+        ensureCreated,
+        sendCommand: vi.fn(async () => ({ ok: true })) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'],
+      },
+      tabs: {
+        queryActive: vi.fn(
+          async () =>
+            ({ id: 701, url: 'https://live.douyin.com/111', title: 'Live' }) as chrome.tabs.Tab,
+        ),
+      },
+      fetch: fetchSpy,
+      getAuth: async () => ({
+        serverUrl: 'http://127.0.0.1:3900',
+        token: 'jwt_test',
+        user: makeUser(true),
+      }),
+      retryDelaysMs: [0, 0],
+    });
+
+    const startPromise = controller.start({
+      mode: 'own_review',
+      preAcquiredStreamId: { streamId: 'pre_1', mediaSource: 'desktop' },
+    });
+
+    await vi.waitFor(() => {
+      expect(typeof resolveSessionFetch).toBe('function');
+      expect(ensureCreated).toHaveBeenCalledTimes(1);
+    });
+
+    sessionResolved = true;
+    resolveSessionFetch(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          session: { id: 'sess_pre_parallel', startedAt: 1000 },
+          quotaSummary: {
+            status: 'available',
+            monthKey: '2026-12',
+            totalRemainingSec: 18000,
+            flashRemainingSec: 18000,
+            recFileRemainingSec: 36000,
+            activeAccountCount: 1,
+            maxSessionDurationMin: 180,
+            autoStopSilenceMin: 10,
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const res = await startPromise;
+    expect(ensureCalledBeforeSessionResolved).toBe(true);
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('Offscreen init error');
+    expect(finishBodies).toHaveLength(1);
+    expect(finishBodies[0]?.status).toBe('failed');
   });
 
   it('never wedges in stopping when stop(manual) interleaves with handleQuotaExhaustedDuringUpload', async () => {

@@ -483,17 +483,147 @@ export class AudioRecordingController {
       let mediaSource: 'tab' | 'desktop' = 'tab';
       let streamAcquireError = '已取消选择录制标签页';
 
+      authBase = auth.serverUrl.trim().replace(/\/+$/, '');
+      authToken = auth.token;
+      const roomId = String(auth.roomMeta?.roomId || '').trim() || 'unknown';
+      const roomTitle =
+        String(auth.roomMeta?.roomTitle || activeTab.title || '').trim() || '抖音直播间';
+      const roomUrl = String(auth.roomMeta?.url || tabUrl || '').trim();
+      const startedAt = Date.now();
+
+      const createSessionRequest = () =>
+        this.deps.fetch(`${authBase}/api/client/audio/sessions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            mode: params.mode,
+            storeId: resolvedStoreId,
+            storeName: resolvedStoreName,
+            competitorLabel: params.competitorLabel?.trim() || undefined,
+            roomId,
+            roomTitle,
+            roomUrl,
+            startedAt,
+          }),
+        });
+
+      const parseCreateSessionResponse = async (createResp: Response) => {
+        const createData = (await createResp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          code?: string;
+          error?: string;
+          session?: AudioSessionRecord;
+          quotaSummary?: ClientAudioQuotaSummary;
+        };
+
+        if (!createResp.ok || !createData.ok || !createData.session) {
+          const msg =
+            createData.error ||
+            (createResp.status === 429
+              ? '云端 ASR 额度已耗尽，无法开启录制'
+              : `创建录音会话失败 (${createResp.status})`);
+          const isExhausted =
+            createResp.status === 429 || createData.code === 'ASR_POOL_EXHAUSTED';
+          const state = await this.persistState({
+            phase: 'idle',
+            lastError: msg,
+            ...(isExhausted ? { lastAlert: msg, stopReason: 'quota_exhausted' } : {}),
+            ...(createData.quotaSummary ? { quotaSummary: createData.quotaSummary } : {}),
+          });
+          return { ok: false as const, error: msg, state };
+        }
+
+        return {
+          ok: true as const,
+          session: createData.session,
+          quotaSummary: createData.quotaSummary,
+        };
+      };
+
+      const initCreatedSession = (
+        sessionRecord: AudioSessionRecord,
+      ) => {
+        createdSessionId = sessionRecord.id;
+        this.quotaExhaustedStopTriggered = false;
+        this.uploadQueue = Promise.resolve();
+        this.latestExplainingProduct =
+          params.mode === 'own_review' ? auth.explainingProduct : undefined;
+      };
+
+      let session: AudioSessionRecord;
+      let quotaSummary: ClientAudioQuotaSummary | undefined;
+
       if (params.preAcquiredStreamId?.streamId) {
         streamId = params.preAcquiredStreamId.streamId;
         mediaSource = params.preAcquiredStreamId.mediaSource;
+
+        const [createOutcome, ensureOutcome] = await Promise.allSettled([
+          createSessionRequest(),
+          this.deps.offscreen.ensureCreated(),
+        ]);
+
+        if (createOutcome.status === 'rejected') {
+          throw createOutcome.reason;
+        }
+        const parsedCreate = await parseCreateSessionResponse(createOutcome.value);
+        if (!parsedCreate.ok) {
+          const abortAfterCreateFail = this.getStartAbortInfo(gen);
+          if (abortAfterCreateFail) return abortAndCleanup(abortAfterCreateFail);
+          return { ok: false, error: parsedCreate.error, state: parsedCreate.state };
+        }
+
+        session = parsedCreate.session;
+        quotaSummary = parsedCreate.quotaSummary;
+        initCreatedSession(session);
+
+        const abortAfterCreate = this.getStartAbortInfo(gen);
+        if (abortAfterCreate) return abortAndCleanup(abortAfterCreate);
+
+        if (ensureOutcome.status === 'rejected') {
+          throw ensureOutcome.reason;
+        }
+        const abortAfterEnsure = this.getStartAbortInfo(gen);
+        if (abortAfterEnsure) return abortAndCleanup(abortAfterEnsure);
       } else if (isDouyinLiveTabUrl(tabUrl) && !isLiveControlUrl(tabUrl)) {
+        const createResp = await createSessionRequest();
+        const parsedCreate = await parseCreateSessionResponse(createResp);
+        if (!parsedCreate.ok) {
+          const abortAfterCreateFail = this.getStartAbortInfo(gen);
+          if (abortAfterCreateFail) return abortAndCleanup(abortAfterCreateFail);
+          return { ok: false, error: parsedCreate.error, state: parsedCreate.state };
+        }
+
+        session = parsedCreate.session;
+        quotaSummary = parsedCreate.quotaSummary;
+        initCreatedSession(session);
+
+        const abortAfterCreate = this.getStartAbortInfo(gen);
+        if (abortAfterCreate) return abortAndCleanup(abortAfterCreate);
+
+        await this.deps.offscreen.ensureCreated();
+        const abortAfterEnsure = this.getStartAbortInfo(gen);
+        if (abortAfterEnsure) return abortAndCleanup(abortAfterEnsure);
+
         try {
           streamId = await this.deps.tabCapture.getMediaStreamId({ targetTabId: activeTab.id });
           mediaSource = 'tab';
-        } catch {
+        } catch (captureErr) {
+          const abortAfterCaptureErr = this.getStartAbortInfo(gen);
+          if (abortAfterCaptureErr) return abortAndCleanup(abortAfterCaptureErr);
+
           if (params.preferSidePanelDesktopPicker) {
-            const abortAfterStream = this.getStartAbortInfo(gen);
-            if (abortAfterStream) return abortAndCleanup(abortAfterStream);
+            const sid = createdSessionId;
+            createdSessionId = undefined;
+            if (sid) {
+              const errDetail =
+                captureErr instanceof Error
+                  ? captureErr.message
+                  : 'tabCapture.getMediaStreamId failed';
+              await this.finishSessionOnServer(authBase, authToken, sid, 'failed', errDetail);
+            }
             const msg = '当前页面需通过浏览器选择标签页音频，请在弹窗中勾选标签页并共享音频';
             const state = await this.persistState({
               phase: 'idle',
@@ -505,101 +635,85 @@ export class AudioRecordingController {
             });
             return { ok: false, needsDesktopPicker: true, error: msg, state };
           }
+
           const picked = await this.chooseDesktopTabStream(activeTab);
           streamId = picked.streamId;
           if (picked.error) streamAcquireError = picked.error;
           mediaSource = 'desktop';
+        }
+
+        const abortAfterStream = this.getStartAbortInfo(gen);
+        if (abortAfterStream) return abortAndCleanup(abortAfterStream);
+
+        if (!streamId) {
+          const sid = createdSessionId;
+          createdSessionId = undefined;
+          if (sid) {
+            await this.finishSessionOnServer(
+              authBase,
+              authToken,
+              sid,
+              'failed',
+              streamAcquireError,
+            );
+          }
+          const state = await this.persistState({
+            phase: 'idle',
+            sessionId: undefined,
+            targetTabId: undefined,
+            lastError: streamAcquireError,
+          });
+          return { ok: false, error: streamAcquireError, state };
         }
       } else {
         const picked = await this.chooseDesktopTabStream(activeTab);
         streamId = picked.streamId;
         if (picked.error) streamAcquireError = picked.error;
         mediaSource = 'desktop';
+
+        const abortAfterStream = this.getStartAbortInfo(gen);
+        if (abortAfterStream) return abortAndCleanup(abortAfterStream);
+
+        if (!streamId) {
+          const state = await this.persistState({ phase: 'idle', lastError: streamAcquireError });
+          return { ok: false, error: streamAcquireError, state };
+        }
+
+        const createResp = await createSessionRequest();
+        const parsedCreate = await parseCreateSessionResponse(createResp);
+        if (!parsedCreate.ok) {
+          const abortAfterCreateFail = this.getStartAbortInfo(gen);
+          if (abortAfterCreateFail) return abortAndCleanup(abortAfterCreateFail);
+          return { ok: false, error: parsedCreate.error, state: parsedCreate.state };
+        }
+
+        session = parsedCreate.session;
+        quotaSummary = parsedCreate.quotaSummary;
+        initCreatedSession(session);
+
+        const abortAfterCreate = this.getStartAbortInfo(gen);
+        if (abortAfterCreate) return abortAndCleanup(abortAfterCreate);
+
+        await this.deps.offscreen.ensureCreated();
+        const abortAfterEnsure = this.getStartAbortInfo(gen);
+        if (abortAfterEnsure) return abortAndCleanup(abortAfterEnsure);
       }
 
-      const abortAfterStream = this.getStartAbortInfo(gen);
-      if (abortAfterStream) return abortAndCleanup(abortAfterStream);
-
-      if (!streamId) {
-        const state = await this.persistState({ phase: 'idle', lastError: streamAcquireError });
-        return { ok: false, error: streamAcquireError, state };
-      }
-
-      authBase = auth.serverUrl.trim().replace(/\/+$/, '');
-      authToken = auth.token;
-      const roomId = String(auth.roomMeta?.roomId || '').trim() || 'unknown';
-      const roomTitle =
-        String(auth.roomMeta?.roomTitle || activeTab.title || '').trim() || '抖音直播间';
-      const roomUrl = String(auth.roomMeta?.url || tabUrl || '').trim();
-      const startedAt = Date.now();
-
-      const createResp = await this.deps.fetch(`${authBase}/api/client/audio/sessions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
-          mode: params.mode,
-          storeId: resolvedStoreId,
-          storeName: resolvedStoreName,
-          competitorLabel: params.competitorLabel?.trim() || undefined,
-          roomId,
-          roomTitle,
-          roomUrl,
-          startedAt,
-        }),
+      const buildStartRecordingPayload = (
+        targetStreamId: string,
+        includeDummyVideo: boolean,
+      ) => ({
+        streamId: targetStreamId,
+        mediaSource,
+        ...(mediaSource === 'tab' ? { includeDummyVideo } : {}),
+        mutedMonitor: Boolean(params.mutedMonitor),
+        autoStopSilenceSec: Math.max(60, (quotaSummary?.autoStopSilenceMin ?? 10) * 60),
+        maxSessionDurationSec: Math.max(60, (quotaSummary?.maxSessionDurationMin ?? 180) * 60),
       });
 
-      const createData = (await createResp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        code?: string;
-        error?: string;
-        session?: AudioSessionRecord;
-        quotaSummary?: ClientAudioQuotaSummary;
-      };
-
-      if (!createResp.ok || !createData.ok || !createData.session) {
-        const msg =
-          createData.error ||
-          (createResp.status === 429
-            ? '云端 ASR 额度已耗尽，无法开启录制'
-            : `创建录音会话失败 (${createResp.status})`);
-        const isExhausted =
-          createResp.status === 429 || createData.code === 'ASR_POOL_EXHAUSTED';
-        const state = await this.persistState({
-          phase: 'idle',
-          lastError: msg,
-          ...(isExhausted ? { lastAlert: msg, stopReason: 'quota_exhausted' } : {}),
-          ...(createData.quotaSummary ? { quotaSummary: createData.quotaSummary } : {}),
-        });
-        return { ok: false, error: msg, state };
-      }
-
-      const session = createData.session;
-      createdSessionId = session.id;
-      const quotaSummary = createData.quotaSummary;
-      this.quotaExhaustedStopTriggered = false;
-      this.uploadQueue = Promise.resolve();
-      this.latestExplainingProduct =
-        params.mode === 'own_review' ? auth.explainingProduct : undefined;
-
-      const abortAfterCreate = this.getStartAbortInfo(gen);
-      if (abortAfterCreate) return abortAndCleanup(abortAfterCreate);
-
-      await this.deps.offscreen.ensureCreated();
-      const abortAfterEnsure = this.getStartAbortInfo(gen);
-      if (abortAfterEnsure) return abortAndCleanup(abortAfterEnsure);
-
-      const offscreenRes = await this.deps.offscreen.sendCommand<{ ok?: boolean; error?: string }>(
+      let offscreenRes = await this.deps.offscreen.sendCommand<{ ok?: boolean; error?: string }>(
         'OFFSCREEN_START_RECORDING',
-        {
-          streamId,
-          mediaSource,
-          mutedMonitor: Boolean(params.mutedMonitor),
-          autoStopSilenceSec: Math.max(60, (quotaSummary?.autoStopSilenceMin ?? 10) * 60),
-          maxSessionDurationSec: Math.max(60, (quotaSummary?.maxSessionDurationMin ?? 180) * 60),
-        },
+        buildStartRecordingPayload(streamId, false),
       );
 
       if (offscreenRes?.ok) {
@@ -609,14 +723,56 @@ export class AudioRecordingController {
       const abortAfterOffscreen = this.getStartAbortInfo(gen);
       if (abortAfterOffscreen) return abortAndCleanup(abortAfterOffscreen);
 
+      if (!offscreenRes?.ok && mediaSource === 'tab') {
+        try {
+          const retryStreamId = await this.deps.tabCapture.getMediaStreamId({
+            targetTabId: activeTab.id,
+          });
+          const abortAfterRetryStream = this.getStartAbortInfo(gen);
+          if (abortAfterRetryStream) return abortAndCleanup(abortAfterRetryStream);
+          if (retryStreamId) {
+            offscreenRes = await this.deps.offscreen.sendCommand<{ ok?: boolean; error?: string }>(
+              'OFFSCREEN_START_RECORDING',
+              buildStartRecordingPayload(retryStreamId, true),
+            );
+            if (offscreenRes?.ok) {
+              offscreenStarted = true;
+            }
+            const abortAfterRetryOffscreen = this.getStartAbortInfo(gen);
+            if (abortAfterRetryOffscreen) return abortAndCleanup(abortAfterRetryOffscreen);
+          }
+        } catch {
+          const abortAfterRetryErr = this.getStartAbortInfo(gen);
+          if (abortAfterRetryErr) return abortAndCleanup(abortAfterRetryErr);
+        }
+      }
+
       if (!offscreenRes?.ok) {
         const errMsg = offscreenRes?.error || '启动 Offscreen 音频采集失败';
         const sid = createdSessionId;
         createdSessionId = undefined;
-        await this.finishSessionOnServer(authBase, authToken, sid, 'failed', errMsg);
+        if (sid) {
+          await this.finishSessionOnServer(authBase, authToken, sid, 'failed', errMsg);
+        }
+        if (mediaSource === 'tab' && params.preferSidePanelDesktopPicker) {
+          const pickerMsg =
+            '当前浏览器静默采集标签页失败，请在弹窗中选择抖音直播间标签页并勾选「共享标签页音频」';
+          const state = await this.persistState({
+            phase: 'idle',
+            sessionId: undefined,
+            targetTabId: undefined,
+            rmsLevel: 0,
+            silenceWarning: false,
+            lastError: pickerMsg,
+          });
+          return { ok: false, needsDesktopPicker: true, error: pickerMsg, state };
+        }
         const state = await this.persistState({
           phase: 'idle',
           sessionId: undefined,
+          targetTabId: undefined,
+          rmsLevel: 0,
+          silenceWarning: false,
           lastError: errMsg,
         });
         return { ok: false, error: errMsg, state };

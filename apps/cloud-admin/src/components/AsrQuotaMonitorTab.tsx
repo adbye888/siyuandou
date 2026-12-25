@@ -641,6 +641,14 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
                   onChange={(e) => setAccountForm({ ...accountForm, appId: e.target.value })}
                   required
                 />
+                <span className="muted" style={{ fontSize: 11, lineHeight: 1.4 }}>
+                  在腾讯云「账号信息」(console.cloud.tencent.com/developer) 查看 10 位数字 APPID（通常 125/13x 开头，注意不是 1000 开头的 12 位账号 ID）
+                </span>
+                {/^1000\d{8}$/.test(accountForm.appId.trim()) && (
+                  <span className="tone-amber" style={{ fontSize: 11, lineHeight: 1.4, fontWeight: 500 }}>
+                    ⚠️ 当前输入像 12 位「账号 ID (UIN)」，极速版需要 10 位「APPID」（通常 125/13x 开头），请前往腾讯云账号信息页核对！
+                  </span>
+                )}
               </label>
               <label className="field-label">
                 <span>优先级（数字越小越优先）</span>

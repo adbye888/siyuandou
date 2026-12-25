@@ -222,7 +222,10 @@ export function AudioRecorderCard({
           setPickingStream(false);
         });
         if (!picked.streamId) {
-          const msg = picked.error || '已取消选择录制标签页';
+          const msg =
+            picked.error && picked.error !== '已取消选择录制标签页'
+              ? picked.error
+              : '未完成标签页选择，请点击「选标签页录」手动选择直播间标签页并勾选「同时共享标签页音频」';
           setLocalError(msg);
           onNotify?.(msg, true);
           return;
@@ -239,6 +242,53 @@ export function AudioRecorderCard({
         onNotify?.(firstRes.error, true);
       }
     }
+  };
+
+  const handlePickAndStartClick = () => {
+    setLocalError(null);
+    if (recordingState.quotaSummary?.status === 'exhausted') {
+      const msg = '云端 ASR 本月可用额度已耗尽，无法开启录制';
+      setLocalError(msg);
+      onNotify?.(msg, true);
+      return;
+    }
+
+    const baseParams: AudioRecordingStartParams = {
+      mode,
+      storeId: mode === 'own_review' ? activeStore?.id : undefined,
+      storeName: mode === 'own_review' ? activeStore?.name : undefined,
+      competitorLabel: mode === 'competitor_deconstruct' ? competitorLabel.trim() : undefined,
+      mutedMonitor,
+      preferSidePanelDesktopPicker: true,
+    };
+
+    // Invoke chooseDesktopMedia synchronously inside the click gesture so strict Chromium forks preserve user activation.
+    setPickingStream(true);
+    void pickDesktopTabAudioStream()
+      .finally(() => {
+        setPickingStream(false);
+      })
+      .then(async (picked) => {
+        if (!picked.streamId) {
+          const msg = picked.error || '已取消选择录制标签页';
+          setLocalError(msg);
+          onNotify?.(msg, true);
+          return;
+        }
+        try {
+          await onStart({
+            ...baseParams,
+            preAcquiredStreamId: {
+              streamId: picked.streamId,
+              mediaSource: 'desktop',
+            },
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '启动录音失败，请重试';
+          setLocalError(msg);
+          onNotify?.(msg, true);
+        }
+      });
   };
 
   return (
@@ -318,7 +368,7 @@ export function AudioRecorderCard({
           <div className="sp-row" style={{ gap: 6 }}>
             {mode === 'own_review' ? (
               <select
-                style={{ flex: 1, fontSize: 11 }}
+                style={{ flex: 1, minWidth: 0, fontSize: 11 }}
                 disabled={isActive || isBusy}
                 value={selectedStoreId || activeStoreId}
                 onChange={(e) => setSelectedStoreId(e.target.value)}
@@ -332,7 +382,7 @@ export function AudioRecorderCard({
             ) : (
               <input
                 type="text"
-                style={{ flex: 1, fontSize: 11 }}
+                style={{ flex: 1, minWidth: 0, fontSize: 11 }}
                 disabled={isActive || isBusy}
                 value={competitorLabel}
                 onChange={(e) => setCompetitorLabel(e.target.value)}
@@ -344,24 +394,38 @@ export function AudioRecorderCard({
               <button
                 type="button"
                 className="sp-btn xs danger"
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
                 disabled={isBusy}
                 onClick={() => void onStop()}
               >
                 停止录制
               </button>
             ) : (
-              <button
-                type="button"
-                className="sp-btn xs primary"
-                disabled={isBusy || (mode === 'competitor_deconstruct' && !competitorLabel.trim())}
-                onClick={() => void handleStartClick()}
-              >
-                {recordingState.phase === 'starting'
-                  ? '启动中...'
-                  : recordingState.phase === 'stopping'
-                    ? '收尾中...'
-                    : '开始录制'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="sp-btn xs primary"
+                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                  disabled={isBusy || (mode === 'competitor_deconstruct' && !competitorLabel.trim())}
+                  onClick={() => void handleStartClick()}
+                >
+                  {recordingState.phase === 'starting'
+                    ? '启动中...'
+                    : recordingState.phase === 'stopping'
+                      ? '收尾中...'
+                      : '开始录制'}
+                </button>
+                <button
+                  type="button"
+                  className="sp-btn xs"
+                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                  title="直接弹出标签页音频选择器（静默采集失败或切换其它标签页时使用）"
+                  disabled={isBusy || (mode === 'competitor_deconstruct' && !competitorLabel.trim())}
+                  onClick={handlePickAndStartClick}
+                >
+                  选标签页录
+                </button>
+              </>
             )}
           </div>
 

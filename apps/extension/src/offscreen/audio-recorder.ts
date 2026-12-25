@@ -9,6 +9,7 @@ import {
 interface StartRecordingPayload {
   streamId: string;
   mediaSource?: 'tab' | 'desktop';
+  includeDummyVideo?: boolean;
   mutedMonitor?: boolean;
   autoStopSilenceSec?: number;
   maxSessionDurationSec?: number;
@@ -184,15 +185,32 @@ async function startRecording(payload: StartRecordingPayload): Promise<{ ok: boo
             },
           },
         }
-      : {
-          audio: {
-            mandatory: {
-              chromeMediaSource: 'tab',
-              chromeMediaSourceId: streamId,
+      : payload.includeDummyVideo
+        ? {
+            audio: {
+              mandatory: {
+                chromeMediaSource: 'tab',
+                chromeMediaSourceId: streamId,
+              },
             },
-          },
-          video: false,
-        }
+            video: {
+              mandatory: {
+                chromeMediaSource: 'tab',
+                chromeMediaSourceId: streamId,
+                maxWidth: 1,
+                maxHeight: 1,
+              },
+            },
+          }
+        : {
+            audio: {
+              mandatory: {
+                chromeMediaSource: 'tab',
+                chromeMediaSourceId: streamId,
+              },
+            },
+            video: false,
+          }
   ) as unknown as MediaStreamConstraints;
 
   const stream = await navigator.mediaDevices.getUserMedia(constraints);
