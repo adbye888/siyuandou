@@ -92,6 +92,18 @@ async function main() {
     minify: false,
   });
 
+  // 3b. Bundle Offscreen Audio Recorder as IIFE
+  await esbuild({
+    entryPoints: [resolve(rootDir, 'src/offscreen/audio-recorder.ts')],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: 'chrome120',
+    outfile: resolve(distDir, 'offscreen.js'),
+    sourcemap: false,
+    minify: false,
+  });
+
   // 4. Copy manifest.json & icons into dist
   if (existsSync(publicDir)) {
     mkdirSync(distDir, { recursive: true });

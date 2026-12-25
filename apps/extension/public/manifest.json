@@ -27,7 +27,11 @@
     "storage",
     "sidePanel",
     "tabs",
-    "declarativeNetRequest"
+    "declarativeNetRequest",
+    "tabCapture",
+    "activeTab",
+    "desktopCapture",
+    "offscreen"
   ],
   "host_permissions": [
     "<all_urls>",

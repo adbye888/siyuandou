@@ -76,6 +76,12 @@ import {
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
 import { isSupportedExtensionUrl } from '../domain.js';
+import {
+  createDefaultRecordingState,
+  type AudioRecordingStartParams,
+  type ExtensionAudioRecordingState,
+} from '../background/audio-recording-controller.js';
+import { AudioRecorderCard } from './AudioRecorderCard.js';
 import { AutoExplainPanel } from './AutoExplainPanel.js';
 import './sidepanel.css';
 
@@ -193,6 +199,9 @@ function SidePanelApp() {
   const [liveProducts, setLiveProducts] = useState<LiveConsoleProductItem[]>([]);
   const [liveMetrics, setLiveMetrics] = useState<LiveConsoleMetricsSnapshot | null>(null);
   const [autoExplainSnap, setAutoExplainSnap] = useState<AutoExplainUiSnapshot | null>(null);
+  const [audioRecState, setAudioRecState] = useState<ExtensionAudioRecordingState>(() =>
+    createDefaultRecordingState(),
+  );
   const [consoleSubTab, setConsoleSubTab] = useState<'comments' | 'products'>('comments');
   const [replyToCommentEnabled, setReplyToCommentEnabled] = useState(true);
   const [autoKeepLatestEnabled, setAutoKeepLatestEnabled] = useState(true);
@@ -336,6 +345,7 @@ function SidePanelApp() {
         liveProducts?: LiveConsoleProductItem[];
         liveMetrics?: LiveConsoleMetricsSnapshot | null;
         autoExplainSnapshot?: AutoExplainUiSnapshot | null;
+        audioRecordingState?: ExtensionAudioRecordingState;
       }>('GET_INIT_DATA');
       if (init?.state) {
         setState(init.state);
@@ -360,6 +370,7 @@ function SidePanelApp() {
       if (init?.liveProducts) setLiveProducts(init.liveProducts);
       if (init?.liveMetrics) setLiveMetrics(init.liveMetrics);
       if (init?.autoExplainSnapshot) setAutoExplainSnap(init.autoExplainSnapshot);
+      if (init?.audioRecordingState) setAudioRecState(init.audioRecordingState);
       if (init?.keepaliveStatus) setKeepaliveStatus(init.keepaliveStatus);
       if (init?.recentComments) setComments(init.recentComments);
       if (init?.topicRecords) {
@@ -421,6 +432,10 @@ function SidePanelApp() {
           setLiveMetrics((msg.payload as LiveConsoleMetricsSnapshot) || null);
         } else if (msg.type === 'AUTO_EXPLAIN_SNAPSHOT') {
           setAutoExplainSnap((msg.payload as AutoExplainUiSnapshot) || null);
+        } else if (msg.type === 'AUDIO_RECORDING_STATE') {
+          if (msg.payload) {
+            setAudioRecState(msg.payload as ExtensionAudioRecordingState);
+          }
         } else if (msg.type === 'STREAM_KEEPALIVE_STATUS') {
           setKeepaliveStatus(msg.payload as StreamKeepaliveStatus);
         } else if (msg.type === 'BRIDGE_STATUS') {
@@ -1307,6 +1322,45 @@ function SidePanelApp() {
                 )}
               </>
             )}
+            <AudioRecorderCard
+              recordingState={audioRecState}
+              cloudStatus={cloudStatus}
+              stores={state.stores}
+              activeStoreId={state.activeStoreId}
+              onStart={async (params: AudioRecordingStartParams) => {
+                const res = await sendMessage<{
+                  ok: boolean;
+                  error?: string;
+                  state?: ExtensionAudioRecordingState;
+                }>('AUDIO_RECORDING_START', params);
+                if (res?.state) setAudioRecState(res.state);
+                if (!res?.ok && res?.error) notify(res.error, true);
+                return { ok: Boolean(res?.ok), error: res?.error };
+              }}
+              onStop={async () => {
+                const res = await sendMessage<{
+                  ok: boolean;
+                  state?: ExtensionAudioRecordingState;
+                }>('AUDIO_RECORDING_STOP', { reason: 'manual' });
+                if (res?.state) setAudioRecState(res.state);
+              }}
+              onToggleMute={async (muted: boolean) => {
+                const res = await sendMessage<{
+                  ok: boolean;
+                  state?: ExtensionAudioRecordingState;
+                }>('AUDIO_RECORDING_SET_MUTE', { muted });
+                if (res?.state) setAudioRecState(res.state);
+              }}
+              onRefreshQuota={async () => {
+                const res = await sendMessage<{
+                  ok: boolean;
+                  quotaSummary?: ExtensionAudioRecordingState['quotaSummary'];
+                }>('AUDIO_RECORDING_QUOTA_SUMMARY');
+                if (res?.ok && res.quotaSummary) {
+                  setAudioRecState((prev) => ({ ...prev, quotaSummary: res.quotaSummary }));
+                }
+              }}
+            />
             <div className="sp-room">
               <span>{roomStatus.connected ? `🟢 ${roomStatus.roomTitle}` : `⚪ ${roomStatus.roomTitle}`}</span>
               <span>

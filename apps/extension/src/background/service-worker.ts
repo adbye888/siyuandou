@@ -46,6 +46,7 @@ import {
   syncActiveStoreFromState,
   type AiMemoryItem,
   type AssistantStateBundle,
+  type AudioExplainingProductMeta,
   type AutoAiQueueStatus,
   type AutoExplainUiSnapshot,
   type BridgeWsMessage,
@@ -92,6 +93,13 @@ import {
   computeAutoAiPriority,
   type AutoAiQueuedWorkItem,
 } from '../auto-ai-queue.js';
+import {
+  AudioRecordingController,
+  type AudioRecordingStartParams,
+  type AudioRecordingStopReason,
+  type OffscreenAudioChunkPayload,
+  type OffscreenAudioLevelPayload,
+} from './audio-recording-controller.js';
 
 const STORAGE_KEYS = {
   state: 'assistantState',
@@ -1308,6 +1316,17 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
         broadcastCloudNotice(msg.payload);
       } else if (msg.type === 'REMOTE_INSPECT_REQUEST') {
         void handleRemoteInspectRequest(msg.payload);
+      } else if (msg.type === 'USER_PERMISSIONS_UPDATED') {
+        const updatedUser = msg.payload?.user;
+        if (updatedUser) {
+          const auth = await getCloudAuth();
+          await saveCloudAuth({
+            ...auth,
+            user: updatedUser,
+          });
+          broadcastCloudStatus(await computeExtCloudStatus());
+          void audioRecordingController.handleUserPermissionsUpdated(updatedUser);
+        }
       }
     } catch {
       // ignore
@@ -1527,6 +1546,9 @@ async function syncLiveProductsFromCloudIfNeeded(
       const prodMsg = { type: 'LIVE_PRODUCTS_UPDATED', payload: liveProductsCache.products };
       broadcastToUi(prodMsg);
       broadcastToLiveTabs(prodMsg);
+      void audioRecordingController.notifyExplainingProductChanged(
+        resolveCurrentExplainingProductMeta(),
+      );
     }
   } catch {
     // non-fatal background sync
@@ -3019,6 +3041,187 @@ async function resolvePreferredLiveTarget(): Promise<{
   return { port: null, tabId: activeLiveTabId };
 }
 
+const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
+const OFFSCREEN_OUTBOUND_COMMANDS = new Set([
+  'OFFSCREEN_START_RECORDING',
+  'OFFSCREEN_STOP_RECORDING',
+  'OFFSCREEN_FLUSH_PRODUCT_SWITCH',
+  'OFFSCREEN_SET_MUTE',
+]);
+
+function resolveCurrentExplainingProductMeta(): AudioExplainingProductMeta | undefined {
+  const liveItems = liveProductsCache?.products || [];
+  const explainingProd = liveItems.find((p) => p.isExplaining);
+  if (explainingProd) {
+    return {
+      linkIndex: explainingProd.linkIndex > 0 ? explainingProd.linkIndex : undefined,
+      linkNo:
+        explainingProd.linkNo ||
+        (explainingProd.linkIndex > 0 ? `${explainingProd.linkIndex}号链接` : ''),
+      productId: explainingProd.productId || undefined,
+      title: explainingProd.title || undefined,
+    };
+  }
+  const metricLinkRaw = String(liveMetricsCache?.snapshot?.explainingLinkNo || '').trim();
+  const match = metricLinkRaw.match(/(\d+)/);
+  const idx = match ? Number(match[1]) : 0;
+  if (idx > 0) {
+    const matched = liveItems.find((p) => p.linkIndex === idx);
+    return {
+      linkIndex: idx,
+      linkNo: matched?.linkNo || `${idx}号链接`,
+      productId: matched?.productId || undefined,
+      title: matched?.title || undefined,
+    };
+  }
+  if (metricLinkRaw) {
+    return { linkNo: metricLinkRaw };
+  }
+  return undefined;
+}
+
+async function ensureOffscreenDocument(): Promise<void> {
+  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
+  const runtimeAny = chrome.runtime as typeof chrome.runtime & {
+    getContexts?: (filter: {
+      contextTypes?: string[];
+      documentUrls?: string[];
+    }) => Promise<Array<{ documentUrl?: string }>>;
+  };
+  if (typeof runtimeAny.getContexts === 'function') {
+    const contexts = await runtimeAny.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [offscreenUrl],
+    });
+    if (contexts.length > 0) return;
+  }
+  const offscreenApi = chrome.offscreen as typeof chrome.offscreen & {
+    hasDocument?: () => Promise<boolean>;
+  };
+  if (typeof offscreenApi.hasDocument === 'function') {
+    const has = await offscreenApi.hasDocument();
+    if (has) return;
+  }
+  await chrome.offscreen.createDocument({
+    url: OFFSCREEN_DOCUMENT_PATH,
+    reasons: [chrome.offscreen.Reason.USER_MEDIA, chrome.offscreen.Reason.AUDIO_PLAYBACK],
+    justification: '录制直播间讲解音频并转换为 16kHz WAV 切片上传至云端语音识别',
+  });
+}
+
+const audioRecordingController = new AudioRecordingController({
+  sessionStorage: {
+    get: async (keys) => {
+      if (!chrome.storage?.session) return {};
+      return (await chrome.storage.session.get(keys)) as Record<string, unknown>;
+    },
+    set: async (items) => {
+      if (!chrome.storage?.session) return;
+      await chrome.storage.session.set(items);
+    },
+  },
+  tabCapture: {
+    getMediaStreamId: (options) =>
+      new Promise<string>((resolve, reject) => {
+        chrome.tabCapture.getMediaStreamId(options, (streamId) => {
+          const lastErr = chrome.runtime.lastError;
+          if (lastErr) {
+            reject(new Error(lastErr.message));
+            return;
+          }
+          resolve(streamId || '');
+        });
+      }),
+  },
+  desktopCapture: {
+    chooseDesktopMedia: (sources, targetTab, callback) => {
+      if (targetTab) {
+        return chrome.desktopCapture.chooseDesktopMedia(sources, targetTab, (streamId, options) => {
+          callback(streamId, options);
+        });
+      }
+      return chrome.desktopCapture.chooseDesktopMedia(sources, (streamId, options) => {
+        callback(streamId, options);
+      });
+    },
+  },
+  offscreen: {
+    ensureCreated: ensureOffscreenDocument,
+    sendCommand: <T = unknown>(type: string, payload?: unknown) =>
+      chrome.runtime.sendMessage({ type, payload }) as Promise<T>,
+    close: async () => {
+      try {
+        await chrome.offscreen.closeDocument();
+      } catch {
+        // ignore if already closed
+      }
+    },
+  },
+  tabs: {
+    queryActive: async () => {
+      try {
+        const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (activeTab?.id !== undefined) return activeTab;
+      } catch {
+        // ignore
+      }
+      const fallback = await resolvePreferredLiveTarget();
+      if (fallback.tabId !== null) {
+        try {
+          return await chrome.tabs.get(fallback.tabId);
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    },
+    getById: async (tabId) => {
+      try {
+        return await chrome.tabs.get(tabId);
+      } catch {
+        return null;
+      }
+    },
+  },
+  fetch: globalThis.fetch.bind(globalThis),
+  getAuth: async () => {
+    const [st, auth, room] = await Promise.all([getState(), getCloudAuth(), getRoomStatus()]);
+    const activeStore = st.stores.find((s) => s.id === st.activeStoreId);
+    return {
+      serverUrl: st.cloudConfig?.serverUrl || '',
+      token: auth.token || '',
+      user: auth.user,
+      roomMeta: {
+        roomId: room.roomId,
+        roomTitle: room.roomTitle,
+        url: room.url,
+      },
+      explainingProduct: resolveCurrentExplainingProductMeta(),
+      storeId: activeStore?.id,
+      storeName: activeStore?.name,
+    };
+  },
+  onStateChange: (state) => {
+    broadcastToUi({ type: 'AUDIO_RECORDING_STATE', payload: state });
+  },
+  notifyKeepaliveGuard: async (tabId, active) => {
+    const msg = { type: 'AUDIO_RECORDING_KEEPALIVE_GUARD', payload: { active } };
+    const port = liveTabPorts.get(tabId);
+    if (port) {
+      try {
+        port.postMessage(msg);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      await chrome.tabs.sendMessage(tabId, msg);
+    } catch {
+      // ignore if tab has no content script or closed
+    }
+  },
+});
+
 async function dispatchFillToLiveTab(
   text: string,
   onlyIfEmpty = false,
@@ -3249,6 +3452,9 @@ chrome.runtime.onConnect.addListener((port) => {
             payload: liveProductsCache.products,
           });
           void uploadLiveProductsToCloud(syncPayload);
+          void audioRecordingController.notifyExplainingProductChanged(
+            resolveCurrentExplainingProductMeta(),
+          );
         }
       } else if (msg.type === 'LIVE_METRICS_SNAPSHOT') {
         const snapPayload = msg.payload as {
@@ -3269,6 +3475,9 @@ chrome.runtime.onConnect.addListener((port) => {
             payload: liveMetricsCache.snapshot,
           });
           void uploadLiveMetricsToCloud(snapPayload);
+          void audioRecordingController.notifyExplainingProductChanged(
+            resolveCurrentExplainingProductMeta(),
+          );
         }
       } else if (msg.type === 'AUTO_EXPLAIN_SNAPSHOT') {
         const snap = msg.payload as AutoExplainUiSnapshot | undefined;
@@ -3490,20 +3699,25 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (OFFSCREEN_OUTBOUND_COMMANDS.has(String(message?.type || ''))) {
+    return undefined;
+  }
   (async () => {
     const type = message?.type as string;
     const payload = message?.payload;
 
     if (type === 'GET_INIT_DATA') {
       await ensureLiveConsoleCachesLoaded();
-      const [state, roomStatus, recentComments, topicRecords, llmLogs, kpiEvents] = await Promise.all([
-        getState(),
-        getRoomStatus(),
-        getRecentComments(),
-        getTopics(),
-        getLlmLogs(),
-        getKpiEvents(),
-      ]);
+      const [state, roomStatus, recentComments, topicRecords, llmLogs, kpiEvents, audioRecordingState] =
+        await Promise.all([
+          getState(),
+          getRoomStatus(),
+          getRecentComments(),
+          getTopics(),
+          getLlmLogs(),
+          getKpiEvents(),
+          audioRecordingController.ensureHydrated(),
+        ]);
       void syncDnrRules(state);
       void bootstrapPreconfiguredExtension();
       void checkExtensionUpdate(false);
@@ -3529,6 +3743,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         liveProducts: liveProductsCache?.products || [],
         liveMetrics: liveMetricsCache?.snapshot || null,
         autoExplainSnapshot: latestAutoExplainSnapshot,
+        audioRecordingState,
       });
       return;
     }
@@ -4221,6 +4436,63 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'CLEAR_LOGS') {
       await chrome.storage.local.set({ [STORAGE_KEYS.logs]: [] });
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (type === 'AUDIO_RECORDING_GET_STATE') {
+      const state = await audioRecordingController.ensureHydrated();
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (type === 'AUDIO_RECORDING_START') {
+      const res = await audioRecordingController.start((payload || {}) as AudioRecordingStartParams);
+      sendResponse(res);
+      return;
+    }
+
+    if (type === 'AUDIO_RECORDING_STOP') {
+      const reason = ((payload as { reason?: AudioRecordingStopReason } | undefined)?.reason) || 'manual';
+      const res = await audioRecordingController.stop(reason);
+      sendResponse(res);
+      return;
+    }
+
+    if (type === 'AUDIO_RECORDING_SET_MUTE') {
+      const muted = Boolean((payload as { muted?: boolean } | undefined)?.muted);
+      const state = await audioRecordingController.setMutedMonitor(muted);
+      sendResponse({ ok: true, state });
+      return;
+    }
+
+    if (type === 'AUDIO_RECORDING_QUOTA_SUMMARY') {
+      const res = await audioRecordingController.getQuotaSummary();
+      sendResponse(res);
+      return;
+    }
+
+    if (type === 'OFFSCREEN_AUDIO_CHUNK') {
+      void audioRecordingController.handleChunkFromOffscreen(payload as OffscreenAudioChunkPayload);
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (type === 'OFFSCREEN_AUDIO_LEVEL') {
+      void audioRecordingController.handleLevelFromOffscreen(payload as OffscreenAudioLevelPayload);
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (type === 'OFFSCREEN_AUTO_STOP') {
+      const data = (payload || {}) as {
+        reason?: AudioRecordingStopReason;
+        flushedChunk?: OffscreenAudioChunkPayload | null;
+      };
+      await audioRecordingController.handleAutoStopFromOffscreen(
+        data.reason || 'manual',
+        data.flushedChunk,
+      );
       sendResponse({ ok: true });
       return;
     }

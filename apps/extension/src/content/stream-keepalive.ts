@@ -60,6 +60,7 @@ export class DouyinStreamKeepalive {
   private lastPromptRecoverAt = 0;
   private pulseInProgress = false;
   private recovering = false;
+  private recordingPauseSuppress = false;
   private lastPromptText: string | undefined;
   private lastAction: string | undefined;
   private lastActionAt: number | undefined;
@@ -115,6 +116,24 @@ export class DouyinStreamKeepalive {
 
   updateConfig(config: StreamKeepaliveConfig): void {
     this.config = { ...config, promptKeywords: [...(config.promptKeywords || [])] };
+    this.emitStatus();
+  }
+
+  setRecordingPauseSuppress(active: boolean): void {
+    const next = Boolean(active);
+    if (this.recordingPauseSuppress === next) return;
+    this.recordingPauseSuppress = next;
+    if (next && this.pageMode !== 'live_control') {
+      const video = this.attachVideoIfNeeded();
+      if (video?.paused) {
+        void video.play().catch(() => {});
+      }
+      this.lastAction = '直播音频录制中，已暂停自动静音与暂停保活';
+      this.lastActionAt = Date.now();
+    } else if (!next && this.pageMode !== 'live_control') {
+      this.lastAction = '音频录制已结束，恢复常规防断流保活策略';
+      this.lastActionAt = Date.now();
+    }
     this.emitStatus();
   }
 
@@ -683,6 +702,7 @@ export class DouyinStreamKeepalive {
     const commentStallSec = Math.max(30, this.config.commentStallSeconds || 90);
     const playSec = Math.max(2, Math.min(20, this.config.pulsePlaySeconds || 4));
     if (
+      !this.recordingPauseSuppress &&
       video?.paused &&
       this.hadActiveCommentsBeforePause &&
       pausedSec >= commentStallSec &&
@@ -702,6 +722,7 @@ export class DouyinStreamKeepalive {
     }
 
     if (
+      !this.recordingPauseSuppress &&
       video?.paused &&
       this.config.periodicPulseEnabled &&
       !this.config.measureOnlyMode &&
@@ -847,10 +868,12 @@ export class DouyinStreamKeepalive {
       this.emitStatus();
       return;
     }
+    if (this.recordingPauseSuppress) return;
     await this.runKeepalivePulse(Boolean(this.attachedVideo?.paused ?? true), true);
   }
 
   private async runKeepalivePulse(shouldRepauseAfter: boolean, manual = false): Promise<void> {
+    if (this.recordingPauseSuppress) return;
     const video = this.attachVideoIfNeeded();
     if (!video || this.pulseInProgress) return;
     this.pulseInProgress = true;
@@ -858,7 +881,7 @@ export class DouyinStreamKeepalive {
     const playSec = Math.max(2, Math.min(20, this.config.pulsePlaySeconds || 4));
 
     try {
-      if (this.config.muteDuringPulse) {
+      if (this.config.muteDuringPulse && !this.recordingPauseSuppress) {
         video.muted = true;
       }
 
@@ -881,7 +904,7 @@ export class DouyinStreamKeepalive {
 
       await new Promise((r) => setTimeout(r, playSec * 1000));
 
-      if (shouldRepauseAfter) {
+      if (shouldRepauseAfter && !this.recordingPauseSuppress) {
         video.pause();
         await new Promise((r) => setTimeout(r, 200));
         if (!video.paused) {

@@ -333,6 +333,9 @@ function connectPort(): void {
       } else if (cmd?.action === 'recover_now') {
         void keepalive?.triggerRecoverNow();
       }
+    } else if (msg.type === 'AUDIO_RECORDING_KEEPALIVE_GUARD') {
+      const active = Boolean((msg.payload as { active?: boolean } | undefined)?.active);
+      keepalive?.setRecordingPauseSuppress(active);
     } else if (msg.type === 'BRIDGE_STATUS') {
       const p = msg.payload as { connected: boolean };
       drawer?.setBridgeConnected(p.connected);
@@ -451,6 +454,12 @@ function connectPort(): void {
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === 'AUDIO_RECORDING_KEEPALIVE_GUARD') {
+    const active = Boolean((msg.payload as { active?: boolean } | undefined)?.active);
+    keepalive?.setRecordingPauseSuppress(active);
+    sendResponse({ ok: true });
+    return undefined;
+  }
   if (msg?.type === 'DOUYIN_FILL_INPUT') {
     (async () => {
       const req = msg.payload as {
