@@ -24,6 +24,7 @@ import {
   createWarmupFromQuestion,
   detectWarmupAccountNicknameFromMessage,
   exportConfigBundle,
+  filterRepliesByForbiddenPhrases,
   formatDateKey,
   generateId,
   hasSimilarWarmup,
@@ -31,7 +32,9 @@ import {
   migrateLegacyBuiltinWarmupsInState,
   normalizeAdminPermissions,
   normalizeDailyDigestConfig,
+  normalizeForbiddenPhrases,
   normalizeStateBundle,
+  normalizeUserFeaturePermissions,
   normalizeWarmupNickname,
   normalizeWarmupTextKey,
   sanitizeAiMemories,
@@ -39,6 +42,7 @@ import {
   type AdminPermissions,
   type AiMemoryItem,
   type AssistantStateBundle,
+  type AudioScriptAnalysisResult,
   type CloudAiAnalysisResult,
   type CloudExtensionPackage,
   type CloudInspectPolicy,
@@ -62,6 +66,8 @@ import {
   type ExtensionLatestInfo,
   type KpiTargetsConfig,
   type OperatorActionEvent,
+  type QuickScriptItem,
+  type UserFeaturePermissions,
   type WarmupFilterContext,
 } from '@douyin-assistant/shared';
 import { hashPassword } from './auth.js';
@@ -128,6 +134,11 @@ export function toPublicUser(u: CloudUserRecord): CloudUserPublic {
     ...(u.role === 'admin'
       ? { adminPermissions: normalizeAdminPermissions(u.adminPermissions, isSuperAdmin) }
       : {}),
+    featurePermissions: normalizeUserFeaturePermissions(
+      u.featurePermissions,
+      u.role,
+      isSuperAdmin,
+    ),
     enabled: u.enabled,
     boundStoreId: u.boundStoreId,
     notes: u.notes,
@@ -526,6 +537,7 @@ export class CloudDataStore {
     displayName: string;
     role?: CloudUserRole;
     adminPermissions?: Partial<AdminPermissions>;
+    featurePermissions?: Partial<UserFeaturePermissions>;
     boundStoreId?: string;
     notes?: string;
     enabled?: boolean;
@@ -552,6 +564,11 @@ export class CloudDataStore {
       ...(normalizedRole === 'admin'
         ? { adminPermissions: normalizeAdminPermissions(input.adminPermissions, false) }
         : {}),
+      featurePermissions: normalizeUserFeaturePermissions(
+        input.featurePermissions,
+        normalizedRole,
+        false,
+      ),
       enabled: input.enabled ?? true,
       boundStoreId: input.boundStoreId,
       notes: input.notes?.trim() || '',
@@ -570,6 +587,7 @@ export class CloudDataStore {
       displayName?: string;
       role?: CloudUserRole;
       adminPermissions?: Partial<AdminPermissions>;
+      featurePermissions?: Partial<UserFeaturePermissions>;
       enabled?: boolean;
       boundStoreId?: string;
       notes?: string;
@@ -593,11 +611,19 @@ export class CloudDataStore {
             isSuper,
           )
         : undefined;
+    const nextFeaturePerms = normalizeUserFeaturePermissions(
+      patch.featurePermissions !== undefined
+        ? { ...(current.featurePermissions || {}), ...patch.featurePermissions }
+        : current.featurePermissions,
+      nextRole,
+      isSuper,
+    );
     const next: CloudUserRecord = {
       ...current,
       ...(patch.displayName !== undefined ? { displayName: patch.displayName.trim() || current.displayName } : {}),
       role: nextRole,
       adminPermissions: nextAdminPerms,
+      featurePermissions: nextFeaturePerms,
       ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
       ...(patch.boundStoreId !== undefined ? { boundStoreId: patch.boundStoreId } : {}),
       ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
@@ -2314,6 +2340,186 @@ export class CloudDataStore {
       created: existingIdx < 0,
       configVersion: this.teamConfig.configVersion,
       digest: refreshedDigest,
+    };
+  }
+
+  applyAudioSuggestionsToStore(
+    params: {
+      analysis: AudioScriptAnalysisResult;
+      storeId?: string;
+      faqIndexes?: number[];
+      shortcutIndexes?: number[];
+    },
+    updatedBy: string,
+  ): {
+    ok: boolean;
+    targetStoreId?: string;
+    targetStoreName?: string;
+    addedFaqs: FaqItem[];
+    addedShortcuts: QuickScriptItem[];
+    skippedBlockedCount: number;
+    skippedDuplicateCount: number;
+    configVersion: number;
+    error?: string;
+  } {
+    const baseState = normalizeStateBundle(this.teamConfig.state);
+    const originalActiveStoreId = baseState.activeStoreId;
+    const requestedStoreId = params.storeId?.trim();
+    const targetStore = requestedStoreId
+      ? baseState.stores.find((s) => s.id === requestedStoreId)
+      : baseState.stores.find((s) => s.id === params.analysis.targetStoreId) ||
+        baseState.stores.find((s) => s.id === originalActiveStoreId) ||
+        baseState.stores[0];
+
+    if (!targetStore) {
+      return {
+        ok: false,
+        addedFaqs: [],
+        addedShortcuts: [],
+        skippedBlockedCount: 0,
+        skippedDuplicateCount: 0,
+        configVersion: this.teamConfig.configVersion,
+        error: '目标店铺不存在',
+      };
+    }
+
+    let working =
+      originalActiveStoreId !== targetStore.id
+        ? applyStoreToState(baseState, targetStore.id)
+        : (JSON.parse(JSON.stringify(baseState)) as AssistantStateBundle);
+
+    const forbiddenPhrases = normalizeForbiddenPhrases([
+      ...(working.llmConfig.forbiddenPhrases || []),
+      ...(targetStore.llmOverride?.forbiddenPhrases || []),
+    ]);
+
+    const selectIndices = (total: number, explicit?: number[]): number[] => {
+      const source = explicit === undefined ? Array.from({ length: total }, (_, i) => i) : explicit;
+      const seen = new Set<number>();
+      const out: number[] = [];
+      for (const raw of source) {
+        const idx = Number(raw);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= total || seen.has(idx)) continue;
+        seen.add(idx);
+        out.push(idx);
+      }
+      return out;
+    };
+
+    const existingFaqKeys = new Set(
+      working.faqs.map((f) => normalizeWarmupTextKey(f.question)).filter(Boolean),
+    );
+    const existingScriptTitleKeys = new Set(
+      working.scripts.map((s) => normalizeWarmupTextKey(s.title)).filter(Boolean),
+    );
+    const existingScriptContentKeys = new Set(
+      working.scripts.map((s) => normalizeWarmupTextKey(s.content)).filter(Boolean),
+    );
+
+    const addedFaqs: FaqItem[] = [];
+    const addedShortcuts: QuickScriptItem[] = [];
+    const nextFaqs = [...working.faqs];
+    const nextScripts = [...working.scripts];
+    let skippedBlockedCount = 0;
+    let skippedDuplicateCount = 0;
+
+    for (const idx of selectIndices(params.analysis.suggestedFaqs.length, params.faqIndexes)) {
+      const cand = params.analysis.suggestedFaqs[idx];
+      if (!cand) continue;
+      const question = String(cand.question || '').trim();
+      const answer = String(cand.answer || '').trim();
+      const category = String(cand.category || '').trim() || '直播话术库';
+      const keywords = Array.isArray(cand.keywords)
+        ? cand.keywords.map((k) => String(k).trim()).filter(Boolean)
+        : [];
+      if (!question || !answer) continue;
+
+      const guard = filterRepliesByForbiddenPhrases([answer], forbiddenPhrases);
+      if (guard.blocked.length > 0) {
+        skippedBlockedCount += 1;
+        continue;
+      }
+
+      const qKey = normalizeWarmupTextKey(question);
+      if (qKey && existingFaqKeys.has(qKey)) {
+        skippedDuplicateCount += 1;
+        continue;
+      }
+
+      const faqItem: FaqItem = {
+        id: generateId('faq'),
+        category,
+        question,
+        keywords: keywords.length > 0 ? keywords : [category],
+        answer,
+        enabled: true,
+      };
+      nextFaqs.unshift(faqItem);
+      addedFaqs.push(faqItem);
+      if (qKey) existingFaqKeys.add(qKey);
+    }
+
+    for (const idx of selectIndices(
+      params.analysis.suggestedShortcuts.length,
+      params.shortcutIndexes,
+    )) {
+      const cand = params.analysis.suggestedShortcuts[idx];
+      if (!cand) continue;
+      const title = String(cand.title || '').trim();
+      const content = String(cand.content || '').trim();
+      const category = String(cand.category || '').trim() || '直播话术';
+      if (!title || !content) continue;
+
+      const guard = filterRepliesByForbiddenPhrases([content], forbiddenPhrases);
+      if (guard.blocked.length > 0) {
+        skippedBlockedCount += 1;
+        continue;
+      }
+
+      const titleKey = normalizeWarmupTextKey(title);
+      const contentKey = normalizeWarmupTextKey(content);
+      if (
+        (titleKey && existingScriptTitleKeys.has(titleKey)) ||
+        (contentKey && existingScriptContentKeys.has(contentKey))
+      ) {
+        skippedDuplicateCount += 1;
+        continue;
+      }
+
+      const scriptItem: QuickScriptItem = {
+        id: generateId('script'),
+        category,
+        title,
+        content,
+        enabled: true,
+      };
+      nextScripts.unshift(scriptItem);
+      addedShortcuts.push(scriptItem);
+      if (titleKey) existingScriptTitleKeys.add(titleKey);
+      if (contentKey) existingScriptContentKeys.add(contentKey);
+    }
+
+    if (addedFaqs.length > 0 || addedShortcuts.length > 0) {
+      working = {
+        ...working,
+        faqs: nextFaqs,
+        scripts: nextScripts,
+      };
+      if (originalActiveStoreId && working.activeStoreId !== originalActiveStoreId) {
+        working = applyStoreToState(working, originalActiveStoreId);
+      }
+      this.updateTeamRawState({ state: working }, updatedBy);
+    }
+
+    return {
+      ok: true,
+      targetStoreId: targetStore.id,
+      targetStoreName: targetStore.name,
+      addedFaqs,
+      addedShortcuts,
+      skippedBlockedCount,
+      skippedDuplicateCount,
+      configVersion: this.teamConfig.configVersion,
     };
   }
 }

@@ -38,6 +38,7 @@ import {
   type AiAnalysisScope,
   type AiMemoryItem,
   type AssistantStateBundle,
+  type AudioScriptAnalysisJob,
   type CloudAiAnalysisJob,
   type CloudExtensionPackage,
   type CloudLiveMetricsRecord,
@@ -45,6 +46,7 @@ import {
   type CloudOnlineOperator,
   type CloudTopicRecord,
   type CloudUserOverride,
+  type CloudUserPublic,
   type CloudUserRole,
   type CloudWsClientMessage,
   type CloudWsServerMessage,
@@ -66,8 +68,12 @@ import {
   type OperatorInspectMode,
   type OperatorInspectResult,
   type RemoteNoticeDisplayMode,
+  type UserFeaturePermissions,
 } from '@douyin-assistant/shared';
 import { analyzeScriptsWithLlm } from './ai-analysis.js';
+import { AsrPoolManager, type AsrExecutorFn } from './asr-pool.js';
+import { handleAudioAndAsrRoutes } from './audio-routes.js';
+import { AudioSessionsStore } from './audio-sessions-store.js';
 import { signToken, verifyPassword, verifyToken, type CloudTokenClaims } from './auth.js';
 import {
   readDeployStatus,
@@ -80,6 +86,7 @@ import {
   getExtensionDistBuiltAt,
 } from './extension-package.js';
 import { benchmarkLlmChannels } from './llm-benchmark.js';
+import type { executeCloudChatCompletion } from './llm-executor.js';
 import {
   DEFAULT_PRODUCT_FIELD_QUICK_TAGS,
   isProductQuickTagFieldKey,
@@ -103,13 +110,21 @@ const MIME_MAP: Record<string, string> = {
 function setCors(req: IncomingMessage, res: ServerResponse): void {
   const origin = req.headers.origin;
   res.setHeader('Access-Control-Allow-Origin', origin || '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(body));
+}
+
+class PayloadTooLargeError extends Error {
+  readonly status = 413;
+  constructor(limitBytes: number) {
+    super(`请求体过大（限制 ${Math.round(limitBytes / (1024 * 1024))}MB）`);
+    this.name = 'PayloadTooLargeError';
+  }
 }
 
 async function readRawBody(req: IncomingMessage, limitBytes = 10 * 1024 * 1024): Promise<Buffer> {
@@ -119,15 +134,15 @@ async function readRawBody(req: IncomingMessage, limitBytes = 10 * 1024 * 1024):
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > limitBytes) {
-      throw new Error('请求体过大（限制 10MB）');
+      throw new PayloadTooLargeError(limitBytes);
     }
     chunks.push(buf);
   }
   return Buffer.concat(chunks);
 }
 
-async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
-  const text = (await readRawBody(req)).toString('utf8').trim();
+async function readJsonBody<T>(req: IncomingMessage, limitBytes = 10 * 1024 * 1024): Promise<T> {
+  const text = (await readRawBody(req, limitBytes)).toString('utf8').trim();
   if (!text) return {} as T;
   return JSON.parse(text) as T;
 }
@@ -152,6 +167,8 @@ export interface CloudServerOptions {
   deployWebhookSecret?: string;
   deployBranch?: string;
   deployRestartCommand?: string;
+  asrExecutor?: AsrExecutorFn;
+  audioChatExecutor?: typeof executeCloudChatCompletion;
 }
 
 interface ConnectedOperatorClient {
@@ -187,6 +204,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     jwtSecret: options.jwtSecret,
     adminPassword: options.adminPassword,
   });
+  const asrPool = new AsrPoolManager(
+    dataDir,
+    store.jwtSecret,
+    options.asrExecutor ? { executor: options.asrExecutor } : undefined,
+  );
+  const audioSessionsStore = new AudioSessionsStore(dataDir);
+  const audioAnalysisJobs = new Map<string, AudioScriptAnalysisJob>();
   const startedAt = Date.now();
 
   const resolvePublicServerUrl = (req: IncomingMessage): string => {
@@ -473,6 +497,22 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       };
       client.socket.send(JSON.stringify(msg));
       pushedSockets += 1;
+    }
+    return pushedSockets;
+  };
+
+  const pushUserPermissionsToConnectedUser = (user: CloudUserPublic): number => {
+    const frame = JSON.stringify({
+      type: 'USER_PERMISSIONS_UPDATED',
+      payload: { user },
+    } satisfies CloudWsServerMessage);
+    let pushedSockets = 0;
+    for (const client of operatorClients.values()) {
+      if (client.userId !== user.id) continue;
+      if (client.socket.readyState === client.socket.OPEN) {
+        client.socket.send(frame);
+        pushedSockets += 1;
+      }
     }
     return pushedSockets;
   };
@@ -1422,6 +1462,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           displayName: string;
           role?: CloudUserRole;
           adminPermissions?: Partial<AdminPermissions>;
+          featurePermissions?: Partial<UserFeaturePermissions>;
           boundStoreId?: string;
           notes?: string;
         }>(req);
@@ -1457,6 +1498,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           displayName?: string;
           role?: CloudUserRole;
           adminPermissions?: Partial<AdminPermissions>;
+          featurePermissions?: Partial<UserFeaturePermissions>;
           enabled?: boolean;
           boundStoreId?: string;
           notes?: string;
@@ -1475,6 +1517,9 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           return;
         }
         const updated = store.updateUser(userId, body);
+        if (updated.ok) {
+          pushUserPermissionsToConnectedUser(updated.user);
+        }
         sendJson(res, updated.ok ? 200 : 400, updated);
         return;
       }
@@ -2843,6 +2888,27 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         return;
       }
 
+      if (
+        await handleAudioAndAsrRoutes({
+          req,
+          res,
+          pathname,
+          reqUrl,
+          store,
+          asrPool,
+          audioSessionsStore,
+          audioAnalysisJobs,
+          audioChatExecutor: options.audioChatExecutor,
+          authenticateRequest,
+          sendJson,
+          readJsonBody,
+          isPayloadTooLargeError: (err) => err instanceof PayloadTooLargeError,
+          pushConfigToConnectedUsers,
+        })
+      ) {
+        return;
+      }
+
       // --- Static Cloud Admin Web UI ---
       if (req.method === 'GET' && !pathname.startsWith('/api/') && !pathname.startsWith('/ws/')) {
         const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
@@ -3124,6 +3190,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     server,
     wss,
     store,
+    asrPool,
+    audioSessionsStore,
     start: () =>
       new Promise<{ host: string; port: number }>((resolveStart) => {
         server.listen(port, host, () => {
