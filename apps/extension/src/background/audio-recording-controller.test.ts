@@ -850,4 +850,112 @@ describe('AudioRecordingController', () => {
     expect(finishBodies).toHaveLength(1);
     expect(finishBodies[0]?.status).toBe('failed');
   });
+
+  it('guarantees idle cleanup when stop(manual) or permission_revoked arrives during late notifyKeepaliveGuard / persistState', async () => {
+    for (const scenario of ['manual', 'permission_revoked'] as const) {
+      const finishBodies: Array<Record<string, unknown>> = [];
+      const offscreenCommands: Array<{ type: string; payload?: unknown }> = [];
+      const keepaliveCalls: Array<{ tabId: number; active: boolean }> = [];
+      let releaseKeepalive!: () => void;
+
+      const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/client/audio/sessions')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              session: { id: `sess_late_${scenario}`, startedAt: 1000 },
+              quotaSummary: {
+                status: 'available',
+                monthKey: '2026-12',
+                totalRemainingSec: 18000,
+                flashRemainingSec: 18000,
+                recFileRemainingSec: 36000,
+                activeAccountCount: 1,
+                maxSessionDurationMin: 180,
+                autoStopSilenceMin: 10,
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/finish')) {
+          finishBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const storageMap = new Map<string, unknown>();
+      const controller = new AudioRecordingController({
+        sessionStorage: {
+          get: async (keys) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const out: Record<string, unknown> = {};
+            for (const k of list) {
+              if (storageMap.has(k)) out[k] = storageMap.get(k);
+            }
+            return out;
+          },
+          set: async (items) => {
+            for (const [k, v] of Object.entries(items)) storageMap.set(k, v);
+          },
+        },
+        tabCapture: { getMediaStreamId: vi.fn(async () => 'tab_late_1') },
+        desktopCapture: { chooseDesktopMedia: vi.fn() },
+        offscreen: {
+          ensureCreated: vi.fn(async () => undefined),
+          sendCommand: vi.fn(async (type: string, payload?: unknown) => {
+            offscreenCommands.push({ type, payload });
+            return { ok: true };
+          }) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'],
+          close: vi.fn(async () => undefined),
+        },
+        tabs: {
+          queryActive: vi.fn(
+            async () =>
+              ({ id: 101, url: 'https://live.douyin.com/123', title: 'Live' }) as chrome.tabs.Tab,
+          ),
+        },
+        fetch: fetchSpy,
+        getAuth: async () => ({
+          serverUrl: 'http://127.0.0.1:3900',
+          token: 'jwt_test_token',
+          user: makeUser(true),
+        }),
+        notifyKeepaliveGuard: async (tabId, active) => {
+          keepaliveCalls.push({ tabId, active });
+          if (active) {
+            await new Promise<void>((resolve) => {
+              releaseKeepalive = resolve;
+            });
+          }
+        },
+        retryDelaysMs: [0, 0],
+      });
+
+      const startPromise = controller.start({ mode: 'own_review' });
+      await vi.waitFor(() => {
+        expect(typeof releaseKeepalive).toBe('function');
+      });
+
+      const stopPromise =
+        scenario === 'manual'
+          ? controller.stop('manual')
+          : controller.handleUserPermissionsUpdated(makeUser(false));
+
+      releaseKeepalive();
+
+      const [startRes] = await Promise.all([startPromise, stopPromise]);
+      expect(startRes.ok).toBe(false);
+      expect(controller.getState().phase).toBe('idle');
+      expect(controller.getState().sessionId).toBeUndefined();
+      expect(offscreenCommands.some((c) => c.type === 'OFFSCREEN_STOP_RECORDING')).toBe(true);
+      expect(finishBodies).toHaveLength(1);
+      expect(keepaliveCalls).toContainEqual({ tabId: 101, active: false });
+      if (scenario === 'permission_revoked') {
+        expect(controller.getState().lastAlert).toContain('权限');
+      }
+    }
+  });
 });

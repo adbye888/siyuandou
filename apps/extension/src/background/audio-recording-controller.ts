@@ -621,7 +621,13 @@ export class AudioRecordingController {
         quotaSummary,
       });
 
+      const abortAfterPersist = this.getStartAbortInfo(gen);
+      if (abortAfterPersist) return abortAndCleanup(abortAfterPersist);
+
       await this.deps.notifyKeepaliveGuard?.(activeTab.id, true);
+      const abortAfterKeepalive = this.getStartAbortInfo(gen);
+      if (abortAfterKeepalive) return abortAndCleanup(abortAfterKeepalive);
+
       return { ok: true, state: recordingState };
     } catch (err) {
       const msg = err instanceof Error ? err.message : '启动录音失败';
@@ -690,7 +696,9 @@ export class AudioRecordingController {
         alertMessage,
       };
       await this.startPromise;
-      return { ok: true, state: this.getState() };
+      if (this.state.phase === 'idle') {
+        return { ok: true, state: this.getState() };
+      }
     }
     if (this.inFlightTransition === 'stopping' && this.stopPromise) {
       return this.stopPromise;
@@ -705,7 +713,9 @@ export class AudioRecordingController {
         alertMessage,
       };
       await this.startPromise;
-      return { ok: true, state: this.getState() };
+      if (this.state.phase === 'idle') {
+        return { ok: true, state: this.getState() };
+      }
     }
     if (this.inFlightTransition === 'stopping' && this.stopPromise) {
       return this.stopPromise;
