@@ -1,7 +1,19 @@
 import type {
   AdminPermissions,
   AiAnalysisScope,
+  AiFaqSuggestion,
+  AsrAccountPublic,
+  AsrAccountQuotas,
+  AsrEngineKind,
+  AsrPoolOverview,
+  AsrRoutingConfig,
   AssistantStateBundle,
+  AudioRecordingMode,
+  AudioScriptAnalysisJob,
+  AudioScriptAnalysisResult,
+  AudioScriptShortcutSuggestion,
+  AudioSessionRecord,
+  AudioSessionSummary,
   CloudAiAnalysisJob,
   CloudAiAnalysisResult,
   CloudDeployStatus,
@@ -33,6 +45,7 @@ import type {
   OperatorInspectResult,
   OperatorKpiSummary,
   RemoteNoticeDisplayMode,
+  UserFeaturePermissions,
 } from '@douyin-assistant/shared';
 import type {
   ProductFieldQuickTagsMap,
@@ -144,6 +157,7 @@ export const cloudAdminApi = {
     displayName: string;
     role: CloudUserRole;
     adminPermissions?: Partial<AdminPermissions>;
+    featurePermissions?: Partial<UserFeaturePermissions>;
     boundStoreId?: string;
     notes?: string;
   }) =>
@@ -158,6 +172,7 @@ export const cloudAdminApi = {
       displayName?: string;
       role?: CloudUserRole;
       adminPermissions?: Partial<AdminPermissions>;
+      featurePermissions?: Partial<UserFeaturePermissions>;
       enabled?: boolean;
       boundStoreId?: string;
       notes?: string;
@@ -684,5 +699,219 @@ export const cloudAdminApi = {
     }>('/api/admin/daily-digests/test-notify', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  getAudioSessions: (filters?: {
+    mode?: AudioRecordingMode;
+    storeId?: string;
+    userId?: string;
+    date?: string;
+  }) => {
+    const q = new URLSearchParams();
+    if (filters?.mode) q.set('mode', filters.mode);
+    if (filters?.storeId) q.set('storeId', filters.storeId);
+    if (filters?.userId) q.set('userId', filters.userId);
+    if (filters?.date) q.set('date', filters.date);
+    const qs = q.toString();
+    return apiFetch<{ ok: boolean; sessions: AudioSessionSummary[]; error?: string }>(
+      `/api/admin/audio/sessions${qs ? `?${qs}` : ''}`,
+    );
+  },
+
+  getAudioSession: (id: string) =>
+    apiFetch<{ ok: boolean; session?: AudioSessionRecord; error?: string }>(
+      `/api/admin/audio/sessions/${encodeURIComponent(id)}`,
+    ),
+
+  deleteAudioSession: (id: string) =>
+    apiFetch<{ ok: boolean; error?: string }>(
+      `/api/admin/audio/sessions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  updateAudioChunkText: (sessionId: string, chunkIndex: number, editedText: string) =>
+    apiFetch<{ ok: boolean; session?: AudioSessionRecord; error?: string }>(
+      `/api/admin/audio/sessions/${encodeURIComponent(sessionId)}/chunks/${chunkIndex}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ editedText }),
+      },
+    ),
+
+  getAudioAnalyses: (sessionId?: string) => {
+    const q = new URLSearchParams();
+    if (sessionId) q.set('sessionId', sessionId);
+    const qs = q.toString();
+    return apiFetch<{ ok: boolean; analyses: AudioScriptAnalysisResult[]; error?: string }>(
+      `/api/admin/audio/analyses${qs ? `?${qs}` : ''}`,
+    );
+  },
+
+  deleteAudioAnalysis: (id: string) =>
+    apiFetch<{ ok: boolean; error?: string }>(
+      `/api/admin/audio/analyses/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  startAudioAnalyzeJob: (payload: {
+    sessionId: string;
+    targetStoreId?: string;
+    targetProductIds?: string[];
+    selectedChunkIndexes?: number[];
+    llmProfileId?: string;
+  }) =>
+    apiFetch<{ ok: boolean; job?: AudioScriptAnalysisJob; error?: string }>(
+      '/api/admin/audio/analyze-jobs',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  getAudioAnalyzeJobs: (sessionId?: string) => {
+    const q = new URLSearchParams();
+    if (sessionId) q.set('sessionId', sessionId);
+    const qs = q.toString();
+    return apiFetch<{ ok: boolean; jobs: AudioScriptAnalysisJob[]; error?: string }>(
+      `/api/admin/audio/analyze-jobs${qs ? `?${qs}` : ''}`,
+    );
+  },
+
+  getAudioAnalyzeJob: (id: string) =>
+    apiFetch<{ ok: boolean; job?: AudioScriptAnalysisJob; error?: string }>(
+      `/api/admin/audio/analyze-jobs/${encodeURIComponent(id)}`,
+    ),
+
+  applyAudioAnalysisToLibrary: (
+    analysisId: string,
+    payload: {
+      storeId?: string;
+      faqIndexes?: number[];
+      shortcutIndexes?: number[];
+      pushToClients?: boolean;
+    },
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      targetStoreId?: string;
+      targetStoreName?: string;
+      addedFaqs?: AiFaqSuggestion[];
+      addedShortcuts?: AudioScriptShortcutSuggestion[];
+      addedFaqCount?: number;
+      addedShortcutCount?: number;
+      skippedBlockedCount?: number;
+      skippedDuplicateCount?: number;
+      configVersion?: number;
+      pushedClients?: number;
+      analysis?: AudioScriptAnalysisResult;
+      error?: string;
+    }>(`/api/admin/audio/analyses/${encodeURIComponent(analysisId)}/apply-to-library`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getAsrOverview: (limit = 50) =>
+    apiFetch<{ ok: boolean; overview?: AsrPoolOverview; error?: string }>(
+      `/api/admin/asr/overview?limit=${encodeURIComponent(String(limit))}`,
+    ),
+
+  createAsrAccount: (payload: {
+    name: string;
+    appId: string;
+    secretId: string;
+    secretKey: string;
+    priority?: number;
+    enabled?: boolean;
+    engines?: { flash: boolean; recFile: boolean };
+    quotas?: Partial<AsrAccountQuotas>;
+    notes?: string;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      account?: AsrAccountPublic;
+      overview?: AsrPoolOverview;
+      error?: string;
+    }>('/api/admin/asr/accounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAsrAccount: (
+    id: string,
+    payload: {
+      name?: string;
+      appId?: string;
+      secretId?: string;
+      secretKey?: string;
+      priority?: number;
+      enabled?: boolean;
+      engines?: { flash: boolean; recFile: boolean };
+      quotas?: Partial<AsrAccountQuotas>;
+      notes?: string;
+    },
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      account?: AsrAccountPublic;
+      overview?: AsrPoolOverview;
+      error?: string;
+    }>(`/api/admin/asr/accounts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAsrAccount: (id: string) =>
+    apiFetch<{ ok: boolean; overview?: AsrPoolOverview; error?: string }>(
+      `/api/admin/asr/accounts/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  calibrateAsrAccount: (
+    id: string,
+    payload: {
+      flashManualOffsetSec?: number;
+      recFileManualOffsetSec?: number;
+      flashExtraPackSec?: number;
+      recFileExtraPackSec?: number;
+      resetExhausted?: boolean;
+      resetAuthError?: boolean;
+    },
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      account?: AsrAccountPublic;
+      overview?: AsrPoolOverview;
+      error?: string;
+    }>(`/api/admin/asr/accounts/${encodeURIComponent(id)}/calibrate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  testAsrAccount: (id: string, engine?: AsrEngineKind) =>
+    apiFetch<{
+      ok: boolean;
+      result?: {
+        ok: boolean;
+        engine: AsrEngineKind;
+        latencyMs: number;
+        errorCode?: string;
+        errorMessage?: string;
+      };
+      overview?: AsrPoolOverview;
+      error?: string;
+    }>(`/api/admin/asr/accounts/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify(engine ? { engine } : {}),
+    }),
+
+  updateAsrRouting: (patch: Partial<AsrRoutingConfig>) =>
+    apiFetch<{
+      ok: boolean;
+      routing?: AsrRoutingConfig;
+      overview?: AsrPoolOverview;
+      error?: string;
+    }>('/api/admin/asr/routing', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
     }),
 };

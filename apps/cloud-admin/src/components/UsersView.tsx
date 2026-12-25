@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   compareExtensionVersions,
   normalizeAdminPermissions,
+  normalizeUserFeaturePermissions,
   type AdminPermissions,
   type CloudInspectPolicy,
   type CloudOnlineOperator,
@@ -9,6 +10,7 @@ import {
   type CloudUserRole,
   type ExtensionLatestInfo,
   type StoreProfile,
+  type UserFeaturePermissions,
 } from '@douyin-assistant/shared';
 import { cloudAdminApi } from '../api';
 
@@ -24,6 +26,11 @@ interface UsersViewProps {
 }
 
 const DEFAULT_CREATE_ADMIN_PERMS: AdminPermissions = normalizeAdminPermissions(undefined, false);
+const DEFAULT_OPERATOR_FEATURE_PERMS: UserFeaturePermissions = normalizeUserFeaturePermissions(
+  undefined,
+  'operator',
+  false,
+);
 
 export function UsersView({
   currentUser,
@@ -40,6 +47,9 @@ export function UsersView({
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<CloudUserRole>('operator');
   const [createPerms, setCreatePerms] = useState<AdminPermissions>(DEFAULT_CREATE_ADMIN_PERMS);
+  const [createFeaturePerms, setCreateFeaturePerms] = useState<UserFeaturePermissions>(
+    DEFAULT_OPERATOR_FEATURE_PERMS,
+  );
   const [boundStoreId, setBoundStoreId] = useState('');
   const [notes, setNotes] = useState('');
   const [inspectPolicy, setInspectPolicy] = useState<CloudInspectPolicy>({
@@ -54,6 +64,7 @@ export function UsersView({
     displayName: string;
     role: CloudUserRole;
     adminPermissions: AdminPermissions;
+    featurePermissions: UserFeaturePermissions;
     enabled: boolean;
     boundStoreId: string;
     notes: string;
@@ -98,6 +109,7 @@ export function UsersView({
       displayName: displayName.trim() || username.trim(),
       password: password.trim(),
       role: effectiveRole,
+      featurePermissions: createFeaturePerms,
       ...(effectiveRole === 'admin' ? { adminPermissions: createPerms } : {}),
       boundStoreId: boundStoreId || undefined,
       notes: notes.trim() || undefined,
@@ -108,6 +120,7 @@ export function UsersView({
       setPassword('');
       setRole('operator');
       setCreatePerms(DEFAULT_CREATE_ADMIN_PERMS);
+      setCreateFeaturePerms(DEFAULT_OPERATOR_FEATURE_PERMS);
       setNotes('');
       await onRefresh();
       onNotify(`已添加账号「${res.user?.displayName}」，员工可在插件或工作台直接登录`);
@@ -184,7 +197,11 @@ export function UsersView({
             style={{ width: 155 }}
             value={currentUser.isSuperAdmin ? role : 'operator'}
             disabled={!currentUser.isSuperAdmin}
-            onChange={(e) => setRole(e.target.value as CloudUserRole)}
+            onChange={(e) => {
+              const nextRole = e.target.value as CloudUserRole;
+              setRole(nextRole);
+              setCreateFeaturePerms(normalizeUserFeaturePermissions(undefined, nextRole, false));
+            }}
           >
             <option value="operator">中控员工</option>
             {currentUser.isSuperAdmin && <option value="admin">管理员 (老板/运营)</option>}
@@ -213,45 +230,82 @@ export function UsersView({
             + 添加账号
           </button>
         </div>
-        {currentUser.isSuperAdmin && role === 'admin' && (
-          <div className="subbox" style={{ marginTop: 8 }}>
-            <div className="muted" style={{ marginBottom: 6 }}>
-              为该管理员授权浏览员工浏览器权限（建议仅授权给核心主管，并默认勾选“仅限抖音页面”）：
-            </div>
-            <div className="row wrap" style={{ gap: 14 }}>
-              <label className="row" style={{ gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={createPerms.canInspectScreen}
-                  onChange={(e) =>
-                    setCreatePerms({ ...createPerms, canInspectScreen: e.target.checked })
-                  }
-                />
-                <span>允许查看员工浏览器画面</span>
-              </label>
-              <label className="row" style={{ gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={createPerms.canInspectTabs}
-                  onChange={(e) =>
-                    setCreatePerms({ ...createPerms, canInspectTabs: e.target.checked })
-                  }
-                />
-                <span>允许查看员工网页标签</span>
-              </label>
-              <label className="row" style={{ gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={createPerms.inspectDouyinOnly}
-                  onChange={(e) =>
-                    setCreatePerms({ ...createPerms, inspectDouyinOnly: e.target.checked })
-                  }
-                />
-                <span>仅限查看抖音页面（屏蔽其他网页）</span>
-              </label>
-            </div>
+        <div className="subbox" style={{ marginTop: 8 }}>
+          <div className="row wrap" style={{ gap: 14 }}>
+            <label className="row" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={createFeaturePerms.canRecordLiveAudio}
+                onChange={(e) =>
+                  setCreateFeaturePerms({
+                    ...createFeaturePerms,
+                    canRecordLiveAudio: e.target.checked,
+                  })
+                }
+              />
+              <span>允许插件端直播间录音</span>
+            </label>
           </div>
-        )}
+          {currentUser.isSuperAdmin && role === 'admin' && (
+            <>
+              <div className="muted" style={{ marginTop: 6, marginBottom: 4 }}>
+                为该管理员授权浏览员工浏览器与后台功能权限（建议仅授权核心主管）：
+              </div>
+              <div className="row wrap" style={{ gap: 14 }}>
+                <label className="row" style={{ gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={createPerms.canInspectScreen}
+                    onChange={(e) =>
+                      setCreatePerms({ ...createPerms, canInspectScreen: e.target.checked })
+                    }
+                  />
+                  <span>允许查看员工浏览器画面</span>
+                </label>
+                <label className="row" style={{ gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={createPerms.canInspectTabs}
+                    onChange={(e) =>
+                      setCreatePerms({ ...createPerms, canInspectTabs: e.target.checked })
+                    }
+                  />
+                  <span>允许查看员工网页标签</span>
+                </label>
+                <label className="row" style={{ gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={createPerms.inspectDouyinOnly}
+                    onChange={(e) =>
+                      setCreatePerms({ ...createPerms, inspectDouyinOnly: e.target.checked })
+                    }
+                  />
+                  <span>仅限查看抖音页面（屏蔽其他网页）</span>
+                </label>
+                <label className="row" style={{ gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={createPerms.canManageAudioScripts}
+                    onChange={(e) =>
+                      setCreatePerms({ ...createPerms, canManageAudioScripts: e.target.checked })
+                    }
+                  />
+                  <span>允许查看/AI拆解录音话术</span>
+                </label>
+                <label className="row" style={{ gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={createPerms.canManageAsrAccounts}
+                    onChange={(e) =>
+                      setCreatePerms({ ...createPerms, canManageAsrAccounts: e.target.checked })
+                    }
+                  />
+                  <span>管理腾讯云ASR多账号与额度</span>
+                </label>
+              </div>
+            </>
+          )}
+        </div>
       </form>
 
       <div className="card">
@@ -269,7 +323,7 @@ export function UsersView({
                 <th>状态</th>
               <th>员工姓名</th>
               <th>登录账号</th>
-              <th>角色</th>
+              <th>权限</th>
               <th>默认店铺</th>
               <th>最近登录</th>
               <th>备注</th>
@@ -280,7 +334,11 @@ export function UsersView({
             {users.map((u) => {
               const storeName =
                 stores.find((s) => s.id === u.boundStoreId)?.name || '跟随团队';
-              if (editing?.id === u.id && !u.isSuperAdmin && currentUser.isSuperAdmin) {
+              if (
+                editing?.id === u.id &&
+                !u.isSuperAdmin &&
+                (currentUser.isSuperAdmin || u.role !== 'admin')
+              ) {
                 return (
                   <tr key={u.id}>
                     <td colSpan={8}>
@@ -310,9 +368,18 @@ export function UsersView({
                             style={{ width: 130 }}
                             value={editing.role}
                             disabled={!currentUser.isSuperAdmin}
-                            onChange={(e) =>
-                              setEditing({ ...editing, role: e.target.value as CloudUserRole })
-                            }
+                            onChange={(e) => {
+                              const nextRole = e.target.value as CloudUserRole;
+                              setEditing({
+                                ...editing,
+                                role: nextRole,
+                                featurePermissions: normalizeUserFeaturePermissions(
+                                  undefined,
+                                  nextRole,
+                                  false,
+                                ),
+                              });
+                            }}
                           >
                             <option value="operator">中控员工</option>
                             {currentUser.isSuperAdmin && <option value="admin">管理员</option>}
@@ -353,10 +420,11 @@ export function UsersView({
                             onClick={async () => {
                               const res = await cloudAdminApi.updateUser(u.id, {
                                 displayName: editing.displayName,
-                                role: editing.role,
-                                ...(editing.role === 'admin'
+                                ...(currentUser.isSuperAdmin ? { role: editing.role } : {}),
+                                ...(currentUser.isSuperAdmin && editing.role === 'admin'
                                   ? { adminPermissions: editing.adminPermissions }
                                   : {}),
+                                featurePermissions: editing.featurePermissions,
                                 enabled: editing.enabled,
                                 boundStoreId: editing.boundStoreId || undefined,
                                 notes: editing.notes,
@@ -379,9 +447,28 @@ export function UsersView({
                             取消
                           </button>
                         </div>
+                        <div className="row wrap" style={{ marginTop: 8, gap: 14 }}>
+                          <span className="muted">插件录音权限：</span>
+                          <label className="row" style={{ gap: 6 }}>
+                            <input
+                              type="checkbox"
+                              checked={editing.featurePermissions.canRecordLiveAudio}
+                              onChange={(e) =>
+                                setEditing({
+                                  ...editing,
+                                  featurePermissions: {
+                                    ...editing.featurePermissions,
+                                    canRecordLiveAudio: e.target.checked,
+                                  },
+                                })
+                              }
+                            />
+                            <span>允许插件端直播间录音</span>
+                          </label>
+                        </div>
                         {currentUser.isSuperAdmin && editing.role === 'admin' && (
                           <div className="row wrap" style={{ marginTop: 8, gap: 14 }}>
-                            <span className="muted">管理员巡检权限：</span>
+                            <span className="muted">管理员权限：</span>
                             <label className="row" style={{ gap: 6 }}>
                               <input
                                 type="checkbox"
@@ -430,6 +517,38 @@ export function UsersView({
                               />
                               <span>仅限查看抖音页面（屏蔽非抖音网页）</span>
                             </label>
+                            <label className="row" style={{ gap: 6 }}>
+                              <input
+                                type="checkbox"
+                                checked={editing.adminPermissions.canManageAudioScripts}
+                                onChange={(e) =>
+                                  setEditing({
+                                    ...editing,
+                                    adminPermissions: {
+                                      ...editing.adminPermissions,
+                                      canManageAudioScripts: e.target.checked,
+                                    },
+                                  })
+                                }
+                              />
+                              <span>允许查看/AI拆解录音话术</span>
+                            </label>
+                            <label className="row" style={{ gap: 6 }}>
+                              <input
+                                type="checkbox"
+                                checked={editing.adminPermissions.canManageAsrAccounts}
+                                onChange={(e) =>
+                                  setEditing({
+                                    ...editing,
+                                    adminPermissions: {
+                                      ...editing.adminPermissions,
+                                      canManageAsrAccounts: e.target.checked,
+                                    },
+                                  })
+                                }
+                              />
+                              <span>管理腾讯云ASR多账号与额度</span>
+                            </label>
                           </div>
                         )}
                       </div>
@@ -441,6 +560,11 @@ export function UsersView({
                 u.role === 'admin'
                   ? normalizeAdminPermissions(u.adminPermissions, u.isSuperAdmin)
                   : null;
+              const userFeaturePerms = normalizeUserFeaturePermissions(
+                u.featurePermissions,
+                u.role,
+                u.isSuperAdmin,
+              );
               const canEditRow =
                 !u.isSuperAdmin && (currentUser.isSuperAdmin || u.role !== 'admin');
               return (
@@ -484,6 +608,11 @@ export function UsersView({
                           </span>
                         </>
                       )}
+                      {!u.isSuperAdmin && (
+                        <span className={`tag ${userFeaturePerms.canRecordLiveAudio ? 'ok' : ''}`}>
+                          {userFeaturePerms.canRecordLiveAudio ? '可录音' : '禁录音'}
+                        </span>
+                      )}
                       {!u.isSuperAdmin && userPerms && (
                         <>
                           <span className={`tag ${userPerms.canInspectScreen ? 'ok' : ''}`}>
@@ -495,6 +624,12 @@ export function UsersView({
                           {userPerms.inspectDouyinOnly && (
                             <span className="tag q">仅限抖音页</span>
                           )}
+                          <span className={`tag ${userPerms.canManageAudioScripts ? 'ok' : ''}`}>
+                            {userPerms.canManageAudioScripts ? '可AI拆解' : '禁AI拆解'}
+                          </span>
+                          <span className={`tag ${userPerms.canManageAsrAccounts ? 'amber' : ''}`}>
+                            {userPerms.canManageAsrAccounts ? '可管ASR' : '禁管ASR'}
+                          </span>
                         </>
                       )}
                     </div>
@@ -524,6 +659,11 @@ export function UsersView({
                               displayName: u.displayName,
                               role: u.role,
                               adminPermissions: normalizeAdminPermissions(u.adminPermissions, false),
+                              featurePermissions: normalizeUserFeaturePermissions(
+                                u.featurePermissions,
+                                u.role,
+                                false,
+                              ),
                               enabled: u.enabled,
                               boundStoreId: u.boundStoreId || '',
                               notes: u.notes || '',

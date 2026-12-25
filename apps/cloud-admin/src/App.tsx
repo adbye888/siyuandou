@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   APP_FULL_TITLE,
+  canAdminManageAsrAccounts,
+  canAdminManageAudioScripts,
   compareExtensionVersions,
   formatDateKey,
   type CloudOnlineOperator,
@@ -20,6 +22,7 @@ import {
   LibraryBig,
   LogOut,
   Menu,
+  Mic,
   PackageOpen,
   Radio,
   Send,
@@ -32,6 +35,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { cloudAdminApi, getStoredToken, setStoredToken } from './api';
+import { AudioScriptStudioView } from './components/AudioScriptStudioView';
 import { DailyDigestView } from './components/DailyDigestView';
 import { DashboardView } from './components/DashboardView';
 import { ExtensionCenterView } from './components/ExtensionCenterView';
@@ -48,6 +52,7 @@ type TabKey =
   | 'dashboard'
   | 'live_screen'
   | 'daily_digest'
+  | 'audio_studio'
   | 'users'
   | 'insights'
   | 'knowledge'
@@ -102,6 +107,15 @@ const NAV_ITEMS: NavItem[] = [
     title: '每日自动复盘总结与高频暖场推荐',
     description: '按店铺自动汇总每日真实买家高频问题（排除己方小号），审核后一键加入暖场库并下发',
     icon: CalendarCheck2,
+  },
+  {
+    key: 'audio_studio',
+    group: 'monitor',
+    label: '直播录音与话术工坊',
+    shortLabel: '录音工坊',
+    title: '直播录音与话术工坊',
+    description: '复盘直播录音逐字稿、拆解同行话术生成合规口播脚本并监控腾讯云 ASR 池额度',
+    icon: Mic,
   },
   {
     key: 'users',
@@ -351,6 +365,16 @@ export function App() {
     }
   }, [tab, user, loadMetadata]);
 
+  const canSeeAudioStudio = Boolean(
+    user && (canAdminManageAudioScripts(user) || canAdminManageAsrAccounts(user)),
+  );
+
+  useEffect(() => {
+    if (user && tab === 'audio_studio' && !canSeeAudioStudio) {
+      setTab('dashboard');
+    }
+  }, [user, tab, canSeeAudioStudio]);
+
   if (checkingAuth) {
     return (
       <div className="loading-shell">
@@ -377,7 +401,10 @@ export function App() {
     );
   }
 
-  const currentMeta = NAV_ITEMS.find((item) => item.key === tab) || NAV_ITEMS[0];
+  const visibleNavItems = NAV_ITEMS.filter(
+    (item) => item.key !== 'audio_studio' || canSeeAudioStudio,
+  );
+  const currentMeta = visibleNavItems.find((item) => item.key === tab) || visibleNavItems[0];
   const outdatedOnlineCount = onlineOperators.filter(
     (op) =>
       compareExtensionVersions({
@@ -423,7 +450,7 @@ export function App() {
       <div key={group.key} className="sidebar-group">
         <div className="sidebar-section">{group.label}</div>
         <div className="nav-tabs">
-          {NAV_ITEMS.filter((item) => item.group === group.key).map((item) =>
+          {visibleNavItems.filter((item) => item.group === group.key).map((item) =>
             renderSingleNavItem(item, false),
           )}
         </div>
@@ -619,6 +646,14 @@ export function App() {
               onNotify={notify}
               onPendingCountChange={setPendingDigestCount}
               onOpenKnowledge={() => selectTab('knowledge')}
+            />
+          )}
+
+          {tab === 'audio_studio' && canSeeAudioStudio && (
+            <AudioScriptStudioView
+              currentUser={user}
+              stores={stores}
+              onNotify={notify}
             />
           )}
 

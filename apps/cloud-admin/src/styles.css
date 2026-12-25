@@ -3743,6 +3743,282 @@ table.tbl tr:last-child td {
   gap: 4px;
 }
 
+/* Audio Script Studio & Tencent ASR Quota Monitor */
+.studio-subtabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.studio-subtab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 6px 13px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-subtle);
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.studio-subtab-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--card-hover);
+  color: var(--heading);
+}
+
+.studio-subtab-btn.active {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--primary-text);
+  font-weight: 650;
+}
+
+.audio-studio-split {
+  display: grid;
+  grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.audio-session-list-card {
+  position: sticky;
+  top: 84px;
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
+}
+
+.audio-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.audio-session-item {
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.audio-session-item:hover {
+  border-color: var(--border-strong);
+  background: var(--card-hover);
+}
+
+.audio-session-item.active {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+}
+
+.audio-session-title {
+  font-weight: 650;
+  color: var(--heading);
+  line-height: 1.4;
+}
+
+.audio-session-detail-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.audio-chunk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 520px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.audio-chunk-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.audio-chunk-card.selected {
+  border-color: var(--primary-border);
+  background: var(--surface-tint);
+}
+
+.audio-chunk-text {
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+
+.audio-product-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.audio-product-pill {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--card);
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.audio-product-pill:hover {
+  border-color: var(--border-strong);
+}
+
+.audio-product-pill.selected {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+}
+
+.audio-product-pill-title {
+  font-weight: 600;
+  color: var(--heading);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.audio-structure-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.audio-script-card {
+  padding: 13px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.audio-script-body {
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--heading);
+  font-size: 13px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+}
+
+.audio-comparison-callout {
+  padding: 9px 11px;
+  border-left: 3px solid var(--primary);
+  border-radius: 6px;
+  background: var(--surface-tint);
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.audio-comparison-callout.prominent {
+  border-left-width: 4px;
+  background: var(--primary-soft);
+  color: var(--heading);
+}
+
+.asr-routing-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.5fr) repeat(4, minmax(120px, 1fr));
+  gap: 10px;
+}
+
+.asr-quota-inputs-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.asr-account-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 12px;
+}
+
+.asr-account-card {
+  padding: 14px 15px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.asr-engine-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.asr-engine-bar-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.asr-progress-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.asr-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--success);
+  transition: width 0.3s ease;
+}
+
+.asr-progress-fill.amber {
+  background: var(--amber);
+}
+
+.asr-progress-fill.danger {
+  background: var(--danger);
+}
+
+.asr-error-banner {
+  padding: 8px 10px;
+  border: 1px solid var(--tag-danger-border);
+  border-radius: 8px;
+  background: var(--tag-danger-bg);
+  color: var(--tag-danger-fg);
+  font-size: 11.5px;
+  line-height: 1.5;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
 /* Responsive */
 @media (max-width: 1280px) {
   .war-hero-grid {
@@ -3781,6 +4057,27 @@ table.tbl tr:last-child td {
 
   .war-product-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .audio-studio-split {
+    grid-template-columns: 1fr;
+  }
+
+  .audio-session-list-card {
+    position: static;
+    max-height: 360px;
+  }
+
+  .asr-routing-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .asr-quota-inputs-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .asr-account-grid {
+    grid-template-columns: 1fr;
   }
 }
 
@@ -3916,6 +4213,11 @@ table.tbl tr:last-child td {
   }
 
   .benchmark-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .asr-routing-grid,
+  .asr-quota-inputs-grid {
     grid-template-columns: 1fr;
   }
 
