@@ -51,6 +51,15 @@ export class AsrPoolExhaustedError extends Error {
   }
 }
 
+export class AsrTransientError extends Error {
+  readonly code = 'ASR_TEMPORARY_UNAVAILABLE';
+
+  constructor(message = '腾讯云 ASR 暂时不可用（限频或网络波动），请稍后重试') {
+    super(message);
+    this.name = 'AsrTransientError';
+  }
+}
+
 interface StoredAsrAccount {
   id: string;
   name: string;
@@ -122,6 +131,102 @@ function normalizeQuotas(input?: Partial<AsrAccountQuotas>, base?: AsrAccountQuo
   };
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function sanitizeMonthlyState(raw: unknown, currentMonthKey: string): AsrAccountMonthlyState {
+  if (!isPlainObject(raw) || typeof raw.monthKey !== 'string' || !/^\d{4}-\d{2}$/.test(raw.monthKey)) {
+    return createFreshMonthlyState(currentMonthKey);
+  }
+  const nonNegInt = (val: unknown, fallback = 0) =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.round(val)) : fallback;
+  const optTs = (val: unknown) =>
+    typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+
+  const state: AsrAccountMonthlyState = {
+    monthKey: raw.monthKey,
+    flashUsedSec: nonNegInt(raw.flashUsedSec, 0),
+    flashManualOffsetSec: nonNegInt(raw.flashManualOffsetSec, 0),
+    flashExhausted: typeof raw.flashExhausted === 'boolean' ? raw.flashExhausted : false,
+    recFileUsedSec: nonNegInt(raw.recFileUsedSec, 0),
+    recFileManualOffsetSec: nonNegInt(raw.recFileManualOffsetSec, 0),
+    recFileExhausted: typeof raw.recFileExhausted === 'boolean' ? raw.recFileExhausted : false,
+  };
+
+  const flashCooldown = optTs(raw.flashCooldownUntil);
+  if (flashCooldown !== undefined) state.flashCooldownUntil = flashCooldown;
+  const recFileCooldown = optTs(raw.recFileCooldownUntil);
+  if (recFileCooldown !== undefined) state.recFileCooldownUntil = recFileCooldown;
+  if (typeof raw.authError === 'string' && raw.authError.trim()) {
+    state.authError = raw.authError;
+  }
+  const lastSuccessAt = optTs(raw.lastSuccessAt);
+  if (lastSuccessAt !== undefined) state.lastSuccessAt = lastSuccessAt;
+  if (
+    isPlainObject(raw.lastError) &&
+    typeof raw.lastError.code === 'string' &&
+    typeof raw.lastError.message === 'string' &&
+    (raw.lastError.engine === 'flash' || raw.lastError.engine === 'rec_file') &&
+    typeof raw.lastError.at === 'number' &&
+    Number.isFinite(raw.lastError.at)
+  ) {
+    state.lastError = {
+      code: raw.lastError.code,
+      message: raw.lastError.message,
+      engine: raw.lastError.engine,
+      at: raw.lastError.at,
+    };
+  }
+  return state;
+}
+
+function sanitizeLoadedAccount(
+  raw: unknown,
+  currentMonthKey: string,
+  nowMs: number,
+  index: number,
+): StoredAsrAccount | null {
+  if (!isPlainObject(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  const appId = typeof raw.appId === 'string' ? raw.appId.trim() : '';
+  const secretId = typeof raw.secretId === 'string' ? raw.secretId.trim() : '';
+  const secretKeyEncrypted =
+    typeof raw.secretKeyEncrypted === 'string' ? raw.secretKeyEncrypted.trim() : '';
+
+  if (!id || !name || !appId || !secretId || !secretKeyEncrypted) {
+    return null;
+  }
+
+  const rawEngines = isPlainObject(raw.engines) ? raw.engines : {};
+  const rawQuotas = isPlainObject(raw.quotas) ? (raw.quotas as Partial<AsrAccountQuotas>) : undefined;
+
+  return {
+    id,
+    name,
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
+    priority:
+      typeof raw.priority === 'number' && Number.isFinite(raw.priority)
+        ? Math.round(raw.priority)
+        : index + 1,
+    ...(typeof raw.notes === 'string' ? { notes: raw.notes } : {}),
+    appId,
+    secretId,
+    secretKeyEncrypted,
+    engines: {
+      flash: rawEngines.flash !== false,
+      recFile: rawEngines.recFile !== false,
+    },
+    quotas: normalizeQuotas(rawQuotas),
+    monthly: sanitizeMonthlyState(raw.monthly, currentMonthKey),
+    createdAt:
+      typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : nowMs,
+    updatedAt:
+      typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : nowMs,
+  };
+}
+
 function defaultExecutor(
   engine: AsrEngineKind,
   creds: TencentAsrCredentials,
@@ -148,6 +253,9 @@ export class AsrPoolManager {
     masterSecret: string,
     options?: { now?: () => number; executor?: AsrExecutorFn },
   ) {
+    if (typeof masterSecret !== 'string' || masterSecret.trim() === '') {
+      throw new Error('AsrPoolManager masterSecret 不能为空');
+    }
     this.dataDir = resolve(dataDir);
     this.usageDir = resolve(this.dataDir, 'asr-usage');
     this.masterSecret = masterSecret;
@@ -171,60 +279,88 @@ export class AsrPoolManager {
     return resolve(this.usageDir, `${monthKey}.jsonl`);
   }
 
+  private quarantineCorruptAccountsFile(reason: string): void {
+    const backupPath = `${this.accountsPath}.corrupt-${this.now()}`;
+    try {
+      renameSync(this.accountsPath, backupPath);
+      console.warn(
+        `[AsrPoolManager] Corrupt asr-accounts.json (${reason}); quarantined to ${backupPath}`,
+      );
+    } catch (err) {
+      console.warn(
+        `[AsrPoolManager] Corrupt asr-accounts.json (${reason}); failed to quarantine:`,
+        err,
+      );
+    }
+  }
+
   private loadState(): StoredAsrPoolState {
     const defaults = createDefaultAsrRoutingConfig();
     if (!existsSync(this.accountsPath)) {
       return { version: 1, routing: defaults, accounts: [] };
     }
+    let parsed: unknown;
     try {
-      const raw = JSON.parse(readFileSync(this.accountsPath, 'utf8')) as Partial<StoredAsrPoolState>;
-      const routing: AsrRoutingConfig = {
-        strategy:
-          raw.routing?.strategy && VALID_STRATEGIES.has(raw.routing.strategy)
-            ? raw.routing.strategy
-            : defaults.strategy,
-        warningThresholdPct:
-          typeof raw.routing?.warningThresholdPct === 'number' &&
-          Number.isFinite(raw.routing.warningThresholdPct)
-            ? Math.min(100, Math.max(1, raw.routing.warningThresholdPct))
-            : defaults.warningThresholdPct,
-        reserveBufferSec:
-          typeof raw.routing?.reserveBufferSec === 'number' &&
-          Number.isFinite(raw.routing.reserveBufferSec)
-            ? Math.max(0, Math.round(raw.routing.reserveBufferSec))
-            : defaults.reserveBufferSec,
-        maxSessionDurationMin:
-          typeof raw.routing?.maxSessionDurationMin === 'number' &&
-          Number.isFinite(raw.routing.maxSessionDurationMin)
-            ? Math.max(1, Math.round(raw.routing.maxSessionDurationMin))
-            : defaults.maxSessionDurationMin,
-        autoStopSilenceMin:
-          typeof raw.routing?.autoStopSilenceMin === 'number' &&
-          Number.isFinite(raw.routing.autoStopSilenceMin)
-            ? Math.max(1, Math.round(raw.routing.autoStopSilenceMin))
-            : defaults.autoStopSilenceMin,
-      };
-      const currentMonthKey = formatChinaMonthKey(this.now());
-      const accounts = Array.isArray(raw.accounts)
-        ? raw.accounts.map((acc) => ({
-            ...acc,
-            engines: {
-              flash: acc.engines?.flash !== false,
-              recFile: acc.engines?.recFile !== false,
-            },
-            quotas: normalizeQuotas(acc.quotas),
-            monthly: acc.monthly?.monthKey
-              ? {
-                  ...createFreshMonthlyState(acc.monthly.monthKey),
-                  ...acc.monthly,
-                }
-              : createFreshMonthlyState(currentMonthKey),
-          }))
-        : [];
-      return { version: 1, routing, accounts };
-    } catch {
+      parsed = JSON.parse(readFileSync(this.accountsPath, 'utf8'));
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.quarantineCorruptAccountsFile(`JSON parse failed: ${reason}`);
       return { version: 1, routing: defaults, accounts: [] };
     }
+
+    if (!isPlainObject(parsed)) {
+      this.quarantineCorruptAccountsFile('root payload is not an object');
+      return { version: 1, routing: defaults, accounts: [] };
+    }
+    if (parsed.accounts !== undefined && !Array.isArray(parsed.accounts)) {
+      this.quarantineCorruptAccountsFile('accounts field is not an array');
+      return { version: 1, routing: defaults, accounts: [] };
+    }
+
+    const rawRouting = isPlainObject(parsed.routing) ? parsed.routing : {};
+    const strategyValue = rawRouting.strategy as AsrRoutingStrategy | undefined;
+    const routing: AsrRoutingConfig = {
+      strategy:
+        strategyValue && VALID_STRATEGIES.has(strategyValue)
+          ? strategyValue
+          : defaults.strategy,
+      warningThresholdPct:
+        typeof rawRouting.warningThresholdPct === 'number' &&
+        Number.isFinite(rawRouting.warningThresholdPct)
+          ? Math.min(100, Math.max(1, rawRouting.warningThresholdPct))
+          : defaults.warningThresholdPct,
+      reserveBufferSec:
+        typeof rawRouting.reserveBufferSec === 'number' &&
+        Number.isFinite(rawRouting.reserveBufferSec)
+          ? Math.max(0, Math.round(rawRouting.reserveBufferSec))
+          : defaults.reserveBufferSec,
+      maxSessionDurationMin:
+        typeof rawRouting.maxSessionDurationMin === 'number' &&
+        Number.isFinite(rawRouting.maxSessionDurationMin)
+          ? Math.max(1, Math.round(rawRouting.maxSessionDurationMin))
+          : defaults.maxSessionDurationMin,
+      autoStopSilenceMin:
+        typeof rawRouting.autoStopSilenceMin === 'number' &&
+        Number.isFinite(rawRouting.autoStopSilenceMin)
+          ? Math.max(1, Math.round(rawRouting.autoStopSilenceMin))
+          : defaults.autoStopSilenceMin,
+    };
+
+    const nowMs = this.now();
+    const currentMonthKey = formatChinaMonthKey(nowMs);
+    const accounts: StoredAsrAccount[] = [];
+    if (Array.isArray(parsed.accounts)) {
+      for (let i = 0; i < parsed.accounts.length; i += 1) {
+        const sanitized = sanitizeLoadedAccount(parsed.accounts[i], currentMonthKey, nowMs, i);
+        if (sanitized) {
+          accounts.push(sanitized);
+        } else {
+          console.warn(`[AsrPoolManager] Skipped malformed ASR account entry at index ${i}`);
+        }
+      }
+    }
+
+    return { version: 1, routing, accounts };
   }
 
   private persistState(): void {
@@ -615,8 +751,9 @@ export class AsrPoolManager {
     errorCode?: string;
     errorMessage?: string;
   }> {
-    const nowMs = this.now();
-    this.rolloverAccountsIfNeeded(nowMs);
+    const startedAt = this.now();
+    this.rolloverAccountsIfNeeded(startedAt);
+    const startedMonthKey = formatChinaMonthKey(startedAt);
 
     const acc = this.accounts.find((a) => a.id === id);
     const fallbackEngine: AsrEngineKind = engine ?? 'flash';
@@ -632,10 +769,14 @@ export class AsrPoolManager {
 
     const targetEngine: AsrEngineKind =
       engine ?? (acc.engines.flash ? 'flash' : 'rec_file');
+    const credsSnapshot: TencentAsrCredentials = {
+      appId: acc.appId,
+      secretId: acc.secretId,
+      secretKey: '',
+    };
 
-    let secretKey: string;
     try {
-      secretKey = decryptSecretKey(acc.secretKeyEncrypted, this.masterSecret);
+      credsSnapshot.secretKey = decryptSecretKey(acc.secretKeyEncrypted, this.masterSecret);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '密钥解密失败';
       return {
@@ -650,11 +791,7 @@ export class AsrPoolManager {
     const silentWav = generateSilentWav16k(1);
     let result: TencentAsrResult;
     try {
-      result = await this.executor(
-        targetEngine,
-        { appId: acc.appId, secretId: acc.secretId, secretKey },
-        silentWav,
-      );
+      result = await this.executor(targetEngine, credsSnapshot, silentWav);
     } catch (err) {
       result = {
         ok: false,
@@ -666,11 +803,18 @@ export class AsrPoolManager {
       };
     }
 
+    const afterMs = this.now();
+    const afterMonthKey = formatChinaMonthKey(afterMs);
+    this.rolloverAccountsIfNeeded(afterMs);
+    const liveAcc = this.accounts.find((a) => a.id === id);
+
     if (result.ok) {
-      acc.monthly.authError = undefined;
-      acc.monthly.lastSuccessAt = nowMs;
-      acc.updatedAt = nowMs;
-      this.persistState();
+      if (liveAcc) {
+        liveAcc.monthly.authError = undefined;
+        liveAcc.monthly.lastSuccessAt = afterMs;
+        liveAcc.updatedAt = afterMs;
+        this.persistState();
+      }
       return {
         ok: true,
         engine: targetEngine,
@@ -678,23 +822,25 @@ export class AsrPoolManager {
       };
     }
 
-    acc.monthly.lastError = {
-      code: result.errorCode,
-      message: result.errorMessage,
-      engine: targetEngine,
-      at: nowMs,
-    };
-    if (result.errorClass === 'auth_error') {
-      acc.monthly.authError = result.errorMessage || result.errorCode;
-    } else if (result.errorClass === 'quota_exhausted') {
-      if (targetEngine === 'flash') {
-        acc.monthly.flashExhausted = true;
-      } else {
-        acc.monthly.recFileExhausted = true;
+    if (liveAcc) {
+      liveAcc.monthly.lastError = {
+        code: result.errorCode,
+        message: result.errorMessage,
+        engine: targetEngine,
+        at: afterMs,
+      };
+      if (result.errorClass === 'auth_error') {
+        liveAcc.monthly.authError = result.errorMessage || result.errorCode;
+      } else if (result.errorClass === 'quota_exhausted' && afterMonthKey === startedMonthKey) {
+        if (targetEngine === 'flash') {
+          liveAcc.monthly.flashExhausted = true;
+        } else {
+          liveAcc.monthly.recFileExhausted = true;
+        }
       }
+      liveAcc.updatedAt = afterMs;
+      this.persistState();
     }
-    acc.updatedAt = nowMs;
-    this.persistState();
 
     return {
       ok: false,
@@ -821,6 +967,17 @@ export class AsrPoolManager {
     };
   }
 
+  private hasAnyRemainingQuota(): boolean {
+    for (const acc of this.accounts) {
+      if (!acc.enabled || acc.monthly.authError) continue;
+      const metrics = this.computeMetrics(acc);
+      if (metrics.flashEligible || metrics.recFileEligible) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private buildCandidateQueue(nowMs: number): Array<{ account: StoredAsrAccount; engine: AsrEngineKind }> {
     const sorted = this.sortByPriority(this.accounts);
     const eligibleAccounts: Array<{
@@ -927,12 +1084,15 @@ export class AsrPoolManager {
       throw new Error(wavCheck.error);
     }
 
-    const nowMs = this.now();
-    this.rolloverAccountsIfNeeded(nowMs);
-    const monthKey = formatChinaMonthKey(nowMs);
+    const startedAt = this.now();
+    this.rolloverAccountsIfNeeded(startedAt);
+    const startedMonthKey = formatChinaMonthKey(startedAt);
 
-    const candidates = this.buildCandidateQueue(nowMs);
+    const candidates = this.buildCandidateQueue(startedAt);
     if (candidates.length === 0) {
+      if (this.hasAnyRemainingQuota()) {
+        throw new AsrTransientError('所有可用 ASR 节点正处于 60 秒冷却期，请稍后重试');
+      }
       throw new AsrPoolExhaustedError('当前没有可用的腾讯云 ASR 账号或额度已全部耗尽');
     }
 
@@ -941,41 +1101,56 @@ export class AsrPoolManager {
     let lastFailoverReason: string | undefined;
 
     for (const candidate of candidates) {
-      const acc = candidate.account;
+      const accId = candidate.account.id;
       const engine = candidate.engine;
 
-      if (skippedAuthAccounts.has(acc.id)) {
+      if (skippedAuthAccounts.has(accId)) {
         continue;
       }
 
+      const preAcc = this.accounts.find((a) => a.id === accId);
+      if (!preAcc || !preAcc.enabled || preAcc.monthly.authError) {
+        continue;
+      }
+
+      const accNameSnapshot = preAcc.name;
+      const appIdSnapshot = preAcc.appId;
+      const secretIdSnapshot = preAcc.secretId;
+
       let secretKey: string;
       try {
-        secretKey = decryptSecretKey(acc.secretKeyEncrypted, this.masterSecret);
+        secretKey = decryptSecretKey(preAcc.secretKeyEncrypted, this.masterSecret);
       } catch (err) {
         const msg = err instanceof Error ? err.message : '密钥解密失败';
-        acc.monthly.authError = msg;
-        acc.monthly.lastError = {
-          code: 'DECRYPT_FAILED',
-          message: msg,
-          engine,
-          at: nowMs,
-        };
-        acc.updatedAt = nowMs;
-        skippedAuthAccounts.add(acc.id);
+        const errMs = this.now();
+        const errMonthKey = formatChinaMonthKey(errMs);
+        this.rolloverAccountsIfNeeded(errMs);
+        const livePreAcc = this.accounts.find((a) => a.id === accId);
+        if (livePreAcc) {
+          livePreAcc.monthly.authError = msg;
+          livePreAcc.monthly.lastError = {
+            code: 'DECRYPT_FAILED',
+            message: msg,
+            engine,
+            at: errMs,
+          };
+          livePreAcc.updatedAt = errMs;
+          this.persistState();
+        }
+        skippedAuthAccounts.add(accId);
         failoverCount += 1;
-        lastFailoverReason = `${acc.name}:${engine}:DECRYPT_FAILED`;
-        this.persistState();
+        lastFailoverReason = `${accNameSnapshot}:${engine}:DECRYPT_FAILED`;
         this.appendUsageLog({
           id: generateId('asrlog'),
-          timestamp: nowMs,
-          monthKey,
+          timestamp: errMs,
+          monthKey: errMonthKey,
           sessionId: meta.sessionId,
           userId: meta.userId,
           displayName: meta.displayName,
           mode: meta.mode,
           chunkIndex: meta.chunkIndex,
-          accountId: acc.id,
-          accountName: acc.name,
+          accountId: accId,
+          accountName: accNameSnapshot,
           engine,
           audioDurationSec: 0,
           latencyMs: 0,
@@ -992,7 +1167,7 @@ export class AsrPoolManager {
       try {
         result = await this.executor(
           engine,
-          { appId: acc.appId, secretId: acc.secretId, secretKey },
+          { appId: appIdSnapshot, secretId: secretIdSnapshot, secretKey },
           wavBuffer,
         );
       } catch (err) {
@@ -1006,35 +1181,45 @@ export class AsrPoolManager {
         };
       }
 
+      const afterMs = this.now();
+      const afterMonthKey = formatChinaMonthKey(afterMs);
+      this.rolloverAccountsIfNeeded(afterMs);
+      const liveAcc = this.accounts.find((a) => a.id === accId);
+      const resolvedAccountName = liveAcc?.name ?? accNameSnapshot;
+
       if (result.ok) {
         const durationSec =
           typeof result.audioDurationSec === 'number' && Number.isFinite(result.audioDurationSec)
             ? Math.max(0, Math.round(result.audioDurationSec))
             : Math.max(1, Math.ceil(wavCheck.durationSec));
 
-        if (engine === 'flash') {
-          acc.monthly.flashUsedSec += durationSec;
-          acc.monthly.flashCooldownUntil = undefined;
-        } else {
-          acc.monthly.recFileUsedSec += durationSec;
-          acc.monthly.recFileCooldownUntil = undefined;
+        if (liveAcc) {
+          if (afterMonthKey === startedMonthKey) {
+            if (engine === 'flash') {
+              liveAcc.monthly.flashUsedSec += durationSec;
+              liveAcc.monthly.flashCooldownUntil = undefined;
+            } else {
+              liveAcc.monthly.recFileUsedSec += durationSec;
+              liveAcc.monthly.recFileCooldownUntil = undefined;
+            }
+          }
+          liveAcc.monthly.authError = undefined;
+          liveAcc.monthly.lastSuccessAt = afterMs;
+          liveAcc.updatedAt = afterMs;
+          this.persistState();
         }
-        acc.monthly.authError = undefined;
-        acc.monthly.lastSuccessAt = nowMs;
-        acc.updatedAt = nowMs;
-        this.persistState();
 
         this.appendUsageLog({
           id: generateId('asrlog'),
-          timestamp: nowMs,
-          monthKey,
+          timestamp: afterMs,
+          monthKey: afterMonthKey,
           sessionId: meta.sessionId,
           userId: meta.userId,
           displayName: meta.displayName,
           mode: meta.mode,
           chunkIndex: meta.chunkIndex,
-          accountId: acc.id,
-          accountName: acc.name,
+          accountId: accId,
+          accountName: resolvedAccountName,
           engine,
           audioDurationSec: durationSec,
           latencyMs: result.latencyMs,
@@ -1046,8 +1231,8 @@ export class AsrPoolManager {
         return {
           text: result.text,
           audioDurationSec: durationSec,
-          accountId: acc.id,
-          accountName: acc.name,
+          accountId: accId,
+          accountName: resolvedAccountName,
           engine,
           failoverCount,
           ...(lastFailoverReason ? { failoverReason: lastFailoverReason } : {}),
@@ -1058,15 +1243,15 @@ export class AsrPoolManager {
       if (result.errorClass === 'invalid_audio') {
         this.appendUsageLog({
           id: generateId('asrlog'),
-          timestamp: nowMs,
-          monthKey,
+          timestamp: afterMs,
+          monthKey: afterMonthKey,
           sessionId: meta.sessionId,
           userId: meta.userId,
           displayName: meta.displayName,
           mode: meta.mode,
           chunkIndex: meta.chunkIndex,
-          accountId: acc.id,
-          accountName: acc.name,
+          accountId: accId,
+          accountName: resolvedAccountName,
           engine,
           audioDurationSec: 0,
           latencyMs: result.latencyMs,
@@ -1078,47 +1263,54 @@ export class AsrPoolManager {
         throw new Error(result.errorMessage || '无效音频数据');
       }
 
-      acc.monthly.lastError = {
-        code: result.errorCode,
-        message: result.errorMessage,
-        engine,
-        at: nowMs,
-      };
+      if (liveAcc) {
+        liveAcc.monthly.lastError = {
+          code: result.errorCode,
+          message: result.errorMessage,
+          engine,
+          at: afterMs,
+        };
 
-      if (result.errorClass === 'quota_exhausted') {
-        if (engine === 'flash') {
-          acc.monthly.flashExhausted = true;
+        if (result.errorClass === 'quota_exhausted') {
+          if (afterMonthKey === startedMonthKey) {
+            if (engine === 'flash') {
+              liveAcc.monthly.flashExhausted = true;
+            } else {
+              liveAcc.monthly.recFileExhausted = true;
+            }
+          }
+        } else if (result.errorClass === 'auth_error') {
+          liveAcc.monthly.authError = result.errorMessage || result.errorCode;
+          skippedAuthAccounts.add(accId);
         } else {
-          acc.monthly.recFileExhausted = true;
+          // rate_limited or transient -> 60s cooldown on (account, engine)
+          if (engine === 'flash') {
+            liveAcc.monthly.flashCooldownUntil = afterMs + COOLDOWN_MS;
+          } else {
+            liveAcc.monthly.recFileCooldownUntil = afterMs + COOLDOWN_MS;
+          }
         }
+
+        liveAcc.updatedAt = afterMs;
+        this.persistState();
       } else if (result.errorClass === 'auth_error') {
-        acc.monthly.authError = result.errorMessage || result.errorCode;
-        skippedAuthAccounts.add(acc.id);
-      } else {
-        // rate_limited or transient -> 60s cooldown on (account, engine)
-        if (engine === 'flash') {
-          acc.monthly.flashCooldownUntil = nowMs + COOLDOWN_MS;
-        } else {
-          acc.monthly.recFileCooldownUntil = nowMs + COOLDOWN_MS;
-        }
+        skippedAuthAccounts.add(accId);
       }
 
-      acc.updatedAt = nowMs;
       failoverCount += 1;
-      lastFailoverReason = `${acc.name}:${engine}:${result.errorCode}`;
-      this.persistState();
+      lastFailoverReason = `${resolvedAccountName}:${engine}:${result.errorCode}`;
 
       this.appendUsageLog({
         id: generateId('asrlog'),
-        timestamp: nowMs,
-        monthKey,
+        timestamp: afterMs,
+        monthKey: afterMonthKey,
         sessionId: meta.sessionId,
         userId: meta.userId,
         displayName: meta.displayName,
         mode: meta.mode,
         chunkIndex: meta.chunkIndex,
-        accountId: acc.id,
-        accountName: acc.name,
+        accountId: accId,
+        accountName: resolvedAccountName,
         engine,
         audioDurationSec: 0,
         latencyMs: result.latencyMs,
@@ -1128,6 +1320,14 @@ export class AsrPoolManager {
         errorCode: result.errorCode,
         errorMessage: result.errorMessage,
       });
+    }
+
+    if (this.hasAnyRemainingQuota()) {
+      throw new AsrTransientError(
+        lastFailoverReason
+          ? `所有可用 ASR 节点暂时不可用 (${lastFailoverReason})`
+          : '腾讯云 ASR 暂时不可用，请稍后重试',
+      );
     }
 
     throw new AsrPoolExhaustedError(

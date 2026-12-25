@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AsrPoolExhaustedError, AsrPoolManager } from './asr-pool.js';
+import { AsrPoolExhaustedError, AsrPoolManager, AsrTransientError } from './asr-pool.js';
 import { generateSilentWav16k } from './tencent-asr.js';
 
 const tempDirs: string[] = [];
@@ -311,5 +311,173 @@ describe('AsrPoolManager multi-account routing, monthly reset, and failover', ()
     const del = mgr2.deleteAccount(a2.account.id);
     expect(del.ok).toBe(true);
     expect(mgr2.listPublicAccounts()).toHaveLength(1);
+  });
+
+  it('rejects empty or whitespace-only masterSecret in constructor', () => {
+    const dir = mkdtempSync(resolve(tmpdir(), 'asr-pool-secret-'));
+    tempDirs.push(dir);
+    expect(() => new AsrPoolManager(dir, '')).toThrow(/masterSecret/);
+    expect(() => new AsrPoolManager(dir, '   \t\n  ')).toThrow(/masterSecret/);
+  });
+
+  it('quarantines corrupt asr-accounts.json instead of wiping silently and keeps valid accounts on partial entry corruption', () => {
+    const dir = mkdtempSync(resolve(tmpdir(), 'asr-pool-corrupt-'));
+    tempDirs.push(dir);
+    const nowMs = Date.UTC(2026, 11, 25, 10, 0, 0);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      const corruptPayload = '{bad json!!!';
+      writeFileSync(resolve(dir, 'asr-accounts.json'), corruptPayload, 'utf8');
+      const mgr = new AsrPoolManager(dir, 'master-secret', { now: () => nowMs });
+      expect(mgr.listPublicAccounts()).toEqual([]);
+      const backupName = readdirSync(dir).find((f) => f.startsWith('asr-accounts.json.corrupt-'));
+      expect(backupName).toBeDefined();
+      expect(readFileSync(resolve(dir, backupName!), 'utf8')).toBe(corruptPayload);
+      expect(warnSpy).toHaveBeenCalled();
+
+      // Partial entry corruption: 1 valid account + 1 malformed entry -> valid account survives
+      const dir2 = mkdtempSync(resolve(tmpdir(), 'asr-pool-partial-'));
+      tempDirs.push(dir2);
+      const seedMgr = new AsrPoolManager(dir2, 'master-secret', { now: () => nowMs });
+      const created = seedMgr.createAccount({
+        name: '保留号',
+        appId: '1001',
+        secretId: 'AKIDKEEP1111',
+        secretKey: 'SECRET_KEEP',
+      });
+      expect(created.ok).toBe(true);
+      const rawState = JSON.parse(readFileSync(resolve(dir2, 'asr-accounts.json'), 'utf8'));
+      rawState.accounts.push({ id: 'broken-only-id' });
+      writeFileSync(resolve(dir2, 'asr-accounts.json'), JSON.stringify(rawState), 'utf8');
+
+      const reloaded = new AsrPoolManager(dir2, 'master-secret', { now: () => nowMs });
+      expect(reloaded.listPublicAccounts()).toHaveLength(1);
+      expect(reloaded.listPublicAccounts()[0].name).toBe('保留号');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('throws AsrTransientError (not AsrPoolExhaustedError) on transient/rate_limited failures and active cooldowns', async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), 'asr-pool-transient-'));
+    tempDirs.push(dir);
+    let nowMs = Date.UTC(2026, 11, 25, 10, 0, 0);
+    const executor = vi.fn().mockResolvedValue({
+      ok: false,
+      engine: 'flash',
+      errorClass: 'rate_limited',
+      errorCode: 'RequestLimitExceeded',
+      errorMessage: '触发限频',
+      latencyMs: 15,
+    });
+
+    const mgr = new AsrPoolManager(dir, 'master-secret', { now: () => nowMs, executor });
+    mgr.createAccount({
+      name: '限频测试号',
+      appId: '1001',
+      secretId: 'AKIDRATE1111',
+      secretKey: 'SECRET_RATE',
+    });
+
+    // All eligible candidates fail with rate_limited -> AsrTransientError (quota still exists)
+    await expect(
+      mgr.transcribeWithFailover(generateSilentWav16k(1), {
+        sessionId: 's-rl',
+        userId: 'u1',
+        displayName: '管理员',
+        mode: 'own_review',
+        chunkIndex: 0,
+      }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof AsrTransientError && err.code === 'ASR_TEMPORARY_UNAVAILABLE');
+
+    // Immediate retry within 60s cooldown -> still AsrTransientError (not AsrPoolExhaustedError)
+    nowMs += 10_000;
+    await expect(
+      mgr.transcribeWithFailover(generateSilentWav16k(1), {
+        sessionId: 's-rl',
+        userId: 'u1',
+        displayName: '管理员',
+        mode: 'own_review',
+        chunkIndex: 1,
+      }),
+    ).rejects.toBeInstanceOf(AsrTransientError);
+  });
+
+  it('avoids polluting new month counters on cross-month executor completion and handles concurrent account deletion', async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), 'asr-pool-crossmonth-'));
+    tempDirs.push(dir);
+    // 2026-12-31 23:59:55+08:00 === 2026-12-31 15:59:55Z
+    let nowMs = Date.UTC(2026, 11, 31, 15, 59, 55);
+    const mgr = new AsrPoolManager(dir, 'master-secret', {
+      now: () => nowMs,
+      executor: async (engine) => {
+        // Simulate request crossing midnight into 2027-01-01 00:00:05+08:00
+        nowMs = Date.UTC(2026, 11, 31, 16, 0, 5);
+        return {
+          ok: false,
+          engine,
+          errorClass: 'quota_exhausted',
+          errorCode: 'FailedOperation.UserHasNoFreeAmount',
+          errorMessage: '12月额度耗尽',
+          latencyMs: 50,
+        };
+      },
+    });
+
+    const a1 = mgr.createAccount({
+      name: '跨月测试号',
+      appId: '1001',
+      secretId: 'AKIDMONTH111',
+      secretKey: 'SECRET_MONTH',
+    });
+    expect(a1.ok).toBe(true);
+
+    // Fails across month boundary: January must NOT be marked exhausted, and throws AsrTransientError
+    await expect(
+      mgr.transcribeWithFailover(generateSilentWav16k(1), {
+        sessionId: 's-cross',
+        userId: 'u1',
+        displayName: '管理员',
+        mode: 'own_review',
+        chunkIndex: 0,
+      }),
+    ).rejects.toBeInstanceOf(AsrTransientError);
+
+    const janOverview = mgr.getOverview();
+    expect(janOverview.monthKey).toBe('2027-01');
+    expect(janOverview.accounts[0].monthly.flashExhausted).toBe(false);
+    expect(janOverview.accounts[0].monthly.recFileExhausted).toBe(false);
+    expect(janOverview.accounts[0].health).toBe('healthy');
+    expect(existsSync(resolve(dir, 'asr-usage', '2027-01.jsonl'))).toBe(true);
+
+    // Concurrent account deletion during executor await does not crash or resurrect account
+    let mgrDeleteRef: AsrPoolManager;
+    let deletedId = '';
+    const mgr2 = new AsrPoolManager(dir, 'master-secret', {
+      now: () => nowMs,
+      executor: async (engine) => {
+        mgrDeleteRef.deleteAccount(deletedId);
+        return {
+          ok: true,
+          engine,
+          text: '已完成',
+          audioDurationSec: 12,
+          latencyMs: 30,
+        };
+      },
+    });
+    mgrDeleteRef = mgr2;
+    const acc = mgr2.listPublicAccounts()[0];
+    deletedId = acc.id;
+    const delRes = await mgr2.transcribeWithFailover(generateSilentWav16k(1), {
+      sessionId: 's-del',
+      userId: 'u1',
+      displayName: '管理员',
+      mode: 'own_review',
+      chunkIndex: 0,
+    });
+    expect(delRes.text).toBe('已完成');
+    expect(mgr2.listPublicAccounts()).toHaveLength(0);
   });
 });
