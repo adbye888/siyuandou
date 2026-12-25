@@ -1122,7 +1122,7 @@ export interface TopicSummary {
 export interface LlmLogEntry {
   id: string;
   timestamp: number;
-  kind: 'test' | 'draft' | 'warmup';
+  kind: 'test' | 'draft' | 'warmup' | 'vision_verify';
   model: string;
   url: string;
   status: number;
@@ -1783,4 +1783,161 @@ export interface DailyDigestConfig {
   lastAutoRunDate?: string;
   updatedAt?: number;
   updatedBy?: string;
+}
+
+export type AutoExplainActionMode = 'countdown_5s' | 'auto' | 'manual_only';
+
+export interface AutoExplainConfig {
+  configVersion?: number;
+  enabled: boolean;
+  actionMode: AutoExplainActionMode;
+  countdownSeconds: number;
+  holdSeconds: number;
+  cooldownSeconds: number;
+  autoReturnToDefault: boolean;
+  waitForCameraReturn?: boolean;
+  defaultMainLinkIndex: number | null;
+  defaultMainProductId?: string;
+  visionVerifyEnabled: boolean;
+  sceneChangeWatchEnabled: boolean;
+  suppressScenePopupDuringTask?: boolean;
+  autoCaptureHistoryRefs: boolean;
+  localFastMatchEnabled: boolean;
+  localFastMatchThreshold: number;
+  localFastMatchMargin: number;
+  minVisionConfidence: number;
+  sceneChangeThreshold: number;
+  sceneSettleThreshold: number;
+  maxRefsPerProduct: number;
+  visualNotesByLink?: Record<number, string>;
+}
+
+export interface ProductVisualRef {
+  id: string;
+  storeKey: string;
+  linkIndex: number;
+  linkNo: string;
+  productId?: string;
+  title?: string;
+  dataUrl: string;
+  signature: number[];
+  source: 'confirmed' | 'manual' | 'auto';
+  createdAt: number;
+  width?: number;
+  height?: number;
+}
+
+export interface VisionCandidateScore {
+  linkIndex: number;
+  score: number;
+  reason?: string;
+  source?: 'local' | 'vision';
+  title?: string;
+  priceYuan?: number;
+  thumbnailUrl?: string;
+  refCount?: number;
+}
+
+export interface VisionVerifyResult {
+  ok: boolean;
+  detectedLinkIndex: number | null;
+  confidence: number;
+  topCandidates: VisionCandidateScore[];
+  ambiguous: boolean;
+  hasFullProduct?: boolean;
+  isOccluded?: boolean;
+  occlusionReason?: string;
+  matchesTarget?: boolean;
+  summary: string;
+  usedSource: 'local' | 'vision' | 'hybrid';
+  latencyMs?: number;
+  model?: string;
+  error?: string;
+}
+
+export interface ExplainRequestMatch {
+  primaryLinkIndex: number;
+  followUpLinkIndices: number[];
+  allLinkIndices: number[];
+  matchedPhrase: string;
+  reason: string;
+}
+
+export type AutoExplainTaskPhase = 'countdown' | 'holding' | 'verifying' | 'returning';
+
+export interface AutoExplainTaskState {
+  phase: AutoExplainTaskPhase;
+  targetLinkIndex: number;
+  targetLinkNo: string;
+  targetTitle?: string;
+  targetProductId?: string;
+  returnLinkIndex: number | null;
+  returnLinkNo?: string;
+  pendingNextLinks: number[];
+  buyerAuthor: string;
+  buyerText: string;
+  commentId?: string;
+  startedAt: number;
+  executeAt: number;
+  expiresAt?: number;
+  awaitingTargetConfirm?: boolean;
+  waitingCameraReturn?: boolean;
+  lastVisionSummary?: string;
+}
+
+export interface SceneChangeProposal {
+  id: string;
+  kind?: 'confirm_danmaku' | 'scene_change';
+  expectedLinkIndex?: number | null;
+  capturedAt: number;
+  frameDataUrl: string;
+  frameSignature: number[];
+  currentExplainingLinkIndex: number | null;
+  detectedLinkIndex: number | null;
+  confidence: number;
+  usedSource: 'local' | 'vision' | 'hybrid';
+  ambiguous: boolean;
+  summary: string;
+  candidates: VisionCandidateScore[];
+  matchedPendingLinkIndex?: number | null;
+}
+
+export interface AutoExplainLogEntry {
+  id: string;
+  timestamp: number;
+  type:
+    | 'danmaku_trigger'
+    | 'explain_clicked'
+    | 'explain_skipped'
+    | 'explain_failed'
+    | 'follow_up_switched'
+    | 'returned_default'
+    | 'scene_detected'
+    | 'ref_confirmed'
+    | 'ref_captured'
+    | 'vision_verify';
+  message: string;
+  linkIndex?: number;
+  confidence?: number;
+}
+
+export interface AutoExplainUiSnapshot {
+  config: AutoExplainConfig;
+  task: AutoExplainTaskState | null;
+  proposal: SceneChangeProposal | null;
+  refCountByLink: Record<number, number>;
+  refsPreview?: Array<{
+    id: string;
+    linkIndex: number;
+    source: ProductVisualRef['source'];
+    dataUrl: string;
+    createdAt: number;
+  }>;
+  confirmedRefCount: number;
+  totalRefCount: number;
+  coveredProductCount: number;
+  verifyingVision: boolean;
+  lastVerifyResult: VisionVerifyResult | null;
+  logs: AutoExplainLogEntry[];
+  videoReady: boolean;
 }

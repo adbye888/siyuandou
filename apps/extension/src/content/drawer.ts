@@ -37,6 +37,8 @@ import {
   type AssistantStateBundle,
   type AutoAiQueueStatus,
   type AutoDraftMode,
+  type AutoExplainConfig,
+  type AutoExplainUiSnapshot,
   type BlockMatchMode,
   type CloudClientStatus,
   type CommentItem,
@@ -57,6 +59,7 @@ import {
   type WarmupTopicItem,
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
+import { renderAutoExplainSlotDom } from './auto-explain-ui.js';
 import { DRAWER_CSS } from './drawer-styles.js';
 
 export interface DrawerCallbacks {
@@ -124,6 +127,24 @@ export interface DrawerCallbacks {
     error?: string;
     state?: AssistantStateBundle;
   }>;
+  onAutoExplainUpdateConfig?: (patch: Partial<AutoExplainConfig>) => Promise<void> | void;
+  onAutoExplainCancelTask?: () => void;
+  onAutoExplainTriggerNow?: () => Promise<void> | void;
+  onAutoExplainReturnNow?: () => Promise<void> | void;
+  onAutoExplainExtend?: (seconds: number) => void;
+  onAutoExplainSetDefaultMain?: (linkIndex: number | null) => Promise<void> | void;
+  onAutoExplainConfirmProposal?: (
+    proposalId: string,
+    linkIndex: number,
+    alsoExplain: boolean,
+  ) => Promise<void> | void;
+  onAutoExplainDismissProposal?: (proposalId: string) => void;
+  onAutoExplainCaptureRef?: (linkIndex: number) => Promise<boolean> | boolean;
+  onAutoExplainVerifyNow?: () => Promise<void> | void;
+  onAutoExplainManualExplain?: (linkIndex: number) => Promise<void> | void;
+  onAutoExplainClearRefs?: () => Promise<void> | void;
+  onAutoExplainDeleteRef?: (refId: string) => Promise<void> | void;
+  onAutoExplainSetVisualNote?: (linkIndex: number, note: string) => Promise<void> | void;
 }
 
 type DrawerPage = 'workspace' | 'knowledge' | 'settings';
@@ -197,6 +218,10 @@ export class AssistantDrawer {
   private consoleDockPush = true;
   private consoleCompactWidth = false;
   private pinAfterPublish = false;
+  private autoExplainSnap: AutoExplainUiSnapshot | null = null;
+  private autoExplainPanelOpen = false;
+  private autoExplainAlsoSwitch = true;
+  private autoExplainSlot: HTMLDivElement | null = null;
   private publicRepliedMap = new Map<string, string>();
   private pinHighIntent = (() => {
     try {
@@ -469,6 +494,46 @@ export class AssistantDrawer {
     if (this.page === 'workspace' && this.pageMode === 'live_control') {
       this.renderConsoleBar();
     }
+  }
+
+  setAutoExplainSnapshot(snap: AutoExplainUiSnapshot): void {
+    this.autoExplainSnap = snap;
+    if (this.autoExplainSlot) {
+      this.renderAutoExplainSlot();
+    } else if (this.isConsoleMode && this.page === 'workspace') {
+      this.renderConsoleBar();
+    }
+  }
+
+  showExternalToast(msg: string, err = false): void {
+    this.showToast(msg, err);
+  }
+
+  private renderAutoExplainSlot(): void {
+    if (!this.autoExplainSlot) return;
+    renderAutoExplainSlotDom(this.autoExplainSlot, this.autoExplainSnap, this.liveProducts, {
+      panelOpen: this.autoExplainPanelOpen,
+      alsoSwitch: this.autoExplainAlsoSwitch,
+      onTogglePanel: () => {
+        this.autoExplainPanelOpen = !this.autoExplainPanelOpen;
+        this.renderAutoExplainSlot();
+      },
+      onChangeAlsoSwitch: (checked) => {
+        this.autoExplainAlsoSwitch = checked;
+      },
+      onUpdateConfig: (patch) => this.callbacks.onAutoExplainUpdateConfig?.(patch),
+      onCancelTask: () => this.callbacks.onAutoExplainCancelTask?.(),
+      onTriggerNow: () => this.callbacks.onAutoExplainTriggerNow?.(),
+      onReturnNow: () => this.callbacks.onAutoExplainReturnNow?.(),
+      onExtend: (sec) => this.callbacks.onAutoExplainExtend?.(sec),
+      onSetDefaultMain: (linkIndex) => this.callbacks.onAutoExplainSetDefaultMain?.(linkIndex),
+      onConfirmProposal: (id, linkIndex, alsoExplain) =>
+        this.callbacks.onAutoExplainConfirmProposal?.(id, linkIndex, alsoExplain),
+      onDismissProposal: (id) => this.callbacks.onAutoExplainDismissProposal?.(id),
+      onVerifyNow: () => this.callbacks.onAutoExplainVerifyNow?.(),
+      onClearRefs: () => this.callbacks.onAutoExplainClearRefs?.(),
+      onDeleteRef: (refId) => this.callbacks.onAutoExplainDeleteRef?.(refId),
+    });
   }
 
   private get isConsoleMode(): boolean {
@@ -1180,7 +1245,9 @@ export class AssistantDrawer {
       this.renderPage();
     });
     subtabs.append(commentsTab, productsTab);
-    this.consoleHeaderEl.appendChild(subtabs);
+    this.autoExplainSlot = el('div', 'ae-slot');
+    this.renderAutoExplainSlot();
+    this.consoleHeaderEl.append(this.autoExplainSlot, subtabs);
   }
 
   private renderPill(): void {
@@ -1921,6 +1988,11 @@ export class AssistantDrawer {
       const head = el('div', 'row');
       head.append(el('span', 'tag q', p.linkNo));
       if (p.isExplaining) head.append(el('span', 'tag ok', '讲解中'));
+      if (this.autoExplainSnap?.config.defaultMainLinkIndex === p.linkIndex) {
+        head.append(el('span', 'tag q', '默认主讲'));
+      }
+      const refCnt = this.autoExplainSnap?.refCountByLink[p.linkIndex] || 0;
+      if (refCnt > 0) head.append(el('span', 'tag amber', `实拍${refCnt}张`));
       if (p.payOrderNum > 0) head.append(el('span', 'tag amber', `售${p.payOrderNum}单`));
       info.append(
         head,
@@ -1932,12 +2004,57 @@ export class AssistantDrawer {
         ),
       );
       const actRow = el('div', 'row');
-      const fillSpecBtn = el('button', 'btn btn-success', '引用到回复框');
+      actRow.style.flexWrap = 'wrap';
+      actRow.style.gap = '4px';
+      const fillSpecBtn = el('button', 'btn btn-xs btn-success', '引用到回复框');
       fillSpecBtn.addEventListener('click', () => {
         const snippet = `${p.linkNo}【${p.title.slice(0, 14)}】当前直播间到手价 ¥${p.minPriceYuan}，可点击下方小黄车查看规格细节哦`;
         void this.handleFillAction(snippet, undefined, 'product', false, false);
       });
       actRow.appendChild(fillSpecBtn);
+      if (this.isConsoleMode) {
+        const expBtn = el(
+          'button',
+          `btn btn-xs ${p.isExplaining ? '' : 'btn-primary'}`,
+          p.isExplaining ? '讲解中' : '讲解',
+        ) as HTMLButtonElement;
+        expBtn.disabled = Boolean(p.isExplaining);
+        expBtn.addEventListener('click', () => void this.callbacks.onAutoExplainManualExplain?.(p.linkIndex));
+
+        const isDef = this.autoExplainSnap?.config.defaultMainLinkIndex === p.linkIndex;
+        const defBtn = el(
+          'button',
+          `btn btn-xs ${isDef ? 'btn-amber' : ''}`,
+          isDef ? '已设主讲' : '设默认',
+        ) as HTMLButtonElement;
+        defBtn.addEventListener('click', () =>
+          void this.callbacks.onAutoExplainSetDefaultMain?.(isDef ? null : p.linkIndex),
+        );
+
+        const capBtn = el('button', 'btn btn-xs', '截帧参考') as HTMLButtonElement;
+        capBtn.title = '截取当前直播间画面存为该商品历史实拍参考图';
+        capBtn.addEventListener('click', () => void this.callbacks.onAutoExplainCaptureRef?.(p.linkIndex));
+
+        const existingNote = this.autoExplainSnap?.config.visualNotesByLink?.[p.linkIndex] || '';
+        const noteBtn = el(
+          'button',
+          `btn btn-xs ${existingNote ? 'btn-amber' : ''}`,
+          existingNote ? '改特征' : '填特征',
+        ) as HTMLButtonElement;
+        noteBtn.title = existingNote
+          ? `当前外观特征：${existingNote}`
+          : '填入一眼区分该款的结构特征（如：圆拱顶+竖条镂空篮）';
+        noteBtn.addEventListener('click', () => {
+          const input = window.prompt(
+            `设置 ${p.linkNo} 外观区分特征（供 AI 识别比对，如：圆拱顶+竖条镂空篮 / 平顶4圆钩+双层白面抽屉）：`,
+            existingNote,
+          );
+          if (input !== null) {
+            void this.callbacks.onAutoExplainSetVisualNote?.(p.linkIndex, input);
+          }
+        });
+        actRow.append(expBtn, defBtn, capBtn, noteBtn);
+      }
       info.appendChild(actRow);
       card.appendChild(info);
       container.appendChild(card);

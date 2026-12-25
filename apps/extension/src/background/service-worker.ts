@@ -9,6 +9,7 @@ import {
   buildLlmHeaders,
   buildModeratorMessages,
   buildTopicRecordFromComment,
+  buildVisionVerifyMessages,
   buildWarmupMessages,
   classifyFillActionType,
   collectAllStoreWarmupTexts,
@@ -38,6 +39,7 @@ import {
   parseConfigBundle,
   parseDraftReplies,
   parseSseStream,
+  parseVisionVerifyResponse,
   sanitizeAiMemories,
   sanitizeWarmupAccountNicknames,
   selectRelevantProductsForComment,
@@ -45,6 +47,7 @@ import {
   type AiMemoryItem,
   type AssistantStateBundle,
   type AutoAiQueueStatus,
+  type AutoExplainUiSnapshot,
   type BridgeWsMessage,
   type ChatMessagePayload,
   type CloudClientStatus,
@@ -79,6 +82,7 @@ import {
   type StreamPauseSample,
   type TopicRecord,
   type UserContextTurn,
+  type VisionVerifyResult,
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
 import { isSupportedExtensionUrl } from '../domain.js';
@@ -201,6 +205,7 @@ let liveMetricsCache: {
   snapshot: LiveConsoleMetricsSnapshot;
   updatedAt: number;
 } | null = null;
+let latestAutoExplainSnapshot: AutoExplainUiSnapshot | null = null;
 let liveConsoleCachesHydrated = false;
 
 async function saveLiveProductsCache(
@@ -2025,7 +2030,7 @@ async function callServerLlm<T>(
 }
 
 async function executeSingleDirectLlmRequest(
-  kind: 'test' | 'draft' | 'warmup',
+  kind: 'test' | 'draft' | 'warmup' | 'vision_verify',
   config: LlmConfig,
   messages: ChatMessagePayload[],
   routing?: { channel: 'primary' | 'fallback'; attempt: number },
@@ -2265,7 +2270,7 @@ async function executeSingleDirectLlmRequest(
 }
 
 async function executeDirectLlmRequest(
-  kind: 'test' | 'draft' | 'warmup',
+  kind: 'test' | 'draft' | 'warmup' | 'vision_verify',
   config: LlmConfig,
   messages: ChatMessagePayload[],
   profiles: AssistantStateBundle['llmProfiles'],
@@ -2793,6 +2798,86 @@ async function handleLlmCacheTest(): Promise<LlmCacheTestResult> {
   };
 }
 
+async function handleLlmVerifyFrame(payload: {
+  currentFrameDataUrl: string;
+  referenceCollageDataUrl?: string;
+  targetLinkIndex?: number | null;
+  pendingLinkIndices?: number[];
+  products: LiveConsoleProductItem[];
+  refCountByLink?: Record<number, number>;
+  visualNotesByLink?: Record<number, string>;
+}): Promise<VisionVerifyResult> {
+  const state = await getState();
+  const effectiveLlm = resolveEffectiveLlmConfig(state);
+  if (!payload?.currentFrameDataUrl) {
+    return {
+      ok: false,
+      detectedLinkIndex: null,
+      confidence: 0,
+      topCandidates: [],
+      ambiguous: true,
+      summary: '缺少待核对的直播画面帧',
+      usedSource: 'vision',
+      error: 'missing-frame',
+    };
+  }
+  const messages = buildVisionVerifyMessages({
+    currentFrameDataUrl: payload.currentFrameDataUrl,
+    referenceCollageDataUrl: payload.referenceCollageDataUrl,
+    targetLinkIndex: payload.targetLinkIndex,
+    pendingLinkIndices: payload.pendingLinkIndices,
+    products: Array.isArray(payload.products) ? payload.products : [],
+    refCountByLink: payload.refCountByLink,
+    visualNotesByLink: payload.visualNotesByLink,
+  });
+  const res = await executeDirectLlmRequest(
+    'vision_verify',
+    effectiveLlm,
+    messages,
+    state.llmProfiles,
+  );
+  if (!res.ok) {
+    return {
+      ok: false,
+      detectedLinkIndex: null,
+      confidence: 0,
+      topCandidates: [],
+      ambiguous: true,
+      summary: res.error || '多模态模型核对失败，请确认当前模型通道支持图片输入',
+      usedSource: 'vision',
+      latencyMs: res.latencyMs,
+      model: res.model,
+      error: res.error,
+    };
+  }
+  const parsed = parseVisionVerifyResponse(res.rawText);
+  return {
+    ...parsed,
+    latencyMs: res.latencyMs,
+    model: res.model,
+  };
+}
+
+async function handleFetchImageDataUrl(url: string): Promise<{ ok: boolean; dataUrl?: string }> {
+  if (!url || !/^https?:\/\//i.test(url)) return { ok: false };
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) return { ok: false };
+    const blob = await resp.blob();
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 8192;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    const mime = blob.type || 'image/jpeg';
+    return { ok: true, dataUrl: `data:${mime};base64,${btoa(bin)}` };
+  } catch {
+    return { ok: false };
+  }
+}
+
 async function handleLlmWarmup(payload: {
   recentWarmups?: string[];
   recentViewerTopics?: string[];
@@ -3185,6 +3270,15 @@ chrome.runtime.onConnect.addListener((port) => {
           });
           void uploadLiveMetricsToCloud(snapPayload);
         }
+      } else if (msg.type === 'AUTO_EXPLAIN_SNAPSHOT') {
+        const snap = msg.payload as AutoExplainUiSnapshot | undefined;
+        if (snap && snap.config) {
+          latestAutoExplainSnapshot = snap;
+          broadcastToUi({
+            type: 'AUTO_EXPLAIN_SNAPSHOT',
+            payload: snap,
+          });
+        }
       } else if (msg.type === 'DOUYIN_SELECT_RESULT') {
         const resPayload = msg.payload as {
           requestId: string;
@@ -3434,6 +3528,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         autoAiQueueStatus: getAutoAiQueueStatusWithDiag(),
         liveProducts: liveProductsCache?.products || [],
         liveMetrics: liveMetricsCache?.snapshot || null,
+        autoExplainSnapshot: latestAutoExplainSnapshot,
       });
       return;
     }
@@ -3979,6 +4074,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
+    if (type === 'AUTO_EXPLAIN_COMMAND') {
+      const target = await resolvePreferredLiveTarget();
+      if (target.tabId === null) {
+        sendResponse({ ok: false, error: '未找到已连接的直播中控台页签，请先刷新中控台页面' });
+        return;
+      }
+      try {
+        const res = (await chrome.tabs.sendMessage(target.tabId, {
+          type: 'AUTO_EXPLAIN_COMMAND',
+          payload,
+        })) as { ok?: boolean; snapshot?: AutoExplainUiSnapshot; error?: string } | undefined;
+        if (res?.snapshot) {
+          latestAutoExplainSnapshot = res.snapshot;
+          broadcastToUi({ type: 'AUTO_EXPLAIN_SNAPSHOT', payload: res.snapshot });
+        }
+        sendResponse(res || { ok: false, error: '中控台无响应' });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: `转发指令到中控台失败：${err instanceof Error ? err.message : String(err)}（请刷新中控台页面后重试）`,
+        });
+      }
+      return;
+    }
+
     if (type === 'SET_AUTO_KEEP_LATEST') {
       const enabled = Boolean((payload as { enabled?: boolean } | undefined)?.enabled);
       const target = await resolvePreferredLiveTarget();
@@ -4074,6 +4194,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const res = await handleLlmWarmup(
         (payload || {}) as { recentWarmups?: string[]; recentViewerTopics?: string[] },
       );
+      sendResponse(res);
+      return;
+    }
+
+    if (type === 'LLM_VERIFY_FRAME') {
+      const res = await handleLlmVerifyFrame(
+        (payload || {}) as Parameters<typeof handleLlmVerifyFrame>[0],
+      );
+      sendResponse(res);
+      return;
+    }
+
+    if (type === 'FETCH_IMAGE_DATA_URL') {
+      const reqUrl = String((payload as { url?: string } | undefined)?.url || '');
+      const res = await handleFetchImageDataUrl(reqUrl);
       sendResponse(res);
       return;
     }

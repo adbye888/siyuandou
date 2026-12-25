@@ -20,7 +20,9 @@ import {
   type LlmTestResult,
   type PageMode,
   type TopicRecord,
+  type VisionVerifyResult,
 } from '@douyin-assistant/shared';
+import { AutoExplainController } from './auto-explain-controller.js';
 import { AssistantDrawer } from './drawer.js';
 import { DouyinChatObserver } from './douyin-observer.js';
 import {
@@ -38,6 +40,7 @@ let port: chrome.runtime.Port | null = null;
 let drawer: AssistantDrawer | null = null;
 let douyinObserver: DouyinChatObserver | null = null;
 let liveControlObserver: LiveControlObserver | null = null;
+let autoExplainController: AutoExplainController | null = null;
 let keepalive: DouyinStreamKeepalive | null = null;
 let heartbeatTimer: number | null = null;
 let invalidated = false;
@@ -494,6 +497,61 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     sendResponse({ ok: true });
     return undefined;
   }
+  if (msg?.type === 'AUTO_EXPLAIN_COMMAND') {
+    (async () => {
+      if (!autoExplainController) {
+        sendResponse({ ok: false, error: '当前页面不是直播中控台' });
+        return;
+      }
+      const cmd = (msg.payload || {}) as Record<string, unknown>;
+      const action = String(cmd.action || '');
+      if (action === 'update_config' && cmd.patch && typeof cmd.patch === 'object') {
+        await autoExplainController.updateConfig(cmd.patch as Record<string, unknown>);
+      } else if (action === 'cancel_task') {
+        autoExplainController.cancelTask();
+      } else if (action === 'trigger_now') {
+        await autoExplainController.triggerTaskNow();
+      } else if (action === 'return_now') {
+        await autoExplainController.returnToDefaultNow();
+      } else if (action === 'extend') {
+        autoExplainController.extendTask(Number(cmd.seconds) || 30);
+      } else if (action === 'set_default_main') {
+        const num = Number(cmd.linkIndex);
+        await autoExplainController.setDefaultMainLink(num > 0 ? num : null);
+      } else if (action === 'confirm_proposal') {
+        await autoExplainController.confirmProposal(
+          String(cmd.proposalId || ''),
+          Number(cmd.linkIndex) || 0,
+          cmd.alsoExplain !== false,
+        );
+      } else if (action === 'dismiss_proposal') {
+        autoExplainController.dismissProposal(String(cmd.proposalId || ''));
+      } else if (action === 'capture_ref') {
+        await autoExplainController.captureRefForProduct(Number(cmd.linkIndex) || 0, 'manual', false);
+      } else if (action === 'verify_now') {
+        await autoExplainController.triggerManualVerify();
+      } else if (action === 'manual_explain') {
+        await autoExplainController.manualExplain(Number(cmd.linkIndex) || 0);
+      } else if (action === 'clear_refs') {
+        await autoExplainController.clearStoreRefs();
+      } else if (action === 'delete_ref') {
+        await autoExplainController.deleteRef(String(cmd.refId || ''));
+      } else if (action === 'set_visual_note') {
+        await autoExplainController.setVisualNote(
+          Number(cmd.linkIndex) || 0,
+          String(cmd.note || ''),
+        );
+      }
+      const snapshot = autoExplainController.getSnapshot();
+      try {
+        port?.postMessage({ type: 'AUTO_EXPLAIN_SNAPSHOT', payload: snapshot });
+      } catch {
+        // ignore
+      }
+      sendResponse({ ok: true, snapshot });
+    })();
+    return true;
+  }
   return undefined;
 });
 
@@ -639,6 +697,42 @@ async function bootstrap(): Promise<void> {
         error?: string;
         state?: AssistantStateBundle;
       }>('SAVE_AI_MEMORY', payload),
+    onAutoExplainUpdateConfig: async (patch) => {
+      await autoExplainController?.updateConfig(patch);
+    },
+    onAutoExplainCancelTask: () => autoExplainController?.cancelTask(),
+    onAutoExplainTriggerNow: async () => {
+      await autoExplainController?.triggerTaskNow();
+    },
+    onAutoExplainReturnNow: async () => {
+      await autoExplainController?.returnToDefaultNow();
+    },
+    onAutoExplainExtend: (seconds) => autoExplainController?.extendTask(seconds),
+    onAutoExplainSetDefaultMain: async (linkIndex) => {
+      await autoExplainController?.setDefaultMainLink(linkIndex);
+    },
+    onAutoExplainConfirmProposal: async (proposalId, linkIndex, alsoExplain) => {
+      await autoExplainController?.confirmProposal(proposalId, linkIndex, alsoExplain);
+    },
+    onAutoExplainDismissProposal: (proposalId) =>
+      autoExplainController?.dismissProposal(proposalId),
+    onAutoExplainCaptureRef: async (linkIndex) =>
+      (await autoExplainController?.captureRefForProduct(linkIndex, 'manual', false)) ?? false,
+    onAutoExplainVerifyNow: async () => {
+      await autoExplainController?.triggerManualVerify();
+    },
+    onAutoExplainManualExplain: async (linkIndex) => {
+      await autoExplainController?.manualExplain(linkIndex);
+    },
+    onAutoExplainClearRefs: async () => {
+      await autoExplainController?.clearStoreRefs();
+    },
+    onAutoExplainDeleteRef: async (refId) => {
+      await autoExplainController?.deleteRef(refId);
+    },
+    onAutoExplainSetVisualNote: async (linkIndex, note) => {
+      await autoExplainController?.setVisualNote(linkIndex, note);
+    },
   });
 
   if (init?.liveProducts?.length) {
@@ -649,11 +743,55 @@ async function bootstrap(): Promise<void> {
   }
 
   if (pageMode === 'live_control') {
+    autoExplainController = new AutoExplainController({
+      getStoreKey: () =>
+        currentState.activeStoreId ||
+        currentState.stores?.find((s) => s.id === currentState.activeStoreId)?.name ||
+        'default',
+      onSnapshot: (snap) => {
+        drawer?.setAutoExplainSnapshot(snap);
+        try {
+          port?.postMessage({ type: 'AUTO_EXPLAIN_SNAPSHOT', payload: snap });
+        } catch {
+          // ignore if disconnected
+        }
+      },
+      onToast: (msg, err) => {
+        drawer?.showExternalToast(msg, err);
+      },
+      onVisionVerify: async (payload) => {
+        const res = await sendRuntimeMessage<VisionVerifyResult>('LLM_VERIFY_FRAME', payload);
+        return (
+          res || {
+            ok: false,
+            detectedLinkIndex: null,
+            confidence: 0,
+            topCandidates: [],
+            ambiguous: true,
+            summary: '扩展通信异常，多模态核对未返回结果',
+            usedSource: 'vision',
+            error: 'ipc-failed',
+          }
+        );
+      },
+      fallbackFetchImageDataUrl: async (url) => {
+        const res = await sendRuntimeMessage<{ ok: boolean; dataUrl?: string }>(
+          'FETCH_IMAGE_DATA_URL',
+          { url },
+        );
+        return res?.ok ? res.dataUrl || null : null;
+      },
+    });
+    if (init?.liveProducts?.length) {
+      autoExplainController.setProducts(init.liveProducts);
+    }
+
     liveControlObserver = new LiveControlObserver({
       onComment: (comment) => {
         const finalComment = markCommentWarmupStatus(comment);
         if (!finalComment.isSystem && !finalComment.isAnchor && !finalComment.isWarmupAccount) {
           keepalive?.notifyCommentReceived(finalComment.timestamp);
+          autoExplainController?.handleComment(finalComment);
         }
         if (port) {
           try {
@@ -676,6 +814,7 @@ async function bootstrap(): Promise<void> {
       },
       onProductsChange: (products, meta) => {
         drawer?.setLiveProducts(products);
+        autoExplainController?.setProducts(products);
         try {
           port?.postMessage({
             type: 'LIVE_PRODUCTS_SYNC',

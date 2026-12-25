@@ -45,6 +45,7 @@ import {
   type AssistantStateBundle,
   type AutoAiQueueStatus,
   type AutoDraftMode,
+  type AutoExplainUiSnapshot,
   type BlockMatchMode,
   type BlockRule,
   type CloudClientStatus,
@@ -75,6 +76,7 @@ import {
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
 import { isSupportedExtensionUrl } from '../domain.js';
+import { AutoExplainPanel } from './AutoExplainPanel.js';
 import './sidepanel.css';
 
 type PageKey = 'workspace' | 'topics' | 'settings';
@@ -190,6 +192,7 @@ function SidePanelApp() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [liveProducts, setLiveProducts] = useState<LiveConsoleProductItem[]>([]);
   const [liveMetrics, setLiveMetrics] = useState<LiveConsoleMetricsSnapshot | null>(null);
+  const [autoExplainSnap, setAutoExplainSnap] = useState<AutoExplainUiSnapshot | null>(null);
   const [consoleSubTab, setConsoleSubTab] = useState<'comments' | 'products'>('comments');
   const [replyToCommentEnabled, setReplyToCommentEnabled] = useState(true);
   const [autoKeepLatestEnabled, setAutoKeepLatestEnabled] = useState(true);
@@ -332,6 +335,7 @@ function SidePanelApp() {
         autoAiQueueStatus?: AutoAiQueueStatus;
         liveProducts?: LiveConsoleProductItem[];
         liveMetrics?: LiveConsoleMetricsSnapshot | null;
+        autoExplainSnapshot?: AutoExplainUiSnapshot | null;
       }>('GET_INIT_DATA');
       if (init?.state) {
         setState(init.state);
@@ -355,6 +359,7 @@ function SidePanelApp() {
       }
       if (init?.liveProducts) setLiveProducts(init.liveProducts);
       if (init?.liveMetrics) setLiveMetrics(init.liveMetrics);
+      if (init?.autoExplainSnapshot) setAutoExplainSnap(init.autoExplainSnapshot);
       if (init?.keepaliveStatus) setKeepaliveStatus(init.keepaliveStatus);
       if (init?.recentComments) setComments(init.recentComments);
       if (init?.topicRecords) {
@@ -414,6 +419,8 @@ function SidePanelApp() {
           setLiveProducts(Array.isArray(msg.payload) ? (msg.payload as LiveConsoleProductItem[]) : []);
         } else if (msg.type === 'LIVE_METRICS_UPDATED') {
           setLiveMetrics((msg.payload as LiveConsoleMetricsSnapshot) || null);
+        } else if (msg.type === 'AUTO_EXPLAIN_SNAPSHOT') {
+          setAutoExplainSnap((msg.payload as AutoExplainUiSnapshot) || null);
         } else if (msg.type === 'STREAM_KEEPALIVE_STATUS') {
           setKeepaliveStatus(msg.payload as StreamKeepaliveStatus);
         } else if (msg.type === 'BRIDGE_STATUS') {
@@ -1231,6 +1238,20 @@ function SidePanelApp() {
                     )}
                   </>
                 )}
+                <AutoExplainPanel
+                  snap={autoExplainSnap}
+                  products={liveProducts}
+                  nowTick={nowTick}
+                  onCommand={async (cmd) => {
+                    const res = await sendMessage<{
+                      ok?: boolean;
+                      snapshot?: AutoExplainUiSnapshot;
+                      error?: string;
+                    }>('AUTO_EXPLAIN_COMMAND', cmd);
+                    if (res?.snapshot) setAutoExplainSnap(res.snapshot);
+                    else if (res && res.ok === false && res.error) notify(res.error, true);
+                  }}
+                />
                 <div className="sp-console-subtabs">
                   <button
                     className={`sp-console-subtab ${consoleSubTab === 'comments' ? 'active' : ''}`}
@@ -1408,6 +1429,14 @@ function SidePanelApp() {
                     <div className="sp-row wrap">
                       <span className="sp-tag q">{p.linkNo}</span>
                       {p.isExplaining && <span className="sp-tag ok">讲解中</span>}
+                      {autoExplainSnap?.config.defaultMainLinkIndex === p.linkIndex && (
+                        <span className="sp-tag q">默认主讲</span>
+                      )}
+                      {(autoExplainSnap?.refCountByLink[p.linkIndex] || 0) > 0 && (
+                        <span className="sp-tag amber">
+                          实拍{autoExplainSnap?.refCountByLink[p.linkIndex]}张
+                        </span>
+                      )}
                       {p.payOrderNum > 0 && <span className="sp-tag amber">售{p.payOrderNum}单</span>}
                     </div>
                     <div style={{ fontSize: 11.5, fontWeight: 600 }}>{p.title}</div>
@@ -1415,9 +1444,9 @@ function SidePanelApp() {
                       到手价 {p.minPriceYuan > 0 ? `¥${p.minPriceYuan}` : '-'} · 成交 ¥
                       {p.payOrderGmvYuan.toFixed(0)} · ID:{p.productId.slice(-6)}
                     </div>
-                    <div>
+                    <div className="sp-row wrap" style={{ gap: 4 }}>
                       <button
-                        className="sp-btn success"
+                        className="sp-btn xs success"
                         onClick={() =>
                           void handleFill(
                             `${p.linkNo}【${p.title.slice(0, 14)}】当前直播间到手价 ¥${p.minPriceYuan}，可点击下方小黄车查看规格细节哦`,
@@ -1429,6 +1458,95 @@ function SidePanelApp() {
                       >
                         引用到回复框
                       </button>
+                      {isConsoleMode && (
+                        <>
+                          <button
+                            type="button"
+                            className={`sp-btn xs ${p.isExplaining ? '' : 'primary'}`}
+                            disabled={Boolean(p.isExplaining)}
+                            onClick={() =>
+                              void sendMessage<{ snapshot?: AutoExplainUiSnapshot; error?: string; ok?: boolean }>(
+                                'AUTO_EXPLAIN_COMMAND',
+                                { action: 'manual_explain', linkIndex: p.linkIndex },
+                              ).then((res) => {
+                                if (res?.snapshot) setAutoExplainSnap(res.snapshot);
+                                else if (res && res.ok === false && res.error) notify(res.error, true);
+                              })
+                            }
+                          >
+                            {p.isExplaining ? '讲解中' : '讲解'}
+                          </button>
+                          <button
+                            type="button"
+                            className={`sp-btn xs ${autoExplainSnap?.config.defaultMainLinkIndex === p.linkIndex ? 'amber' : ''}`}
+                            onClick={() => {
+                              const isDef =
+                                autoExplainSnap?.config.defaultMainLinkIndex === p.linkIndex;
+                              void sendMessage<{ snapshot?: AutoExplainUiSnapshot }>(
+                                'AUTO_EXPLAIN_COMMAND',
+                                {
+                                  action: 'set_default_main',
+                                  linkIndex: isDef ? null : p.linkIndex,
+                                },
+                              ).then((res) => {
+                                if (res?.snapshot) setAutoExplainSnap(res.snapshot);
+                              });
+                            }}
+                          >
+                            {autoExplainSnap?.config.defaultMainLinkIndex === p.linkIndex
+                              ? '已设主讲'
+                              : '设默认'}
+                          </button>
+                          <button
+                            type="button"
+                            className="sp-btn xs"
+                            onClick={() =>
+                              void sendMessage<{ snapshot?: AutoExplainUiSnapshot }>(
+                                'AUTO_EXPLAIN_COMMAND',
+                                { action: 'capture_ref', linkIndex: p.linkIndex },
+                              ).then((res) => {
+                                if (res?.snapshot) {
+                                  setAutoExplainSnap(res.snapshot);
+                                  notify(`已保存 ${p.linkNo} 实拍参考图`);
+                                }
+                              })
+                            }
+                          >
+                            截帧参考
+                          </button>
+                          <button
+                            type="button"
+                            className={`sp-btn xs ${autoExplainSnap?.config.visualNotesByLink?.[p.linkIndex] ? 'amber' : ''}`}
+                            onClick={() => {
+                              const cur =
+                                autoExplainSnap?.config.visualNotesByLink?.[p.linkIndex] || '';
+                              const val = window.prompt(
+                                `设置 ${p.linkNo} 外观区分特征（如：圆拱顶+竖条镂空篮 / 平顶4圆钩+双层白面抽屉）：`,
+                                cur,
+                              );
+                              if (val !== null) {
+                                void sendMessage<{ snapshot?: AutoExplainUiSnapshot }>(
+                                  'AUTO_EXPLAIN_COMMAND',
+                                  {
+                                    action: 'set_visual_note',
+                                    linkIndex: p.linkIndex,
+                                    note: val,
+                                  },
+                                ).then((res) => {
+                                  if (res?.snapshot) {
+                                    setAutoExplainSnap(res.snapshot);
+                                    notify(`已更新 ${p.linkNo} 外观特征`);
+                                  }
+                                });
+                              }
+                            }}
+                          >
+                            {autoExplainSnap?.config.visualNotesByLink?.[p.linkIndex]
+                              ? '改特征'
+                              : '填特征'}
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>

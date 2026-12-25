@@ -212,9 +212,21 @@ export function buildLlmHeaders(config: LlmConfig): BuiltLlmHeaders {
   return { allHeaders, fetchHeaders, forbiddenHeaders, redactedHeaders };
 }
 
+export type LlmMessageContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: 'low' | 'high' | 'auto' } };
+
 export interface ChatMessagePayload {
   role: 'system' | 'user' | 'assistant';
-  content: string;
+  content: string | LlmMessageContentPart[];
+}
+
+export function messageContentToText(content: string | LlmMessageContentPart[]): string {
+  if (typeof content === 'string') return content;
+  return (content || [])
+    .filter((part): part is { type: 'text'; text: string } => part?.type === 'text')
+    .map((part) => part.text || '')
+    .join('\n');
 }
 
 export function estimateTokenCount(text: string): number {
@@ -251,28 +263,31 @@ export function stripThinkTags(text: string): { content: string; extractedThinki
 }
 
 export function buildChatCompletionBody(
-  kind: 'test' | 'draft' | 'warmup',
+  kind: 'test' | 'draft' | 'warmup' | 'vision_verify',
   config: LlmConfig,
   messages: ChatMessagePayload[],
   options?: { stream?: boolean },
 ): Record<string, unknown> {
-  const thinkingEnabled = Boolean(config.thinkingEnabled);
+  const thinkingEnabled = kind === 'vision_verify' ? false : Boolean(config.thinkingEnabled);
   const configuredMax = Math.max(128, Math.min(8192, Number(config.maxTokens) || 512));
   const thinkingBudget = Math.max(256, Math.min(8192, Number(config.thinkingBudget) || 1024));
 
-  const maxTokens = thinkingEnabled
-    ? kind === 'test'
-      ? Math.max(1024, thinkingBudget + 256)
-      : Math.max(2048, configuredMax + thinkingBudget)
-    : kind === 'test'
-      ? Math.max(128, Math.min(256, configuredMax))
-      : Math.max(300, configuredMax);
+  const maxTokens =
+    kind === 'vision_verify'
+      ? Math.max(450, Math.min(1024, configuredMax))
+      : thinkingEnabled
+        ? kind === 'test'
+          ? Math.max(1024, thinkingBudget + 256)
+          : Math.max(2048, configuredMax + thinkingBudget)
+        : kind === 'test'
+          ? Math.max(128, Math.min(256, configuredMax))
+          : Math.max(300, configuredMax);
 
-  const stream = options?.stream ?? Boolean(config.enableStream);
+  const stream = kind === 'vision_verify' ? false : (options?.stream ?? Boolean(config.enableStream));
   const body: Record<string, unknown> = {
     model: config.model,
     messages,
-    temperature: kind === 'test' ? 0.1 : config.temperature,
+    temperature: kind === 'test' || kind === 'vision_verify' ? 0.1 : config.temperature,
     max_tokens: maxTokens,
     stream,
   };
@@ -879,7 +894,8 @@ export function estimateStorePromptTokens(
     knowledgeDocs,
   );
   const fullCatalogTokens =
-    estimateTokenCount(legacySys.content) + estimateTokenCount(legacyUser.content);
+    estimateTokenCount(messageContentToText(legacySys.content)) +
+    estimateTokenCount(messageContentToText(legacyUser.content));
 
   const smartCfg: LlmConfig = {
     ...config,
@@ -895,8 +911,8 @@ export function estimateStorePromptTokens(
     [],
     knowledgeDocs,
   );
-  const staticPrefixTokens = estimateTokenCount(smartSys.content);
-  const smartDynamicTokens = estimateTokenCount(smartUser.content);
+  const staticPrefixTokens = estimateTokenCount(messageContentToText(smartSys.content));
+  const smartDynamicTokens = estimateTokenCount(messageContentToText(smartUser.content));
   const smartTotalTokens = staticPrefixTokens + smartDynamicTokens;
   const matchedProductCount = Math.min(enabledProducts.length, smartCfg.maxProductsInPrompt ?? 5);
   const savedPct =
@@ -1288,7 +1304,10 @@ export function previewModeratorPrompt(
     sampleContext,
     knowledgeDocs,
   );
-  return { system: sysMsg.content, user: userMsg.content };
+  return {
+    system: messageContentToText(sysMsg.content),
+    user: messageContentToText(userMsg.content),
+  };
 }
 
 export function parseDraftReplies(rawText: string, maxChars = 60): string[] {

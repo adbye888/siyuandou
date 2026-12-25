@@ -16,3 +16,4 @@ export * from './live-products.js';
 export * from './live-metrics.js';
 export * from './warmup-filter.js';
 export * from './daily-digest.js';
+export * from './auto-explain.js';
