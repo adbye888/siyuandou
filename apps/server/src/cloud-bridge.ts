@@ -14,6 +14,7 @@ import {
   type CloudUserPublic,
   type CloudWsClientMessage,
   type CloudWsServerMessage,
+  type ConfigBundleImportMode,
   type ConfigBundlePackage,
   type KpiTargetsConfig,
   type OperatorActionEvent,
@@ -351,7 +352,10 @@ export class CloudBridgeManager {
     return saved;
   }
 
-  async syncNow(forceApply = true): Promise<{ ok: boolean; error?: string; state?: AssistantStateBundle }> {
+  async syncNow(
+    forceApply = true,
+    modeOverride?: ConfigBundleImportMode,
+  ): Promise<{ ok: boolean; error?: string; state?: AssistantStateBundle }> {
     const cur = this.hooks.storage.loadState();
     const base = (cur.cloudConfig?.serverUrl || '').trim().replace(/\/+$/, '');
     if (!base || !this.authState.token) {
@@ -385,7 +389,7 @@ export class CloudBridgeManager {
       if (forceApply || serverVersion !== localVersion) {
         const saved = this.applyRemotePayload({
           configVersion: serverVersion,
-          mode: 'merge',
+          mode: modeOverride || 'merge',
           bundle: data.bundle,
           forceRoleMode: data.forceRoleMode,
           assignedStoreId: data.assignedStoreId,

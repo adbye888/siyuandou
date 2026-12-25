@@ -440,6 +440,11 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
     warmupSuggestions: AiWarmupSuggestion[],
     replySuggestions: AiReplySuggestion[] = [],
   ) => {
+    const effectiveStoreId = sourceAnalysis.storeId || storeId;
+    if (stores.length > 1 && !effectiveStoreId) {
+      onNotify('该分析为「全部店铺」汇总，请先在顶部选择要写入的目标店铺后再应用，防止跨店串话术！', true);
+      return;
+    }
     setApplying(true);
     try {
       const cfg = await cloudAdminApi.getTeamConfig();
@@ -450,11 +455,11 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
       let nextState = JSON.parse(JSON.stringify(cfg.state)) as typeof cfg.state;
       const originalActiveStoreId = nextState.activeStoreId;
       if (
-        sourceAnalysis.storeId &&
-        nextState.stores.some((store) => store.id === sourceAnalysis.storeId) &&
-        nextState.activeStoreId !== sourceAnalysis.storeId
+        effectiveStoreId &&
+        nextState.stores.some((store) => store.id === effectiveStoreId) &&
+        nextState.activeStoreId !== effectiveStoreId
       ) {
-        nextState = applyStoreToState(nextState, sourceAnalysis.storeId);
+        nextState = applyStoreToState(nextState, effectiveStoreId);
       }
       let addedFaqs = 0;
       let addedWarmups = 0;
@@ -541,6 +546,10 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
   };
 
   const addQuestionToWarmup = async (text: string, topics: string[]) => {
+    if (stores.length > 1 && !storeId) {
+      onNotify('当前筛选为「全部店铺」，请先在顶部选择具体目标店铺后再加入，防止跨店串话术！', true);
+      return;
+    }
     const cfg = await cloudAdminApi.getTeamConfig();
     if (!cfg.ok || !cfg.state) return;
     let nextState = JSON.parse(JSON.stringify(cfg.state)) as typeof cfg.state;
@@ -588,6 +597,10 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
   const saveDraftFaq = async () => {
     if (!faqDraft || !faqDraft.question.trim() || !faqDraft.answer.trim()) {
       onNotify('请填写完整的问题和答复', true);
+      return;
+    }
+    if (stores.length > 1 && !storeId) {
+      onNotify('当前筛选为「全部店铺」，请先在顶部选择具体目标店铺后再加入，防止跨店串话术！', true);
       return;
     }
     const cfg = await cloudAdminApi.getTeamConfig();

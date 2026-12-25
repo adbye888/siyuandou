@@ -651,7 +651,7 @@ async function handleAdminAudioRoutes(ctx: AudioRoutesContext): Promise<boolean>
       body.pushToClients !== false
     ) {
       pushedClients = pushConfigToConnectedUsers({
-        sections: ['stores', 'faqs', 'scripts'],
+        sections: ['faqs', 'scripts', 'stores'],
         mode: 'merge',
         pushedBy: actor.user.displayName || actor.user.username,
         notice: `管理员从直播话术复盘新增了 ${applied.addedFaqs.length} 条 FAQ、${applied.addedShortcuts.length} 条快捷话术`,

@@ -701,77 +701,246 @@ function mergeProvidersPayload(
   };
 }
 
-function mergeSingleStore(existing: StoreProfile, incoming: StoreProfile): StoreProfile {
-  const faqRes = mergeArrayByKey(
-    existing.faqs || [],
-    incoming.faqs || [],
-    (x) => normalizeText(x.question),
-  );
-  const prodRes = mergeArrayByKey(
-    existing.products || [],
-    incoming.products || [],
-    (x) => `${normalizeText(x.linkNo)}::${normalizeText(x.name)}`,
-  );
-  const docRes = mergeArrayByKey(
-    existing.knowledgeDocs || [],
-    incoming.knowledgeDocs || [],
-    (x) => normalizeText(x.title),
-  );
-  const scRes = mergeArrayByKey(
-    existing.scripts || [],
-    incoming.scripts || [],
-    (x) => `${normalizeText(x.category)}::${normalizeText(x.title)}`,
-  );
-  const wRes = mergeArrayByKey(
-    existing.warmups || [],
-    incoming.warmups || [],
-    (x) => normalizeText(x.text),
-  );
-  const remRes = mergeArrayByKey(
-    existing.reminders || [],
-    incoming.reminders || [],
-    (x) => normalizeText(x.title),
-  );
-  const filterRes = mergeFilterConfig(existing.filterConfig, incoming.filterConfig);
+function mergeSingleStore(
+  existing: StoreProfile,
+  incoming: StoreProfile,
+  scopedFilter?: Set<ConfigBundleSectionKey>,
+): StoreProfile {
+  const filterActive = Boolean(scopedFilter && scopedFilter.size > 0);
+  const has = (sec: ConfigBundleSectionKey) => !filterActive || scopedFilter!.has(sec);
+
+  const faqs = has('faqs')
+    ? mergeArrayByKey(existing.faqs || [], incoming.faqs || [], (x) => normalizeText(x.question))
+        .merged
+    : existing.faqs;
+  const products = has('products')
+    ? mergeArrayByKey(
+        existing.products || [],
+        incoming.products || [],
+        (x) => `${normalizeText(x.linkNo)}::${normalizeText(x.name)}`,
+      ).merged
+    : existing.products;
+  const knowledgeDocs = has('knowledgeDocs')
+    ? mergeArrayByKey(
+        existing.knowledgeDocs || [],
+        incoming.knowledgeDocs || [],
+        (x) => normalizeText(x.title),
+      ).merged
+    : existing.knowledgeDocs;
+  const scripts = has('scripts')
+    ? mergeArrayByKey(
+        existing.scripts || [],
+        incoming.scripts || [],
+        (x) => `${normalizeText(x.category)}::${normalizeText(x.title)}`,
+      ).merged
+    : existing.scripts;
+  const warmups = has('warmups')
+    ? mergeArrayByKey(existing.warmups || [], incoming.warmups || [], (x) => normalizeText(x.text))
+        .merged
+    : existing.warmups;
+  const reminders = has('reminders')
+    ? mergeArrayByKey(
+        existing.reminders || [],
+        incoming.reminders || [],
+        (x) => normalizeText(x.title),
+      ).merged
+    : existing.reminders;
+  const filterConfig =
+    has('filterConfig') && incoming.filterConfig
+      ? mergeFilterConfig(existing.filterConfig, incoming.filterConfig).merged
+      : existing.filterConfig;
+  const idleWarmupConfig = has('idleWarmupConfig')
+    ? { ...existing.idleWarmupConfig, ...(incoming.idleWarmupConfig || {}) }
+    : existing.idleWarmupConfig;
+  const streamKeepaliveConfig = has('streamKeepaliveConfig')
+    ? {
+        ...existing.streamKeepaliveConfig,
+        ...(incoming.streamKeepaliveConfig || {}),
+        promptKeywords: mergeKeepalivePromptKeywords(
+          [
+            ...(existing.streamKeepaliveConfig?.promptKeywords || []),
+            ...(incoming.streamKeepaliveConfig?.promptKeywords || []),
+          ],
+          existing.streamKeepaliveConfig?.promptKeywords || [],
+        ),
+      }
+    : existing.streamKeepaliveConfig;
+
+  const mergedMatchRules = {
+    roomIds: [
+      ...new Set([...(existing.matchRules?.roomIds || []), ...(incoming.matchRules?.roomIds || [])]),
+    ],
+    titleKeywords: [
+      ...new Set([
+        ...(existing.matchRules?.titleKeywords || []),
+        ...(incoming.matchRules?.titleKeywords || []),
+      ]),
+    ],
+    urlPatterns: [
+      ...new Set([
+        ...(existing.matchRules?.urlPatterns || []),
+        ...(incoming.matchRules?.urlPatterns || []),
+      ]),
+    ],
+  };
+
+  if (filterActive) {
+    return {
+      ...existing,
+      name: incoming.name || existing.name,
+      matchRules: mergedMatchRules,
+      faqs,
+      products,
+      knowledgeDocs,
+      scripts,
+      warmups,
+      reminders,
+      filterConfig,
+      idleWarmupConfig,
+      streamKeepaliveConfig,
+    };
+  }
 
   return {
     ...existing,
     ...incoming,
     id: existing.id,
-    matchRules: {
-      roomIds: [
-        ...new Set([...(existing.matchRules?.roomIds || []), ...(incoming.matchRules?.roomIds || [])]),
-      ],
-      titleKeywords: [
-        ...new Set([
-          ...(existing.matchRules?.titleKeywords || []),
-          ...(incoming.matchRules?.titleKeywords || []),
-        ]),
-      ],
-      urlPatterns: [
-        ...new Set([
-          ...(existing.matchRules?.urlPatterns || []),
-          ...(incoming.matchRules?.urlPatterns || []),
-        ]),
-      ],
-    },
-    faqs: faqRes.merged,
-    products: prodRes.merged,
-    knowledgeDocs: docRes.merged,
-    scripts: scRes.merged,
-    warmups: wRes.merged,
-    reminders: remRes.merged,
-    filterConfig: filterRes.merged,
-    idleWarmupConfig: { ...existing.idleWarmupConfig, ...(incoming.idleWarmupConfig || {}) },
-    streamKeepaliveConfig: {
-      ...existing.streamKeepaliveConfig,
-      ...(incoming.streamKeepaliveConfig || {}),
-    },
+    matchRules: mergedMatchRules,
+    faqs,
+    products,
+    knowledgeDocs,
+    scripts,
+    warmups,
+    reminders,
+    filterConfig,
+    idleWarmupConfig,
+    streamKeepaliveConfig,
     llmOverride: {
       ...existing.llmOverride,
       ...(incoming.llmOverride || {}),
     },
   };
+}
+
+function overwriteStoreScopedFields(
+  existing: StoreProfile,
+  incoming: StoreProfile,
+  scopedFilter: Set<ConfigBundleSectionKey>,
+): StoreProfile {
+  return {
+    ...existing,
+    name: incoming.name || existing.name,
+    faqs: scopedFilter.has('faqs') ? cloneJson(incoming.faqs || []) : existing.faqs,
+    products: scopedFilter.has('products') ? cloneJson(incoming.products || []) : existing.products,
+    knowledgeDocs: scopedFilter.has('knowledgeDocs')
+      ? cloneJson(incoming.knowledgeDocs || [])
+      : existing.knowledgeDocs,
+    scripts: scopedFilter.has('scripts') ? cloneJson(incoming.scripts || []) : existing.scripts,
+    warmups: scopedFilter.has('warmups') ? cloneJson(incoming.warmups || []) : existing.warmups,
+    reminders: scopedFilter.has('reminders')
+      ? cloneJson(incoming.reminders || [])
+      : existing.reminders,
+    filterConfig:
+      scopedFilter.has('filterConfig') && incoming.filterConfig
+        ? cloneJson(incoming.filterConfig)
+        : existing.filterConfig,
+    idleWarmupConfig:
+      scopedFilter.has('idleWarmupConfig') && incoming.idleWarmupConfig
+        ? cloneJson(incoming.idleWarmupConfig)
+        : existing.idleWarmupConfig,
+    streamKeepaliveConfig:
+      scopedFilter.has('streamKeepaliveConfig') && incoming.streamKeepaliveConfig
+        ? cloneJson(incoming.streamKeepaliveConfig)
+        : existing.streamKeepaliveConfig,
+  };
+}
+
+function buildScopedStorePreview(
+  section: ConfigBundleSectionKey,
+  prevStore: StoreProfile | undefined,
+  incStore: StoreProfile | undefined,
+  mode: ConfigBundleImportMode,
+): ConfigBundleSectionPreview | null {
+  const label = getSectionLabel(section);
+  switch (section) {
+    case 'faqs': {
+      const prev = prevStore?.faqs || [];
+      const inc = incStore?.faqs || [];
+      if (mode === 'overwrite') {
+        return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: inc.length, updatedCount: 0, mode };
+      }
+      const res = mergeArrayByKey(prev, inc, (x) => normalizeText(x.question));
+      return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: res.addedCount, updatedCount: res.updatedCount, mode };
+    }
+    case 'products': {
+      const prev = prevStore?.products || [];
+      const inc = incStore?.products || [];
+      if (mode === 'overwrite') {
+        return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: inc.length, updatedCount: 0, mode };
+      }
+      const res = mergeArrayByKey(prev, inc, (x) => `${normalizeText(x.linkNo)}::${normalizeText(x.name)}`);
+      return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: res.addedCount, updatedCount: res.updatedCount, mode };
+    }
+    case 'knowledgeDocs': {
+      const prev = prevStore?.knowledgeDocs || [];
+      const inc = incStore?.knowledgeDocs || [];
+      if (mode === 'overwrite') {
+        return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: inc.length, updatedCount: 0, mode };
+      }
+      const res = mergeArrayByKey(prev, inc, (x) => normalizeText(x.title));
+      return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: res.addedCount, updatedCount: res.updatedCount, mode };
+    }
+    case 'warmups': {
+      const prev = prevStore?.warmups || [];
+      const inc = incStore?.warmups || [];
+      if (mode === 'overwrite') {
+        return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: inc.length, updatedCount: 0, mode };
+      }
+      const res = mergeArrayByKey(prev, inc, (x) => normalizeText(x.text));
+      return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: res.addedCount, updatedCount: res.updatedCount, mode };
+    }
+    case 'scripts': {
+      const prev = prevStore?.scripts || [];
+      const inc = incStore?.scripts || [];
+      if (mode === 'overwrite') {
+        return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: inc.length, updatedCount: 0, mode };
+      }
+      const res = mergeArrayByKey(prev, inc, (x) => `${normalizeText(x.category)}::${normalizeText(x.title)}`);
+      return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: res.addedCount, updatedCount: res.updatedCount, mode };
+    }
+    case 'reminders': {
+      const prev = prevStore?.reminders || [];
+      const inc = incStore?.reminders || [];
+      if (mode === 'overwrite') {
+        return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: inc.length, updatedCount: 0, mode };
+      }
+      const res = mergeArrayByKey(prev, inc, (x) => normalizeText(x.title));
+      return { section, label, existingCount: prev.length, incomingCount: inc.length, addedCount: res.addedCount, updatedCount: res.updatedCount, mode };
+    }
+    case 'filterConfig': {
+      const prevCount = prevStore?.filterConfig?.blockRules?.length || 0;
+      const incCfg = incStore?.filterConfig;
+      if (!incCfg) return null;
+      const incCount = (incCfg.blockRules || []).length;
+      if (mode === 'overwrite') {
+        return { section, label, existingCount: prevCount, incomingCount: incCount, addedCount: incCount, updatedCount: 1, mode };
+      }
+      const res = prevStore?.filterConfig
+        ? mergeFilterConfig(prevStore.filterConfig, incCfg)
+        : { addedCount: incCount, updatedCount: 1 };
+      return { section, label, existingCount: prevCount, incomingCount: incCount, addedCount: res.addedCount, updatedCount: res.updatedCount, mode };
+    }
+    case 'idleWarmupConfig': {
+      if (!incStore?.idleWarmupConfig) return null;
+      return { section, label, existingCount: 1, incomingCount: 1, addedCount: 0, updatedCount: 1, mode };
+    }
+    case 'streamKeepaliveConfig': {
+      if (!incStore?.streamKeepaliveConfig) return null;
+      return { section, label, existingCount: 1, incomingCount: 1, addedCount: 0, updatedCount: 1, mode };
+    }
+    default:
+      return null;
+  }
 }
 
 function getSectionLabel(key: ConfigBundleSectionKey): string {
@@ -805,23 +974,40 @@ export function applyConfigBundleImport(
   // rather than corrupting whichever sibling store the operator currently has selected.
   const includesStores = selected.includes('stores');
   const hasScopedSection = selected.some((sec) => STORE_SCOPED_SECTIONS.has(sec));
+  const scopedFilter = new Set(selected.filter((s) => STORE_SCOPED_SECTIONS.has(s)));
   const prevActiveStoreId = base.activeStoreId;
   let switchedTargetStore = false;
+  let skipScopedSections = false;
   if (!includesStores && hasScopedSection && base.stores.length > 0) {
     const sourceNameNorm = bundle.sourceStoreName ? normalizeText(bundle.sourceStoreName) : '';
+    const hasSourceStoreHint = Boolean(bundle.data.activeStoreId || sourceNameNorm);
     const targetStore =
       (bundle.data.activeStoreId &&
         base.stores.find((s) => s.id === bundle.data.activeStoreId)) ||
       (sourceNameNorm
         ? base.stores.find((s) => normalizeText(s.name) === sourceNameNorm)
         : undefined);
-    if (targetStore && targetStore.id !== base.activeStoreId) {
-      Object.assign(base, applyStoreToState(base, targetStore.id));
-      switchedTargetStore = true;
+    if (targetStore) {
+      if (targetStore.id !== base.activeStoreId) {
+        Object.assign(base, applyStoreToState(base, targetStore.id));
+        switchedTargetStore = true;
+      }
+    } else if (hasSourceStoreHint) {
+      const onlyStore = base.stores[0];
+      const isNamedNonDefault = !onlyStore.isDefault && onlyStore.id !== 'store_default';
+      if (
+        base.stores.length > 1 ||
+        (isNamedNonDefault && (!sourceNameNorm || normalizeText(onlyStore.name) !== sourceNameNorm))
+      ) {
+        skipScopedSections = true;
+      }
     }
   }
 
   for (const section of selected) {
+    if ((includesStores || skipScopedSections) && STORE_SCOPED_SECTIONS.has(section)) {
+      continue;
+    }
     const label = getSectionLabel(section);
     switch (section) {
       case 'faqs': {
@@ -1170,8 +1356,13 @@ export function applyConfigBundleImport(
       case 'stores': {
         const incStores = bundle.data.stores || [];
         const existingCount = base.stores.length;
-        if (mode === 'overwrite') {
-          const prevActive = base.stores.find((s) => s.id === base.activeStoreId);
+        const prevActive = base.stores.find((s) => s.id === base.activeStoreId);
+        const isPartialScopedOverwrite =
+          mode === 'overwrite' &&
+          scopedFilter.size > 0 &&
+          scopedFilter.size < STORE_SCOPED_SECTIONS.size;
+
+        if (mode === 'overwrite' && !isPartialScopedOverwrite) {
           base.stores = cloneJson(incStores);
           const preserved =
             (prevActive && base.stores.find((s) => s.id === prevActive.id)) ||
@@ -1188,18 +1379,6 @@ export function applyConfigBundleImport(
             base.activeStoreId = bundle.data.activeStoreId;
           } else if (base.stores[0]) {
             base.activeStoreId = base.stores[0].id;
-          }
-          const activeStore = base.stores.find((s) => s.id === base.activeStoreId);
-          if (activeStore) {
-            base.faqs = cloneJson(activeStore.faqs);
-            base.products = cloneJson(activeStore.products);
-            base.knowledgeDocs = cloneJson(activeStore.knowledgeDocs);
-            base.scripts = cloneJson(activeStore.scripts);
-            base.warmups = cloneJson(activeStore.warmups);
-            base.reminders = cloneJson(activeStore.reminders);
-            base.idleWarmupConfig = cloneJson(activeStore.idleWarmupConfig);
-            base.filterConfig = cloneJson(activeStore.filterConfig);
-            base.streamKeepaliveConfig = cloneJson(activeStore.streamKeepaliveConfig);
           }
           previews.push({
             section,
@@ -1220,7 +1399,9 @@ export function applyConfigBundleImport(
               (s) => s.id === incStore.id || normalizeText(s.name) === normalizeText(incStore.name),
             );
             if (idx !== -1) {
-              nextStores[idx] = mergeSingleStore(nextStores[idx], incStore);
+              nextStores[idx] = isPartialScopedOverwrite
+                ? overwriteStoreScopedFields(nextStores[idx], incStore, scopedFilter)
+                : mergeSingleStore(nextStores[idx], incStore, scopedFilter);
               updatedStores += 1;
             } else {
               nextStores.push(cloneJson(incStore));
@@ -1228,17 +1409,21 @@ export function applyConfigBundleImport(
             }
           }
           base.stores = nextStores;
-          const activeStore = base.stores.find((s) => s.id === base.activeStoreId);
-          if (activeStore) {
-            base.faqs = cloneJson(activeStore.faqs);
-            base.products = cloneJson(activeStore.products);
-            base.knowledgeDocs = cloneJson(activeStore.knowledgeDocs);
-            base.scripts = cloneJson(activeStore.scripts);
-            base.warmups = cloneJson(activeStore.warmups);
-            base.reminders = cloneJson(activeStore.reminders);
-            base.idleWarmupConfig = cloneJson(activeStore.idleWarmupConfig);
-            base.filterConfig = cloneJson(activeStore.filterConfig);
-            base.streamKeepaliveConfig = cloneJson(activeStore.streamKeepaliveConfig);
+          const preserved =
+            (prevActive && base.stores.find((s) => s.id === prevActive.id)) ||
+            (prevActive &&
+              base.stores.find(
+                (s) => normalizeText(s.name) === normalizeText(prevActive.name),
+              ));
+          if (preserved) {
+            base.activeStoreId = preserved.id;
+          } else if (
+            bundle.data.activeStoreId &&
+            base.stores.some((s) => s.id === bundle.data.activeStoreId)
+          ) {
+            base.activeStoreId = bundle.data.activeStoreId;
+          } else if (base.stores[0]) {
+            base.activeStoreId = base.stores[0].id;
           }
           previews.push({
             section,
@@ -1251,6 +1436,78 @@ export function applyConfigBundleImport(
           });
           totalAdded += addedStores;
           totalUpdated += updatedStores;
+        }
+
+        const activeStore = base.stores.find((s) => s.id === base.activeStoreId);
+        if (activeStore) {
+          base.faqs = cloneJson(activeStore.faqs);
+          base.products = cloneJson(activeStore.products);
+          base.knowledgeDocs = cloneJson(activeStore.knowledgeDocs);
+          base.scripts = cloneJson(activeStore.scripts);
+          base.warmups = cloneJson(activeStore.warmups);
+          base.reminders = cloneJson(activeStore.reminders);
+          base.idleWarmupConfig = cloneJson(activeStore.idleWarmupConfig);
+          base.filterConfig = cloneJson(activeStore.filterConfig);
+          base.streamKeepaliveConfig = cloneJson(activeStore.streamKeepaliveConfig);
+          if (!selected.includes('llmPrompts') && activeStore.llmOverride) {
+            base.llmConfig = {
+              ...base.llmConfig,
+              systemPrompt: activeStore.llmOverride.systemPrompt,
+              warmupSystemPrompt: activeStore.llmOverride.warmupSystemPrompt,
+              userPromptTemplate: activeStore.llmOverride.userPromptTemplate,
+              warmupUserPromptTemplate: activeStore.llmOverride.warmupUserPromptTemplate,
+              promptVariables: [
+                ...(activeStore.llmOverride.promptVariables || DEFAULT_PROMPT_VARIABLES),
+              ],
+              forbiddenPhrases: Array.isArray(activeStore.llmOverride.forbiddenPhrases)
+                ? [...activeStore.llmOverride.forbiddenPhrases]
+                : base.llmConfig.forbiddenPhrases,
+              aiMemories: Array.isArray(activeStore.llmOverride.aiMemories)
+                ? sanitizeAiMemories(activeStore.llmOverride.aiMemories)
+                : sanitizeAiMemories(base.llmConfig.aiMemories),
+              promptCacheOptimized:
+                typeof activeStore.llmOverride.promptCacheOptimized === 'boolean'
+                  ? activeStore.llmOverride.promptCacheOptimized
+                  : base.llmConfig.promptCacheOptimized !== false,
+              smartProductFilterEnabled:
+                typeof activeStore.llmOverride.smartProductFilterEnabled === 'boolean'
+                  ? activeStore.llmOverride.smartProductFilterEnabled
+                  : base.llmConfig.smartProductFilterEnabled !== false,
+              maxProductsInPrompt:
+                typeof activeStore.llmOverride.maxProductsInPrompt === 'number'
+                  ? Math.max(
+                      1,
+                      Math.min(20, Math.round(activeStore.llmOverride.maxProductsInPrompt)),
+                    )
+                  : Math.max(1, Math.min(20, Math.round(base.llmConfig.maxProductsInPrompt ?? 5))),
+              maxReplyChars: activeStore.llmOverride.maxReplyChars,
+              temperature: activeStore.llmOverride.temperature,
+              autoDraftMode: activeStore.llmOverride.autoDraftMode,
+              autoDraftUnmatched: activeStore.llmOverride.autoDraftUnmatched,
+              autoPrefillAiReply: activeStore.llmOverride.autoPrefillAiReply,
+              contextWindowSize: activeStore.llmOverride.contextWindowSize,
+              autoDraftCooldownMs: activeStore.llmOverride.autoDraftCooldownMs,
+            };
+          }
+        }
+
+        if (scopedFilter.size > 0) {
+          const matchedIncStore = activeStore
+            ? incStores.find(
+                (s) =>
+                  s.id === activeStore.id ||
+                  normalizeText(s.name) === normalizeText(activeStore.name),
+              )
+            : incStores.find((s) => s.id === bundle.data.activeStoreId) || incStores[0];
+          for (const scopedSec of selected) {
+            if (!STORE_SCOPED_SECTIONS.has(scopedSec)) continue;
+            const p = buildScopedStorePreview(scopedSec, prevActive, matchedIncStore, mode);
+            if (p) {
+              previews.push(p);
+              totalAdded += p.addedCount;
+              totalUpdated += p.updatedCount;
+            }
+          }
         }
         break;
       }
@@ -1265,11 +1522,14 @@ export function applyConfigBundleImport(
   ) {
     nextState = applyStoreToState(nextState, prevActiveStoreId);
   }
+  const appliedSections = skipScopedSections
+    ? selected.filter((s) => !STORE_SCOPED_SECTIONS.has(s))
+    : selected;
   return {
     nextState,
     summary: {
       mode,
-      appliedSections: selected,
+      appliedSections,
       totalAdded,
       totalUpdated,
       previews,

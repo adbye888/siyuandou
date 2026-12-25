@@ -672,7 +672,11 @@ export function createAppServer(options: ServerOptions = {}) {
       }
 
       if (pathname === '/api/cloud/sync-now' && req.method === 'POST') {
-        const resSync = await cloudBridge.syncNow(true);
+        const body = await readJsonBody<{ forceOverwrite?: boolean }>(req);
+        const resSync = await cloudBridge.syncNow(
+          true,
+          body.forceOverwrite ? 'overwrite' : undefined,
+        );
         sendJson(res, resSync.ok ? 200 : 400, { ...resSync, status: cloudBridge.getStatus() });
         return;
       }

@@ -66,6 +66,7 @@ export function RemoteControlView({
   const [kpiTargets, setKpiTargets] = useState<KpiTargetsConfig>(DEFAULT_KPI_TARGETS);
   const [noticeText, setNoticeText] = useState('');
   const [pushMode, setPushMode] = useState<ConfigBundleImportMode>('merge');
+  const [deletionSyncHint, setDeletionSyncHint] = useState(false);
   const [confirmModal, setConfirmModal] = useState<ConfirmActionRequest | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [pushSections, setPushSections] = useState<ConfigBundleSectionKey[]>(
@@ -309,18 +310,27 @@ export function RemoteControlView({
 
   const handleCommitState = async (
     nextState: AssistantStateBundle,
-    options: { pushImmediately?: boolean; successMessage?: string } = {},
+    options: {
+      pushImmediately?: boolean;
+      successMessage?: string;
+      pushModeOverride?: ConfigBundleImportMode;
+      pushSectionsOverride?: ConfigBundleSectionKey[];
+      isDeletion?: boolean;
+    } = {},
   ): Promise<boolean> => {
     latestStateRef.current = nextState;
     setState(nextState);
     setAutoSaving(true);
     const pushNow = Boolean(options.pushImmediately);
+    const effectivePushMode = options.pushModeOverride || pushMode;
     const effectivePushSections =
-      section === 'remote_dispatch'
-        ? pushSections.length
-          ? pushSections
-          : ALL_BUNDLE_SECTION_KEYS
-        : ALL_BUNDLE_SECTION_KEYS;
+      options.pushSectionsOverride && options.pushSectionsOverride.length > 0
+        ? options.pushSectionsOverride
+        : section === 'remote_dispatch'
+          ? pushSections.length
+            ? pushSections
+            : ALL_BUNDLE_SECTION_KEYS
+          : ALL_BUNDLE_SECTION_KEYS;
 
     const runSave = async (): Promise<boolean> => {
       try {
@@ -330,7 +340,7 @@ export function RemoteControlView({
           notice: noticeText.trim() || undefined,
           pushImmediately: pushNow,
           pushSections: effectivePushSections,
-          pushMode,
+          pushMode: effectivePushMode,
           targetUserIds: targetUserIds.length ? targetUserIds : undefined,
         });
         if (res.ok) {
@@ -341,11 +351,20 @@ export function RemoteControlView({
             latestStateRef.current = res.state;
             setState(res.state);
           }
+          if (options.isDeletion && effectivePushMode === 'merge') {
+            setDeletionSyncHint(true);
+          } else if (pushNow && effectivePushMode === 'overwrite') {
+            setDeletionSyncHint(false);
+          }
           if (options.successMessage) {
+            const deletionTip =
+              options.isDeletion && effectivePushMode === 'merge' && !pushNow
+                ? '；当前为「增量合并」模式，删除不会自动清除员工本地旧条目，请点上方「覆盖校准下发」清理残留'
+                : '';
             onNotify(
               pushNow
                 ? `${options.successMessage}（已保存 v${res.configVersion} 并实时推送至 ${res.pushedClients} 个在线客户端）`
-                : `${options.successMessage}（已自动保存到服务器 v${res.configVersion}）`,
+                : `${options.successMessage}（已自动保存到服务器 v${res.configVersion}${deletionTip}）`,
             );
           }
           return true;
@@ -370,30 +389,44 @@ export function RemoteControlView({
     return ok;
   };
 
-  const executeSaveGlobal = async (pushImmediately: boolean) => {
+  const executeSaveGlobal = async (
+    pushImmediately: boolean,
+    modeOverride?: ConfigBundleImportMode,
+    sectionsOverride?: ConfigBundleSectionKey[],
+  ) => {
     setSaving(true);
     const targetState = latestStateRef.current || state;
     if (!targetState) {
       setSaving(false);
       return;
     }
+    const effectiveMode = modeOverride || pushMode;
     await handleCommitState(targetState, {
       pushImmediately,
+      pushModeOverride: modeOverride,
+      pushSectionsOverride: sectionsOverride,
       successMessage: pushImmediately
-        ? pushMode === 'overwrite'
-          ? '已保存团队配置并全量覆盖下发'
+        ? effectiveMode === 'overwrite'
+          ? '已保存团队配置并全量覆盖校准下发（保留员工本机 API 密钥）'
           : '已保存团队配置并增量合并下发'
         : '已保存团队配置',
     });
     setSaving(false);
   };
 
-  const handleSaveGlobal = async (pushImmediately: boolean) => {
-    if (pushImmediately && pushMode === 'overwrite') {
+  const handleSaveGlobal = async (
+    pushImmediately: boolean,
+    modeOverride?: ConfigBundleImportMode,
+    sectionsOverride?: ConfigBundleSectionKey[],
+  ) => {
+    const effectiveMode = modeOverride || pushMode;
+    if (pushImmediately && effectiveMode === 'overwrite') {
       const effectiveSecs =
-        section === 'remote_dispatch' && pushSections.length
-          ? pushSections
-          : ALL_BUNDLE_SECTION_KEYS;
+        sectionsOverride && sectionsOverride.length > 0
+          ? sectionsOverride
+          : section === 'remote_dispatch' && pushSections.length
+            ? pushSections
+            : ALL_BUNDLE_SECTION_KEYS;
       const secLabels = CONFIG_BUNDLE_SECTIONS.filter((s) => effectiveSecs.includes(s.key)).map(
         (s) => s.label,
       );
@@ -405,22 +438,22 @@ export function RemoteControlView({
               .join('、')
           : '全部在线员工';
       setConfirmModal({
-        title: '确认全量覆盖推送给员工？',
-        subtitle: '覆盖推送将替换客户端对应模块，默认推荐使用「增量合并」',
+        title: '确认全量覆盖校准推送给员工？',
+        subtitle: '覆盖推送将替换客户端对应模块，彻底清理已删除或串店残留的旧话术（保留员工本机 API 密钥）',
         warning:
-          '你当前选择了「全量覆盖」模式：下发后会直接用后台配置覆盖目标员工插件内的选中设置与资料库，员工本地独有条目将被清空。',
+          '本次将以「全量覆盖」模式立即下发：目标员工插件内的选中设置与资料库将按云端最新数据校准替换，员工本地独有或已删除残留条目将被清空。',
         details: [
           `影响目标：${targetNames}`,
           `覆盖模块：${secLabels.join('、')}`,
-          '若只需补充新话术/新参数且保留员工原有设置，请取消并改选「增量合并」',
+          '若只需补充新话术且保留员工原有条目，请取消并改用「增量合并」下发',
         ],
-        ackLabel: '我已确认本次需要覆盖目标员工的设置与资料库',
-        confirmLabel: '确认覆盖并立即下发',
+        ackLabel: '我已确认本次需要覆盖校准目标员工的设置与资料库',
+        confirmLabel: '确认覆盖校准并下发',
         cancelLabel: '取消（建议改用增量）',
         onConfirm: async () => {
           setConfirmBusy(true);
           try {
-            await executeSaveGlobal(true);
+            await executeSaveGlobal(true, modeOverride, sectionsOverride);
           } finally {
             setConfirmBusy(false);
           }
@@ -428,7 +461,7 @@ export function RemoteControlView({
       });
       return;
     }
-    await executeSaveGlobal(pushImmediately);
+    await executeSaveGlobal(pushImmediately, modeOverride, sectionsOverride);
   };
 
   const executeSaveUserOverride = async () => {
@@ -667,9 +700,54 @@ export function RemoteControlView({
             >
               {saving ? '处理中...' : '保存并立即远程下发给员工'}
             </button>
+            <button
+              className="btn amber"
+              disabled={saving || autoSaving}
+              title="按云端全部配置覆盖校准员工端，彻底清理已删除或串店残留的旧话术（保留员工本机 API 密钥）"
+              onClick={() => void handleSaveGlobal(true, 'overwrite', ALL_BUNDLE_SECTION_KEYS)}
+            >
+              覆盖校准下发（清员工旧残留）
+            </button>
           </div>
         )}
       </div>
+
+      {deletionSyncHint && pushMode === 'merge' && (
+        <div
+          className="card"
+          style={{
+            borderColor: 'rgba(245, 158, 11, 0.5)',
+            background: 'rgba(245, 158, 11, 0.08)',
+            padding: '8px 12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ fontSize: 12.5 }}>
+            ⚠️ 提示：你刚刚删除了配置条目，当前下发模式为「增量合并」。删除操作需要执行「覆盖校准下发」才能同步移除员工本地缓存中的已删旧话术。
+          </span>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn amber"
+              disabled={saving || autoSaving}
+              onClick={() => void handleSaveGlobal(true, 'overwrite', ALL_BUNDLE_SECTION_KEYS)}
+            >
+              覆盖校准下发（清员工旧残留）
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setDeletionSyncHint(false)}
+            >
+              知道了
+            </button>
+          </div>
+        </div>
+      )}
 
       {section === 'knowledge' && (
         <KnowledgeLibraryEditor

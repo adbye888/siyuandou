@@ -20,6 +20,8 @@ import {
   WARMUP_CATEGORY_OPTIONS,
   type AssistantStateBundle,
   type BuiltinStorePresetKey,
+  type ConfigBundleImportMode,
+  type ConfigBundleSectionKey,
   type FaqItem,
   type KnowledgeDocItem,
   type LiveProductAnalyticsItem,
@@ -57,7 +59,13 @@ interface KnowledgeLibraryEditorProps {
   onChangeState: (next: AssistantStateBundle) => void;
   onCommitState?: (
     next: AssistantStateBundle,
-    options?: { pushImmediately?: boolean; successMessage?: string },
+    options?: {
+      pushImmediately?: boolean;
+      successMessage?: string;
+      pushModeOverride?: ConfigBundleImportMode;
+      pushSectionsOverride?: ConfigBundleSectionKey[];
+      isDeletion?: boolean;
+    },
   ) => Promise<boolean>;
   saving?: boolean;
   onOpenDailyDigest?: () => void;
@@ -300,7 +308,13 @@ export function KnowledgeLibraryEditor({
 
   const commitState = async (
     nextState: AssistantStateBundle,
-    options: { pushImmediately?: boolean; successMessage?: string } = {},
+    options: {
+      pushImmediately?: boolean;
+      successMessage?: string;
+      pushModeOverride?: ConfigBundleImportMode;
+      pushSectionsOverride?: ConfigBundleSectionKey[];
+      isDeletion?: boolean;
+    } = {},
   ): Promise<boolean> => {
     if (onCommitState) {
       return onCommitState(nextState, options);
@@ -595,8 +609,8 @@ export function KnowledgeLibraryEditor({
       warning: `会用预设话术库「${preset.label}」直接覆盖当前店铺「${activeStoreName}」的商品链接参数、知识库、FAQ、暖场与该店 AI 提示词。`,
       details: [
         `目标店铺：${activeStoreName}`,
-        '受影响模块：商品链接参数、通用知识库、FAQ 问答库、暖场话术库、AI 提示词',
-        '提示：该操作只更新云端配置，默认不会自动覆盖员工本地独有条目',
+        '受影响模块：商品链接参数、通用知识库、FAQ 问答库、暖场话术库、快捷话术、AI 提示词',
+        '同步方式：保存后将立即覆盖下发上述模块给在线员工（保留员工本机 API 密钥及其他店铺资料）',
       ],
       ackLabel: `我已知晓将覆盖「${activeStoreName}」当前资料库，确认套用`,
       confirmLabel: '确认覆盖套用',
@@ -608,6 +622,17 @@ export function KnowledgeLibraryEditor({
         setEditingWarmup(null);
         setNewProd(emptyProductDraft(suggestNextLinkNo(nextState.products)));
         void commitState(nextState, {
+          pushImmediately: true,
+          pushModeOverride: 'overwrite',
+          pushSectionsOverride: [
+            'products',
+            'knowledgeDocs',
+            'faqs',
+            'warmups',
+            'scripts',
+            'llmPrompts',
+            'stores',
+          ],
           successMessage: `已将「${preset.label}」套用到当前店铺「${activeStoreName}」`,
         });
       },
@@ -623,7 +648,8 @@ export function KnowledgeLibraryEditor({
       warning: `将用「${preset.label}」的真实买家简短暖场话术（5-16字）覆盖替换「${activeStoreName}」现有暖场列表。`,
       details: [
         `目标店铺：${activeStoreName}`,
-        '受影响模块：仅暖场话术库（商品参数、知识库、FAQ、AI 提示词保持不变）',
+        '受影响模块：仅暖场话术库（商品参数、知识库、FAQ、AI 提示词与本机 API 密钥保持不变）',
+        '同步方式：保存后将立即覆盖下发暖场话术库给在线员工，清理旧暖场残留',
       ],
       ackLabel: `我已知晓将替换「${activeStoreName}」暖场话术库，确认执行`,
       confirmLabel: '确认替换暖场库',
@@ -631,6 +657,9 @@ export function KnowledgeLibraryEditor({
         const nextState = applyBuiltinWarmupsOnlyToState(state, selectedPresetKey);
         setEditingWarmup(null);
         void commitState(nextState, {
+          pushImmediately: true,
+          pushModeOverride: 'overwrite',
+          pushSectionsOverride: ['warmups', 'stores'],
           successMessage: `已为「${activeStoreName}」套用真实买家简短暖场库（共 ${nextState.warmups.length} 条）`,
         });
       },
@@ -1472,7 +1501,7 @@ export function KnowledgeLibraryEditor({
                               ...state,
                               products: state.products.filter((x) => x.id !== prod.id),
                             },
-                            { successMessage: `已删除「${prod.linkNo || prod.name}」` },
+                            { successMessage: `已删除「${prod.linkNo || prod.name}」`, isDeletion: true },
                           )
                         }
                       >
@@ -1791,7 +1820,7 @@ export function KnowledgeLibraryEditor({
                               ...state,
                               knowledgeDocs: state.knowledgeDocs.filter((d) => d.id !== doc.id),
                             },
-                            { successMessage: `已删除知识「${doc.title}」` },
+                            { successMessage: `已删除知识「${doc.title}」`, isDeletion: true },
                           )
                         }
                       >
@@ -2038,7 +2067,7 @@ export function KnowledgeLibraryEditor({
                               ...state,
                               faqs: state.faqs.filter((f) => f.id !== faq.id),
                             },
-                            { successMessage: '已删除 FAQ 条目' },
+                            { successMessage: '已删除 FAQ 条目', isDeletion: true },
                           )
                         }
                       >
@@ -2241,7 +2270,7 @@ export function KnowledgeLibraryEditor({
                               ...state,
                               warmups: state.warmups.filter((x) => x.id !== w.id),
                             },
-                            { successMessage: '已删除暖场话术' },
+                            { successMessage: '已删除暖场话术', isDeletion: true },
                           )
                         }
                       >

@@ -1813,6 +1813,197 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(updatedZhenlin?.warmups[0].text).toBe('振林局部更新 暖场话术 1');
   });
 
+  it('prevents cross-store leakage when stores precedes store-scoped sections in both merge and overwrite modes', () => {
+    const storeJiaoshe = createStoreProfile({ id: 'store_jiaoshe', name: '蕉舍旗舰店' });
+    storeJiaoshe.warmups = [
+      { id: 'js_w_1', category: '暖场', text: '蕉舍衣帽架几号链接承重多少？', enabled: true },
+    ];
+    storeJiaoshe.faqs = [
+      {
+        id: 'js_f_1',
+        category: '售后',
+        question: '蕉舍衣帽架包邮吗',
+        keywords: ['衣帽架', '包邮'],
+        answer: '蕉舍全国大部分地区顺丰包邮',
+        enabled: true,
+      },
+    ];
+    storeJiaoshe.scripts = [
+      { id: 'js_s_1', category: '欢迎', title: '蕉舍欢迎语', content: '欢迎来到蕉舍衣帽架直播间', enabled: true },
+    ];
+
+    const storeZhenlin = createStoreProfile({ id: 'store_zhenlin', name: '振林家具旗舰店' });
+    storeZhenlin.warmups = [
+      { id: 'zl_w_1', category: '暖场', text: '矮柜在几号链接？和2号链接怎么选？', enabled: true },
+    ];
+    storeZhenlin.faqs = [
+      {
+        id: 'zl_f_1',
+        category: '选款',
+        question: '振林矮柜尺寸多少',
+        keywords: ['矮柜', '尺寸'],
+        answer: '振林矮柜长120高85',
+        enabled: true,
+      },
+    ];
+    storeZhenlin.scripts = [
+      { id: 'zl_s_1', category: '卖点', title: '振林矮柜卖点', content: '振林纯实木矮柜加厚背板', enabled: true },
+    ];
+
+    const client = normalizeStateBundle({
+      ...createDefaultStateBundle(),
+      stores: [storeJiaoshe, storeZhenlin],
+      activeStoreId: 'store_jiaoshe',
+      warmups: storeJiaoshe.warmups,
+      faqs: storeJiaoshe.faqs,
+      scripts: storeJiaoshe.scripts,
+    });
+
+    const server = normalizeStateBundle({
+      ...createDefaultStateBundle(),
+      stores: [storeJiaoshe, storeZhenlin],
+      activeStoreId: 'store_zhenlin',
+      warmups: storeZhenlin.warmups,
+      faqs: storeZhenlin.faqs,
+      scripts: storeZhenlin.scripts,
+    });
+
+    const bundle = exportConfigBundle(server, {
+      sections: ['stores', 'warmups', 'faqs', 'scripts'],
+    });
+
+    for (const mode of ['merge', 'overwrite'] as const) {
+      const res = applyConfigBundleImport(client, bundle, { mode });
+      expect(res.nextState.activeStoreId).toBe('store_jiaoshe');
+      expect(res.nextState.warmups.some((w) => w.text.includes('矮柜在几号链接'))).toBe(false);
+      expect(res.nextState.faqs.some((f) => f.question.includes('振林矮柜'))).toBe(false);
+      expect(res.nextState.scripts.some((s) => s.title.includes('振林矮柜'))).toBe(false);
+
+      const savedJiaoshe = res.nextState.stores.find((s) => s.id === 'store_jiaoshe');
+      expect(savedJiaoshe?.warmups.some((w) => w.text.includes('矮柜在几号链接'))).toBe(false);
+      expect(savedJiaoshe?.faqs.some((f) => f.question.includes('振林矮柜'))).toBe(false);
+      expect(savedJiaoshe?.scripts.some((s) => s.title.includes('振林矮柜'))).toBe(false);
+    }
+  });
+
+  it('overwrites only selected scoped section across stores without wiping untouched store fields or local API keys', () => {
+    const mkWarmups = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `${prefix}_${idx + 1}`,
+        category: '暖场',
+        text: `${prefix} 暖场 ${idx + 1}`,
+        enabled: true,
+      }));
+
+    const clientJiaoshe = createStoreProfile({ id: 'store_jiaoshe', name: '蕉舍旗舰店' });
+    clientJiaoshe.warmups = mkWarmups('蕉舍旧污染', 42);
+    clientJiaoshe.products = [
+      {
+        id: 'js_p_1',
+        linkNo: '1号',
+        name: '蕉舍实木衣帽架',
+        specs: '高170cm',
+        priceInfo: '399元',
+        shippingInfo: '顺丰包邮',
+        sellingPoints: '稳固实木',
+        enabled: true,
+      },
+    ];
+    clientJiaoshe.faqs = [
+      { id: 'js_f_1', category: '售后', question: '蕉舍保修几年', keywords: ['保修'], answer: '三年质保', enabled: true },
+    ];
+    clientJiaoshe.knowledgeDocs = [
+      { id: 'js_d_1', category: '工艺', title: '蕉舍北美黑胡桃工艺', tags: ['工艺'], content: '环保木蜡油', enabled: true },
+    ];
+
+    const client = normalizeStateBundle({
+      ...createDefaultStateBundle(),
+      stores: [clientJiaoshe],
+      activeStoreId: 'store_jiaoshe',
+      warmups: clientJiaoshe.warmups,
+      products: clientJiaoshe.products,
+      faqs: clientJiaoshe.faqs,
+      knowledgeDocs: clientJiaoshe.knowledgeDocs,
+    });
+    client.llmProfiles[0].apiKey = 'sk-local-secret-keep';
+    client.llmConfig.apiKey = 'sk-local-secret-keep';
+
+    const serverJiaoshe = {
+      ...clientJiaoshe,
+      warmups: mkWarmups('蕉舍干净', 24),
+      products: [],
+      faqs: [],
+      knowledgeDocs: [],
+    };
+    const server = normalizeStateBundle({
+      ...createDefaultStateBundle(),
+      stores: [serverJiaoshe],
+      activeStoreId: 'store_jiaoshe',
+      warmups: serverJiaoshe.warmups,
+      products: [],
+      faqs: [],
+      knowledgeDocs: [],
+    });
+
+    const bundle = exportConfigBundle(server, {
+      sections: ['warmups', 'stores'],
+      includeApiKeys: false,
+    });
+
+    const res = applyConfigBundleImport(client, bundle, {
+      mode: 'overwrite',
+      preserveLocalApiKeys: true,
+    });
+
+    expect(res.nextState.activeStoreId).toBe('store_jiaoshe');
+    expect(res.nextState.warmups).toHaveLength(24);
+    expect(res.nextState.warmups[0].text).toBe('蕉舍干净 暖场 1');
+    expect(res.nextState.products).toHaveLength(1);
+    expect(res.nextState.products[0].name).toBe('蕉舍实木衣帽架');
+    expect(res.nextState.faqs).toHaveLength(1);
+    expect(res.nextState.faqs[0].question).toBe('蕉舍保修几年');
+    expect(res.nextState.knowledgeDocs).toHaveLength(1);
+    expect(res.nextState.knowledgeDocs[0].title).toBe('蕉舍北美黑胡桃工艺');
+    expect(res.nextState.llmProfiles[0].apiKey).toBe('sk-local-secret-keep');
+    expect(res.nextState.llmConfig.apiKey).toBe('sk-local-secret-keep');
+  });
+
+  it('skips store-scoped sections without stores when source store does not exist on named client store', () => {
+    const storeJiaoshe = createStoreProfile({ id: 'store_jiaoshe', name: '蕉舍旗舰店' });
+    storeJiaoshe.warmups = [
+      { id: 'js_w_1', category: '暖场', text: '蕉舍衣帽架承重测试', enabled: true },
+    ];
+    const client = normalizeStateBundle({
+      ...createDefaultStateBundle(),
+      stores: [storeJiaoshe],
+      activeStoreId: 'store_jiaoshe',
+      warmups: storeJiaoshe.warmups,
+    });
+
+    const storeZhenlin = createStoreProfile({ id: 'store_zhenlin', name: '振林家具旗舰店' });
+    storeZhenlin.warmups = [
+      { id: 'zl_w_1', category: '暖场', text: '矮柜在几号链接？和2号链接怎么选？', enabled: true },
+    ];
+    const server = normalizeStateBundle({
+      ...createDefaultStateBundle(),
+      stores: [storeZhenlin],
+      activeStoreId: 'store_zhenlin',
+      warmups: storeZhenlin.warmups,
+    });
+
+    const partialZhenlinBundle = exportConfigBundle(server, {
+      sections: ['warmups'],
+    });
+
+    for (const mode of ['merge', 'overwrite'] as const) {
+      const res = applyConfigBundleImport(client, partialZhenlinBundle, { mode });
+      expect(res.nextState.activeStoreId).toBe('store_jiaoshe');
+      expect(res.nextState.warmups).toHaveLength(1);
+      expect(res.nextState.warmups[0].text).toBe('蕉舍衣帽架承重测试');
+      expect(res.nextState.stores[0].warmups).toHaveLength(1);
+    }
+  });
+
   it('recognizes real fulfillment/contextual buyer messages for Auto-AI while filtering trivial acknowledgements', () => {
     // 1. Expanded question keywords cover stock/warehouse/origin inquiries seen in live streams
     expect(detectQuestion('有现货就行')).toBe(true);

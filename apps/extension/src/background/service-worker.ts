@@ -835,7 +835,10 @@ async function uploadLiveMetricsToCloud(payload: {
   }
 }
 
-async function syncFromCloud(forceApply = false): Promise<{ ok: boolean; error?: string; state?: AssistantStateBundle }> {
+async function syncFromCloud(
+  forceApply = false,
+  modeOverride?: ConfigBundleImportMode,
+): Promise<{ ok: boolean; error?: string; state?: AssistantStateBundle }> {
   const st = await getState();
   const auth = await getCloudAuth();
   const base = (st.cloudConfig?.serverUrl || '').trim().replace(/\/+$/, '');
@@ -869,7 +872,7 @@ async function syncFromCloud(forceApply = false): Promise<{ ok: boolean; error?:
     if (forceApply || serverVer !== localVer) {
       const saved = await applyRemoteCloudConfig({
         configVersion: serverVer,
-        mode: data.mode || 'overwrite',
+        mode: modeOverride || data.mode || 'overwrite',
         bundle: data.bundle,
         forceRoleMode: data.forceRoleMode,
         assignedStoreId: data.assignedStoreId,
@@ -3954,11 +3957,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'CLOUD_SYNC_NOW') {
+      const forceOverwrite = Boolean(
+        (payload as { forceOverwrite?: boolean } | undefined)?.forceOverwrite,
+      );
       const st = await getState();
       if (st.mode === 'bridge') {
         const localBase = (st.serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
         try {
-          const resp = await fetch(`${localBase}/api/cloud/sync-now`, { method: 'POST' });
+          const resp = await fetch(`${localBase}/api/cloud/sync-now`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ forceOverwrite }),
+          });
           const data = (await resp.json()) as {
             ok: boolean;
             status: CloudClientStatus;
@@ -3973,7 +3983,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         return;
       }
-      const res = await syncFromCloud(true);
+      const res = await syncFromCloud(true, forceOverwrite ? 'overwrite' : undefined);
       sendResponse({ ...res, status: await computeExtCloudStatus() });
       return;
     }

@@ -285,6 +285,41 @@ function SidePanelApp() {
 
   const notify = (msg: string, err = false) => setToast({ msg, err });
 
+  const handleCloudOverwriteCalibration = async () => {
+    setCloudBusy(true);
+    try {
+      const res = await sendMessage<{
+        ok: boolean;
+        status?: CloudClientStatus;
+        state?: AssistantStateBundle;
+        error?: string;
+      }>('CLOUD_SYNC_NOW', { forceOverwrite: true });
+      if (res?.ok) {
+        if (res.status) setCloudStatus(res.status);
+        if (res.state) {
+          setState(res.state);
+          setWarmupList(
+            pickWarmupSuggestions(
+              res.state.warmups,
+              res.state.faqs,
+              [],
+              3,
+              res.state.idleWarmupConfig.activeWarmupGroup,
+              explainingLinkNo,
+            ),
+          );
+          notify(`已按云端最新数据覆盖校准（当前暖场 ${res.state.warmups.length} 条）`);
+        } else {
+          notify('已按云端最新数据覆盖校准');
+        }
+      } else {
+        notify(res?.error || '覆盖校准失败', true);
+      }
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
   useEffect(() => {
     document.title = APP_FULL_TITLE;
   }, []);
@@ -2481,7 +2516,19 @@ function SidePanelApp() {
             ))}
 
             <div className="sp-card">
-              <strong>暖场问题库管理 ({state.warmups.length})</strong>
+              <div className="sp-between">
+                <strong>暖场问题库管理 ({state.warmups.length})</strong>
+                {cloudStatus?.loggedIn && (
+                  <button
+                    className="sp-btn xs amber"
+                    disabled={cloudBusy}
+                    title="按云端最新数据覆盖校准，彻底清理本地已删除或串店残留的旧话术（保留本机API密钥）"
+                    onClick={() => void handleCloudOverwriteCalibration()}
+                  >
+                    {cloudBusy ? '校准中...' : '云端覆盖校准'}
+                  </button>
+                )}
+              </div>
               <div className="sp-row">
                 <input
                   className="sp-input"
@@ -3454,6 +3501,14 @@ function SidePanelApp() {
                       }}
                     >
                       立即拉取
+                    </button>
+                    <button
+                      className="sp-btn amber"
+                      disabled={cloudBusy}
+                      title="按云端最新数据覆盖校准，彻底清理本地已删除或串店残留的旧话术（保留本机API密钥）"
+                      onClick={() => void handleCloudOverwriteCalibration()}
+                    >
+                      {cloudBusy ? '校准中...' : '云端覆盖校准'}
                     </button>
                     <button
                       className="sp-btn danger"
