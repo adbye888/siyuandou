@@ -1360,6 +1360,7 @@ function SidePanelApp() {
                   setAudioRecState((prev) => ({ ...prev, quotaSummary: res.quotaSummary }));
                 }
               }}
+              onNotify={notify}
             />
             <div className="sp-room">
               <span>{roomStatus.connected ? `🟢 ${roomStatus.roomTitle}` : `⚪ ${roomStatus.roomTitle}`}</span>

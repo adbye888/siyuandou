@@ -19,6 +19,43 @@ interface AudioRecorderCardProps {
   onStop: () => Promise<void>;
   onToggleMute: (muted: boolean) => Promise<void>;
   onRefreshQuota: () => Promise<void>;
+  onNotify?: (msg: string, err?: boolean) => void;
+}
+
+function isDouyinLivePageUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === 'douyin.com' || parsed.hostname.endsWith('.douyin.com');
+  } catch {
+    return false;
+  }
+}
+
+function pickDesktopTabAudioStream(): Promise<{
+  streamId: string;
+  error?: string;
+}> {
+  return new Promise((resolve) => {
+    try {
+      chrome.desktopCapture.chooseDesktopMedia(['tab', 'audio'], (streamId, options) => {
+        if (!streamId) {
+          resolve({ streamId: '', error: '已取消选择录制标签页' });
+          return;
+        }
+        if (options?.canRequestAudioTrack === false) {
+          resolve({
+            streamId: '',
+            error: '请在共享弹窗中勾选「同时共享标签页音频」',
+          });
+          return;
+        }
+        resolve({ streamId });
+      });
+    } catch {
+      resolve({ streamId: '', error: '无法打开标签页音频选择器' });
+    }
+  });
 }
 
 function formatRecDuration(totalSec: number): string {
@@ -40,10 +77,15 @@ export function AudioRecorderCard({
   onStop,
   onToggleMute,
   onRefreshQuota,
+  onNotify,
 }: AudioRecorderCardProps) {
   const authorized = canUserRecordLiveAudio(cloudStatus?.user);
   const isActive = recordingState.phase === 'recording' || recordingState.phase === 'starting';
-  const isBusy = recordingState.phase === 'starting' || recordingState.phase === 'stopping';
+  const [pickingStream, setPickingStream] = useState(false);
+  const isBusy =
+    pickingStream ||
+    recordingState.phase === 'starting' ||
+    recordingState.phase === 'stopping';
 
   const [expanded, setExpanded] = useState(false);
   const [mode, setMode] = useState<AudioRecordingMode>(recordingState.mode || 'own_review');
@@ -54,6 +96,26 @@ export function AudioRecorderCard({
     recordingState.competitorLabel || '',
   );
   const [mutedMonitor, setMutedMonitor] = useState<boolean>(recordingState.mutedMonitor);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (recordingState.phase !== 'idle') {
+      if (recordingState.mode) {
+        setMode(recordingState.mode);
+      }
+      if (recordingState.storeId) {
+        setSelectedStoreId(recordingState.storeId);
+      }
+      if (recordingState.competitorLabel !== undefined) {
+        setCompetitorLabel(recordingState.competitorLabel);
+      }
+    }
+  }, [
+    recordingState.phase,
+    recordingState.mode,
+    recordingState.storeId,
+    recordingState.competitorLabel,
+  ]);
 
   useEffect(() => {
     if (!isActive && activeStoreId) {
@@ -92,12 +154,45 @@ export function AudioRecorderCard({
       : null;
 
   const handleStartClick = async () => {
+    setLocalError(null);
+    let preAcquiredStreamId: AudioRecordingStartParams['preAcquiredStreamId'];
+
+    try {
+      let activeUrl = '';
+      if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
+        const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        activeUrl = String(activeTab?.url || '');
+      }
+      if (
+        !isDouyinLivePageUrl(activeUrl) &&
+        typeof chrome !== 'undefined' &&
+        typeof chrome.desktopCapture?.chooseDesktopMedia === 'function'
+      ) {
+        setPickingStream(true);
+        const picked = await pickDesktopTabAudioStream();
+        setPickingStream(false);
+        if (!picked.streamId) {
+          const msg = picked.error || '已取消选择录制标签页';
+          setLocalError(msg);
+          onNotify?.(msg, true);
+          return;
+        }
+        preAcquiredStreamId = {
+          streamId: picked.streamId,
+          mediaSource: 'desktop',
+        };
+      }
+    } catch {
+      setPickingStream(false);
+    }
+
     await onStart({
       mode,
       storeId: mode === 'own_review' ? activeStore?.id : undefined,
       storeName: mode === 'own_review' ? activeStore?.name : undefined,
       competitorLabel: mode === 'competitor_deconstruct' ? competitorLabel.trim() : undefined,
       mutedMonitor,
+      ...(preAcquiredStreamId ? { preAcquiredStreamId } : {}),
     });
   };
 
@@ -249,9 +344,9 @@ export function AudioRecorderCard({
             </div>
           )}
 
-          {(recordingState.lastAlert || recordingState.lastError) && (
+          {(recordingState.lastAlert || recordingState.lastError || localError) && (
             <div className="sp-rec-alert danger">
-              {recordingState.lastAlert || recordingState.lastError}
+              {recordingState.lastAlert || recordingState.lastError || localError}
             </div>
           )}
 

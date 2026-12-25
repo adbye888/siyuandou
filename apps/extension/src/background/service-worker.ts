@@ -3080,7 +3080,7 @@ function resolveCurrentExplainingProductMeta(): AudioExplainingProductMeta | und
   return undefined;
 }
 
-async function ensureOffscreenDocument(): Promise<void> {
+async function hasOffscreenDocument(): Promise<boolean> {
   const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
   const runtimeAny = chrome.runtime as typeof chrome.runtime & {
     getContexts?: (filter: {
@@ -3089,19 +3089,32 @@ async function ensureOffscreenDocument(): Promise<void> {
     }) => Promise<Array<{ documentUrl?: string }>>;
   };
   if (typeof runtimeAny.getContexts === 'function') {
-    const contexts = await runtimeAny.getContexts({
-      contextTypes: ['OFFSCREEN_DOCUMENT'],
-      documentUrls: [offscreenUrl],
-    });
-    if (contexts.length > 0) return;
+    try {
+      const contexts = await runtimeAny.getContexts({
+        contextTypes: ['OFFSCREEN_DOCUMENT'],
+        documentUrls: [offscreenUrl],
+      });
+      if (contexts.length > 0) return true;
+      return false;
+    } catch {
+      // fall through
+    }
   }
   const offscreenApi = chrome.offscreen as typeof chrome.offscreen & {
     hasDocument?: () => Promise<boolean>;
   };
   if (typeof offscreenApi.hasDocument === 'function') {
-    const has = await offscreenApi.hasDocument();
-    if (has) return;
+    try {
+      return await offscreenApi.hasDocument();
+    } catch {
+      return false;
+    }
   }
+  return false;
+}
+
+async function ensureOffscreenDocument(): Promise<void> {
+  if (await hasOffscreenDocument()) return;
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_DOCUMENT_PATH,
     reasons: [chrome.offscreen.Reason.USER_MEDIA, chrome.offscreen.Reason.AUDIO_PLAYBACK],
@@ -3147,6 +3160,7 @@ const audioRecordingController = new AudioRecordingController({
   },
   offscreen: {
     ensureCreated: ensureOffscreenDocument,
+    hasDocument: hasOffscreenDocument,
     sendCommand: <T = unknown>(type: string, payload?: unknown) =>
       chrome.runtime.sendMessage({ type, payload }) as Promise<T>,
     close: async () => {
@@ -3206,18 +3220,33 @@ const audioRecordingController = new AudioRecordingController({
   },
   notifyKeepaliveGuard: async (tabId, active) => {
     const msg = { type: 'AUDIO_RECORDING_KEEPALIVE_GUARD', payload: { active } };
-    const port = liveTabPorts.get(tabId);
-    if (port) {
+    const sentTabIds = new Set<number>();
+    if (typeof tabId === 'number') {
+      sentTabIds.add(tabId);
+      const port = liveTabPorts.get(tabId);
+      if (port) {
+        try {
+          port.postMessage(msg);
+        } catch {
+          // ignore
+        }
+      }
       try {
-        port.postMessage(msg);
+        await chrome.tabs.sendMessage(tabId, msg);
       } catch {
-        // ignore
+        // ignore if tab has no content script or closed
       }
     }
-    try {
-      await chrome.tabs.sendMessage(tabId, msg);
-    } catch {
-      // ignore if tab has no content script or closed
+    const targetIsLiveRoom = typeof tabId === 'number' && liveTabMeta.get(tabId)?.pageMode === 'live_room';
+    if (!targetIsLiveRoom) {
+      for (const [liveTabId, livePort] of liveTabPorts.entries()) {
+        if (sentTabIds.has(liveTabId)) continue;
+        try {
+          livePort.postMessage(msg);
+        } catch {
+          // ignore
+        }
+      }
     }
   },
 });
@@ -3397,6 +3426,13 @@ chrome.runtime.onConnect.addListener((port) => {
     if (queueStatus.processingCommentId || queueStatus.pendingCount > 0) {
       try {
         port.postMessage({ type: 'AUTO_AI_QUEUE_STATUS', payload: queueStatus });
+      } catch {
+        // port may have closed
+      }
+    }
+    if (audioRecordingController.getState().phase === 'recording') {
+      try {
+        port.postMessage({ type: 'AUDIO_RECORDING_KEEPALIVE_GUARD', payload: { active: true } });
       } catch {
         // port may have closed
       }

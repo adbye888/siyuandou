@@ -166,22 +166,50 @@ async function startRecording(payload: StartRecordingPayload): Promise<{ ok: boo
   latestSilenceWarning = false;
 
   const mediaSource = payload.mediaSource === 'desktop' ? 'desktop' : 'tab';
-  const constraints = {
-    audio: {
-      mandatory: {
-        chromeMediaSource: mediaSource,
-        chromeMediaSourceId: streamId,
-      },
-    },
-    video: false,
-  } as unknown as MediaStreamConstraints;
+  const constraints = (
+    mediaSource === 'desktop'
+      ? {
+          audio: {
+            mandatory: {
+              chromeMediaSource: 'desktop',
+              chromeMediaSourceId: streamId,
+            },
+          },
+          video: {
+            mandatory: {
+              chromeMediaSource: 'desktop',
+              chromeMediaSourceId: streamId,
+              maxWidth: 1,
+              maxHeight: 1,
+            },
+          },
+        }
+      : {
+          audio: {
+            mandatory: {
+              chromeMediaSource: 'tab',
+              chromeMediaSourceId: streamId,
+            },
+          },
+          video: false,
+        }
+  ) as unknown as MediaStreamConstraints;
 
   const stream = await navigator.mediaDevices.getUserMedia(constraints);
+  activeStream = stream;
+
+  // Desktop capture requires video mandatory constraints in Chrome; stop video tracks immediately.
+  for (const videoTrack of stream.getVideoTracks()) {
+    try {
+      videoTrack.stop();
+    } catch {
+      // ignore
+    }
+  }
+
   const audioTracks = stream.getAudioTracks();
   if (audioTracks.length === 0) {
-    for (const track of stream.getTracks()) {
-      track.stop();
-    }
+    cleanupAudioGraph();
     return { ok: false, error: '未捕获到标签页音轨，请确认勾选“分享标签页音频”' };
   }
 
@@ -189,13 +217,12 @@ async function startRecording(payload: StartRecordingPayload): Promise<{ ok: boo
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioContextCtor) {
-    for (const track of stream.getTracks()) {
-      track.stop();
-    }
+    cleanupAudioGraph();
     return { ok: false, error: '当前环境不支持 AudioContext' };
   }
 
   const ctx = new AudioContextCtor();
+  audioCtx = ctx;
   if (ctx.state === 'suspended') {
     await ctx.resume();
   }

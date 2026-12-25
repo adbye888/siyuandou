@@ -30,6 +30,10 @@ export interface AudioRecordingStartParams {
   storeName?: string;
   competitorLabel?: string;
   mutedMonitor?: boolean;
+  preAcquiredStreamId?: {
+    streamId: string;
+    mediaSource: 'desktop';
+  };
 }
 
 export interface OffscreenAudioChunkPayload {
@@ -75,6 +79,7 @@ export interface AudioRecordingControllerDeps {
     ensureCreated: () => Promise<void>;
     sendCommand: <T = unknown>(type: string, payload?: unknown) => Promise<T>;
     close?: () => Promise<void>;
+    hasDocument?: () => Promise<boolean>;
   };
   tabs: {
     queryActive: () => Promise<chrome.tabs.Tab | null>;
@@ -157,7 +162,20 @@ export class AudioRecordingController {
   private readonly retryDelaysMs: number[];
   private state: ExtensionAudioRecordingState = createDefaultRecordingState();
   private hydrated = false;
+  private hydratePromise: Promise<ExtensionAudioRecordingState> | null = null;
   private inFlightTransition: 'starting' | 'stopping' | null = null;
+  private startGeneration = 0;
+  private pendingStartAbort: {
+    generation: number;
+    reason: AudioRecordingStopReason;
+    alertMessage?: string;
+  } | null = null;
+  private startPromise: Promise<{
+    ok: boolean;
+    error?: string;
+    state: ExtensionAudioRecordingState;
+  }> | null = null;
+  private stopPromise: Promise<{ ok: boolean; state: ExtensionAudioRecordingState }> | null = null;
   private uploadQueue: Promise<void> = Promise.resolve();
   private quotaExhaustedStopTriggered = false;
   private latestExplainingProduct: AudioExplainingProductMeta | undefined;
@@ -176,25 +194,65 @@ export class AudioRecordingController {
   }
 
   async ensureHydrated(): Promise<ExtensionAudioRecordingState> {
-    if (!this.hydrated) {
-      this.hydrated = true;
-      try {
-        const stored = await this.deps.sessionStorage.get(AUDIO_RECORDING_STATE_STORAGE_KEY);
-        const raw = stored?.[AUDIO_RECORDING_STATE_STORAGE_KEY] as
-          | Partial<ExtensionAudioRecordingState>
-          | undefined;
-        if (raw && typeof raw === 'object' && raw.phase) {
-          this.state = {
-            ...createDefaultRecordingState(),
-            ...raw,
-            recentTranscripts: Array.isArray(raw.recentTranscripts) ? raw.recentTranscripts : [],
-          };
-        }
-      } catch {
-        // Ignore session storage hydration errors
-      }
+    if (this.hydrated) {
+      return this.getState();
     }
-    return this.getState();
+    if (!this.hydratePromise) {
+      this.hydratePromise = (async () => {
+        try {
+          const stored = await this.deps.sessionStorage.get(AUDIO_RECORDING_STATE_STORAGE_KEY);
+          const raw = stored?.[AUDIO_RECORDING_STATE_STORAGE_KEY] as
+            | Partial<ExtensionAudioRecordingState>
+            | undefined;
+          if (raw && typeof raw === 'object' && raw.phase) {
+            let loaded: ExtensionAudioRecordingState = {
+              ...createDefaultRecordingState(),
+              ...raw,
+              recentTranscripts: Array.isArray(raw.recentTranscripts) ? raw.recentTranscripts : [],
+            };
+            let needsReconcile = false;
+            if (loaded.phase === 'starting' || loaded.phase === 'stopping') {
+              needsReconcile = true;
+            } else if (
+              loaded.phase === 'recording' &&
+              typeof this.deps.offscreen.hasDocument === 'function'
+            ) {
+              const hasDoc = await this.deps.offscreen.hasDocument().catch(() => true);
+              if (!hasDoc) {
+                needsReconcile = true;
+              }
+            }
+            if (needsReconcile) {
+              loaded = {
+                ...loaded,
+                phase: 'idle',
+                sessionId: undefined,
+                targetTabId: undefined,
+                rmsLevel: 0,
+                silenceWarning: false,
+                updatedAt: Date.now(),
+              };
+              this.state = loaded;
+              try {
+                await this.deps.sessionStorage.set({
+                  [AUDIO_RECORDING_STATE_STORAGE_KEY]: this.getState(),
+                });
+              } catch {
+                // Ignore session storage write failures
+              }
+            } else {
+              this.state = loaded;
+            }
+          }
+        } catch {
+          // Ignore session storage hydration errors
+        } finally {
+          this.hydrated = true;
+        }
+        return this.getState();
+      })();
+    }
+    return this.hydratePromise;
   }
 
   private async persistState(
@@ -262,10 +320,88 @@ export class AudioRecordingController {
       return { ok: false, error: '操作进行中，请稍候', state: this.getState() };
     }
     this.inFlightTransition = 'starting';
+    const gen = ++this.startGeneration;
+    this.pendingStartAbort = null;
+
+    const exec = this.runStart(params, gen).finally(() => {
+      if (this.startPromise === exec) {
+        this.startPromise = null;
+      }
+      if (this.inFlightTransition === 'starting' && this.startGeneration === gen) {
+        this.inFlightTransition = null;
+      }
+    });
+    this.startPromise = exec;
+    return exec;
+  }
+
+  private getStartAbortInfo(
+    gen: number,
+  ): { generation: number; reason: AudioRecordingStopReason; alertMessage?: string } | null {
+    if (this.pendingStartAbort && this.pendingStartAbort.generation === gen) {
+      return this.pendingStartAbort;
+    }
+    return null;
+  }
+
+  private async runStart(
+    params: AudioRecordingStartParams,
+    gen: number,
+  ): Promise<{ ok: boolean; error?: string; state: ExtensionAudioRecordingState }> {
     let acquiredTabId: number | undefined;
+    let createdSessionId: string | undefined;
+    let offscreenStarted = false;
+    let authBase = '';
+    let authToken = '';
+
+    const abortAndCleanup = async (abortInfo: {
+      reason: AudioRecordingStopReason;
+      alertMessage?: string;
+    }) => {
+      if (offscreenStarted) {
+        offscreenStarted = false;
+        await this.deps.offscreen
+          .sendCommand('OFFSCREEN_STOP_RECORDING', { flush: false })
+          .catch(() => undefined);
+        await this.deps.offscreen.close?.().catch(() => undefined);
+      }
+      if (createdSessionId && authBase && authToken) {
+        const sid = createdSessionId;
+        createdSessionId = undefined;
+        await this.finishSessionOnServer(
+          authBase,
+          authToken,
+          sid,
+          mapStopReasonToServerStatus(abortInfo.reason),
+          abortInfo.reason,
+        );
+      }
+      if (acquiredTabId !== undefined) {
+        try {
+          await this.deps.notifyKeepaliveGuard?.(acquiredTabId, false);
+        } catch {
+          // ignore
+        }
+      }
+      const msg = abortInfo.alertMessage || '录制启动已取消';
+      const state = await this.persistState({
+        phase: 'idle',
+        sessionId: undefined,
+        targetTabId: undefined,
+        rmsLevel: 0,
+        silenceWarning: false,
+        stopReason: abortInfo.reason,
+        lastError: msg,
+        ...(abortInfo.alertMessage ? { lastAlert: abortInfo.alertMessage } : {}),
+      });
+      return { ok: false, error: msg, state };
+    };
 
     try {
       await this.ensureHydrated();
+      const abortAfterHydrate = this.getStartAbortInfo(gen);
+      if (abortAfterHydrate) return abortAndCleanup(abortAfterHydrate);
+
       if (this.state.phase === 'starting' || this.state.phase === 'stopping') {
         return { ok: false, error: '操作进行中，请稍候', state: this.getState() };
       }
@@ -274,6 +410,9 @@ export class AudioRecordingController {
       }
 
       const auth = await this.deps.getAuth();
+      const abortAfterAuth = this.getStartAbortInfo(gen);
+      if (abortAfterAuth) return abortAndCleanup(abortAfterAuth);
+
       if (!canUserRecordLiveAudio(auth.user)) {
         const msg = '仅授权账号可录制直播间音频，请联系管理员在后台开启权限';
         const state = await this.persistState({
@@ -298,11 +437,16 @@ export class AudioRecordingController {
         return { ok: false, error: msg, state };
       }
 
+      const resolvedStoreId =
+        params.mode === 'own_review' ? (params.storeId ?? auth.storeId) : params.storeId;
+      const resolvedStoreName =
+        params.mode === 'own_review' ? (params.storeName ?? auth.storeName) : params.storeName;
+
       await this.persistState({
         phase: 'starting',
         mode: params.mode,
-        storeId: params.storeId ?? auth.storeId,
-        storeName: params.storeName ?? auth.storeName,
+        storeId: resolvedStoreId,
+        storeName: resolvedStoreName,
         competitorLabel: params.competitorLabel?.trim() || undefined,
         mutedMonitor: Boolean(params.mutedMonitor),
         lastError: undefined,
@@ -311,6 +455,9 @@ export class AudioRecordingController {
       });
 
       const activeTab = await this.deps.tabs.queryActive();
+      const abortAfterTab = this.getStartAbortInfo(gen);
+      if (abortAfterTab) return abortAndCleanup(abortAfterTab);
+
       if (!activeTab?.id) {
         const msg = '未检测到可录制的浏览器标签页';
         const state = await this.persistState({ phase: 'idle', lastError: msg });
@@ -321,43 +468,54 @@ export class AudioRecordingController {
 
       let streamId = '';
       let mediaSource: 'tab' | 'desktop' = 'tab';
+      let streamAcquireError = '已取消选择录制标签页';
 
-      if (isDouyinLiveTabUrl(tabUrl) && !isLiveControlUrl(tabUrl)) {
+      if (params.preAcquiredStreamId?.streamId) {
+        streamId = params.preAcquiredStreamId.streamId;
+        mediaSource = params.preAcquiredStreamId.mediaSource;
+      } else if (isDouyinLiveTabUrl(tabUrl) && !isLiveControlUrl(tabUrl)) {
         try {
           streamId = await this.deps.tabCapture.getMediaStreamId({ targetTabId: activeTab.id });
           mediaSource = 'tab';
         } catch {
-          streamId = await this.chooseDesktopTabStream(activeTab);
+          const picked = await this.chooseDesktopTabStream(activeTab);
+          streamId = picked.streamId;
+          if (picked.error) streamAcquireError = picked.error;
           mediaSource = 'desktop';
         }
       } else {
-        streamId = await this.chooseDesktopTabStream(activeTab);
+        const picked = await this.chooseDesktopTabStream(activeTab);
+        streamId = picked.streamId;
+        if (picked.error) streamAcquireError = picked.error;
         mediaSource = 'desktop';
       }
 
+      const abortAfterStream = this.getStartAbortInfo(gen);
+      if (abortAfterStream) return abortAndCleanup(abortAfterStream);
+
       if (!streamId) {
-        const msg = '已取消选择录制标签页';
-        const state = await this.persistState({ phase: 'idle', lastError: msg });
-        return { ok: false, error: msg, state };
+        const state = await this.persistState({ phase: 'idle', lastError: streamAcquireError });
+        return { ok: false, error: streamAcquireError, state };
       }
 
-      const base = auth.serverUrl.trim().replace(/\/+$/, '');
+      authBase = auth.serverUrl.trim().replace(/\/+$/, '');
+      authToken = auth.token;
       const roomId = String(auth.roomMeta?.roomId || '').trim() || 'unknown';
       const roomTitle =
         String(auth.roomMeta?.roomTitle || activeTab.title || '').trim() || '抖音直播间';
       const roomUrl = String(auth.roomMeta?.url || tabUrl || '').trim();
       const startedAt = Date.now();
 
-      const createResp = await this.deps.fetch(`${base}/api/client/audio/sessions`, {
+      const createResp = await this.deps.fetch(`${authBase}/api/client/audio/sessions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${auth.token}`,
+          Authorization: `Bearer ${authToken}`,
         },
         body: JSON.stringify({
           mode: params.mode,
-          storeId: params.storeId ?? auth.storeId,
-          storeName: params.storeName ?? auth.storeName,
+          storeId: resolvedStoreId,
+          storeName: resolvedStoreName,
           competitorLabel: params.competitorLabel?.trim() || undefined,
           roomId,
           roomTitle,
@@ -392,13 +550,20 @@ export class AudioRecordingController {
       }
 
       const session = createData.session;
+      createdSessionId = session.id;
       const quotaSummary = createData.quotaSummary;
       this.quotaExhaustedStopTriggered = false;
       this.uploadQueue = Promise.resolve();
       this.latestExplainingProduct =
         params.mode === 'own_review' ? auth.explainingProduct : undefined;
 
+      const abortAfterCreate = this.getStartAbortInfo(gen);
+      if (abortAfterCreate) return abortAndCleanup(abortAfterCreate);
+
       await this.deps.offscreen.ensureCreated();
+      const abortAfterEnsure = this.getStartAbortInfo(gen);
+      if (abortAfterEnsure) return abortAndCleanup(abortAfterEnsure);
+
       const offscreenRes = await this.deps.offscreen.sendCommand<{ ok?: boolean; error?: string }>(
         'OFFSCREEN_START_RECORDING',
         {
@@ -410,9 +575,18 @@ export class AudioRecordingController {
         },
       );
 
+      if (offscreenRes?.ok) {
+        offscreenStarted = true;
+      }
+
+      const abortAfterOffscreen = this.getStartAbortInfo(gen);
+      if (abortAfterOffscreen) return abortAndCleanup(abortAfterOffscreen);
+
       if (!offscreenRes?.ok) {
         const errMsg = offscreenRes?.error || '启动 Offscreen 音频采集失败';
-        await this.finishSessionOnServer(base, auth.token, session.id, 'failed', errMsg);
+        const sid = createdSessionId;
+        createdSessionId = undefined;
+        await this.finishSessionOnServer(authBase, authToken, sid, 'failed', errMsg);
         const state = await this.persistState({
           phase: 'idle',
           sessionId: undefined,
@@ -425,8 +599,8 @@ export class AudioRecordingController {
         phase: 'recording',
         sessionId: session.id,
         mode: params.mode,
-        storeId: session.storeId ?? params.storeId ?? auth.storeId,
-        storeName: session.storeName ?? params.storeName ?? auth.storeName,
+        storeId: session.storeId ?? resolvedStoreId,
+        storeName: session.storeName ?? resolvedStoreName,
         competitorLabel: session.competitorLabel ?? params.competitorLabel?.trim(),
         targetTabId: activeTab.id,
         targetTabTitle: activeTab.title || roomTitle,
@@ -451,6 +625,18 @@ export class AudioRecordingController {
       return { ok: true, state: recordingState };
     } catch (err) {
       const msg = err instanceof Error ? err.message : '启动录音失败';
+      if (offscreenStarted) {
+        offscreenStarted = false;
+        await this.deps.offscreen
+          .sendCommand('OFFSCREEN_STOP_RECORDING', { flush: false })
+          .catch(() => undefined);
+        await this.deps.offscreen.close?.().catch(() => undefined);
+      }
+      if (createdSessionId && authBase && authToken) {
+        const sid = createdSessionId;
+        createdSessionId = undefined;
+        await this.finishSessionOnServer(authBase, authToken, sid, 'failed', msg);
+      }
       if (acquiredTabId !== undefined) {
         try {
           await this.deps.notifyKeepaliveGuard?.(acquiredTabId, false);
@@ -460,22 +646,35 @@ export class AudioRecordingController {
       }
       const state = await this.persistState({
         phase: 'idle',
+        sessionId: undefined,
+        targetTabId: undefined,
         lastError: msg,
       });
       return { ok: false, error: msg, state };
-    } finally {
-      this.inFlightTransition = null;
     }
   }
 
-  private chooseDesktopTabStream(activeTab: chrome.tabs.Tab): Promise<string> {
-    return new Promise<string>((resolve) => {
+  private chooseDesktopTabStream(
+    activeTab: chrome.tabs.Tab,
+  ): Promise<{ streamId: string; error?: string }> {
+    return new Promise<{ streamId: string; error?: string }>((resolve) => {
       try {
-        this.deps.desktopCapture.chooseDesktopMedia(['tab'], activeTab, (streamId) => {
-          resolve(streamId || '');
+        this.deps.desktopCapture.chooseDesktopMedia(['tab', 'audio'], activeTab, (streamId, options) => {
+          if (!streamId) {
+            resolve({ streamId: '', error: '已取消选择录制标签页' });
+            return;
+          }
+          if (options?.canRequestAudioTrack === false) {
+            resolve({
+              streamId: '',
+              error: '请在共享弹窗中勾选「同时共享标签页音频」',
+            });
+            return;
+          }
+          resolve({ streamId });
         });
       } catch {
-        resolve('');
+        resolve({ streamId: '', error: '已取消选择录制标签页' });
       }
     });
   }
@@ -484,82 +683,117 @@ export class AudioRecordingController {
     reason: AudioRecordingStopReason = 'manual',
     alertMessage?: string,
   ): Promise<{ ok: boolean; state: ExtensionAudioRecordingState }> {
-    await this.ensureHydrated();
-    if (this.inFlightTransition === 'stopping') {
+    if (this.inFlightTransition === 'starting' && this.startPromise) {
+      this.pendingStartAbort = {
+        generation: this.startGeneration,
+        reason,
+        alertMessage,
+      };
+      await this.startPromise;
       return { ok: true, state: this.getState() };
+    }
+    if (this.inFlightTransition === 'stopping' && this.stopPromise) {
+      return this.stopPromise;
+    }
+
+    await this.ensureHydrated();
+
+    if (this.inFlightTransition === 'starting' && this.startPromise) {
+      this.pendingStartAbort = {
+        generation: this.startGeneration,
+        reason,
+        alertMessage,
+      };
+      await this.startPromise;
+      return { ok: true, state: this.getState() };
+    }
+    if (this.inFlightTransition === 'stopping' && this.stopPromise) {
+      return this.stopPromise;
     }
     if (this.state.phase === 'idle') {
       return { ok: true, state: this.getState() };
     }
 
     this.inFlightTransition = 'stopping';
+    const exec = this.runStop(reason, alertMessage).finally(() => {
+      if (this.stopPromise === exec) {
+        this.stopPromise = null;
+      }
+      if (this.inFlightTransition === 'stopping') {
+        this.inFlightTransition = null;
+      }
+    });
+    this.stopPromise = exec;
+    return exec;
+  }
+
+  private async runStop(
+    reason: AudioRecordingStopReason,
+    alertMessage?: string,
+  ): Promise<{ ok: boolean; state: ExtensionAudioRecordingState }> {
     const sessionId = this.state.sessionId;
     const targetTabId = this.state.targetTabId;
     const currentMode = this.state.mode;
     const explainingSnapshot =
       currentMode === 'own_review' ? this.state.explainingProduct : undefined;
 
-    try {
-      await this.persistState({ phase: 'stopping' });
+    await this.persistState({ phase: 'stopping' });
 
-      const stopRes = await this.deps.offscreen
-        .sendCommand<{ ok?: boolean; flushedChunk?: OffscreenAudioChunkPayload | null }>(
-          'OFFSCREEN_STOP_RECORDING',
-          { flush: reason !== 'quota_exhausted' },
-        )
-        .catch(() => ({ ok: false, flushedChunk: null }));
+    const stopRes = await this.deps.offscreen
+      .sendCommand<{ ok?: boolean; flushedChunk?: OffscreenAudioChunkPayload | null }>(
+        'OFFSCREEN_STOP_RECORDING',
+        { flush: reason !== 'quota_exhausted' },
+      )
+      .catch(() => ({ ok: false, flushedChunk: null }));
 
-      if (stopRes?.flushedChunk && reason !== 'quota_exhausted' && !this.quotaExhaustedStopTriggered) {
-        this.enqueueChunkUpload(stopRes.flushedChunk, explainingSnapshot);
+    if (stopRes?.flushedChunk && reason !== 'quota_exhausted' && !this.quotaExhaustedStopTriggered) {
+      this.enqueueChunkUpload(stopRes.flushedChunk, explainingSnapshot);
+    }
+
+    await this.uploadQueue;
+
+    if (this.quotaExhaustedStopTriggered) {
+      return { ok: true, state: this.getState() };
+    }
+
+    if (sessionId) {
+      const auth = await this.deps.getAuth();
+      const base = auth.serverUrl.trim().replace(/\/+$/, '');
+      if (base && auth.token) {
+        await this.finishSessionOnServer(
+          base,
+          auth.token,
+          sessionId,
+          mapStopReasonToServerStatus(reason),
+          reason,
+        );
       }
+    }
 
-      await this.uploadQueue;
-
-      if (this.quotaExhaustedStopTriggered) {
-        return { ok: true, state: this.getState() };
-      }
-
-      if (sessionId) {
-        const auth = await this.deps.getAuth();
-        const base = auth.serverUrl.trim().replace(/\/+$/, '');
-        if (base && auth.token) {
-          await this.finishSessionOnServer(
-            base,
-            auth.token,
-            sessionId,
-            mapStopReasonToServerStatus(reason),
-            reason,
-          );
-        }
-      }
-
-      if (targetTabId !== undefined) {
-        try {
-          await this.deps.notifyKeepaliveGuard?.(targetTabId, false);
-        } catch {
-          // ignore
-        }
-      }
-
+    if (targetTabId !== undefined) {
       try {
-        await this.deps.offscreen.close?.();
+        await this.deps.notifyKeepaliveGuard?.(targetTabId, false);
       } catch {
         // ignore
       }
-
-      const finalState = await this.persistState({
-        phase: 'idle',
-        sessionId: undefined,
-        targetTabId: undefined,
-        rmsLevel: 0,
-        silenceWarning: false,
-        stopReason: reason,
-        ...(alertMessage ? { lastAlert: alertMessage, lastError: alertMessage } : {}),
-      });
-      return { ok: true, state: finalState };
-    } finally {
-      this.inFlightTransition = null;
     }
+
+    try {
+      await this.deps.offscreen.close?.();
+    } catch {
+      // ignore
+    }
+
+    const finalState = await this.persistState({
+      phase: 'idle',
+      sessionId: undefined,
+      targetTabId: undefined,
+      rmsLevel: 0,
+      silenceWarning: false,
+      stopReason: reason,
+      ...(alertMessage ? { lastAlert: alertMessage, lastError: alertMessage } : {}),
+    });
+    return { ok: true, state: finalState };
   }
 
   async setMutedMonitor(muted: boolean): Promise<ExtensionAudioRecordingState> {
@@ -654,7 +888,9 @@ export class AudioRecordingController {
     await this.ensureHydrated();
     if (
       !canUserRecordLiveAudio(user) &&
-      (this.state.phase === 'recording' || this.state.phase === 'starting')
+      (this.inFlightTransition === 'starting' ||
+        this.state.phase === 'recording' ||
+        this.state.phase === 'starting')
     ) {
       await this.stop('permission_revoked', '您的直播音频录制权限已被管理员关闭，录音已自动停止');
     }

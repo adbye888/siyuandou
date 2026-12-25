@@ -245,7 +245,7 @@ describe('AudioRecordingController', () => {
     expect(res.ok).toBe(true);
     expect(h.getMediaStreamId).not.toHaveBeenCalled();
     expect(h.chooseDesktopMedia).toHaveBeenCalledTimes(1);
-    expect(h.chooseDesktopMedia.mock.calls[0]?.[0]).toEqual(['tab']);
+    expect(h.chooseDesktopMedia.mock.calls[0]?.[0]).toEqual(['tab', 'audio']);
     expect(h.chooseDesktopMedia.mock.calls[0]?.[1]).toEqual(activeTab);
 
     const startCmd = h.offscreenCommands.find((c) => c.type === 'OFFSCREEN_START_RECORDING');
@@ -543,5 +543,311 @@ describe('AudioRecordingController', () => {
 
     expect(h.controller.getState().phase).toBe('idle');
     expect(h.controller.getState().lastAlert).toContain('权限');
+  });
+
+  it('shares one ensureHydrated promise across concurrent cold calls and reconciles stale starting/recording locks', async () => {
+    const storageMap = new Map<string, unknown>([
+      [
+        AUDIO_RECORDING_STATE_STORAGE_KEY,
+        {
+          phase: 'starting',
+          sessionId: 'stale_sess',
+          elapsedSec: 12,
+          chunkCount: 0,
+          uploadedChunks: 0,
+          mutedMonitor: false,
+          rmsLevel: 0,
+          silenceWarning: false,
+          recentTranscripts: [],
+          updatedAt: 500,
+        },
+      ],
+    ]);
+    const getSpy = vi.fn(async (keys: string | string[]) => {
+      await new Promise((r) => setTimeout(r, 15));
+      const list = Array.isArray(keys) ? keys : [keys];
+      const out: Record<string, unknown> = {};
+      for (const k of list) {
+        if (storageMap.has(k)) out[k] = storageMap.get(k);
+      }
+      return out;
+    });
+    const setSpy = vi.fn(async (items: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(items)) storageMap.set(k, v);
+    });
+
+    const controller = new AudioRecordingController({
+      sessionStorage: { get: getSpy, set: setSpy },
+      tabCapture: { getMediaStreamId: vi.fn(async () => 's1') },
+      desktopCapture: { chooseDesktopMedia: vi.fn() },
+      offscreen: {
+        ensureCreated: vi.fn(async () => undefined),
+        sendCommand: vi.fn(async () => ({ ok: true })) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'],
+      },
+      tabs: { queryActive: vi.fn(async () => null) },
+      fetch: vi.fn() as unknown as typeof fetch,
+      getAuth: vi.fn(async () => ({ serverUrl: '', token: '', user: makeUser(true) })),
+      retryDelaysMs: [0, 0],
+    });
+
+    const [s1, s2] = await Promise.all([controller.ensureHydrated(), controller.ensureHydrated()]);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(s1.phase).toBe('idle');
+    expect(s2.phase).toBe('idle');
+    expect((storageMap.get(AUDIO_RECORDING_STATE_STORAGE_KEY) as { phase: string }).phase).toBe('idle');
+
+    // Also reconcile stale 'recording' when offscreen.hasDocument() returns false
+    const storageMap2 = new Map<string, unknown>([
+      [
+        AUDIO_RECORDING_STATE_STORAGE_KEY,
+        {
+          phase: 'recording',
+          sessionId: 'orphan_sess',
+          elapsedSec: 50,
+          chunkCount: 1,
+          uploadedChunks: 1,
+          mutedMonitor: false,
+          rmsLevel: 0.2,
+          silenceWarning: false,
+          recentTranscripts: [],
+          updatedAt: 500,
+        },
+      ],
+    ]);
+    const controller2 = new AudioRecordingController({
+      sessionStorage: {
+        get: async (keys) => {
+          const list = Array.isArray(keys) ? keys : [keys];
+          const out: Record<string, unknown> = {};
+          for (const k of list) {
+            if (storageMap2.has(k)) out[k] = storageMap2.get(k);
+          }
+          return out;
+        },
+        set: async (items) => {
+          for (const [k, v] of Object.entries(items)) storageMap2.set(k, v);
+        },
+      },
+      tabCapture: { getMediaStreamId: vi.fn(async () => 's1') },
+      desktopCapture: { chooseDesktopMedia: vi.fn() },
+      offscreen: {
+        ensureCreated: vi.fn(async () => undefined),
+        hasDocument: vi.fn(async () => false),
+        sendCommand: vi.fn(async () => ({ ok: true })) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'],
+      },
+      tabs: { queryActive: vi.fn(async () => null) },
+      fetch: vi.fn() as unknown as typeof fetch,
+      getAuth: vi.fn(async () => ({ serverUrl: '', token: '', user: makeUser(true) })),
+      retryDelaysMs: [0, 0],
+    });
+    const hydrated2 = await controller2.ensureHydrated();
+    expect(hydrated2.phase).toBe('idle');
+    expect(hydrated2.sessionId).toBeUndefined();
+  });
+
+  it('aborts in-flight start cleanly and finishes server session when permission_revoked arrives mid-start', async () => {
+    let resolveFetchSession!: (resp: Response) => void;
+    const finishCalls: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        return new Promise<Response>((resolve) => {
+          resolveFetchSession = resolve;
+        });
+      }
+      if (url.includes('/finish')) {
+        finishCalls.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const h = createHarness({ fetchImpl: fetchSpy });
+    const startPromise = h.controller.start({ mode: 'own_review' });
+
+    // Wait until POST /sessions is in-flight
+    await vi.waitFor(() => {
+      expect(typeof resolveFetchSession).toBe('function');
+    });
+
+    const revokePromise = h.controller.handleUserPermissionsUpdated(makeUser(false));
+    resolveFetchSession(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          session: { id: 'sess_aborted', startedAt: 1000 },
+          quotaSummary: {
+            status: 'available',
+            monthKey: '2026-12',
+            totalRemainingSec: 18000,
+            flashRemainingSec: 18000,
+            recFileRemainingSec: 36000,
+            activeAccountCount: 1,
+            maxSessionDurationMin: 180,
+            autoStopSilenceMin: 10,
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const [startRes] = await Promise.all([startPromise, revokePromise]);
+    expect(startRes.ok).toBe(false);
+    expect(startRes.state.phase).toBe('idle');
+    expect(h.controller.getState().phase).toBe('idle');
+    expect(h.controller.getState().lastAlert).toContain('权限');
+    expect(finishCalls).toHaveLength(1);
+    expect(h.offscreenCommands.some((c) => c.type === 'OFFSCREEN_START_RECORDING')).toBe(false);
+  });
+
+  it('does not inherit operator storeId/storeName in competitor_deconstruct mode', async () => {
+    const createBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        createBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: {
+              id: 'sess_comp',
+              mode: 'competitor_deconstruct',
+              competitorLabel: '竞品直播间B',
+              startedAt: 1000,
+            },
+            quotaSummary: {
+              status: 'available',
+              monthKey: '2026-12',
+              totalRemainingSec: 18000,
+              flashRemainingSec: 18000,
+              recFileRemainingSec: 36000,
+              activeAccountCount: 1,
+              maxSessionDurationMin: 180,
+              autoStopSilenceMin: 10,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const h = createHarness({ fetchImpl: fetchSpy });
+    const res = await h.controller.start({
+      mode: 'competitor_deconstruct',
+      competitorLabel: '竞品直播间B',
+    });
+
+    expect(res.ok).toBe(true);
+    expect(createBodies).toHaveLength(1);
+    expect(createBodies[0]?.storeId).toBeUndefined();
+    expect(createBodies[0]?.storeName).toBeUndefined();
+    expect(res.state.storeId).toBeUndefined();
+    expect(res.state.storeName).toBeUndefined();
+  });
+
+  it('rejects desktopCapture when canRequestAudioTrack is false and accepts preAcquiredStreamId', async () => {
+    const h1 = createHarness({
+      activeTab: {
+        id: 501,
+        url: 'https://fxg.jinritemai.com/ffa/live/control',
+        title: '抖店中控台',
+      },
+    });
+    h1.chooseDesktopMedia.mockImplementationOnce((_sources, _tab, cb) => {
+      (cb as (streamId: string, options?: { canRequestAudioTrack?: boolean }) => void)(
+        'desktop_no_audio',
+        { canRequestAudioTrack: false },
+      );
+      return 1;
+    });
+
+    const noAudioRes = await h1.controller.start({ mode: 'own_review' });
+    expect(noAudioRes.ok).toBe(false);
+    expect(noAudioRes.error).toContain('同时共享标签页音频');
+    expect(h1.fetchMock).not.toHaveBeenCalled();
+
+    const h2 = createHarness({
+      activeTab: {
+        id: 502,
+        url: 'https://fxg.jinritemai.com/ffa/live/control',
+        title: '抖店中控台',
+      },
+    });
+    const preRes = await h2.controller.start({
+      mode: 'own_review',
+      preAcquiredStreamId: { streamId: 'ext_origin_stream_789', mediaSource: 'desktop' },
+    });
+    expect(preRes.ok).toBe(true);
+    expect(h2.getMediaStreamId).not.toHaveBeenCalled();
+    expect(h2.chooseDesktopMedia).not.toHaveBeenCalled();
+    const startCmd = h2.offscreenCommands.find((c) => c.type === 'OFFSCREEN_START_RECORDING');
+    expect(startCmd?.payload).toMatchObject({
+      streamId: 'ext_origin_stream_789',
+      mediaSource: 'desktop',
+    });
+  });
+
+  it('finishes created server session with failed if offscreen.ensureCreated throws', async () => {
+    const finishBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: { id: 'sess_leak_guard', startedAt: 1000 },
+            quotaSummary: {
+              status: 'available',
+              monthKey: '2026-12',
+              totalRemainingSec: 18000,
+              flashRemainingSec: 18000,
+              recFileRemainingSec: 36000,
+              activeAccountCount: 1,
+              maxSessionDurationMin: 180,
+              autoStopSilenceMin: 10,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/finish')) {
+        finishBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const controller = new AudioRecordingController({
+      sessionStorage: {
+        get: async () => ({}),
+        set: async () => undefined,
+      },
+      tabCapture: { getMediaStreamId: vi.fn(async () => 'tab_1') },
+      desktopCapture: { chooseDesktopMedia: vi.fn() },
+      offscreen: {
+        ensureCreated: vi.fn(async () => {
+          throw new Error('Offscreen creation failed');
+        }),
+        sendCommand: vi.fn(async () => ({ ok: true })) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'],
+      },
+      tabs: {
+        queryActive: vi.fn(async () => ({ id: 101, url: 'https://live.douyin.com/1', title: 'R' }) as chrome.tabs.Tab),
+      },
+      fetch: fetchSpy,
+      getAuth: async () => ({
+        serverUrl: 'http://127.0.0.1:3900',
+        token: 'jwt_test_token',
+        user: makeUser(true),
+      }),
+      retryDelaysMs: [0, 0],
+    });
+
+    const res = await controller.start({ mode: 'own_review' });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('Offscreen creation failed');
+    expect(res.state.phase).toBe('idle');
+    expect(finishBodies).toHaveLength(1);
+    expect(finishBodies[0]?.status).toBe('failed');
   });
 });
