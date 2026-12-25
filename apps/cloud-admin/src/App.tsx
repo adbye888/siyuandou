@@ -652,6 +652,7 @@ export function App() {
           {tab === 'audio_studio' && canSeeAudioStudio && (
             <AudioScriptStudioView
               currentUser={user}
+              users={users}
               stores={stores}
               onNotify={notify}
             />

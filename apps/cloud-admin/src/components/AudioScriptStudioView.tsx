@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyStoreToState,
   canAdminManageAsrAccounts,
@@ -36,6 +36,7 @@ import { ConfirmActionModal, type ConfirmActionRequest } from './ConfirmActionMo
 
 interface AudioScriptStudioViewProps {
   currentUser: CloudUserPublic;
+  users: CloudUserPublic[];
   stores: StoreProfile[];
   onNotify: (msg: string, err?: boolean) => void;
 }
@@ -52,11 +53,16 @@ const SESSION_STATUS_META: Record<AudioSessionStatus, { label: string; tagClass:
 };
 
 const DIAGNOSIS_CATEGORY_META: Record<string, { label: string; tagClass: string }> = {
+  missing_spec: { label: '规格/卖点遗漏', tagClass: 'amber' },
+  compliance_risk: { label: '合规风险提示', tagClass: 'danger' },
+  pacing_issue: { label: '节奏/留存问题', tagClass: '' },
+  objection_handling: { label: '异议处理/逼单弱', tagClass: 'q' },
+  conversion_gap: { label: '转化/引导缺失', tagClass: 'q' },
+  general: { label: '综合优化建议', tagClass: '' },
   missed_selling_point: { label: '漏讲核心卖点', tagClass: 'amber' },
   price_objection: { label: '价格异议/逼单弱', tagClass: 'q' },
   audience_question_gap: { label: '观众追问未接住', tagClass: 'q' },
   rhythm_issue: { label: '节奏/停留留存', tagClass: '' },
-  compliance_risk: { label: '合规风险提示', tagClass: 'danger' },
 };
 
 function formatOffsetClock(totalSec: number): string {
@@ -166,6 +172,7 @@ function buildMarkdownReport(analysis: AudioScriptAnalysisResult): string {
 
 export function AudioScriptStudioView({
   currentUser,
+  users,
   stores,
   onNotify,
 }: AudioScriptStudioViewProps) {
@@ -192,6 +199,7 @@ export function AudioScriptStudioView({
   // Sessions Tab State
   const [filterMode, setFilterMode] = useState<'all' | AudioRecordingMode>('all');
   const [filterStoreId, setFilterStoreId] = useState('');
+  const [filterUserId, setFilterUserId] = useState('');
   const [filterDate, setFilterDate] = useState('');
   const [sessions, setSessions] = useState<AudioSessionSummary[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
@@ -202,6 +210,8 @@ export function AudioScriptStudioView({
   const [editingChunkIndex, setEditingChunkIndex] = useState<number | null>(null);
   const [editingChunkText, setEditingChunkText] = useState('');
   const [savingChunk, setSavingChunk] = useState(false);
+  const detailRequestSeqRef = useRef(0);
+  const defaultFallbackStoreIdRef = useRef(stores[0]?.id || '');
 
   // AI Analysis Launcher State
   const [targetStoreId, setTargetStoreId] = useState('');
@@ -225,6 +235,20 @@ export function AudioScriptStudioView({
   const [confirmRequest, setConfirmRequest] = useState<ConfirmActionRequest | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
+  useEffect(() => {
+    defaultFallbackStoreIdRef.current = teamState?.activeStoreId || stores[0]?.id || '';
+  }, [teamState?.activeStoreId, stores]);
+
+  useEffect(() => {
+    if (!targetStoreId && activeSession) {
+      const resolved =
+        activeSession.mode === 'own_review' && activeSession.storeId
+          ? activeSession.storeId
+          : defaultFallbackStoreIdRef.current;
+      if (resolved) setTargetStoreId(resolved);
+    }
+  }, [targetStoreId, activeSession, teamState?.activeStoreId, stores]);
+
   const loadTeamConfig = useCallback(async () => {
     const res = await cloudAdminApi.getTeamConfig();
     if (res.ok && res.state) {
@@ -239,14 +263,16 @@ export function AudioScriptStudioView({
       const res = await cloudAdminApi.getAudioSessions({
         mode: filterMode === 'all' ? undefined : filterMode,
         storeId: filterStoreId || undefined,
+        userId: filterUserId || undefined,
         date: filterDate || undefined,
       });
       if (res.ok) {
         setSessions(res.sessions);
-        if (res.sessions.length > 0 && !res.sessions.some((s) => s.id === selectedSessionId)) {
-          setSelectedSessionId(res.sessions[0].id);
-        } else if (res.sessions.length === 0) {
-          setSelectedSessionId('');
+        setSelectedSessionId((prev) => {
+          if (res.sessions.length === 0) return '';
+          return res.sessions.some((s) => s.id === prev) ? prev : res.sessions[0].id;
+        });
+        if (res.sessions.length === 0) {
           setActiveSession(null);
         }
       } else {
@@ -255,12 +281,14 @@ export function AudioScriptStudioView({
     } finally {
       setLoadingSessions(false);
     }
-  }, [canScripts, filterMode, filterStoreId, filterDate, selectedSessionId, onNotify]);
+  }, [canScripts, filterMode, filterStoreId, filterUserId, filterDate, onNotify]);
 
   const loadSessionDetail = useCallback(
     async (sessionId: string) => {
+      const seq = ++detailRequestSeqRef.current;
       if (!canScripts || !sessionId) {
         setActiveSession(null);
+        setLoadingDetail(false);
         return;
       }
       setLoadingDetail(true);
@@ -269,6 +297,7 @@ export function AudioScriptStudioView({
           cloudAdminApi.getAudioSession(sessionId),
           cloudAdminApi.getAudioAnalyzeJobs(sessionId),
         ]);
+        if (seq !== detailRequestSeqRef.current) return;
         if (detailRes.ok && detailRes.session) {
           const sess = detailRes.session;
           setActiveSession(sess);
@@ -277,7 +306,7 @@ export function AudioScriptStudioView({
           const defaultStore =
             sess.mode === 'own_review' && sess.storeId
               ? sess.storeId
-              : teamState?.activeStoreId || stores[0]?.id || '';
+              : defaultFallbackStoreIdRef.current;
           setTargetStoreId(defaultStore);
           setTargetProductIds([]);
         } else {
@@ -289,10 +318,12 @@ export function AudioScriptStudioView({
           setAnalyzeJob(running || null);
         }
       } finally {
-        setLoadingDetail(false);
+        if (seq === detailRequestSeqRef.current) {
+          setLoadingDetail(false);
+        }
       }
     },
-    [canScripts, stores, teamState?.activeStoreId, onNotify],
+    [canScripts, onNotify],
   );
 
   const loadAnalyses = useCallback(async () => {
@@ -302,28 +333,41 @@ export function AudioScriptStudioView({
       const res = await cloudAdminApi.getAudioAnalyses();
       if (res.ok) {
         setAnalyses(res.analyses);
-        if (res.analyses.length > 0 && !res.analyses.some((a) => a.id === selectedAnalysisId)) {
-          setSelectedAnalysisId(res.analyses[0].id);
-        }
+        setSelectedAnalysisId((prev) => {
+          if (res.analyses.length === 0) return '';
+          return res.analyses.some((a) => a.id === prev) ? prev : res.analyses[0].id;
+        });
       } else {
         onNotify(res.error || '加载 AI 脚本库失败', true);
       }
     } finally {
       setLoadingAnalyses(false);
     }
-  }, [canScripts, selectedAnalysisId, onNotify]);
+  }, [canScripts, onNotify]);
 
   useEffect(() => {
     if (canScripts) {
       void loadTeamConfig();
-      void loadSessions();
       void loadAnalyses();
     }
-  }, [canScripts, loadTeamConfig, loadSessions, loadAnalyses]);
+  }, [canScripts, loadTeamConfig, loadAnalyses]);
+
+  useEffect(() => {
+    if (canScripts) {
+      void loadSessions();
+    }
+  }, [canScripts, loadSessions]);
 
   useEffect(() => {
     if (selectedSessionId) {
       void loadSessionDetail(selectedSessionId);
+    } else {
+      detailRequestSeqRef.current += 1;
+      setActiveSession(null);
+      setSelectedChunkIndexes([]);
+      setEditingChunkIndex(null);
+      setAnalyzeJob(null);
+      setLoadingDetail(false);
     }
   }, [selectedSessionId, loadSessionDetail]);
 
@@ -715,6 +759,20 @@ export function AudioScriptStudioView({
                 {availableStores.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                className="select"
+                style={{ width: 170 }}
+                value={filterUserId}
+                onChange={(e) => setFilterUserId(e.target.value)}
+              >
+                <option value="">全部录制人</option>
+                {users.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.displayName} ({u.username})
                   </option>
                 ))}
               </select>

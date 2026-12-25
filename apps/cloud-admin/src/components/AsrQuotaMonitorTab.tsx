@@ -35,6 +35,7 @@ interface AccountFormState {
   name: string;
   appId: string;
   secretId: string;
+  secretIdMasked?: string;
   secretKey: string;
   priority: number;
   enabled: boolean;
@@ -129,7 +130,8 @@ function accountToForm(acc: AsrAccountPublic): AccountFormState {
     editingId: acc.id,
     name: acc.name,
     appId: acc.appId,
-    secretId: acc.secretIdMasked,
+    secretId: '',
+    secretIdMasked: acc.secretIdMasked,
     secretKey: '',
     priority: acc.priority,
     enabled: acc.enabled,
@@ -251,7 +253,7 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
           notes: accountForm.notes.trim(),
         };
         const trimmedSecretId = accountForm.secretId.trim();
-        if (trimmedSecretId && !trimmedSecretId.includes('****')) {
+        if (trimmedSecretId) {
           payload.secretId = trimmedSecretId;
         }
         const trimmedSecretKey = accountForm.secretKey.trim();
@@ -640,10 +642,19 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
                 />
               </label>
               <label className="field-label">
-                <span>SecretId *</span>
+                <span>
+                  SecretId{' '}
+                  {accountForm.editingId
+                    ? `(当前：${accountForm.secretIdMasked || '已配置'}，留空保持不变)`
+                    : '*'}
+                </span>
                 <input
                   className="input"
-                  placeholder={accountForm.editingId ? '保持脱敏或输入新 SecretId' : 'AKID...'}
+                  placeholder={
+                    accountForm.editingId
+                      ? `当前：${accountForm.secretIdMasked || ''}，留空保持不变`
+                      : 'AKID...'
+                  }
                   value={accountForm.secretId}
                   onChange={(e) => setAccountForm({ ...accountForm, secretId: e.target.value })}
                   required={!accountForm.editingId}
@@ -808,6 +819,9 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
                       <span className="tag">
                         <KeyRound size={11} />
                         {acc.secretIdMasked}
+                      </span>
+                      <span className={`tag ${acc.hasSecretKey ? 'ok' : 'danger'}`}>
+                        {acc.hasSecretKey ? '已配置密钥' : '未配置密钥'}
                       </span>
                     </div>
                     <label className="row" style={{ gap: 6, cursor: 'pointer' }}>
