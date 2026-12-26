@@ -206,8 +206,11 @@ function normalizeIdleWarmupConfig(
   };
   const idleSeconds = Number(merged.idleSeconds);
   const cooldownSeconds = Number(merged.cooldownSeconds);
+  const autoPrefillWhenEmpty = Boolean(merged.autoPrefillWhenEmpty);
   return {
     ...merged,
+    autoPrefillWhenEmpty,
+    autoSendAfterPrefill: autoPrefillWhenEmpty && Boolean(merged.autoSendAfterPrefill),
     idleSeconds: Math.max(
       MIN_IDLE_WARMUP_SECONDS,
       Math.min(
@@ -264,6 +267,8 @@ export const DEFAULT_DOUYIN_SELECTORS: SelectorConfig = {
   contentTextSelector: '.webcast-chatroom___content-with-emoji-text',
   editorSelector: '#chatInput [data-slate-editor="true"][contenteditable="true"]',
   chatInputContainerSelector: '#chatInput, .webcast-chatroom___input-container, [data-e2e="live-chatting"]',
+  sendButtonSelector:
+    '.webcast-chatroom___send-btn, [data-e2e="live-chat-send"], [data-e2e="live-chatting-send-btn"], .webcast-chatroom___enter',
 };
 
 export interface LlmPresetTemplate {
@@ -676,6 +681,7 @@ export function createStoreProfile(options: {
           cooldownSeconds: 60,
           useAiWhenIdle: false,
           autoPrefillWhenEmpty: false,
+          autoSendAfterPrefill: false,
           soundAlert: false,
         },
     filterConfig: {
@@ -1390,6 +1396,7 @@ export function createDefaultStateBundle(): AssistantStateBundle {
       cooldownSeconds: 60,
       useAiWhenIdle: false,
       autoPrefillWhenEmpty: false,
+      autoSendAfterPrefill: false,
       soundAlert: false,
       activeWarmupGroup: '',
     },

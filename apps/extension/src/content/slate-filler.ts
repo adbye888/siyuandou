@@ -109,13 +109,200 @@ async function copyClipboardFallback(text: string): Promise<boolean> {
   }
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function isElementVisible(el: HTMLElement): boolean {
+  if (el.hidden) return false;
+  if (el.style?.display === 'none' || el.style?.visibility === 'hidden') return false;
+  return true;
+}
+
+function isSendButtonDisabled(btn: HTMLElement): boolean {
+  if ((btn as HTMLButtonElement).disabled === true) return true;
+  if (btn.hasAttribute('disabled')) return true;
+  if (btn.getAttribute('aria-disabled') === 'true') return true;
+  const cls = typeof btn.className === 'string' ? btn.className : '';
+  return /disable/i.test(cls);
+}
+
+function getSearchContainers(editor: HTMLElement, selectors?: SelectorConfig): HTMLElement[] {
+  const containers: HTMLElement[] = [];
+  const pushUnique = (el: HTMLElement | null | undefined) => {
+    if (!el || containers.includes(el)) return;
+    if (el === document.body || el === document.documentElement) return;
+    // Never widen into the chat message list wrapper
+    if (el.querySelector('.webcast-chatroom___list')) return;
+    containers.push(el);
+  };
+
+  const containerSel =
+    selectors?.chatInputContainerSelector || DEFAULT_DOUYIN_SELECTORS.chatInputContainerSelector;
+  pushUnique(editor.closest<HTMLElement>(containerSel));
+  pushUnique(editor.closest<HTMLElement>('#chatInput'));
+  pushUnique(editor.closest<HTMLElement>('.webcast-chatroom___input-container'));
+
+  let cur: HTMLElement | null = editor.parentElement;
+  for (let depth = 0; depth < 3 && cur; depth += 1) {
+    if (cur.querySelectorAll('button, [role="button"]').length <= 6) {
+      pushUnique(cur);
+    }
+    cur = cur.parentElement;
+  }
+  return containers;
+}
+
+const EXCLUDED_ICON_RE = /emoji|表情|clear|清空|gift|礼物|like|点赞|share|分享|close|关闭/i;
+
 /**
- * 仅安全填入抖音直播间 Slate 富文本编辑框并聚焦光标。
- * 严禁任何自动点击发送按钮或模拟 Enter 发送行为，确保始终由人工确认后手动发出。
+ * 在抖音直播间聊天输入容器内识别发送按钮（严格限定在输入区容器内，避免误点礼物/点赞等按钮）。
+ */
+export function findDouyinSendButton(
+  editor: HTMLElement,
+  selectors?: SelectorConfig,
+): HTMLElement | null {
+  const containers = getSearchContainers(editor, selectors);
+  const configuredSel =
+    selectors?.sendButtonSelector || DEFAULT_DOUYIN_SELECTORS.sendButtonSelector || '';
+  const explicitSelectors = [
+    configuredSel,
+    '.webcast-chatroom___send-btn',
+    '[data-e2e="live-chat-send"]',
+    '[data-e2e="live-chatting-send-btn"]',
+    '[data-e2e*="send" i]',
+    '.webcast-chatroom___enter',
+    'button[aria-label*="发送"], [role="button"][aria-label*="发送"], button[title*="发送"], [role="button"][title*="发送"]',
+  ].filter((s) => s.trim().length > 0);
+
+  for (const container of containers) {
+    for (const sel of explicitSelectors) {
+      try {
+        const candidates = [...container.querySelectorAll<HTMLElement>(sel)].filter(
+          (el) => el !== editor && !el.contains(editor) && isElementVisible(el),
+        );
+        if (candidates.length > 0) {
+          return candidates[candidates.length - 1] ?? null;
+        }
+      } catch {
+        // ignore invalid selector from user override
+      }
+    }
+
+    const textButtons = [
+      ...container.querySelectorAll<HTMLElement>('button, [role="button"], span, div'),
+    ].filter((el) => {
+      if (el === editor || el.contains(editor) || !isElementVisible(el)) return false;
+      if (el.children.length > 1) return false;
+      const txt = (el.textContent || '').trim();
+      return txt === '发送';
+    });
+    if (textButtons.length > 0) {
+      const semantic = textButtons.find(
+        (el) => el.tagName === 'BUTTON' || el.getAttribute('role') === 'button',
+      );
+      return semantic ?? textButtons[textButtons.length - 1] ?? null;
+    }
+
+    // Fallback for Douyin icon-only send button (arrow-up button after emoji button inside input bar)
+    const iconCandidates = [
+      ...container.querySelectorAll<HTMLElement>('button, [role="button"], [class*="send" i]'),
+    ].filter((el) => {
+      if (el === editor || el.contains(editor) || !isElementVisible(el)) return false;
+      if (!el.querySelector('svg')) return false;
+      const meta = [
+        el.getAttribute('aria-label') || '',
+        el.getAttribute('title') || '',
+        typeof el.className === 'string' ? el.className : '',
+      ].join(' ');
+      return !EXCLUDED_ICON_RE.test(meta);
+    });
+    if (iconCandidates.length > 0) {
+      return iconCandidates[iconCandidates.length - 1] ?? null;
+    }
+  }
+
+  return null;
+}
+
+async function tryAutoSendAfterFill(
+  editor: HTMLElement,
+  expectedText: string,
+  method: 'paste' | 'execCommand' | 'beforeinput',
+  selectors?: SelectorConfig,
+): Promise<FillResult> {
+  // Poll briefly so Slate/React commits editor state and enables the send button
+  let btn: HTMLElement | null = null;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    if (!verifyInserted(editor, expectedText)) {
+      return {
+        ok: true,
+        method,
+        autoSent: false,
+        message: '输入框内容已变化，已取消自动发送避免误发',
+        textLength: expectedText.length,
+      };
+    }
+    const candidate = findDouyinSendButton(editor, selectors);
+    if (candidate && !isSendButtonDisabled(candidate)) {
+      btn = candidate;
+      break;
+    }
+    if (attempt < 5) {
+      await sleepMs(60);
+    }
+  }
+
+  if (!btn) {
+    return {
+      ok: true,
+      method,
+      autoSent: false,
+      message: '已预填编辑框，但未识别到可用发送按钮，请手动发送',
+      textLength: expectedText.length,
+    };
+  }
+
+  if (!verifyInserted(editor, expectedText)) {
+    return {
+      ok: true,
+      method,
+      autoSent: false,
+      message: '输入框内容已变化，已取消自动发送避免误发',
+      textLength: expectedText.length,
+    };
+  }
+
+  btn.click();
+  await sleepMs(120);
+
+  if (readEditorText(editor).length === 0) {
+    return {
+      ok: true,
+      method,
+      autoSent: true,
+      message: '已自动预填并识别发送按钮发出',
+      textLength: expectedText.length,
+    };
+  }
+
+  return {
+    ok: true,
+    method,
+    autoSent: false,
+    message: '已点击发送按钮但输入框未清空，请确认是否发送成功',
+    textLength: expectedText.length,
+  };
+}
+
+/**
+ * 安全填入抖音直播间 Slate 富文本编辑框并聚焦光标。
+ * 默认绝不自动发送；仅在用户显式勾选 `autoSend` 且 `onlyIfEmpty` 为真、写入校验通过时，
+ * 才会在聊天输入容器内识别可用的发送按钮并点击一次。
  */
 export async function fillDouyinChatInput(
   rawText: string,
-  options?: { onlyIfEmpty?: boolean; selectors?: SelectorConfig },
+  options?: { onlyIfEmpty?: boolean; autoSend?: boolean; selectors?: SelectorConfig },
 ): Promise<FillResult> {
   const text = rawText.replace(/\r?\n/g, ' ').trim();
   if (!text) {
@@ -145,9 +332,12 @@ export async function fillDouyinChatInput(
     };
   }
 
-  const succeed = (method: 'paste' | 'execCommand' | 'beforeinput'): FillResult => {
+  const succeed = async (method: 'paste' | 'execCommand' | 'beforeinput'): Promise<FillResult> => {
     collapseCaretToEnd(editor);
     flashContainerHighlight(editor, options?.selectors);
+    if (options?.onlyIfEmpty && options?.autoSend) {
+      return tryAutoSendAfterFill(editor, text, method, options.selectors);
+    }
     return {
       ok: true,
       method,
@@ -166,7 +356,7 @@ export async function fillDouyinChatInput(
       new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }),
     );
     await nextFrame();
-    if (verifyInserted(editor, text)) return succeed('paste');
+    if (verifyInserted(editor, text)) return await succeed('paste');
   } catch {
     // next strategy
   }
@@ -186,7 +376,7 @@ export async function fillDouyinChatInput(
       }),
     );
     await nextFrame();
-    if (verifyInserted(editor, text)) return succeed('beforeinput');
+    if (verifyInserted(editor, text)) return await succeed('beforeinput');
   } catch {
     // next strategy
   }
@@ -197,7 +387,7 @@ export async function fillDouyinChatInput(
     selectAllInside(editor);
     document.execCommand('insertText', false, text);
     await nextFrame();
-    if (verifyInserted(editor, text)) return succeed('execCommand');
+    if (verifyInserted(editor, text)) return await succeed('execCommand');
   } catch {
     // next strategy
   }
@@ -215,7 +405,7 @@ export async function fillDouyinChatInput(
       }),
     );
     await nextFrame();
-    if (verifyInserted(editor, text)) return succeed('beforeinput');
+    if (verifyInserted(editor, text)) return await succeed('beforeinput');
   } catch {
     // clipboard fallback
   }

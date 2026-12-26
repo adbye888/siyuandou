@@ -74,6 +74,7 @@ export interface DrawerCallbacks {
       commentAuthor?: string;
       commentText?: string;
       pinAfterPublish?: boolean;
+      autoSend?: boolean;
     },
   ) => Promise<FillResult>;
   onSelectComment?: (comment: CommentItem) => Promise<{
@@ -1339,6 +1340,8 @@ export class AssistantDrawer {
               undefined,
               'warmup',
               true,
+              undefined,
+              Boolean(cfg.autoSendAfterPrefill),
             );
           }
         }
@@ -1413,6 +1416,7 @@ export class AssistantDrawer {
     source?: string,
     onlyIfEmpty = false,
     replyToCommentOverride?: boolean,
+    autoSend = false,
   ): Promise<void> {
     const cleaned = text.trim();
     if (!cleaned) return;
@@ -1426,11 +1430,16 @@ export class AssistantDrawer {
       commentAuthor: targetComment?.author,
       commentText: targetComment?.text,
       pinAfterPublish: this.isConsoleMode ? this.pinAfterPublish : undefined,
+      autoSend: Boolean(autoSend && onlyIfEmpty && !this.isConsoleMode),
     });
     if (res.ok) {
       this.resetInteractionTimer();
       if (commentId) this.filledReplies.set(commentId, cleaned);
-      if (!onlyIfEmpty) this.showToast(res.message);
+      if (res.autoSent) {
+        this.showToast(`已自动发送暖场：${cleaned}`);
+      } else if (!onlyIfEmpty || (autoSend && res.autoSent === false)) {
+        this.showToast(res.message, autoSend && res.autoSent === false);
+      }
       if (
         this.page === 'workspace' &&
         (this.isConsoleMode || this.state.roleMode === 'admin' || this.state.roleMode === 'dual')
@@ -1525,7 +1534,14 @@ export class AssistantDrawer {
         !this.isBridgeOwned &&
         this.state.roleMode === 'warmup'
       ) {
-        await this.handleFillAction(res.replies[0], undefined, 'warmup', true);
+        await this.handleFillAction(
+          res.replies[0],
+          undefined,
+          'warmup',
+          true,
+          undefined,
+          Boolean(this.state.idleWarmupConfig.autoSendAfterPrefill),
+        );
       }
     } else {
       this.showToast(res.error || 'AI 暖场生成失败', true);
@@ -2568,8 +2584,14 @@ export class AssistantDrawer {
 
     const optRow = el('div', 'row');
     optRow.style.flexWrap = 'wrap';
-    const makeCb = (label: string, checked: boolean, onChange: (v: boolean) => void) => {
+    const makeCb = (
+      label: string,
+      checked: boolean,
+      onChange: (v: boolean) => void,
+      title?: string,
+    ) => {
       const lbl = el('label', 'check-label');
+      if (title) lbl.title = title;
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = checked;
@@ -2577,16 +2599,49 @@ export class AssistantDrawer {
       lbl.append(cb, document.createTextNode(label));
       return lbl;
     };
+    const autoSendEnabled = Boolean(cfg.autoPrefillWhenEmpty && cfg.autoSendAfterPrefill);
     optRow.append(
       makeCb('冷场监测', cfg.enabled, async (v) => {
-        this.state = { ...this.state, idleWarmupConfig: { ...cfg, enabled: v } };
+        const cur = this.state.idleWarmupConfig;
+        this.state = { ...this.state, idleWarmupConfig: { ...cur, enabled: v } };
         await this.callbacks.onSaveState(this.state);
         this.renderWarmupStatusBar();
       }),
-      makeCb('空框自动预填(不发)', cfg.autoPrefillWhenEmpty, async (v) => {
-        this.state = { ...this.state, idleWarmupConfig: { ...cfg, autoPrefillWhenEmpty: v } };
-        await this.callbacks.onSaveState(this.state);
-      }),
+      makeCb(
+        autoSendEnabled ? '空框自动预填' : '空框自动预填(不发)',
+        cfg.autoPrefillWhenEmpty,
+        async (v) => {
+          const cur = this.state.idleWarmupConfig;
+          this.state = {
+            ...this.state,
+            idleWarmupConfig: {
+              ...cur,
+              autoPrefillWhenEmpty: v,
+              autoSendAfterPrefill: v ? Boolean(cur.autoSendAfterPrefill) : false,
+            },
+          };
+          await this.callbacks.onSaveState(this.state);
+          this.renderPage();
+        },
+      ),
+      makeCb(
+        '自动发送(识别按钮)',
+        autoSendEnabled,
+        async (v) => {
+          const cur = this.state.idleWarmupConfig;
+          this.state = {
+            ...this.state,
+            idleWarmupConfig: {
+              ...cur,
+              autoPrefillWhenEmpty: v ? true : cur.autoPrefillWhenEmpty,
+              autoSendAfterPrefill: v,
+            },
+          };
+          await this.callbacks.onSaveState(this.state);
+          this.renderPage();
+        },
+        '仅在暖场空框自动预填成功后，识别抖音直播间发送按钮并自动点击发出（默认关闭，请留意平台频控）',
+      ),
     );
     statusCard.appendChild(optRow);
     this.bodyEl.appendChild(statusCard);

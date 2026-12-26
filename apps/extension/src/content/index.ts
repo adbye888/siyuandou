@@ -199,6 +199,7 @@ async function performFillInput(
   text: string,
   options?: {
     onlyIfEmpty?: boolean;
+    autoSend?: boolean;
     commentId?: string;
     replyToComment?: boolean;
     commentAuthor?: string;
@@ -230,6 +231,7 @@ async function performFillInput(
 
   return fillDouyinChatInput(text, {
     onlyIfEmpty: options?.onlyIfEmpty,
+    autoSend: options?.autoSend,
     selectors: currentState.selectors,
   });
 }
@@ -603,6 +605,7 @@ async function bootstrap(): Promise<void> {
     onFill: async (text, commentId, source, onlyIfEmpty, options) => {
       const result = await performFillInput(text, {
         onlyIfEmpty,
+        autoSend: options?.autoSend,
         commentId,
         replyToComment: options?.replyToComment,
         commentAuthor: options?.commentAuthor,

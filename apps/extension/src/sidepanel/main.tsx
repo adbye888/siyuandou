@@ -2362,17 +2362,50 @@ function SidePanelApp() {
                   <input
                     type="checkbox"
                     checked={state.idleWarmupConfig.autoPrefillWhenEmpty}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextPrefill = e.target.checked;
                       void persistState({
                         ...state,
                         idleWarmupConfig: {
                           ...state.idleWarmupConfig,
-                          autoPrefillWhenEmpty: e.target.checked,
+                          autoPrefillWhenEmpty: nextPrefill,
+                          autoSendAfterPrefill: nextPrefill
+                            ? Boolean(state.idleWarmupConfig.autoSendAfterPrefill)
+                            : false,
                         },
-                      })
-                    }
+                      });
+                    }}
                   />
-                  空框自动预填(不发)
+                  {state.idleWarmupConfig.autoPrefillWhenEmpty &&
+                  state.idleWarmupConfig.autoSendAfterPrefill
+                    ? '空框自动预填'
+                    : '空框自动预填(不发)'}
+                </label>
+                <label
+                  className="sp-row sp-muted"
+                  title="仅在暖场空框自动预填成功后，识别抖音直播间发送按钮并自动点击发出（默认关闭，请留意平台频控）"
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(
+                      state.idleWarmupConfig.autoPrefillWhenEmpty &&
+                        state.idleWarmupConfig.autoSendAfterPrefill,
+                    )}
+                    onChange={(e) => {
+                      const nextAutoSend = e.target.checked;
+                      void persistState({
+                        ...state,
+                        idleWarmupConfig: {
+                          ...state.idleWarmupConfig,
+                          autoPrefillWhenEmpty: nextAutoSend
+                            ? true
+                            : state.idleWarmupConfig.autoPrefillWhenEmpty,
+                          autoSendAfterPrefill: nextAutoSend,
+                        },
+                      });
+                    }}
+                  />
+                  自动发送(识别按钮)
                 </label>
               </div>
             </div>

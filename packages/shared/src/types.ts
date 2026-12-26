@@ -107,6 +107,8 @@ export interface IdleWarmupConfig {
   cooldownSeconds: number;
   useAiWhenIdle: boolean;
   autoPrefillWhenEmpty: boolean;
+  /** Opt-in: after auto-prefill succeeds in empty live room input, detect send button and click once. Defaults to false. */
+  autoSendAfterPrefill?: boolean;
   soundAlert: boolean;
   activeWarmupGroup?: string;
 }
@@ -338,6 +340,7 @@ export interface SelectorConfig {
   contentTextSelector: string;
   editorSelector: string;
   chatInputContainerSelector: string;
+  sendButtonSelector?: string;
 }
 
 export interface StreamKeepaliveConfig {
@@ -1267,6 +1270,7 @@ export interface FillResult {
   textLength: number;
   targetClicked?: boolean;
   repliedToAuthor?: string;
+  autoSent?: boolean;
 }
 
 export interface RoomStatus {
