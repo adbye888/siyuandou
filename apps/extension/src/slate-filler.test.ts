@@ -32,27 +32,32 @@ interface FakeEl {
 function matchesSimple(el: FakeEl, sel: string): boolean {
   const s = sel.trim();
   if (!s) return false;
+  const cls =
+    el.getAttribute('class') ||
+    (typeof el.className === 'string'
+      ? el.className
+      : String((el.className as unknown as { baseVal?: string })?.baseVal || ''));
   if (s === 'button') return el.tagName === 'BUTTON';
   if (s === 'span') return el.tagName === 'SPAN';
   if (s === 'div') return el.tagName === 'DIV';
-  if (s === 'svg') return el.hasSvg;
+  if (s === 'svg') return el.tagName === 'SVG' || el.hasSvg;
   if (s === '[role="button"]') return el.getAttribute('role') === 'button';
   if (s === '#chatInput') return el.id === 'chatInput';
-  if (s === '.webcast-chatroom___list') return el.className.includes('webcast-chatroom___list');
+  if (s === '.webcast-chatroom___list') return cls.includes('webcast-chatroom___list');
   if (s === '.webcast-chatroom___input-container') {
-    return el.className.includes('webcast-chatroom___input-container');
+    return cls.includes('webcast-chatroom___input-container');
   }
   if (s === '.webcast-chatroom___send-btn') {
-    return el.className.includes('webcast-chatroom___send-btn');
+    return cls.includes('webcast-chatroom___send-btn');
   }
-  if (s === '.webcast-chatroom___enter') return el.className.includes('webcast-chatroom___enter');
+  if (s === '.webcast-chatroom___enter') return cls.includes('webcast-chatroom___enter');
   if (s === '[data-e2e="live-chat-send"]') return el.getAttribute('data-e2e') === 'live-chat-send';
   if (s === '[data-e2e="live-chatting-send-btn"]') {
     return el.getAttribute('data-e2e') === 'live-chatting-send-btn';
   }
   if (s === '[data-e2e="live-chatting"]') return el.getAttribute('data-e2e') === 'live-chatting';
   if (s === '[data-e2e*="send" i]') return /send/i.test(el.getAttribute('data-e2e') || '');
-  if (s === '[class*="send" i]') return /send/i.test(el.className);
+  if (s === '[class*="send" i]') return /send/i.test(cls);
   if (s === 'button[aria-label*="发送"]') {
     return el.tagName === 'BUTTON' && (el.getAttribute('aria-label') || '').includes('发送');
   }
@@ -425,5 +430,73 @@ describe('findDouyinSendButton and auto-send guardrails', () => {
     expect(hashedArrowWrap.click).toHaveBeenCalledTimes(1);
     expect(sentRes.sent).toBe(true);
     expect(sentRes.message).toContain('回车');
+  });
+
+  it('clicks Douyin SVG send button via bubbling MouseEvent even when .click() is undefined and className is SVGAnimatedString', async () => {
+    let editor!: FakeEl;
+    const svgClickEvents: unknown[] = [];
+    const svgSendBtn = makeEl('svg', {
+      className: 'webcast-chatroom___send-btn btn-icon disable',
+      attrs: {
+        class: 'webcast-chatroom___send-btn btn-icon disable',
+        disabled: '',
+      },
+      onDispatch: (ev) => {
+        svgClickEvents.push(ev);
+        const e = ev as { type?: string };
+        if (e.type === 'click') {
+          editor.textContent = '';
+        }
+      },
+    });
+    // Simulate real browser SVGElement: no .click() method and SVGAnimatedString className
+    (svgSendBtn as unknown as Record<string, unknown>).click = undefined;
+    (svgSendBtn as unknown as Record<string, unknown>).className = {
+      baseVal: 'webcast-chatroom___send-btn btn-icon disable',
+    };
+
+    editor = makeEl('div', {
+      attrs: { 'data-slate-editor': 'true', contenteditable: 'true' },
+      onDispatch: (ev) => {
+        const e = ev as { type?: string; clipboardData?: { getData: (k: string) => string } };
+        if (e.type === 'paste' && e.clipboardData) {
+          editor.textContent = e.clipboardData.getData('text/plain');
+          // Simulate React enabling the <svg> send button after Slate text commits
+          setTimeout(() => {
+            delete svgSendBtn.attrs.disabled;
+            svgSendBtn.attrs.class = 'webcast-chatroom___send-btn btn-icon';
+            (svgSendBtn as unknown as Record<string, unknown>).className = {
+              baseVal: 'webcast-chatroom___send-btn btn-icon',
+            };
+          }, 20);
+        }
+      },
+    });
+    const container = makeEl('div', {
+      id: 'chatInput',
+      className: 'webcast-chatroom___input-container',
+      children: [makeEl('div', { attrs: { 'data-e2e': 'live-chatting' }, children: [editor] }), svgSendBtn],
+    });
+    installFakeDom(container, editor);
+    (globalThis as Record<string, unknown>).MouseEvent = class {
+      type: string;
+      bubbles?: boolean;
+      constructor(type: string, init?: { bubbles?: boolean }) {
+        this.type = type;
+        this.bubbles = init?.bubbles;
+      }
+    };
+
+    const prefillRes = await fillDouyinChatInput('洞洞板，是黑色的吧？', {
+      onlyIfEmpty: true,
+      autoSend: false,
+    });
+    expect(prefillRes.ok).toBe(true);
+
+    const sentRes = await sendPrefilledDouyinChat('洞洞板，是黑色的吧？');
+    expect(sentRes.sent).toBe(true);
+    expect(sentRes.message).toContain('发送按钮');
+    expect(svgClickEvents).toHaveLength(1);
+    expect((svgClickEvents[0] as { type?: string }).type).toBe('click');
   });
 });

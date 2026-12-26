@@ -464,30 +464,47 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.type === 'DOUYIN_FILL_INPUT') {
     (async () => {
-      const req = msg.payload as {
-        text: string;
-        onlyIfEmpty?: boolean;
-        commentId?: string;
-        replyToComment?: boolean;
-        commentAuthor?: string;
-        commentText?: string;
-      };
-      const result = await performFillInput(req.text, req);
-      if (result.ok) drawer?.resetInteractionTimer();
-      sendResponse(result);
+      try {
+        const req = msg.payload as {
+          text: string;
+          onlyIfEmpty?: boolean;
+          commentId?: string;
+          replyToComment?: boolean;
+          commentAuthor?: string;
+          commentText?: string;
+        };
+        const result = await performFillInput(req.text, req);
+        if (result.ok) drawer?.resetInteractionTimer();
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          method: 'failed',
+          message: err instanceof Error ? err.message : '填入输入框发生异常',
+          textLength: 0,
+        });
+      }
     })();
     return true;
   }
   if (msg?.type === 'DOUYIN_SEND_PREFILLED') {
     (async () => {
-      if (activePageMode === 'live_control') {
-        sendResponse({ ok: false, sent: false, message: '中控台模式暂不支持自动发送' });
-        return;
+      try {
+        if (activePageMode === 'live_control') {
+          sendResponse({ ok: false, sent: false, message: '中控台模式暂不支持自动发送' });
+          return;
+        }
+        const req = (msg.payload || {}) as { text?: string };
+        const res = await sendPrefilledDouyinChat(String(req.text || ''), currentState.selectors);
+        if (res.sent) drawer?.resetInteractionTimer();
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          sent: false,
+          message: err instanceof Error ? err.message : '触发发送按钮发生异常',
+        });
       }
-      const req = (msg.payload || {}) as { text?: string };
-      const res = await sendPrefilledDouyinChat(String(req.text || ''), currentState.selectors);
-      if (res.sent) drawer?.resetInteractionTimer();
-      sendResponse(res);
     })();
     return true;
   }

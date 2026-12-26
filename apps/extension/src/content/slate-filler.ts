@@ -113,18 +113,69 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function isElementVisible(el: HTMLElement): boolean {
-  if (el.hidden) return false;
-  if (el.style?.display === 'none' || el.style?.visibility === 'hidden') return false;
+function getElementClassText(el: Element): string {
+  const attr = el.getAttribute?.('class');
+  if (typeof attr === 'string') return attr;
+  const raw = (el as { className?: unknown }).className;
+  if (typeof raw === 'string') return raw;
+  if (raw && typeof raw === 'object' && 'baseVal' in raw) {
+    return String((raw as { baseVal?: unknown }).baseVal || '');
+  }
+  return '';
+}
+
+function isElementVisible(el: Element): boolean {
+  const htmlEl = el as HTMLElement;
+  if (htmlEl.hidden) return false;
+  if (htmlEl.style?.display === 'none' || htmlEl.style?.visibility === 'hidden') return false;
   return true;
 }
 
-function isSendButtonDisabled(btn: HTMLElement): boolean {
+function isSendButtonDisabled(btn: Element): boolean {
   if ((btn as HTMLButtonElement).disabled === true) return true;
   if (btn.hasAttribute('disabled')) return true;
   if (btn.getAttribute('aria-disabled') === 'true') return true;
-  const cls = typeof btn.className === 'string' ? btn.className : '';
-  return /disable/i.test(cls);
+  return /disable/i.test(getElementClassText(btn));
+}
+
+function triggerElementClick(btn: Element): void {
+  const htmlBtn = btn as HTMLElement;
+  if (typeof htmlBtn.click === 'function') {
+    htmlBtn.click();
+    return;
+  }
+  // SVGElement (e.g. Douyin's `<svg class="webcast-chatroom___send-btn">`) lacks `.click()`.
+  // Dispatching a bubbling MouseEvent('click') triggers React 17/18 delegated onClick cleanly.
+  let clientX = 0;
+  let clientY = 0;
+  try {
+    if (typeof btn.getBoundingClientRect === 'function') {
+      const rect = btn.getBoundingClientRect();
+      clientX = Math.round(rect.left + rect.width / 2);
+      clientY = Math.round(rect.top + rect.height / 2);
+    }
+  } catch {
+    // ignore rect errors
+  }
+  try {
+    const ev = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: typeof window !== 'undefined' ? window : undefined,
+      clientX,
+      clientY,
+    });
+    btn.dispatchEvent(ev);
+    return;
+  } catch {
+    // fallback for minimal runtimes without MouseEvent constructor
+  }
+  try {
+    btn.dispatchEvent(new Event('click', { bubbles: true, cancelable: true }));
+  } catch {
+    // ignore
+  }
 }
 
 function getSearchContainers(editor: HTMLElement, selectors?: SelectorConfig): HTMLElement[] {
@@ -161,7 +212,7 @@ const EXCLUDED_ICON_RE = /emoji|表情|clear|清空|gift|礼物|like|点赞|shar
 export function findDouyinSendButton(
   editor: HTMLElement,
   selectors?: SelectorConfig,
-): HTMLElement | null {
+): Element | null {
   const containers = getSearchContainers(editor, selectors);
   const configuredSel =
     selectors?.sendButtonSelector || DEFAULT_DOUYIN_SELECTORS.sendButtonSelector || '';
@@ -178,7 +229,7 @@ export function findDouyinSendButton(
   for (const container of containers) {
     for (const sel of explicitSelectors) {
       try {
-        const candidates = [...container.querySelectorAll<HTMLElement>(sel)].filter(
+        const candidates = [...container.querySelectorAll<Element>(sel)].filter(
           (el) => el !== editor && !el.contains(editor) && isElementVisible(el),
         );
         if (candidates.length > 0) {
@@ -205,33 +256,37 @@ export function findDouyinSendButton(
     }
 
     // Fallback for Douyin icon-only send button (arrow-up button after emoji button inside input bar),
-    // including hashed CSS-module <div>/<span> wrappers containing an <svg>.
+    // including direct <svg> or hashed CSS-module <div>/<span> wrappers containing an <svg>.
     const rawIconCandidates = [
-      ...container.querySelectorAll<HTMLElement>('button, [role="button"], [class*="send" i], div, span'),
+      ...container.querySelectorAll<Element>(
+        'button, [role="button"], [class*="send" i], div, span, svg',
+      ),
     ].filter((el) => {
       if (el === editor || el.contains(editor) || !isElementVisible(el)) return false;
-      if (el.children.length > 2) return false;
-      if (!el.querySelector('svg')) return false;
+      const isSvg = el.tagName.toLowerCase() === 'svg';
+      if (!isSvg && el.children.length > 2) return false;
+      if (!isSvg && !el.querySelector('svg')) return false;
       const meta = [
         el.getAttribute('aria-label') || '',
         el.getAttribute('title') || '',
-        typeof el.className === 'string' ? el.className : '',
+        getElementClassText(el),
+        el.parentElement ? getElementClassText(el.parentElement) : '',
       ].join(' ');
       if (EXCLUDED_ICON_RE.test(meta)) return false;
-      // Exclude broad wrappers that also contain the emoji icon or multiple svg elements
-      const svgCount = el.querySelectorAll('svg').length;
-      if (svgCount > 1) return false;
+      if (!isSvg) {
+        const svgCount = el.querySelectorAll('svg').length;
+        if (svgCount > 1) return false;
+      }
       return true;
     });
     if (rawIconCandidates.length > 0) {
-      // Prefer innermost semantic button/role="button", else rightmost wrapper
       const semantic = rawIconCandidates.filter(
         (el) => el.tagName === 'BUTTON' || el.getAttribute('role') === 'button',
       );
       const pickedList = semantic.length > 0 ? semantic : rawIconCandidates;
       const candidate = pickedList[pickedList.length - 1] ?? null;
       if (candidate) {
-        return candidate.closest<HTMLElement>('button, [role="button"]') || candidate;
+        return candidate.closest('button, [role="button"]') || candidate;
       }
     }
   }
@@ -275,7 +330,7 @@ export async function sendPrefilledDouyinChat(
   }
 
   // Poll briefly so Slate/React commits editor state and enables the send button
-  let btn: HTMLElement | null = null;
+  let btn: Element | null = null;
   for (let attempt = 0; attempt < 6; attempt += 1) {
     if (!verifyInserted(editor, expectedText)) {
       return {
@@ -303,7 +358,7 @@ export async function sendPrefilledDouyinChat(
   }
 
   if (btn) {
-    btn.click();
+    triggerElementClick(btn);
     await sleepMs(220);
     if (readEditorText(editor).length === 0) {
       return {
