@@ -1550,10 +1550,28 @@ export class AssistantDrawer {
 
     this.resetInteractionTimer();
     this.journeyStatuses[idx] = { status: 'sent', note: '已发出' };
-    if (idx + 1 < this.journeySteps.length) {
-      this.journeyStepIdx = idx + 1;
+    const total = this.journeySteps.length;
+    const isLastStep = idx + 1 >= total;
+    this.journeyStepIdx = isLastStep ? total : idx + 1;
+    if (isLastStep) {
+      this.stopJourneyAutoQueue();
+      if (this.state.idleWarmupConfig.autoSendAfterPrefill) {
+        this.state = {
+          ...this.state,
+          idleWarmupConfig: {
+            ...this.state.idleWarmupConfig,
+            autoSendAfterPrefill: false,
+          },
+        };
+        await this.callbacks.onSaveState(this.state);
+        this.showToast('本组剧本已全部发出，已自动取消「自动发送」防止同号重复发');
+      } else {
+        this.showToast('本组剧本已全部发出');
+      }
+      this.renderPage();
+      return true;
     }
-    this.showToast(`已预填并自动发出（${idx + 1}/${this.journeySteps.length}）：${text}`);
+    this.showToast(`已预填并自动发出（${idx + 1}/${total}）：${text}`);
     this.renderPage();
     return true;
   }
@@ -1564,6 +1582,10 @@ export class AssistantDrawer {
       this.refreshWarmupPool(false, false);
     }
     if (this.journeySteps.length === 0) return;
+    if (this.journeyStepIdx >= this.journeySteps.length) {
+      this.showToast('本组剧本已全部发完，请点击「换一位」或「AI 剧本」切换下一组');
+      return;
+    }
 
     this.journeyAutoRunning = true;
     this.renderPage();
@@ -1573,7 +1595,7 @@ export class AssistantDrawer {
       const idx = this.journeyStepIdx;
       if (idx >= this.journeySteps.length) {
         this.stopJourneyAutoQueue();
-        this.showToast('本轮新买家连贯剧本已全部完成');
+        this.showToast('本组剧本已全部完成');
         this.renderPage();
         return;
       }
@@ -1585,7 +1607,9 @@ export class AssistantDrawer {
       if (!ok || !this.journeyAutoRunning) return;
       if (idx + 1 >= this.journeySteps.length) {
         this.stopJourneyAutoQueue();
-        this.showToast('本轮新买家连贯剧本已全部完成，点「换一位」或「AI 剧本」可开启下一位');
+        if (!allowAutoSend) {
+          this.showToast('本组剧本已全部预填完成，点「换一位」或「AI 剧本」可开启下一位');
+        }
         this.renderPage();
         return;
       }

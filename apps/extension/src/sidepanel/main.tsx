@@ -171,6 +171,7 @@ function SidePanelApp() {
   const journeyStepIdxRef = useRef(0);
   const autoSendFlagRef = useRef(false);
   const journeyIntervalRef = useRef(15);
+  const stateRef = useRef(state);
 
   // Warmup add & edit
   const [newWarmupCat, setNewWarmupCat] = useState('暖场引导');
@@ -920,6 +921,9 @@ function SidePanelApp() {
   };
 
   useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+  useEffect(() => {
     journeyStepsRef.current = journeySteps;
   }, [journeySteps]);
   useEffect(() => {
@@ -1005,16 +1009,43 @@ function SidePanelApp() {
 
     setLastInteractionAt(Date.now());
     setJourneyStatuses((prev) => ({ ...prev, [idx]: { status: 'sent', note: '已发出' } }));
-    if (idx + 1 < journeyStepsRef.current.length) {
-      journeyStepIdxRef.current = idx + 1;
-      setJourneyStepIdx(idx + 1);
+    const total = journeyStepsRef.current.length;
+    const isLastStep = idx + 1 >= total;
+    const nextIdx = isLastStep ? total : idx + 1;
+    journeyStepIdxRef.current = nextIdx;
+    setJourneyStepIdx(nextIdx);
+
+    if (isLastStep) {
+      stopJourneyAutoQueue();
+      autoSendFlagRef.current = false;
+      const latest = stateRef.current;
+      if (latest.idleWarmupConfig.autoSendAfterPrefill) {
+        void persistState(
+          {
+            ...latest,
+            idleWarmupConfig: {
+              ...latest.idleWarmupConfig,
+              autoSendAfterPrefill: false,
+            },
+          },
+          '本组剧本已全部发出，已自动取消「自动发送」防止同号重复发',
+        );
+      } else {
+        notify('本组剧本已全部发出，可切换下一套版本继续');
+      }
+      return true;
     }
-    notify(`已预填并自动发出（${idx + 1}/${journeyStepsRef.current.length}）：${text}`);
+
+    notify(`已预填并自动发出（${idx + 1}/${total}）：${text}`);
     return true;
   };
 
   const startSidepanelJourneyAutoQueue = () => {
     if (journeyAutoRunningRef.current || journeyStepsRef.current.length === 0) return;
+    if (journeyStepIdxRef.current >= journeyStepsRef.current.length) {
+      notify('本组剧本已全部发完，请点击上方版本胶囊切换下一套或点「换6套版本」');
+      return;
+    }
     journeyAutoRunningRef.current = true;
     setJourneyAutoRunning(true);
 
@@ -1023,14 +1054,17 @@ function SidePanelApp() {
       const idx = journeyStepIdxRef.current;
       if (idx >= journeyStepsRef.current.length) {
         stopJourneyAutoQueue();
-        notify('本轮新买家连贯剧本已全部完成');
+        notify('本组剧本已全部发完，请切换下一套版本');
         return;
       }
-      const ok = await runSidepanelJourneyStepTwoPhase(idx, autoSendFlagRef.current);
+      const wasAutoSend = autoSendFlagRef.current;
+      const ok = await runSidepanelJourneyStepTwoPhase(idx, wasAutoSend);
       if (!ok || !journeyAutoRunningRef.current) return;
       if (idx + 1 >= journeyStepsRef.current.length) {
         stopJourneyAutoQueue();
-        notify('本轮新买家连贯剧本已全部完成，点「换一位」或「AI 剧本」可开启下一位');
+        if (!wasAutoSend) {
+          notify('本组剧本已全部预填完成，点上方版本胶囊或「换6套版本」可开启下一位');
+        }
         return;
       }
       journeyTimerRef.current = window.setTimeout(() => {
