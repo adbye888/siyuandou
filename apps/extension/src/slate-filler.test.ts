@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultStateBundle, normalizeStateBundle } from '@douyin-assistant/shared';
-import { fillDouyinChatInput, findDouyinSendButton } from './content/slate-filler.js';
+import {
+  fillDouyinChatInput,
+  findDouyinSendButton,
+  sendPrefilledDouyinChat,
+} from './content/slate-filler.js';
 
 interface FakeEl {
   tagName: string;
@@ -323,5 +327,51 @@ describe('findDouyinSendButton and auto-send guardrails', () => {
     expect(res.ok).toBe(true);
     expect(res.autoSent).toBeUndefined();
     expect(sendBtn.click).not.toHaveBeenCalled();
+  });
+
+  it('supports two-phase prefill -> verify -> sendPrefilledDouyinChat and aborts if editor text changed', async () => {
+    let editor!: FakeEl;
+    const sendBtn = makeEl('button', {
+      className: 'webcast-chatroom___send-btn',
+      hasSvg: true,
+      onClick: () => {
+        editor.textContent = '';
+      },
+    });
+    editor = makeEl('div', {
+      attrs: { 'data-slate-editor': 'true', contenteditable: 'true' },
+      onDispatch: (ev) => {
+        const e = ev as { type?: string; clipboardData?: { getData: (k: string) => string } };
+        if (e.type === 'paste' && e.clipboardData) {
+          editor.textContent = e.clipboardData.getData('text/plain');
+        }
+      },
+    });
+    const container = makeEl('div', {
+      className: 'webcast-chatroom___input-container',
+      children: [makeEl('div', { id: 'chatInput', children: [editor] }), sendBtn],
+    });
+    installFakeDom(container, editor);
+
+    // Phase 1: prefill only (no click yet)
+    const prefillRes = await fillDouyinChatInput('2号链接什么材质', {
+      onlyIfEmpty: true,
+      autoSend: false,
+    });
+    expect(prefillRes.ok).toBe(true);
+    expect(prefillRes.method).toBe('paste');
+    expect(sendBtn.click).not.toHaveBeenCalled();
+
+    // Operator alters input before Phase 2 -> must abort send safely
+    editor.textContent = '人工改写中';
+    const aborted = await sendPrefilledDouyinChat('2号链接什么材质');
+    expect(aborted.sent).toBe(false);
+    expect(sendBtn.click).not.toHaveBeenCalled();
+
+    // Matching text -> clicks once and verifies cleared
+    editor.textContent = '2号链接什么材质';
+    const sentRes = await sendPrefilledDouyinChat('2号链接什么材质');
+    expect(sentRes.sent).toBe(true);
+    expect(sendBtn.click).toHaveBeenCalledTimes(1);
   });
 });

@@ -378,6 +378,7 @@ export class NodeLlmClient {
     config: LlmConfig,
     knowledgeDocs: KnowledgeDocItem[] = [],
     profiles: LlmProfile[] = [],
+    options?: { journeyMode?: boolean; targetLinkNo?: string; explainingSummary?: string },
   ): Promise<LlmDraftResult> {
     const messages = buildWarmupMessages(
       products,
@@ -386,6 +387,7 @@ export class NodeLlmClient {
       recentViewerTopics,
       config,
       knowledgeDocs,
+      options,
     );
     const res = await this.postChatCompletionRouted('warmup', config, messages, profiles);
     const rawWarmups = parseDraftReplies(res.rawText, config.maxReplyChars);

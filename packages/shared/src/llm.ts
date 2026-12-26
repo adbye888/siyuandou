@@ -1152,6 +1152,8 @@ export function buildWarmupMessages(
   knowledgeDocs: KnowledgeDocItem[] = [],
   options: Omit<ProductSelectionOptions, 'maxProducts'> & {
     explainingSummary?: string;
+    journeyMode?: boolean;
+    targetLinkNo?: string;
   } = {},
 ): ChatMessagePayload[] {
   const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
@@ -1166,8 +1168,23 @@ export function buildWarmupMessages(
   );
   const forbiddenBlock = formatForbiddenPhrasesPromptBlock(config.forbiddenPhrases);
   const explainingSummary = String(options.explainingSummary || '').trim();
+  const journeyMode = Boolean(options.journeyMode);
+  const targetLinkNo = String(options.targetLinkNo || '').trim();
+  const targetAnchorHint = targetLinkNo ? `「${targetLinkNo}」` : '主播当前讲解的同一款商品';
+  const journeyRuleBlock = journeyMode
+    ? [
+        `【连贯新买家剧本模式】请完整扮演**同 1 位刚进直播间的真实新买家**，围绕${targetAnchorHint}从破冰询问一直问到准备下单，按先后顺序输出 5 条前后呼应、逻辑连贯的公屏短问（严禁跳换到其他链接或重复问同一件事）：`,
+        '1. 第1条（进房破冰）：刚进房问链接号/颜色/能否拉近看看；',
+        '2. 第2条（材质尺寸）：接着追问该款核心材质、尺寸或结构细节；',
+        '3. 第3条（细节顾虑）：提出真实使用顾虑（稳不稳/安装难度/好不好打理/刮不刮地板等）；',
+        '4. 第4条（价格售后）：核算到手价/优惠券/运费险/破损包赔或发货时间；',
+        '5. 第5条（拍下收口）：自然确认拍哪个规格/怎么领券下单（如「那我先拍X号奶白啦」或「X号直接拍就行吗」）。',
+      ].join('\n')
+    : '';
   const explainingWarmupBanner = explainingSummary
-    ? `【主播当前正在讲解】${explainingSummary}（请优先生成 2~3 条围绕该讲解款尺寸、材质、颜色、安装或活动的自然买家短问）`
+    ? journeyMode
+      ? `【主播当前正在讲解】${explainingSummary}（5 条连贯提问必须始终围绕这一款展开）`
+      : `【主播当前正在讲解】${explainingSummary}（请优先生成 2~3 条围绕该讲解款尺寸、材质、颜色、安装或活动的自然买家短问）`
     : '';
   const query = [explainingSummary, ...recentViewerTopics].filter(Boolean).join(' ');
   const selectedProducts = smartFilter
@@ -1185,6 +1202,7 @@ export function buildWarmupMessages(
     const system = [
       config.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT,
       BUYER_WARMUP_PERSPECTIVE_RULE,
+      journeyRuleBlock,
       `每条暖场提问严格控制在 5~${warmupMaxChars} 个汉字以内，一句只问 1 个核心点，严禁写成假广告长句。`,
       forbiddenBlock,
     ]
@@ -1208,7 +1226,15 @@ export function buildWarmupMessages(
       },
       config.promptVariables,
     );
-    const user = explainingWarmupBanner ? `${explainingWarmupBanner}\n\n${baseWarmupUser}` : baseWarmupUser;
+    const user = [
+      explainingWarmupBanner,
+      baseWarmupUser,
+      journeyMode
+        ? `请严格按上述 5 步连贯新买家链路输出 JSON：{"replies": ["第1步破冰", "第2步材质尺寸", "第3步细节顾虑", "第4步价格售后", "第5步拍下收口"]}（共 5 条，每条 5~${warmupMaxChars} 字，只围绕同一款商品）。`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
 
     return [
       { role: 'system', content: system },
@@ -1226,6 +1252,7 @@ export function buildWarmupMessages(
   const systemParts = [
     config.warmupSystemPrompt || DEFAULT_WARMUP_SYSTEM_PROMPT,
     BUYER_WARMUP_PERSPECTIVE_RULE,
+    journeyRuleBlock,
     `每条暖场提问严格控制在 5~${warmupMaxChars} 个汉字以内，一句只问 1 个核心点，严禁写成假广告长句。`,
     forbiddenBlock,
     staticDocsText ? `【店铺通用资料库（固定前缀缓存）】\n${staticDocsText}` : '',
@@ -1253,7 +1280,9 @@ export function buildWarmupMessages(
       sections.push(`【最近已使用暖场（请勿重复）】${recentWarmupsText}`);
     }
     sections.push(
-      `请站在真实普通买家视角向主播提问，生成 3 条极简自然的公屏暖场短问（每条 5~${warmupMaxChars} 字，一句只问1件事，严禁写成主播/场控口吻或假广告长句），只返回 JSON：{"replies": ["短问1", "短问2", "短问3"]}。`,
+      journeyMode
+        ? `请站在同 1 位真实普通新买家视角，围绕${targetAnchorHint}生成 5 条从进房到下单前后连贯的公屏提问（每条 5~${warmupMaxChars} 字，一句只问1件事，严禁换链接或写成主播/场控口吻），只返回 JSON：{"replies": ["第1步破冰", "第2步材质尺寸", "第3步细节顾虑", "第4步价格售后", "第5步拍下收口"]}。`
+        : `请站在真实普通买家视角向主播提问，生成 3 条极简自然的公屏暖场短问（每条 5~${warmupMaxChars} 字，一句只问1件事，严禁写成主播/场控口吻或假广告长句），只返回 JSON：{"replies": ["短问1", "短问2", "短问3"]}。`,
     );
     user = sections.join('\n\n').trim();
   } else {
@@ -1273,7 +1302,15 @@ export function buildWarmupMessages(
       },
       config.promptVariables,
     );
-    user = explainingWarmupBanner ? `${explainingWarmupBanner}\n\n${renderedWarmup}` : renderedWarmup;
+    user = [
+      explainingWarmupBanner,
+      renderedWarmup,
+      journeyMode
+        ? `请严格按上述 5 步连贯新买家链路输出 JSON：{"replies": ["第1步破冰", "第2步材质尺寸", "第3步细节顾虑", "第4步价格售后", "第5步拍下收口"]}（共 5 条，每条 5~${warmupMaxChars} 字）。`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
   }
 
   return [

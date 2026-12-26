@@ -30,7 +30,7 @@ import {
   selectLiveControlCommentElement,
 } from './live-control-filler.js';
 import { LiveControlObserver } from './live-control-observer.js';
-import { fillDouyinChatInput } from './slate-filler.js';
+import { fillDouyinChatInput, sendPrefilledDouyinChat } from './slate-filler.js';
 import { DouyinStreamKeepalive } from './stream-keepalive.js';
 import { detectPageMode, isSupportedExtensionUrl } from '../domain.js';
 
@@ -478,6 +478,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     })();
     return true;
   }
+  if (msg?.type === 'DOUYIN_SEND_PREFILLED') {
+    (async () => {
+      if (activePageMode === 'live_control') {
+        sendResponse({ ok: false, sent: false, message: '中控台模式暂不支持自动发送' });
+        return;
+      }
+      const req = (msg.payload || {}) as { text?: string };
+      const res = await sendPrefilledDouyinChat(String(req.text || ''), currentState.selectors);
+      if (res.sent) drawer?.resetInteractionTimer();
+      sendResponse(res);
+    })();
+    return true;
+  }
   if (msg?.type === 'DOUYIN_SELECT_COMMENT') {
     (async () => {
       const req = (msg.payload || {}) as {
@@ -620,6 +633,16 @@ async function bootstrap(): Promise<void> {
       }
       return result;
     },
+    onSendPrefilled: async (text) => {
+      if (activePageMode === 'live_control') {
+        return { ok: false, sent: false, message: '中控台模式暂不支持自动发送' };
+      }
+      const res = await sendPrefilledDouyinChat(text, currentState.selectors);
+      if (res.sent) {
+        reportWarmupTextSubmitted(text);
+      }
+      return res;
+    },
     onSelectComment: async (comment) => performSelectComment(comment),
     onRefreshConsoleData: async () => {
       await liveControlObserver?.refreshSnapshotNow();
@@ -631,8 +654,13 @@ async function bootstrap(): Promise<void> {
       liveControlObserver?.scrollToProductRow(linkIndex, productId, title) ?? false,
     onAiDraft: async (comment, userContext) =>
       sendRuntimeMessage<LlmDraftResult>('LLM_DRAFT', { comment, userContext }),
-    onAiWarmup: async (recentWarmups, recentViewerTopics) =>
-      sendRuntimeMessage<LlmDraftResult>('LLM_WARMUP', { recentWarmups, recentViewerTopics }),
+    onAiWarmup: async (recentWarmups, recentViewerTopics, opts) =>
+      sendRuntimeMessage<LlmDraftResult>('LLM_WARMUP', {
+        recentWarmups,
+        recentViewerTopics,
+        journeyMode: opts?.journeyMode,
+        targetLinkNo: opts?.targetLinkNo,
+      }),
     onLlmTest: async (config: LlmConfig) => sendRuntimeMessage<LlmTestResult>('LLM_TEST', config),
     onSyncPull: async () =>
       sendRuntimeMessage<{ ok: boolean; state?: AssistantStateBundle; error?: string }>(

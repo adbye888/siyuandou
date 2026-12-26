@@ -6,6 +6,7 @@ import {
   APP_VERSION_TAG,
   applyLlmProfileToConfig,
   buildBlankProductLinkTemplate,
+  buildBuyerJourneySequence,
   collectAllStoreWarmupTexts,
   copyStoreLibraryBetweenStores,
   computeOperatorKpi,
@@ -42,12 +43,14 @@ import {
   summarizePauseSamples,
   summarizeTopics,
   STORE_LIBRARY_SECTIONS,
+  wrapAiRepliesAsBuyerJourney,
   type AssistantStateBundle,
   type AutoAiQueueStatus,
   type AutoDraftMode,
   type AutoExplainUiSnapshot,
   type BlockMatchMode,
   type BlockRule,
+  type BuyerJourneyStep,
   type CloudClientStatus,
   type CommentFilterVerdict,
   type CommentItem,
@@ -141,8 +144,26 @@ function SidePanelApp() {
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [recentWarmups, setRecentWarmups] = useState<string[]>([]);
   const [warmupList, setWarmupList] = useState<WarmupTopicItem[]>([]);
+  const [journeySteps, setJourneySteps] = useState<BuyerJourneyStep[]>([]);
+  const [journeyStepIdx, setJourneyStepIdx] = useState(0);
+  const [journeyRound, setJourneyRound] = useState(1);
+  const [journeyStatuses, setJourneyStatuses] = useState<
+    Record<
+      number,
+      { status: 'pending' | 'prefilling' | 'prefilled' | 'sending' | 'sent' | 'failed'; note?: string }
+    >
+  >({});
+  const [journeyAutoRunning, setJourneyAutoRunning] = useState(false);
+  const [journeyIntervalSec, setJourneyIntervalSec] = useState(15);
   const [loadingWarmup, setLoadingWarmup] = useState(false);
   const lastAlertAtRef = useRef(0);
+  const journeySigRef = useRef('');
+  const journeyAutoRunningRef = useRef(false);
+  const journeyTimerRef = useRef<number | null>(null);
+  const journeyStepsRef = useRef<BuyerJourneyStep[]>([]);
+  const journeyStepIdxRef = useRef(0);
+  const autoSendFlagRef = useRef(false);
+  const journeyIntervalRef = useRef(15);
 
   // Warmup add & edit
   const [newWarmupCat, setNewWarmupCat] = useState('暖场引导');
@@ -838,24 +859,192 @@ function SidePanelApp() {
     }
   };
 
+  useEffect(() => {
+    journeyStepsRef.current = journeySteps;
+  }, [journeySteps]);
+  useEffect(() => {
+    journeyStepIdxRef.current = journeyStepIdx;
+  }, [journeyStepIdx]);
+  useEffect(() => {
+    autoSendFlagRef.current = Boolean(
+      state.idleWarmupConfig.autoPrefillWhenEmpty && state.idleWarmupConfig.autoSendAfterPrefill,
+    );
+  }, [state.idleWarmupConfig.autoPrefillWhenEmpty, state.idleWarmupConfig.autoSendAfterPrefill]);
+  useEffect(() => {
+    journeyIntervalRef.current = journeyIntervalSec;
+  }, [journeyIntervalSec]);
+
+  const stopJourneyAutoQueue = () => {
+    journeyAutoRunningRef.current = false;
+    setJourneyAutoRunning(false);
+    if (journeyTimerRef.current !== null) {
+      window.clearTimeout(journeyTimerRef.current);
+      journeyTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => stopJourneyAutoQueue(), []);
+
+  const runSidepanelJourneyStepTwoPhase = async (
+    idx: number,
+    allowAutoSend: boolean,
+  ): Promise<boolean> => {
+    const step = journeyStepsRef.current[idx];
+    if (!step) return false;
+    const text = step.item.text.trim();
+    if (!text) return false;
+
+    setJourneyStatuses((prev) => ({ ...prev, [idx]: { status: 'prefilling' } }));
+    const fillRes = await sendMessage<FillResult>('FILL_LIVE_TAB', {
+      text,
+      onlyIfEmpty: true,
+      source: 'warmup',
+    });
+    const prefillOk =
+      Boolean(fillRes?.ok) &&
+      fillRes.method !== 'clipboard-fallback' &&
+      fillRes.method !== 'skipped-not-empty';
+
+    if (!prefillOk) {
+      const msg = fillRes?.message || '自动预填未成功，已暂停';
+      setJourneyStatuses((prev) => ({ ...prev, [idx]: { status: 'failed', note: msg } }));
+      stopJourneyAutoQueue();
+      notify(msg, true);
+      return false;
+    }
+
+    setLastInteractionAt(Date.now());
+    setRecentWarmups((prev) => [text, ...prev].slice(0, 20));
+    setJourneyStatuses((prev) => ({
+      ...prev,
+      [idx]: { status: 'prefilled', note: '预填成功' },
+    }));
+
+    if (!allowAutoSend) {
+      if (idx + 1 < journeyStepsRef.current.length) {
+        journeyStepIdxRef.current = idx + 1;
+        setJourneyStepIdx(idx + 1);
+      }
+      notify(`已预填第 ${idx + 1} 步（未开启自动发送）`);
+      return true;
+    }
+
+    await new Promise((resolve) => window.setTimeout(resolve, 260));
+    setJourneyStatuses((prev) => ({ ...prev, [idx]: { status: 'sending' } }));
+    const sendRes = await sendMessage<{ ok: boolean; sent: boolean; message: string }>(
+      'SEND_PREFILLED_LIVE_TAB',
+      { text },
+    );
+    if (!sendRes?.sent) {
+      const msg = sendRes?.message || '未检测到发送成功，已暂停';
+      setJourneyStatuses((prev) => ({ ...prev, [idx]: { status: 'failed', note: msg } }));
+      stopJourneyAutoQueue();
+      notify(msg, true);
+      return false;
+    }
+
+    setLastInteractionAt(Date.now());
+    setJourneyStatuses((prev) => ({ ...prev, [idx]: { status: 'sent', note: '已发出' } }));
+    if (idx + 1 < journeyStepsRef.current.length) {
+      journeyStepIdxRef.current = idx + 1;
+      setJourneyStepIdx(idx + 1);
+    }
+    notify(`已预填并自动发出（${idx + 1}/${journeyStepsRef.current.length}）：${text}`);
+    return true;
+  };
+
+  const startSidepanelJourneyAutoQueue = () => {
+    if (journeyAutoRunningRef.current || journeyStepsRef.current.length === 0) return;
+    journeyAutoRunningRef.current = true;
+    setJourneyAutoRunning(true);
+
+    const runNext = async () => {
+      if (!journeyAutoRunningRef.current) return;
+      const idx = journeyStepIdxRef.current;
+      if (idx >= journeyStepsRef.current.length) {
+        stopJourneyAutoQueue();
+        notify('本轮新买家连贯剧本已全部完成');
+        return;
+      }
+      const ok = await runSidepanelJourneyStepTwoPhase(idx, autoSendFlagRef.current);
+      if (!ok || !journeyAutoRunningRef.current) return;
+      if (idx + 1 >= journeyStepsRef.current.length) {
+        stopJourneyAutoQueue();
+        notify('本轮新买家连贯剧本已全部完成，点「换一位」或「AI 剧本」可开启下一位');
+        return;
+      }
+      journeyTimerRef.current = window.setTimeout(() => {
+        void runNext();
+      }, journeyIntervalRef.current * 1000);
+    };
+
+    void runNext();
+  };
+
+  const rebuildJourney = (
+    srcState: AssistantStateBundle,
+    opts?: {
+      usedTexts?: string[];
+      groupOverride?: string;
+      linkOverride?: string;
+      nextRound?: boolean;
+    },
+  ) => {
+    stopJourneyAutoQueue();
+    const used = opts?.usedTexts ?? recentWarmups;
+    const grp = opts?.groupOverride ?? srcState.idleWarmupConfig.activeWarmupGroup ?? '';
+    const link = opts?.linkOverride ?? explainingLinkNo;
+    const nextSteps = buildBuyerJourneySequence(srcState.warmups, srcState.faqs, used, grp, link);
+    journeyStepsRef.current = nextSteps;
+    journeyStepIdxRef.current = 0;
+    setJourneySteps(nextSteps);
+    setJourneyStepIdx(0);
+    setJourneyStatuses({});
+    if (opts?.nextRound) setJourneyRound((r) => r + 1);
+    journeySigRef.current = `${srcState.activeStoreId}|${srcState.warmups.length}|${grp}|${link}`;
+  };
+
+  useEffect(() => {
+    const grp = state.idleWarmupConfig.activeWarmupGroup || '';
+    const sig = `${state.activeStoreId}|${state.warmups.length}|${grp}|${explainingLinkNo}`;
+    if (journeySteps.length === 0 || journeySigRef.current !== sig) {
+      rebuildJourney(state, { groupOverride: grp, linkOverride: explainingLinkNo });
+    }
+  }, [state.activeStoreId, state.warmups.length, state.idleWarmupConfig.activeWarmupGroup, explainingLinkNo]);
+
   const handleAiWarmup = async () => {
+    const isJourney = state.idleWarmupConfig.warmupMode !== 'random';
     setLoadingWarmup(true);
     const recentTopics = [...new Set(comments.slice(0, 20).flatMap((c) => c.topics))].slice(0, 6);
     const res = await sendMessage<LlmDraftResult>('LLM_WARMUP', {
       recentWarmups,
       recentViewerTopics: recentTopics,
+      journeyMode: isJourney,
+      targetLinkNo: explainingLinkNo || undefined,
     });
     setLoadingWarmup(false);
     if (res?.ok && res.replies.length > 0) {
-      setWarmupList(
-        res.replies.map((text, idx) => ({
-          id: `sp_ai_${Date.now()}_${idx}`,
-          category: 'AI暖场',
-          text,
-          enabled: true,
-        })),
-      );
-      notify(`AI 生成 ${res.replies.length} 条暖场话题 (${res.ttftMs ?? res.latencyMs}ms)`);
+      if (isJourney) {
+        stopJourneyAutoQueue();
+        const nextSteps = wrapAiRepliesAsBuyerJourney(res.replies);
+        journeyStepsRef.current = nextSteps;
+        journeyStepIdxRef.current = 0;
+        setJourneySteps(nextSteps);
+        setJourneyStepIdx(0);
+        setJourneyStatuses({});
+        journeySigRef.current = `${state.activeStoreId}|${state.warmups.length}|${state.idleWarmupConfig.activeWarmupGroup || ''}|${explainingLinkNo}`;
+        notify(`AI 已生成 ${nextSteps.length} 步连贯新买家剧本 (${res.ttftMs ?? res.latencyMs}ms)`);
+      } else {
+        setWarmupList(
+          res.replies.map((text, idx) => ({
+            id: `sp_ai_${Date.now()}_${idx}`,
+            category: 'AI暖场',
+            text,
+            enabled: true,
+          })),
+        );
+        notify(`AI 生成 ${res.replies.length} 条暖场话题 (${res.ttftMs ?? res.latencyMs}ms)`);
+      }
     } else {
       notify(res?.error || 'AI 暖场生成失败', true);
     }
@@ -2408,6 +2597,39 @@ function SidePanelApp() {
                   自动发送(识别按钮)
                 </label>
               </div>
+              <div className="sp-chips">
+                <span className="sp-muted" style={{ fontSize: 11, alignSelf: 'center' }}>
+                  暖场方式：
+                </span>
+                <button
+                  type="button"
+                  className={`sp-chip amber ${state.idleWarmupConfig.warmupMode !== 'random' ? 'active' : ''}`}
+                  title="按「破冰→材质尺寸→细节顾虑→价格售后→拍下收口」模拟同 1 位新买家连贯发问"
+                  onClick={() => {
+                    const next = {
+                      ...state,
+                      idleWarmupConfig: { ...state.idleWarmupConfig, warmupMode: 'journey' as const },
+                    };
+                    rebuildJourney(next, { nextRound: false });
+                    void persistState(next);
+                  }}
+                >
+                  连贯剧本(新买家)
+                </button>
+                <button
+                  type="button"
+                  className={`sp-chip amber ${state.idleWarmupConfig.warmupMode === 'random' ? 'active' : ''}`}
+                  title="恢复传统随机抽样暖场话题"
+                  onClick={() =>
+                    void persistState({
+                      ...state,
+                      idleWarmupConfig: { ...state.idleWarmupConfig, warmupMode: 'random' as const },
+                    })
+                  }
+                >
+                  随机单条
+                </button>
+              </div>
             </div>
 
             {keepaliveStatus && (
@@ -2439,54 +2661,101 @@ function SidePanelApp() {
               </div>
             )}
 
-            <div className="sp-between">
+            <div className="sp-between" style={{ flexWrap: 'wrap', gap: 6 }}>
               <div className="sp-row wrap">
                 <strong>
-                  推荐暖场 ({activeWarmupGroup || '全部'})
+                  {state.idleWarmupConfig.warmupMode !== 'random'
+                    ? `第 ${journeyRound} 位新买家 · 步骤 ${Math.min(journeyStepIdx + 1, Math.max(1, journeySteps.length))}/${journeySteps.length}`
+                    : `推荐暖场 (${activeWarmupGroup || '全部'})`}
                 </strong>
                 {explainingLinkNo && (
                   <span className="sp-explaining-pill">🎙️ 讲解中 {explainingLinkNo}</span>
                 )}
               </div>
-              <div className="sp-row">
-                <button
-                  className="sp-btn"
-                  onClick={() => {
-                    const pool = filteredWarmups.filter((w) => w.enabled && w.text.trim());
-                    if (pool.length === 0) return notify('当前分组暂无可用话术', true);
-                    const pick = pool[Math.floor(Math.random() * pool.length)];
-                    setRecentWarmups((prev) => [pick.text, ...prev].slice(0, 12));
-                    void handleFill(pick.text, undefined, 'warmup');
-                  }}
-                >
-                  🎲 随机填
-                </button>
-                <button
-                  className="sp-btn"
-                  onClick={() => {
-                    const used = [...warmupList.map((w) => w.text), ...recentWarmups].slice(0, 12);
-                    setRecentWarmups(used);
-                    setWarmupList(
-                      pickWarmupSuggestions(
-                        state.warmups,
-                        state.faqs,
-                        used,
-                        3,
-                        activeWarmupGroup,
-                        explainingLinkNo,
-                      ),
-                    );
-                  }}
-                >
-                  换一批
-                </button>
-                <button
-                  className="sp-btn amber"
-                  disabled={loadingWarmup}
-                  onClick={() => void handleAiWarmup()}
-                >
-                  {loadingWarmup ? '生成中...' : 'AI 出题'}
-                </button>
+              <div className="sp-row wrap">
+                {state.idleWarmupConfig.warmupMode !== 'random' ? (
+                  <>
+                    <button
+                      className="sp-btn xs"
+                      disabled={journeyStepIdx <= 0}
+                      onClick={() => setJourneyStepIdx((i) => Math.max(0, i - 1))}
+                    >
+                      上一步
+                    </button>
+                    <button
+                      className="sp-btn xs"
+                      onClick={() => {
+                        if (journeyStepIdx + 1 >= journeySteps.length) {
+                          const used = [...journeySteps.map((s) => s.item.text), ...recentWarmups].slice(0, 20);
+                          setRecentWarmups(used);
+                          rebuildJourney(state, { usedTexts: used, nextRound: true });
+                        } else {
+                          setJourneyStepIdx((i) => i + 1);
+                        }
+                      }}
+                    >
+                      跳过
+                    </button>
+                    <button
+                      className="sp-btn xs"
+                      onClick={() => {
+                        const used = [...journeySteps.map((s) => s.item.text), ...recentWarmups].slice(0, 20);
+                        setRecentWarmups(used);
+                        rebuildJourney(state, { usedTexts: used, nextRound: true });
+                      }}
+                    >
+                      换一位
+                    </button>
+                    <button
+                      className="sp-btn xs amber"
+                      disabled={loadingWarmup}
+                      onClick={() => void handleAiWarmup()}
+                    >
+                      {loadingWarmup ? '生成中...' : 'AI 剧本'}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      className="sp-btn"
+                      onClick={() => {
+                        const pool = filteredWarmups.filter((w) => w.enabled && w.text.trim());
+                        if (pool.length === 0) return notify('当前分组暂无可用话术', true);
+                        const pick = pool[Math.floor(Math.random() * pool.length)];
+                        setRecentWarmups((prev) => [pick.text, ...prev].slice(0, 20));
+                        void handleFill(pick.text, undefined, 'warmup');
+                      }}
+                    >
+                      🎲 随机填
+                    </button>
+                    <button
+                      className="sp-btn"
+                      onClick={() => {
+                        const used = [...warmupList.map((w) => w.text), ...recentWarmups].slice(0, 20);
+                        setRecentWarmups(used);
+                        setWarmupList(
+                          pickWarmupSuggestions(
+                            state.warmups,
+                            state.faqs,
+                            used,
+                            3,
+                            activeWarmupGroup,
+                            explainingLinkNo,
+                          ),
+                        );
+                      }}
+                    >
+                      换一批
+                    </button>
+                    <button
+                      className="sp-btn amber"
+                      disabled={loadingWarmup}
+                      onClick={() => void handleAiWarmup()}
+                    >
+                      {loadingWarmup ? '生成中...' : 'AI 出题'}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
@@ -2535,23 +2804,142 @@ function SidePanelApp() {
               ))}
             </div>
 
-            {warmupList.map((w) => (
-              <div key={w.id} className="sp-card">
-                <div className="sp-between">
-                  <span className="sp-tag amber">{w.category}</span>
-                  <button
-                    className="sp-btn primary"
-                    onClick={() => {
-                      setRecentWarmups((prev) => [w.text, ...prev].slice(0, 12));
-                      void handleFill(w.text, undefined, 'warmup');
-                    }}
-                  >
-                    填入暖场
-                  </button>
+            {state.idleWarmupConfig.warmupMode !== 'random' && (
+              <div className="sp-card">
+                <div className="sp-between" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  <span className="sp-muted" style={{ fontSize: 11 }}>
+                    待发列表（待发{' '}
+                    {
+                      journeySteps.filter((_, i) => {
+                        const st = journeyStatuses[i]?.status;
+                        return st !== 'sent' && st !== 'prefilled';
+                      }).length
+                    }
+                    /{journeySteps.length} ·{' '}
+                    {state.idleWarmupConfig.autoPrefillWhenEmpty &&
+                    state.idleWarmupConfig.autoSendAfterPrefill
+                      ? '先预填校验→再自动发'
+                      : '仅依次预填'}
+                    ）
+                  </span>
+                  <div className="sp-row" style={{ gap: 4 }}>
+                    {[15, 30, 60].map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        disabled={journeyAutoRunning}
+                        className={`sp-chip amber ${journeyIntervalSec === sec ? 'active' : ''}`}
+                        onClick={() => setJourneyIntervalSec(sec)}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className={`sp-btn xs ${journeyAutoRunning ? 'danger' : 'primary'}`}
+                      onClick={() => {
+                        if (journeyAutoRunning) {
+                          stopJourneyAutoQueue();
+                        } else {
+                          startSidepanelJourneyAutoQueue();
+                        }
+                      }}
+                    >
+                      {journeyAutoRunning
+                        ? '暂停连发'
+                        : state.idleWarmupConfig.autoPrefillWhenEmpty &&
+                            state.idleWarmupConfig.autoSendAfterPrefill
+                          ? '开始连发'
+                          : '依次预填'}
+                    </button>
+                  </div>
                 </div>
-                <div>{w.text}</div>
               </div>
-            ))}
+            )}
+
+            {state.idleWarmupConfig.warmupMode !== 'random'
+              ? journeySteps.map((step, idx) => {
+                  const st = journeyStatuses[idx];
+                  const status = st?.status || (idx < journeyStepIdx ? 'sent' : 'pending');
+                  const active = idx === journeyStepIdx && status !== 'sent';
+                  const allowAutoSend = Boolean(
+                    state.idleWarmupConfig.autoPrefillWhenEmpty &&
+                      state.idleWarmupConfig.autoSendAfterPrefill,
+                  );
+                  const statusText =
+                    status === 'prefilling'
+                      ? ' · 预填中...'
+                      : status === 'prefilled'
+                        ? ' · 已预填✓'
+                        : status === 'sending'
+                          ? ' · 发送中...'
+                          : status === 'sent'
+                            ? ' · 已发出✓'
+                            : status === 'failed'
+                              ? ' · 未发出'
+                              : active
+                                ? ' · 待发#1'
+                                : ' · 待发';
+                  return (
+                    <div
+                      key={`${step.stage}-${step.item.id}-${idx}`}
+                      className={`sp-card ${active ? 'amber' : ''}`}
+                      style={status === 'sent' ? { opacity: 0.62 } : undefined}
+                    >
+                      <div className="sp-between">
+                        <span
+                          className={`sp-tag ${
+                            status === 'failed'
+                              ? 'danger'
+                              : status === 'sent'
+                                ? 'ok'
+                                : active
+                                  ? 'amber'
+                                  : ''
+                          }`}
+                        >
+                          {idx + 1}. {step.stageLabel}
+                          {statusText}
+                        </span>
+                        <button
+                          className={`sp-btn ${active ? 'primary' : 'xs'}`}
+                          onClick={() => {
+                            void runSidepanelJourneyStepTwoPhase(idx, allowAutoSend);
+                          }}
+                        >
+                          {status === 'sent'
+                            ? '重发'
+                            : allowAutoSend
+                              ? '预填并发'
+                              : `填入第 ${idx + 1} 步`}
+                        </button>
+                      </div>
+                      <div>{step.item.text}</div>
+                      {status === 'failed' && st?.note && (
+                        <div style={{ fontSize: 10.5, color: '#f87171', marginTop: 2 }}>
+                          {st.note}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              : warmupList.map((w) => (
+                  <div key={w.id} className="sp-card">
+                    <div className="sp-between">
+                      <span className="sp-tag amber">{w.category}</span>
+                      <button
+                        className="sp-btn primary"
+                        onClick={() => {
+                          setRecentWarmups((prev) => [w.text, ...prev].slice(0, 20));
+                          void handleFill(w.text, undefined, 'warmup');
+                        }}
+                      >
+                        填入暖场
+                      </button>
+                    </div>
+                    <div>{w.text}</div>
+                  </div>
+                ))}
 
             <div className="sp-card">
               <div className="sp-between">

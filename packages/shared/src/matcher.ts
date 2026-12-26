@@ -2,6 +2,8 @@ import { formatDateKey, generateId } from './presets.js';
 import type {
   AutoDraftMode,
   BlockRule,
+  BuyerJourneyStageKey,
+  BuyerJourneyStep,
   CommentFilterVerdict,
   CommentItem,
   FaqItem,
@@ -217,6 +219,217 @@ export function pickWarmupSuggestions(
     used.sort((a, b) => scorePreferred(b) - scorePreferred(a));
   }
   return [...fresh, ...used].slice(0, count);
+}
+
+export const BUYER_JOURNEY_STAGES: ReadonlyArray<{
+  key: BuyerJourneyStageKey;
+  label: string;
+  shortLabel: string;
+}> = [
+  { key: 'entry', label: '进房破冰 · 看款选色', shortLabel: '破冰' },
+  { key: 'specs', label: '材质尺寸 · 细节实测', shortLabel: '材质' },
+  { key: 'concerns', label: '场景顾虑 · 使用打消', shortLabel: '顾虑' },
+  { key: 'trust', label: '价格售后 · 保障核算', shortLabel: '价保' },
+  { key: 'closing', label: '拍下收口 · 下单确认', shortLabel: '下单' },
+];
+
+const JOURNEY_STAGE_LABEL_MAP: Record<BuyerJourneyStageKey, string> = {
+  entry: '进房破冰',
+  specs: '材质尺寸',
+  concerns: '细节顾虑',
+  trust: '价格售后',
+  closing: '拍下收口',
+};
+
+const JOURNEY_CLOSING_RE =
+  /(拍下|下单|怎么拍|直接拍|拍几号|拍哪|哪个选项|备什么|领券|怎么领|买哪个|定这个|先拍|去拍|怎么买|冲哪个)/;
+const JOURNEY_TRUST_RE =
+  /(多少钱|到手|券后|价格|优惠|补贴|运费险|包赔|碎了|裂了|售后|质保|保修|退换|七天|发货|多久发|从哪发|物流|顺丰|赠品|送什么|送啥|包邮|价保|最低)/;
+const JOURNEY_CONCERNS_RE =
+  /(稳不稳|摇晃|晃吗|晃不|承重|刮花|木地板|地板|固定|安全|勾坏|勾丝|掉漆|掉色|氧化|生锈|异味|环保|甲醛|安装|自己装|好装|免装|好打理|清洁|耐脏|耐用|拖地|防爆|毛刺|卡顿|占地|放得下)/;
+const JOURNEY_SPECS_RE =
+  /(材质|实木|胡桃木|不锈钢|电镀|岩板|马鞍皮|皮|金属|框架|铁|钢|尺寸|多大|多宽|多高|多长|净高|长宽高|cm|厘米|100m|米|重量|厚度|结构|镜子|挂钩|抽屉|框|细节|近景|实拍|做工|工艺)/i;
+
+function extractLinkNumber(text: string): string {
+  const m = String(text || '').match(/(?:^|[^\d])(\d+)\s*号/);
+  return m ? m[1] : '';
+}
+
+export function classifyWarmupJourneyStage(
+  item: Pick<WarmupTopicItem, 'category' | 'text'>,
+): BuyerJourneyStageKey {
+  const combined = `${item.category || ''} ${item.text || ''}`;
+  if (JOURNEY_CLOSING_RE.test(combined)) return 'closing';
+  if (JOURNEY_TRUST_RE.test(combined)) return 'trust';
+  if (JOURNEY_CONCERNS_RE.test(combined)) return 'concerns';
+  if (JOURNEY_SPECS_RE.test(combined)) return 'specs';
+  return 'entry';
+}
+
+function buildStageFallbackItem(
+  stage: BuyerJourneyStageKey,
+  linkNum: string,
+): WarmupTopicItem {
+  const prefix = linkNum ? `${linkNum}号` : '这款';
+  const textByStage: Record<BuyerJourneyStageKey, string> = {
+    entry: `${prefix}能拉近看看吗`,
+    specs: `${prefix}框架是什么材质`,
+    concerns: `${prefix}收到要自己装吗`,
+    trust: `${prefix}到手价多少有运费险吗`,
+    closing: linkNum ? `${linkNum}号直接拍就行吗` : '拍哪个选项怎么领券呀',
+  };
+  return {
+    id: `journey_fb_${stage}_${linkNum || 'g'}`,
+    category: JOURNEY_STAGE_LABEL_MAP[stage],
+    text: textByStage[stage],
+    enabled: true,
+  };
+}
+
+/**
+ * Builds a coherent 5-step new-buyer conversation arc (entry -> specs -> concerns -> trust -> closing)
+ * anchored to a single product/link so warmups flow naturally instead of jumping between unrelated links.
+ */
+export function buildBuyerJourneySequence(
+  warmups: WarmupTopicItem[],
+  faqs: FaqItem[],
+  recentTexts: string[],
+  groupFilter?: string,
+  preferredLinkNo?: string,
+): BuyerJourneyStep[] {
+  const recentSet = new Set(recentTexts.map((t) => normalizeText(t)));
+  const cleanGroup = (groupFilter || '').trim();
+  const hasGroup = Boolean(cleanGroup && cleanGroup !== 'ALL');
+
+  const enabledWarmups = warmups.filter((w) => w.enabled && w.text.trim());
+  const pool: WarmupTopicItem[] = hasGroup
+    ? enabledWarmups.filter((w) => (w.category || '默认分组').trim() === cleanGroup)
+    : [...enabledWarmups];
+
+  if (pool.length < 5) {
+    for (const faq of faqs) {
+      if (!faq.enabled || !faq.question.trim()) continue;
+      if (hasGroup && (faq.category || '').trim() !== cleanGroup) continue;
+      const exists = pool.some((p) => normalizeText(p.text) === normalizeText(faq.question));
+      if (!exists) {
+        pool.push({
+          id: `faq_warmup_${faq.id}`,
+          category: faq.category || '客户高频问题',
+          text: faq.question,
+          enabled: true,
+        });
+      }
+    }
+  }
+
+  let anchorLinkNum = extractLinkNumber(preferredLinkNo || '');
+  if (!anchorLinkNum) {
+    const freshLinkCounts = new Map<string, number>();
+    for (const item of pool) {
+      if (recentSet.has(normalizeText(item.text))) continue;
+      const ln = extractLinkNumber(item.text);
+      if (ln) freshLinkCounts.set(ln, (freshLinkCounts.get(ln) || 0) + 1);
+    }
+    let bestCount = 0;
+    for (const [ln, cnt] of freshLinkCounts.entries()) {
+      if (cnt > bestCount) {
+        bestCount = cnt;
+        anchorLinkNum = ln;
+      }
+    }
+  }
+
+  // Keep a single buyer focused on one link: allow matching link or link-agnostic items.
+  const compatiblePool = anchorLinkNum
+    ? pool.filter((item) => {
+        const ln = extractLinkNumber(item.text);
+        return !ln || ln === anchorLinkNum;
+      })
+    : pool;
+  const effectivePool = compatiblePool.length > 0 ? compatiblePool : pool;
+
+  const isFresh = (item: WarmupTopicItem) => !recentSet.has(normalizeText(item.text));
+  const matchesAnchorLink = (item: WarmupTopicItem) =>
+    Boolean(anchorLinkNum) && extractLinkNumber(item.text) === anchorLinkNum;
+
+  const sortCandidates = (items: WarmupTopicItem[]): WarmupTopicItem[] =>
+    [...items].sort((a, b) => {
+      const freshDiff = Number(isFresh(b)) - Number(isFresh(a));
+      if (freshDiff !== 0) return freshDiff;
+      return Number(matchesAnchorLink(b)) - Number(matchesAnchorLink(a));
+    });
+
+  const usedIds = new Set<string>();
+  const usedNormTexts = new Set<string>();
+  const steps: BuyerJourneyStep[] = [];
+
+  for (const stageDef of BUYER_JOURNEY_STAGES) {
+    const stageCandidates = sortCandidates(
+      effectivePool.filter(
+        (item) =>
+          classifyWarmupJourneyStage(item) === stageDef.key &&
+          !usedIds.has(item.id) &&
+          !usedNormTexts.has(normalizeText(item.text)),
+      ),
+    );
+    const chosen = stageCandidates[0];
+    if (chosen) {
+      usedIds.add(chosen.id);
+      usedNormTexts.add(normalizeText(chosen.text));
+      steps.push({
+        stage: stageDef.key,
+        stageLabel: JOURNEY_STAGE_LABEL_MAP[stageDef.key],
+        item: chosen,
+      });
+    } else if (stageDef.key === 'closing' || effectivePool.length < 5) {
+      // Synthesize a minimal grounded closing/missing-stage prompt only when the library has none
+      const fb = buildStageFallbackItem(stageDef.key, anchorLinkNum);
+      if (!usedNormTexts.has(normalizeText(fb.text))) {
+        usedNormTexts.add(normalizeText(fb.text));
+        steps.push({
+          stage: stageDef.key,
+          stageLabel: JOURNEY_STAGE_LABEL_MAP[stageDef.key],
+          item: fb,
+        });
+      }
+    } else {
+      const fallbackCandidate = sortCandidates(
+        effectivePool.filter(
+          (item) => !usedIds.has(item.id) && !usedNormTexts.has(normalizeText(item.text)),
+        ),
+      )[0];
+      if (fallbackCandidate) {
+        usedIds.add(fallbackCandidate.id);
+        usedNormTexts.add(normalizeText(fallbackCandidate.text));
+        steps.push({
+          stage: stageDef.key,
+          stageLabel: JOURNEY_STAGE_LABEL_MAP[stageDef.key],
+          item: fallbackCandidate,
+        });
+      }
+    }
+  }
+
+  return steps;
+}
+
+export function wrapAiRepliesAsBuyerJourney(
+  replies: string[],
+  timestampSeed = Date.now(),
+): BuyerJourneyStep[] {
+  return replies.slice(0, BUYER_JOURNEY_STAGES.length).map((text, idx) => {
+    const stageDef = BUYER_JOURNEY_STAGES[idx] || BUYER_JOURNEY_STAGES[BUYER_JOURNEY_STAGES.length - 1];
+    return {
+      stage: stageDef.key,
+      stageLabel: JOURNEY_STAGE_LABEL_MAP[stageDef.key],
+      item: {
+        id: `ai_journey_${timestampSeed}_${idx}`,
+        category: stageDef.label.split(' · ')[0],
+        text,
+        enabled: true,
+      },
+    };
+  });
 }
 
 export function hasSimilarWarmup(warmups: WarmupTopicItem[], text: string): boolean {

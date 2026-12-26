@@ -225,22 +225,28 @@ export function findDouyinSendButton(
   return null;
 }
 
-async function tryAutoSendAfterFill(
-  editor: HTMLElement,
-  expectedText: string,
-  method: 'paste' | 'execCommand' | 'beforeinput',
+export async function sendPrefilledDouyinChat(
+  rawExpectedText: string,
   selectors?: SelectorConfig,
-): Promise<FillResult> {
+): Promise<{ ok: boolean; sent: boolean; message: string }> {
+  const expectedText = rawExpectedText.replace(/\r?\n/g, ' ').trim();
+  if (!expectedText) {
+    return { ok: false, sent: false, message: '待发送内容为空' };
+  }
+
+  const editor = findEditor(selectors);
+  if (!editor) {
+    return { ok: false, sent: false, message: '未定位到直播间评论编辑框，已取消自动发送' };
+  }
+
   // Poll briefly so Slate/React commits editor state and enables the send button
   let btn: HTMLElement | null = null;
   for (let attempt = 0; attempt < 6; attempt += 1) {
     if (!verifyInserted(editor, expectedText)) {
       return {
         ok: true,
-        method,
-        autoSent: false,
+        sent: false,
         message: '输入框内容已变化，已取消自动发送避免误发',
-        textLength: expectedText.length,
       };
     }
     const candidate = findDouyinSendButton(editor, selectors);
@@ -256,20 +262,16 @@ async function tryAutoSendAfterFill(
   if (!btn) {
     return {
       ok: true,
-      method,
-      autoSent: false,
+      sent: false,
       message: '已预填编辑框，但未识别到可用发送按钮，请手动发送',
-      textLength: expectedText.length,
     };
   }
 
   if (!verifyInserted(editor, expectedText)) {
     return {
       ok: true,
-      method,
-      autoSent: false,
+      sent: false,
       message: '输入框内容已变化，已取消自动发送避免误发',
-      textLength: expectedText.length,
     };
   }
 
@@ -279,18 +281,31 @@ async function tryAutoSendAfterFill(
   if (readEditorText(editor).length === 0) {
     return {
       ok: true,
-      method,
-      autoSent: true,
+      sent: true,
       message: '已自动预填并识别发送按钮发出',
-      textLength: expectedText.length,
     };
   }
 
   return {
     ok: true,
-    method,
-    autoSent: false,
+    sent: false,
     message: '已点击发送按钮但输入框未清空，请确认是否发送成功',
+  };
+}
+
+async function tryAutoSendAfterFill(
+  editor: HTMLElement,
+  expectedText: string,
+  method: 'paste' | 'execCommand' | 'beforeinput',
+  selectors?: SelectorConfig,
+): Promise<FillResult> {
+  void editor;
+  const sendRes = await sendPrefilledDouyinChat(expectedText, selectors);
+  return {
+    ok: true,
+    method,
+    autoSent: sendRes.sent,
+    message: sendRes.message,
     textLength: expectedText.length,
   };
 }

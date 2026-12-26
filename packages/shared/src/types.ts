@@ -101,6 +101,16 @@ export interface WarmupTopicItem {
   enabled: boolean;
 }
 
+export type WarmupFlowMode = 'journey' | 'random';
+
+export type BuyerJourneyStageKey = 'entry' | 'specs' | 'concerns' | 'trust' | 'closing';
+
+export interface BuyerJourneyStep {
+  stage: BuyerJourneyStageKey;
+  stageLabel: string;
+  item: WarmupTopicItem;
+}
+
 export interface IdleWarmupConfig {
   enabled: boolean;
   idleSeconds: number;
@@ -109,6 +119,8 @@ export interface IdleWarmupConfig {
   autoPrefillWhenEmpty: boolean;
   /** Opt-in: after auto-prefill succeeds in empty live room input, detect send button and click once. Defaults to false. */
   autoSendAfterPrefill?: boolean;
+  /** `'journey'` runs a coherent 5-step new-buyer inquiry-to-order arc; `'random'` uses the classic pool. Defaults to `'journey'`. */
+  warmupMode?: WarmupFlowMode;
   soundAlert: boolean;
   activeWarmupGroup?: string;
 }

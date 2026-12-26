@@ -774,6 +774,9 @@ export function createAppServer(options: ServerOptions = {}) {
           knowledgeDocs?: KnowledgeDocItem[];
           recentWarmups?: string[];
           recentViewerTopics?: string[];
+          explainingSummary?: string;
+          journeyMode?: boolean;
+          targetLinkNo?: string;
           llmConfig?: LlmConfig;
           llmProfiles?: LlmProfile[];
         }>(req);
@@ -786,6 +789,11 @@ export function createAppServer(options: ServerOptions = {}) {
           body.llmConfig || st.llmConfig,
           body.knowledgeDocs || st.knowledgeDocs,
           body.llmProfiles || st.llmProfiles,
+          {
+            journeyMode: Boolean(body.journeyMode),
+            targetLinkNo: body.targetLinkNo,
+            explainingSummary: body.explainingSummary,
+          },
         );
         if (result.logEntry) {
           broadcastTo(workbenchSockets, { type: 'LLM_LOG_NEW', payload: result.logEntry });

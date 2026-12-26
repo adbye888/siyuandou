@@ -2906,6 +2906,8 @@ async function handleFetchImageDataUrl(url: string): Promise<{ ok: boolean; data
 async function handleLlmWarmup(payload: {
   recentWarmups?: string[];
   recentViewerTopics?: string[];
+  journeyMode?: boolean;
+  targetLinkNo?: string;
 }): Promise<LlmDraftResult> {
   await ensureLiveConsoleCachesLoaded();
   const state = await getState();
@@ -2914,6 +2916,8 @@ async function handleLlmWarmup(payload: {
   const catalogMeta = buildLiveDraftCatalog(state.products);
   const recentWarmups = payload.recentWarmups || [];
   const recentViewerTopics = payload.recentViewerTopics || [];
+  const journeyMode = Boolean(payload.journeyMode);
+  const targetLinkNo = String(payload.targetLinkNo || '').trim() || undefined;
 
   if (state.mode === 'bridge') {
     const proxied = await callServerLlm<LlmDraftResult>(state, '/api/llm/warmup', {
@@ -2923,6 +2927,8 @@ async function handleLlmWarmup(payload: {
       recentWarmups,
       recentViewerTopics,
       explainingSummary: catalogMeta.explainingSummary,
+      journeyMode,
+      targetLinkNo,
       llmConfig: effectiveLlm,
       llmProfiles: state.llmProfiles,
     });
@@ -2944,6 +2950,8 @@ async function handleLlmWarmup(payload: {
       explainingLinkIndices: catalogMeta.explainingLinkIndices,
       hotProductIds: catalogMeta.hotProductIds,
       explainingSummary: catalogMeta.explainingSummary,
+      journeyMode,
+      targetLinkNo,
     },
   );
   const res = await executeDirectLlmRequest(
@@ -4258,6 +4266,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
+    if (type === 'SEND_PREFILLED_LIVE_TAB') {
+      const reqText = String((payload as { text?: string } | undefined)?.text || '');
+      const target = await resolvePreferredLiveTarget();
+      if (target.tabId === null) {
+        sendResponse({ ok: false, sent: false, message: '未找到在线直播间标签页' });
+        return;
+      }
+      try {
+        const res = (await chrome.tabs.sendMessage(target.tabId, {
+          type: 'DOUYIN_SEND_PREFILLED',
+          payload: { text: reqText },
+        })) as { ok: boolean; sent: boolean; message: string } | undefined;
+        if (res?.sent) {
+          recordSubmittedWarmupText(reqText);
+        }
+        sendResponse(res || { ok: false, sent: false, message: '页面未响应发送指令' });
+      } catch {
+        sendResponse({ ok: false, sent: false, message: '页面连接已断开，请刷新直播间标签页' });
+      }
+      return;
+    }
+
     if (type === 'FILL_LIVE_TAB') {
       const { text, onlyIfEmpty, commentId, source, replyToComment, commentAuthor, commentText } =
         (payload || {}) as {
@@ -4455,7 +4485,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'LLM_WARMUP') {
       const res = await handleLlmWarmup(
-        (payload || {}) as { recentWarmups?: string[]; recentViewerTopics?: string[] },
+        (payload || {}) as {
+          recentWarmups?: string[];
+          recentViewerTopics?: string[];
+          journeyMode?: boolean;
+          targetLinkNo?: string;
+        },
       );
       sendResponse(res);
       return;

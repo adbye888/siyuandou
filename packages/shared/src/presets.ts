@@ -211,6 +211,7 @@ function normalizeIdleWarmupConfig(
     ...merged,
     autoPrefillWhenEmpty,
     autoSendAfterPrefill: autoPrefillWhenEmpty && Boolean(merged.autoSendAfterPrefill),
+    warmupMode: merged.warmupMode === 'random' ? 'random' : 'journey',
     idleSeconds: Math.max(
       MIN_IDLE_WARMUP_SECONDS,
       Math.min(
@@ -682,6 +683,7 @@ export function createStoreProfile(options: {
           useAiWhenIdle: false,
           autoPrefillWhenEmpty: false,
           autoSendAfterPrefill: false,
+          warmupMode: 'journey',
           soundAlert: false,
         },
     filterConfig: {
@@ -1397,6 +1399,7 @@ export function createDefaultStateBundle(): AssistantStateBundle {
       useAiWhenIdle: false,
       autoPrefillWhenEmpty: false,
       autoSendAfterPrefill: false,
+      warmupMode: 'journey',
       soundAlert: false,
       activeWarmupGroup: '',
     },

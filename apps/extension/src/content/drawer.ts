@@ -3,6 +3,7 @@ import {
   APP_VERSION_TAG,
   applyLlmProfileToConfig,
   buildBlankProductLinkTemplate,
+  buildBuyerJourneySequence,
   collectAllStoreWarmupTexts,
   createWarmupFromQuestion,
   evaluateCommentFilter,
@@ -34,12 +35,14 @@ import {
   suggestNextLinkNo,
   summarizePauseSamples,
   summarizeTopics,
+  wrapAiRepliesAsBuyerJourney,
   type AssistantStateBundle,
   type AutoAiQueueStatus,
   type AutoDraftMode,
   type AutoExplainConfig,
   type AutoExplainUiSnapshot,
   type BlockMatchMode,
+  type BuyerJourneyStep,
   type CloudClientStatus,
   type CommentItem,
   type ConsoleVideoMode,
@@ -77,6 +80,7 @@ export interface DrawerCallbacks {
       autoSend?: boolean;
     },
   ) => Promise<FillResult>;
+  onSendPrefilled?: (text: string) => Promise<{ ok: boolean; sent: boolean; message: string }>;
   onSelectComment?: (comment: CommentItem) => Promise<{
     ok: boolean;
     mentionPrefix?: string;
@@ -87,7 +91,11 @@ export interface DrawerCallbacks {
   onSetAutoKeepLatest?: (enabled: boolean) => Promise<void>;
   onLocateProduct?: (linkIndex: number, productId?: string, title?: string) => Promise<boolean> | boolean;
   onAiDraft: (comment: CommentItem, userContext: UserContextTurn[]) => Promise<LlmDraftResult>;
-  onAiWarmup: (recentWarmups: string[], recentViewerTopics: string[]) => Promise<LlmDraftResult>;
+  onAiWarmup: (
+    recentWarmups: string[],
+    recentViewerTopics: string[],
+    opts?: { journeyMode?: boolean; targetLinkNo?: string },
+  ) => Promise<LlmDraftResult>;
   onLlmTest: (config: AssistantStateBundle['llmConfig']) => Promise<LlmTestResult>;
   onSyncPull: () => Promise<{ ok: boolean; state?: AssistantStateBundle; error?: string }>;
   onSyncPush: () => Promise<{ ok: boolean; error?: string }>;
@@ -248,6 +256,18 @@ export class AssistantDrawer {
   private lastWarmupAlertAt = 0;
   private recentUsedWarmups: string[] = [];
   private currentWarmupSuggestions: WarmupTopicItem[] = [];
+  private journeySteps: BuyerJourneyStep[] = [];
+  private journeyStepIdx = 0;
+  private journeyRound = 1;
+  private journeyLinkNo = '';
+  private journeyAiReady = false;
+  private journeyStatuses: Record<
+    number,
+    { status: 'pending' | 'prefilling' | 'prefilled' | 'sending' | 'sent' | 'failed'; note?: string }
+  > = {};
+  private journeyAutoRunning = false;
+  private journeyIntervalSec = 15;
+  private journeyTimerId: number | null = null;
   private warmupBannerVisible = false;
   private loadingAiWarmup = false;
 
@@ -1332,7 +1352,23 @@ export class AssistantDrawer {
         this.warmupBannerVisible = true;
 
         if (!this.isBridgeOwned && this.state.roleMode === 'warmup') {
-          if (cfg.useAiWhenIdle && this.state.llmConfig.apiKey.trim()) {
+          const isJourney = cfg.warmupMode !== 'random';
+          if (isJourney) {
+            const needFreshAi =
+              cfg.useAiWhenIdle &&
+              Boolean(this.state.llmConfig.apiKey.trim()) &&
+              (this.journeySteps.length === 0 ||
+                this.journeyStepIdx >= this.journeySteps.length ||
+                (this.journeyStepIdx === 0 && !this.journeyAiReady));
+            if (needFreshAi) {
+              void this.triggerAiWarmup();
+            } else if (cfg.autoPrefillWhenEmpty && this.journeySteps[this.journeyStepIdx]) {
+              void this.runJourneyStepTwoPhase(
+                this.journeyStepIdx,
+                Boolean(cfg.autoSendAfterPrefill),
+              );
+            }
+          } else if (cfg.useAiWhenIdle && this.state.llmConfig.apiKey.trim()) {
             void this.triggerAiWarmup();
           } else if (cfg.autoPrefillWhenEmpty && this.currentWarmupSuggestions[0]) {
             void this.handleFillAction(
@@ -1383,19 +1419,174 @@ export class AssistantDrawer {
     }
   }
 
-  private refreshWarmupPool(markOldUsed: boolean): void {
+  private refreshWarmupPool(markOldUsed: boolean, forceNewBuyer = false): void {
+    const cfg = this.state.idleWarmupConfig;
+    const isJourney = cfg.warmupMode !== 'random';
+    const curLink = this.getCurrentExplainingLinkNo() || '';
+
+    if (isJourney) {
+      const linkChanged = Boolean(curLink && this.journeyLinkNo && curLink !== this.journeyLinkNo);
+      if (forceNewBuyer || this.journeySteps.length === 0 || linkChanged) {
+        if (markOldUsed && this.journeySteps.length > 0) {
+          const used = this.journeySteps.map((s) => s.item.text);
+          this.recentUsedWarmups = [...used, ...this.recentUsedWarmups].slice(0, 20);
+        }
+        if (forceNewBuyer) {
+          this.journeyRound += 1;
+        }
+        this.journeyLinkNo = curLink;
+        this.journeyStepIdx = 0;
+        this.journeyAiReady = false;
+        this.journeyStatuses = {};
+        this.stopJourneyAutoQueue();
+        this.journeySteps = buildBuyerJourneySequence(
+          this.state.warmups,
+          this.state.faqs,
+          this.recentUsedWarmups,
+          cfg.activeWarmupGroup,
+          curLink,
+        );
+      }
+      this.currentWarmupSuggestions = this.journeySteps.map((s) => s.item);
+      return;
+    }
+
     if (markOldUsed && this.currentWarmupSuggestions.length > 0) {
       const used = this.currentWarmupSuggestions.map((w) => w.text);
-      this.recentUsedWarmups = [...used, ...this.recentUsedWarmups].slice(0, 12);
+      this.recentUsedWarmups = [...used, ...this.recentUsedWarmups].slice(0, 20);
     }
     this.currentWarmupSuggestions = pickWarmupSuggestions(
       this.state.warmups,
       this.state.faqs,
       this.recentUsedWarmups,
       3,
-      this.state.idleWarmupConfig.activeWarmupGroup,
-      this.getCurrentExplainingLinkNo(),
+      cfg.activeWarmupGroup,
+      curLink,
     );
+  }
+
+  private stopJourneyAutoQueue(): void {
+    this.journeyAutoRunning = false;
+    if (this.journeyTimerId !== null) {
+      window.clearTimeout(this.journeyTimerId);
+      this.journeyTimerId = null;
+    }
+  }
+
+  private async runJourneyStepTwoPhase(
+    idx: number,
+    allowAutoSend: boolean,
+  ): Promise<boolean> {
+    const step = this.journeySteps[idx];
+    if (!step) return false;
+    const text = step.item.text.trim();
+    if (!text) return false;
+
+    this.journeyStatuses[idx] = { status: 'prefilling' };
+    this.renderPage();
+
+    const fillRes = await this.callbacks.onFill(text, undefined, 'warmup', true, {
+      autoSend: false,
+    });
+    const prefillOk =
+      Boolean(fillRes.ok) &&
+      fillRes.method !== 'clipboard-fallback' &&
+      fillRes.method !== 'skipped-not-empty';
+
+    if (!prefillOk) {
+      this.journeyStatuses[idx] = { status: 'failed', note: fillRes.message };
+      this.stopJourneyAutoQueue();
+      this.showToast(fillRes.message, true);
+      this.renderPage();
+      return false;
+    }
+
+    this.resetInteractionTimer();
+    this.recentUsedWarmups = [text, ...this.recentUsedWarmups].slice(0, 20);
+    this.journeyStatuses[idx] = { status: 'prefilled', note: '预填成功' };
+    this.renderPage();
+
+    if (!allowAutoSend || !this.callbacks.onSendPrefilled) {
+      if (idx + 1 < this.journeySteps.length) {
+        this.journeyStepIdx = idx + 1;
+      }
+      this.showToast(`已预填第 ${idx + 1} 步（未开启自动发送）`);
+      this.renderPage();
+      return true;
+    }
+
+    await new Promise((resolve) => window.setTimeout(resolve, 260));
+    this.journeyStatuses[idx] = { status: 'sending' };
+    this.renderPage();
+
+    const sendRes = await this.callbacks.onSendPrefilled(text);
+    if (!sendRes.sent) {
+      this.journeyStatuses[idx] = { status: 'failed', note: sendRes.message };
+      this.stopJourneyAutoQueue();
+      this.showToast(sendRes.message, true);
+      this.renderPage();
+      return false;
+    }
+
+    this.resetInteractionTimer();
+    this.journeyStatuses[idx] = { status: 'sent', note: '已发出' };
+    if (idx + 1 < this.journeySteps.length) {
+      this.journeyStepIdx = idx + 1;
+    }
+    this.showToast(`已预填并自动发出（${idx + 1}/${this.journeySteps.length}）：${text}`);
+    this.renderPage();
+    return true;
+  }
+
+  private startJourneyAutoQueue(): void {
+    if (this.journeyAutoRunning) return;
+    if (this.journeySteps.length === 0) {
+      this.refreshWarmupPool(false, false);
+    }
+    if (this.journeySteps.length === 0) return;
+
+    this.journeyAutoRunning = true;
+    this.renderPage();
+
+    const runNext = async () => {
+      if (!this.journeyAutoRunning) return;
+      const idx = this.journeyStepIdx;
+      if (idx >= this.journeySteps.length) {
+        this.stopJourneyAutoQueue();
+        this.showToast('本轮新买家连贯剧本已全部完成');
+        this.renderPage();
+        return;
+      }
+      const allowAutoSend = Boolean(
+        this.state.idleWarmupConfig.autoPrefillWhenEmpty &&
+          this.state.idleWarmupConfig.autoSendAfterPrefill,
+      );
+      const ok = await this.runJourneyStepTwoPhase(idx, allowAutoSend);
+      if (!ok || !this.journeyAutoRunning) return;
+      if (idx + 1 >= this.journeySteps.length) {
+        this.stopJourneyAutoQueue();
+        this.showToast('本轮新买家连贯剧本已全部完成，点「换一位」或「AI 剧本」可开启下一位');
+        this.renderPage();
+        return;
+      }
+      this.journeyTimerId = window.setTimeout(() => {
+        void runNext();
+      }, this.journeyIntervalSec * 1000);
+    };
+
+    void runNext();
+  }
+
+  private advanceJourneyStep(stepIdxUsed?: number, textUsed?: string): void {
+    if (textUsed) {
+      this.recentUsedWarmups = [textUsed, ...this.recentUsedWarmups].slice(0, 20);
+    }
+    const nextIdx = (stepIdxUsed ?? this.journeyStepIdx) + 1;
+    if (nextIdx >= this.journeySteps.length) {
+      this.refreshWarmupPool(true, true);
+    } else {
+      this.journeyStepIdx = nextIdx;
+    }
   }
 
   private async addQuestionToWarmup(text: string, topics: string[] = []): Promise<void> {
@@ -1417,6 +1608,7 @@ export class AssistantDrawer {
     onlyIfEmpty = false,
     replyToCommentOverride?: boolean,
     autoSend = false,
+    journeyStepIdxUsed?: number,
   ): Promise<void> {
     const cleaned = text.trim();
     if (!cleaned) return;
@@ -1435,6 +1627,21 @@ export class AssistantDrawer {
     if (res.ok) {
       this.resetInteractionTimer();
       if (commentId) this.filledReplies.set(commentId, cleaned);
+      if (
+        journeyStepIdxUsed !== undefined &&
+        source === 'warmup' &&
+        !this.isConsoleMode &&
+        this.state.idleWarmupConfig.warmupMode !== 'random'
+      ) {
+        this.advanceJourneyStep(journeyStepIdxUsed, cleaned);
+        if (
+          !this.collapsed &&
+          this.page === 'workspace' &&
+          (this.state.roleMode === 'warmup' || this.state.roleMode === 'dual')
+        ) {
+          this.renderPage();
+        }
+      }
       if (res.autoSent) {
         this.showToast(`已自动发送暖场：${cleaned}`);
       } else if (!onlyIfEmpty || (autoSend && res.autoSent === false)) {
@@ -1515,20 +1722,38 @@ export class AssistantDrawer {
 
   private async triggerAiWarmup(): Promise<void> {
     if (this.loadingAiWarmup) return;
+    const isJourney = this.state.idleWarmupConfig.warmupMode !== 'random';
+    const curLink = this.getCurrentExplainingLinkNo() || '';
     this.loadingAiWarmup = true;
     this.renderPage();
     const recentTopics = [...new Set(this.comments.slice(0, 20).flatMap((c) => c.topics))].slice(0, 6);
-    const res = await this.callbacks.onAiWarmup(this.recentUsedWarmups, recentTopics);
+    const res = await this.callbacks.onAiWarmup(this.recentUsedWarmups, recentTopics, {
+      journeyMode: isJourney,
+      targetLinkNo: curLink || undefined,
+    });
     this.loadingAiWarmup = false;
     if (res.ok && res.replies.length > 0) {
-      this.currentWarmupSuggestions = res.replies.map((text, idx) => ({
-        id: `ai_w_${Date.now()}_${idx}`,
-        category: 'AI暖场',
-        text,
-        enabled: true,
-      }));
+      if (isJourney) {
+        this.journeySteps = wrapAiRepliesAsBuyerJourney(res.replies);
+        this.journeyStepIdx = 0;
+        this.journeyLinkNo = curLink;
+        this.journeyAiReady = true;
+        this.journeyStatuses = {};
+        this.stopJourneyAutoQueue();
+        this.currentWarmupSuggestions = this.journeySteps.map((s) => s.item);
+        this.showToast(
+          `AI 已生成 ${this.journeySteps.length} 步连贯新买家剧本 (${res.ttftMs ?? res.latencyMs}ms)`,
+        );
+      } else {
+        this.currentWarmupSuggestions = res.replies.map((text, idx) => ({
+          id: `ai_w_${Date.now()}_${idx}`,
+          category: 'AI暖场',
+          text,
+          enabled: true,
+        }));
+        this.showToast(`AI 生成 ${res.replies.length} 条暖场话题 (${res.ttftMs ?? res.latencyMs}ms)`);
+      }
       this.warmupBannerVisible = true;
-      this.showToast(`AI 生成 ${res.replies.length} 条暖场话题 (${res.ttftMs ?? res.latencyMs}ms)`);
       if (
         this.state.idleWarmupConfig.autoPrefillWhenEmpty &&
         !this.isBridgeOwned &&
@@ -1541,6 +1766,7 @@ export class AssistantDrawer {
           true,
           undefined,
           Boolean(this.state.idleWarmupConfig.autoSendAfterPrefill),
+          isJourney ? 0 : undefined,
         );
       }
     } else {
@@ -2644,6 +2870,42 @@ export class AssistantDrawer {
       ),
     );
     statusCard.appendChild(optRow);
+
+    const modeRow = el('div', 'chip-row');
+    modeRow.style.alignItems = 'center';
+    const isJourneyMode = cfg.warmupMode !== 'random';
+    const modeLabel = el('span', 'muted', '暖场方式：');
+    modeLabel.style.fontSize = '11px';
+    const journeyChip = el(
+      'button',
+      `chip amber ${isJourneyMode ? 'active' : ''}`,
+      '连贯剧本(新买家)',
+    );
+    journeyChip.title = '按「破冰→材质尺寸→细节顾虑→价格售后→拍下收口」模拟同 1 位新买家连贯发问';
+    journeyChip.addEventListener('click', async () => {
+      const cur = this.state.idleWarmupConfig;
+      this.state = { ...this.state, idleWarmupConfig: { ...cur, warmupMode: 'journey' } };
+      this.journeySteps = [];
+      this.refreshWarmupPool(false);
+      await this.callbacks.onSaveState(this.state);
+      this.renderPage();
+    });
+    const randomChip = el(
+      'button',
+      `chip amber ${!isJourneyMode ? 'active' : ''}`,
+      '随机单条',
+    );
+    randomChip.title = '恢复传统随机抽样暖场话题';
+    randomChip.addEventListener('click', async () => {
+      const cur = this.state.idleWarmupConfig;
+      this.state = { ...this.state, idleWarmupConfig: { ...cur, warmupMode: 'random' } };
+      this.refreshWarmupPool(false);
+      await this.callbacks.onSaveState(this.state);
+      this.renderPage();
+    });
+    modeRow.append(modeLabel, journeyChip, randomChip);
+    statusCard.appendChild(modeRow);
+
     this.bodyEl.appendChild(statusCard);
     this.renderWarmupStatusBar();
 
@@ -2662,7 +2924,9 @@ export class AssistantDrawer {
       `全部(${this.state.warmups.filter((w) => w.enabled).length})`,
     );
     allChip.addEventListener('click', async () => {
-      this.state = { ...this.state, idleWarmupConfig: { ...cfg, activeWarmupGroup: '' } };
+      const cur = this.state.idleWarmupConfig;
+      this.state = { ...this.state, idleWarmupConfig: { ...cur, activeWarmupGroup: '' } };
+      this.journeySteps = [];
       this.refreshWarmupPool(false);
       await this.callbacks.onSaveState(this.state);
       this.renderPage();
@@ -2675,10 +2939,12 @@ export class AssistantDrawer {
         `${g.name}(${g.enabled})`,
       );
       gb.addEventListener('click', async () => {
+        const cur = this.state.idleWarmupConfig;
         this.state = {
           ...this.state,
-          idleWarmupConfig: { ...cfg, activeWarmupGroup: g.name },
+          idleWarmupConfig: { ...cur, activeWarmupGroup: g.name },
         };
+        this.journeySteps = [];
         this.refreshWarmupPool(false);
         await this.callbacks.onSaveState(this.state);
         this.renderPage();
@@ -2689,49 +2955,185 @@ export class AssistantDrawer {
 
     const actionRow = el('div', 'row');
     actionRow.style.justifyContent = 'space-between';
+    actionRow.style.flexWrap = 'wrap';
     const titleWrap = el('div', 'row');
     titleWrap.style.gap = '6px';
-    titleWrap.append(el('span', 'section-title', `暖场话题 (${activeGroup || '全部分组'})`));
     const explainingLink = this.getCurrentExplainingLinkNo();
+    if (isJourneyMode) {
+      if (this.journeySteps.length === 0) {
+        this.refreshWarmupPool(false, false);
+      }
+      const stepNo = Math.min(this.journeyStepIdx + 1, Math.max(1, this.journeySteps.length));
+      titleWrap.append(
+        el(
+          'span',
+          'section-title',
+          `第 ${this.journeyRound} 位新买家 · 步骤 ${stepNo}/${this.journeySteps.length}`,
+        ),
+      );
+    } else {
+      titleWrap.append(el('span', 'section-title', `暖场话题 (${activeGroup || '全部分组'})`));
+    }
     if (explainingLink) {
       titleWrap.append(el('span', 'explaining-pill', `🎙️ 讲解中 ${explainingLink}`));
     }
     actionRow.append(titleWrap);
     const actBtns = el('div', 'row');
-    const randBtn = el('button', 'btn', '🎲随机填');
-    randBtn.addEventListener('click', () => {
-      if (filteredWarmups.length === 0) {
-        this.showToast('该分组暂无可用暖场话术', true);
-        return;
-      }
-      const pick = filteredWarmups[Math.floor(Math.random() * filteredWarmups.length)];
-      this.recentUsedWarmups = [pick.text, ...this.recentUsedWarmups].slice(0, 12);
-      void this.handleFillAction(pick.text, undefined, 'warmup');
-    });
-    const swapBtn = el('button', 'btn', '换一批');
-    swapBtn.addEventListener('click', () => {
-      this.refreshWarmupPool(true);
-      this.renderPage();
-    });
-    const aiBtn = el('button', 'btn btn-amber', this.loadingAiWarmup ? '生成中...' : 'AI 出题');
-    aiBtn.disabled = this.loadingAiWarmup;
-    aiBtn.addEventListener('click', () => void this.triggerAiWarmup());
-    actBtns.append(randBtn, swapBtn, aiBtn);
-    actionRow.appendChild(actBtns);
-    this.bodyEl.appendChild(actionRow);
-
-    for (const w of this.currentWarmupSuggestions) {
-      const card = el('div', 'card');
-      const head = el('div', 'card-head');
-      head.append(el('span', 'tag amber', w.category));
-      const fillBtn = el('button', 'btn btn-primary', '填入暖场');
-      fillBtn.addEventListener('click', () => {
-        this.recentUsedWarmups = [w.text, ...this.recentUsedWarmups].slice(0, 12);
-        void this.handleFillAction(w.text, undefined, 'warmup');
+    actBtns.style.flexWrap = 'wrap';
+    if (isJourneyMode) {
+      const prevBtn = el('button', 'btn btn-xs', '上一步') as HTMLButtonElement;
+      prevBtn.disabled = this.journeyStepIdx <= 0;
+      prevBtn.addEventListener('click', () => {
+        this.journeyStepIdx = Math.max(0, this.journeyStepIdx - 1);
+        this.renderPage();
       });
-      head.appendChild(fillBtn);
-      card.append(head, el('div', 'comment-text', w.text));
-      this.bodyEl.appendChild(card);
+      const skipBtn = el('button', 'btn btn-xs', '跳过') as HTMLButtonElement;
+      skipBtn.addEventListener('click', () => {
+        this.advanceJourneyStep(this.journeyStepIdx);
+        this.renderPage();
+      });
+      const nextBuyerBtn = el('button', 'btn btn-xs', '换一位') as HTMLButtonElement;
+      nextBuyerBtn.title = '结束当前买家剧本，切换到下一位新买家（自动避开重复句子）';
+      nextBuyerBtn.addEventListener('click', () => {
+        this.refreshWarmupPool(true, true);
+        this.renderPage();
+      });
+      const aiBtn = el('button', 'btn btn-xs btn-amber', this.loadingAiWarmup ? '生成中...' : 'AI 剧本') as HTMLButtonElement;
+      aiBtn.disabled = this.loadingAiWarmup;
+      aiBtn.addEventListener('click', () => void this.triggerAiWarmup());
+      actBtns.append(prevBtn, skipBtn, nextBuyerBtn, aiBtn);
+      actionRow.appendChild(actBtns);
+      this.bodyEl.appendChild(actionRow);
+
+      const allowAutoSend = Boolean(cfg.autoPrefillWhenEmpty && cfg.autoSendAfterPrefill);
+      const pendingCount = this.journeySteps.filter((_, i) => {
+        const st = this.journeyStatuses[i]?.status;
+        return st !== 'sent' && st !== 'prefilled';
+      }).length;
+      const queueBar = el('div', 'card');
+      const queueHead = el('div', 'row');
+      queueHead.style.justifyContent = 'space-between';
+      queueHead.style.flexWrap = 'wrap';
+      queueHead.append(
+        el(
+          'span',
+          'muted',
+          `待发列表（待发 ${pendingCount}/${this.journeySteps.length} · ${allowAutoSend ? '先预填校验→再自动发' : '仅依次预填'}）`,
+        ),
+      );
+      const queueCtrl = el('div', 'row');
+      queueCtrl.style.gap = '4px';
+      for (const sec of [15, 30, 60]) {
+        const chip = el(
+          'button',
+          `chip amber ${this.journeyIntervalSec === sec ? 'active' : ''}`,
+          `${sec}s`,
+        ) as HTMLButtonElement;
+        chip.disabled = this.journeyAutoRunning;
+        chip.addEventListener('click', () => {
+          this.journeyIntervalSec = sec;
+          this.renderPage();
+        });
+        queueCtrl.appendChild(chip);
+      }
+      const runBtn = el(
+        'button',
+        `btn btn-xs ${this.journeyAutoRunning ? 'btn-danger' : 'btn-primary'}`,
+        this.journeyAutoRunning ? '暂停连发' : allowAutoSend ? '开始连发' : '依次预填',
+      ) as HTMLButtonElement;
+      runBtn.addEventListener('click', () => {
+        if (this.journeyAutoRunning) {
+          this.stopJourneyAutoQueue();
+          this.renderPage();
+        } else {
+          this.startJourneyAutoQueue();
+        }
+      });
+      queueCtrl.appendChild(runBtn);
+      queueHead.appendChild(queueCtrl);
+      queueBar.appendChild(queueHead);
+      this.bodyEl.appendChild(queueBar);
+
+      this.journeySteps.forEach((step, idx) => {
+        const st = this.journeyStatuses[idx];
+        const status = st?.status || (idx < this.journeyStepIdx ? 'sent' : 'pending');
+        const active = idx === this.journeyStepIdx && status !== 'sent';
+        const card = el('div', `card ${active ? 'amber' : ''}`);
+        if (status === 'sent') card.style.opacity = '0.62';
+        const head = el('div', 'card-head');
+        const statusText =
+          status === 'prefilling'
+            ? ' · 预填中...'
+            : status === 'prefilled'
+              ? ' · 已预填✓'
+              : status === 'sending'
+                ? ' · 发送中...'
+                : status === 'sent'
+                  ? ' · 已发出✓'
+                  : status === 'failed'
+                    ? ' · 未发出'
+                    : active
+                      ? ' · 待发#1'
+                      : ' · 待发';
+        const label = el(
+          'span',
+          `tag ${status === 'failed' ? 'danger' : status === 'sent' ? 'ok' : active ? 'amber' : ''}`,
+          `${idx + 1}. ${step.stageLabel}${statusText}`,
+        );
+        const fillBtn = el(
+          'button',
+          `btn ${active ? 'btn-primary' : 'btn-xs'}`,
+          status === 'sent' ? '重发' : allowAutoSend ? '预填并发' : `填入第 ${idx + 1} 步`,
+        );
+        fillBtn.addEventListener('click', () => {
+          void this.runJourneyStepTwoPhase(idx, allowAutoSend);
+        });
+        head.append(label, fillBtn);
+        card.append(head, el('div', 'comment-text', step.item.text));
+        if (status === 'failed' && st?.note) {
+          const noteEl = el('div', 'muted', st.note);
+          noteEl.style.fontSize = '10.5px';
+          noteEl.style.color = '#f87171';
+          card.appendChild(noteEl);
+        }
+        this.bodyEl.appendChild(card);
+      });
+    } else {
+      const randBtn = el('button', 'btn', '🎲随机填');
+      randBtn.addEventListener('click', () => {
+        if (filteredWarmups.length === 0) {
+          this.showToast('该分组暂无可用暖场话术', true);
+          return;
+        }
+        const pick = filteredWarmups[Math.floor(Math.random() * filteredWarmups.length)];
+        this.recentUsedWarmups = [pick.text, ...this.recentUsedWarmups].slice(0, 20);
+        void this.handleFillAction(pick.text, undefined, 'warmup');
+      });
+      const swapBtn = el('button', 'btn', '换一批');
+      swapBtn.addEventListener('click', () => {
+        this.refreshWarmupPool(true);
+        this.renderPage();
+      });
+      const aiBtn = el('button', 'btn btn-amber', this.loadingAiWarmup ? '生成中...' : 'AI 出题') as HTMLButtonElement;
+      aiBtn.disabled = this.loadingAiWarmup;
+      aiBtn.addEventListener('click', () => void this.triggerAiWarmup());
+      actBtns.append(randBtn, swapBtn, aiBtn);
+      actionRow.appendChild(actBtns);
+      this.bodyEl.appendChild(actionRow);
+
+      for (const w of this.currentWarmupSuggestions) {
+        const card = el('div', 'card');
+        const head = el('div', 'card-head');
+        head.append(el('span', 'tag amber', w.category));
+        const fillBtn = el('button', 'btn btn-primary', '填入暖场');
+        fillBtn.addEventListener('click', () => {
+          this.recentUsedWarmups = [w.text, ...this.recentUsedWarmups].slice(0, 20);
+          void this.handleFillAction(w.text, undefined, 'warmup');
+        });
+        head.appendChild(fillBtn);
+        card.append(head, el('div', 'comment-text', w.text));
+        this.bodyEl.appendChild(card);
+      }
     }
 
     if (filteredWarmups.length > 0) {
