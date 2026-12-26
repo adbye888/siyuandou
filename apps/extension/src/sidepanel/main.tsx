@@ -576,8 +576,51 @@ function SidePanelApp() {
     if (!cfg.enabled) return;
     if (idleElapsedSec < cfg.idleSeconds) return;
     if ((nowTick - lastAlertAtRef.current) / 1000 < cfg.cooldownSeconds) return;
+    if (journeyAutoRunningRef.current) return;
 
     lastAlertAtRef.current = nowTick;
+
+    // When the floating in-page drawer is hidden (default), Side Panel owns auto-prefill/auto-send
+    // strictly from the user's visible 待发列表 queue.
+    if (!showInPageDrawer && cfg.autoPrefillWhenEmpty && state.roleMode === 'warmup') {
+      if (cfg.warmupMode !== 'random') {
+        const idx = journeyStepIdxRef.current;
+        if (journeyStepsRef.current[idx]) {
+          void runSidepanelJourneyStepTwoPhase(idx, Boolean(cfg.autoSendAfterPrefill));
+          return;
+        }
+      } else if (warmupList[0]) {
+        const firstText = warmupList[0].text;
+        void sendMessage<FillResult>('FILL_LIVE_TAB', {
+          text: firstText,
+          onlyIfEmpty: true,
+          source: 'warmup',
+        }).then(async (fillRes) => {
+          if (
+            fillRes?.ok &&
+            fillRes.method !== 'clipboard-fallback' &&
+            fillRes.method !== 'skipped-not-empty'
+          ) {
+            setLastInteractionAt(Date.now());
+            setRecentWarmups((prev) => [firstText, ...prev].slice(0, 20));
+            if (cfg.autoSendAfterPrefill) {
+              await new Promise((r) => window.setTimeout(r, 260));
+              const sendRes = await sendMessage<{ ok: boolean; sent: boolean; message: string }>(
+                'SEND_PREFILLED_LIVE_TAB',
+                { text: firstText },
+              );
+              if (sendRes?.sent) {
+                notify(`已自动预填并发送暖场：${firstText}`);
+              } else {
+                notify(sendRes?.message || '自动发送未成功，请手动确认', true);
+              }
+            }
+          }
+        });
+        return;
+      }
+    }
+
     setWarmupList(
       pickWarmupSuggestions(
         state.warmups,
@@ -591,9 +634,12 @@ function SidePanelApp() {
   }, [
     idleElapsedSec,
     nowTick,
+    showInPageDrawer,
+    state.roleMode,
     state.idleWarmupConfig,
     state.warmups,
     state.faqs,
+    warmupList,
     recentWarmups,
     explainingLinkNo,
   ]);
@@ -2672,16 +2718,21 @@ function SidePanelApp() {
                     )}
                     onChange={(e) => {
                       const nextAutoSend = e.target.checked;
-                      void persistState({
-                        ...state,
-                        idleWarmupConfig: {
-                          ...state.idleWarmupConfig,
-                          autoPrefillWhenEmpty: nextAutoSend
-                            ? true
-                            : state.idleWarmupConfig.autoPrefillWhenEmpty,
-                          autoSendAfterPrefill: nextAutoSend,
+                      void persistState(
+                        {
+                          ...state,
+                          idleWarmupConfig: {
+                            ...state.idleWarmupConfig,
+                            autoPrefillWhenEmpty: nextAutoSend
+                              ? true
+                              : state.idleWarmupConfig.autoPrefillWhenEmpty,
+                            autoSendAfterPrefill: nextAutoSend,
+                          },
                         },
-                      });
+                        nextAutoSend
+                          ? '已开启自动发送：预填成功后将自动识别发送按钮/回车发出'
+                          : '已关闭自动发送（仅预填不发）',
+                      );
                     }}
                   />
                   自动发送(识别按钮)

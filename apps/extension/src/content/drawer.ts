@@ -1356,6 +1356,11 @@ export class AssistantDrawer {
   }
 
   private onTick(): void {
+    // When the in-page drawer is hidden (default), the native Side Panel is the sole owner of
+    // warmup queue & cold-room auto-prefill/auto-send so we never silently fill a stale queue.
+    if (!this.hostVisible) {
+      return;
+    }
     const now = Date.now();
     const cfg = this.state.idleWarmupConfig;
     if (cfg.enabled && !this.isConsoleMode) {

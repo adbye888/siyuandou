@@ -1350,10 +1350,22 @@ export function applyConfigBundleImport(
       case 'idleWarmupConfig': {
         const inc = bundle.data.idleWarmupConfig;
         if (inc) {
+          const prevCfg = base.idleWarmupConfig;
+          const incRec = inc as Partial<typeof inc>;
           base.idleWarmupConfig =
             mode === 'overwrite'
-              ? cloneJson(inc)
-              : { ...base.idleWarmupConfig, ...cloneJson(inc) };
+              ? {
+                  ...cloneJson(inc),
+                  autoSendAfterPrefill:
+                    typeof incRec.autoSendAfterPrefill === 'boolean'
+                      ? incRec.autoSendAfterPrefill
+                      : Boolean(prevCfg.autoSendAfterPrefill && inc.autoPrefillWhenEmpty),
+                  warmupMode:
+                    incRec.warmupMode === 'random' || incRec.warmupMode === 'journey'
+                      ? incRec.warmupMode
+                      : prevCfg.warmupMode || 'journey',
+                }
+              : { ...prevCfg, ...cloneJson(inc) };
           previews.push({
             section,
             label,
