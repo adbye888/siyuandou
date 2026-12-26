@@ -1,6 +1,6 @@
 import { formatBuyerTagsForPrompt } from './buyer-tags.js';
 import { extractMentionedLinkNumbers } from './live-products.js';
-import { matchFaqs } from './matcher.js';
+import { BUYER_JOURNEY_PERSONAS, BUYER_JOURNEY_STAGES, matchFaqs } from './matcher.js';
 import {
   applyLlmProfileToConfig,
   DEFAULT_PROMPT_VARIABLES,
@@ -11,6 +11,8 @@ import {
 } from './presets.js';
 import type {
   AiMemoryItem,
+  BuyerJourneyPersonaKey,
+  BuyerJourneyVersion,
   CommentItem,
   FaqItem,
   KnowledgeDocItem,
@@ -1154,6 +1156,7 @@ export function buildWarmupMessages(
     explainingSummary?: string;
     journeyMode?: boolean;
     targetLinkNo?: string;
+    versionCount?: number;
   } = {},
 ): ChatMessagePayload[] {
   const maxChars = Math.max(15, Math.min(200, config.maxReplyChars || 45));
@@ -1169,17 +1172,29 @@ export function buildWarmupMessages(
   const forbiddenBlock = formatForbiddenPhrasesPromptBlock(config.forbiddenPhrases);
   const explainingSummary = String(options.explainingSummary || '').trim();
   const journeyMode = Boolean(options.journeyMode);
+  const versionCount = journeyMode
+    ? Math.max(1, Math.min(4, Math.round(options.versionCount ?? 1)))
+    : 1;
+  const isMultiVersion = journeyMode && versionCount > 1;
   const targetLinkNo = String(options.targetLinkNo || '').trim();
   const targetAnchorHint = targetLinkNo ? `「${targetLinkNo}」` : '主播当前讲解的同一款商品';
   const journeyRuleBlock = journeyMode
-    ? [
-        `【连贯新买家剧本模式】请完整扮演**同 1 位刚进直播间的真实新买家**，围绕${targetAnchorHint}从破冰询问一直问到准备下单，按先后顺序输出 5 条前后呼应、逻辑连贯的公屏短问（严禁跳换到其他链接或重复问同一件事）：`,
-        '1. 第1条（进房破冰）：刚进房问链接号/颜色/能否拉近看看；',
-        '2. 第2条（材质尺寸）：接着追问该款核心材质、尺寸或结构细节；',
-        '3. 第3条（细节顾虑）：提出真实使用顾虑（稳不稳/安装难度/好不好打理/刮不刮地板等）；',
-        '4. 第4条（价格售后）：核算到手价/优惠券/运费险/破损包赔或发货时间；',
-        '5. 第5条（拍下收口）：自然确认拍哪个规格/怎么领券下单（如「那我先拍X号奶白啦」或「X号直接拍就行吗」）。',
-      ].join('\n')
+    ? isMultiVersion
+      ? [
+          `【多版本连贯新买家剧本模式】请针对【商品与参数库】中的主推/热门款（优先覆盖${targetAnchorHint}），一次创作 ${versionCount} 套**人设、切入角度和措辞完全不同**的完整新买家对话剧本：`,
+          '每套剧本必须由同 1 位真实新买家按 5 步连贯推进（严禁跨套重复句式，严禁同套内换链接，每条 5~16 字）：',
+          '1. 进房破冰（看款/颜色/链接号）→ 2. 材质尺寸 → 3. 细节顾虑 → 4. 价格售后 → 5. 拍下收口。',
+          `推荐人设分配：${BUYER_JOURNEY_PERSONAS.slice(0, versionCount).map((p) => `${p.label}(${p.key})`).join('、')}。`,
+          '严格返回 JSON：{"versions": [{"title": "人设·X号", "persona": "style", "targetLinkNo": "X号", "replies": ["第1步", "第2步", "第3步", "第4步", "第5步"]}]}。',
+        ].join('\n')
+      : [
+          `【连贯新买家剧本模式】请完整扮演**同 1 位刚进直播间的真实新买家**，围绕${targetAnchorHint}从破冰询问一直问到准备下单，按先后顺序输出 5 条前后呼应、逻辑连贯的公屏短问（严禁跳换到其他链接或重复问同一件事）：`,
+          '1. 第1条（进房破冰）：刚进房问链接号/颜色/能否拉近看看；',
+          '2. 第2条（材质尺寸）：接着追问该款核心材质、尺寸或结构细节；',
+          '3. 第3条（细节顾虑）：提出真实使用顾虑（稳不稳/安装难度/好不好打理/刮不刮地板等）；',
+          '4. 第4条（价格售后）：核算到手价/优惠券/运费险/破损包赔或发货时间；',
+          '5. 第5条（拍下收口）：自然确认拍哪个规格/怎么领券下单（如「那我先拍X号奶白啦」或「X号直接拍就行吗」）。',
+        ].join('\n')
     : '';
   const explainingWarmupBanner = explainingSummary
     ? journeyMode
@@ -1230,7 +1245,9 @@ export function buildWarmupMessages(
       explainingWarmupBanner,
       baseWarmupUser,
       journeyMode
-        ? `请严格按上述 5 步连贯新买家链路输出 JSON：{"replies": ["第1步破冰", "第2步材质尺寸", "第3步细节顾虑", "第4步价格售后", "第5步拍下收口"]}（共 5 条，每条 5~${warmupMaxChars} 字，只围绕同一款商品）。`
+        ? isMultiVersion
+          ? `请针对主推/热门款生成 ${versionCount} 套不同人设的 5 步连贯新买家剧本（每条 5~${warmupMaxChars} 字，严禁跨套重复），只返回 JSON：{"versions": [{"title": "颜值配色控·X号", "persona": "style", "targetLinkNo": "X号", "replies": ["破冰", "材质尺寸", "细节顾虑", "价格售后", "拍下收口"]}]}。`
+          : `请严格按上述 5 步连贯新买家链路输出 JSON：{"replies": ["第1步破冰", "第2步材质尺寸", "第3步细节顾虑", "第4步价格售后", "第5步拍下收口"]}（共 5 条，每条 5~${warmupMaxChars} 字，只围绕同一款商品）。`
         : '',
     ]
       .filter(Boolean)
@@ -1281,7 +1298,9 @@ export function buildWarmupMessages(
     }
     sections.push(
       journeyMode
-        ? `请站在同 1 位真实普通新买家视角，围绕${targetAnchorHint}生成 5 条从进房到下单前后连贯的公屏提问（每条 5~${warmupMaxChars} 字，一句只问1件事，严禁换链接或写成主播/场控口吻），只返回 JSON：{"replies": ["第1步破冰", "第2步材质尺寸", "第3步细节顾虑", "第4步价格售后", "第5步拍下收口"]}。`
+        ? isMultiVersion
+          ? `请针对主推/热门款生成 ${versionCount} 套人设与措辞完全不同的 5 步连贯新买家剧本（每条 5~${warmupMaxChars} 字，一句只问1件事），只返回 JSON：{"versions": [{"title": "颜值配色控·X号", "persona": "style", "targetLinkNo": "X号", "replies": ["破冰", "材质尺寸", "细节顾虑", "价格售后", "拍下收口"]}]}。`
+          : `请站在同 1 位真实普通新买家视角，围绕${targetAnchorHint}生成 5 条从进房到下单前后连贯的公屏提问（每条 5~${warmupMaxChars} 字，一句只问1件事，严禁换链接或写成主播/场控口吻），只返回 JSON：{"replies": ["第1步破冰", "第2步材质尺寸", "第3步细节顾虑", "第4步价格售后", "第5步拍下收口"]}。`
         : `请站在真实普通买家视角向主播提问，生成 3 条极简自然的公屏暖场短问（每条 5~${warmupMaxChars} 字，一句只问1件事，严禁写成主播/场控口吻或假广告长句），只返回 JSON：{"replies": ["短问1", "短问2", "短问3"]}。`,
     );
     user = sections.join('\n\n').trim();
@@ -1347,7 +1366,7 @@ export function previewModeratorPrompt(
   };
 }
 
-export function parseDraftReplies(rawText: string, maxChars = 60): string[] {
+export function parseDraftReplies(rawText: string, maxChars = 60, maxReplies = 3): string[] {
   const cleaned = (rawText || '').trim();
   if (!cleaned) return [];
 
@@ -1367,7 +1386,7 @@ export function parseDraftReplies(rawText: string, maxChars = 60): string[] {
           .map((item: unknown) => String(item ?? '').trim())
           .filter(Boolean)
           .map((s: string) => (s.length > maxChars ? s.slice(0, maxChars) : s));
-        if (list.length > 0) return list.slice(0, 3);
+        if (list.length > 0) return list.slice(0, Math.max(1, maxReplies));
       }
     } catch {
       // fallback to line splitting
@@ -1380,7 +1399,128 @@ export function parseDraftReplies(rawText: string, maxChars = 60): string[] {
     .filter((line) => line.length >= 2 && !line.startsWith('{') && !line.startsWith('}'))
     .map((s) => (s.length > maxChars ? s.slice(0, maxChars) : s));
 
-  return lines.slice(0, 3);
+  return lines.slice(0, Math.max(1, maxReplies));
+}
+
+const VALID_PERSONA_KEYS = new Set<BuyerJourneyPersonaKey>([
+  'style',
+  'size',
+  'quality',
+  'easy_care',
+  'value',
+  'urgent',
+]);
+
+export function parseBuyerJourneyVersions(
+  rawText: string,
+  maxChars = 24,
+  maxVersions = 4,
+): BuyerJourneyVersion[] {
+  const cleaned = (rawText || '').trim();
+  if (!cleaned) return [];
+
+  const withoutFence = cleaned
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+
+  const jsonStart = withoutFence.indexOf('{');
+  const jsonEnd = withoutFence.lastIndexOf('}');
+  const seed = Date.now();
+
+  if (jsonStart !== -1 && jsonEnd > jsonStart) {
+    try {
+      const parsed = JSON.parse(withoutFence.slice(jsonStart, jsonEnd + 1)) as {
+        versions?: Array<{
+          title?: unknown;
+          persona?: unknown;
+          targetLinkNo?: unknown;
+          replies?: unknown;
+        }>;
+      };
+      if (Array.isArray(parsed?.versions)) {
+        const out: BuyerJourneyVersion[] = [];
+        parsed.versions.slice(0, Math.max(1, maxVersions)).forEach((v, vIdx) => {
+          const rawReplies = Array.isArray(v?.replies)
+            ? v.replies
+                .map((x) => String(x ?? '').trim())
+                .filter(Boolean)
+                .map((s) => (s.length > maxChars ? s.slice(0, maxChars) : s))
+                .slice(0, BUYER_JOURNEY_STAGES.length)
+            : [];
+          if (rawReplies.length === 0) return;
+
+          const fallbackPersona = BUYER_JOURNEY_PERSONAS[vIdx % BUYER_JOURNEY_PERSONAS.length];
+          const pKeyRaw = String(v?.persona || '').trim() as BuyerJourneyPersonaKey;
+          const pKey = VALID_PERSONA_KEYS.has(pKeyRaw) ? pKeyRaw : fallbackPersona.key;
+          const pDef =
+            BUYER_JOURNEY_PERSONAS.find((p) => p.key === pKey) || fallbackPersona;
+          const targetLinkNo = String(v?.targetLinkNo || '').trim() || undefined;
+          const linkNumMatch = targetLinkNo?.match(/(\d+)/);
+          const linkShort = linkNumMatch ? `${linkNumMatch[1]}号` : '';
+          const title =
+            String(v?.title || '').trim() ||
+            `AI版本 ${vIdx + 1} · ${pDef.label}${targetLinkNo ? `（${targetLinkNo}）` : ''}`;
+
+          out.push({
+            id: `ai_jv_${seed}_${vIdx}`,
+            title,
+            shortLabel: `AI${vIdx + 1} ${pDef.shortLabel}${linkShort ? `·${linkShort}` : ''}`,
+            persona: pKey,
+            personaLabel: pDef.label,
+            targetLinkNo,
+            source: 'ai',
+            steps: rawReplies.map((text, sIdx) => {
+              const stageDef =
+                BUYER_JOURNEY_STAGES[sIdx] ||
+                BUYER_JOURNEY_STAGES[BUYER_JOURNEY_STAGES.length - 1];
+              return {
+                stage: stageDef.key,
+                stageLabel: stageDef.label.split(' · ')[0],
+                item: {
+                  id: `ai_jv_${seed}_${vIdx}_${sIdx}`,
+                  category: pDef.shortLabel,
+                  text,
+                  enabled: true,
+                },
+              };
+            }),
+          });
+        });
+        if (out.length > 0) return out;
+      }
+    } catch {
+      // fall through to legacy replies fallback
+    }
+  }
+
+  const singleReplies = parseDraftReplies(rawText, maxChars, 5);
+  if (singleReplies.length === 0) return [];
+  const pDef = BUYER_JOURNEY_PERSONAS[0];
+  return [
+    {
+      id: `ai_jv_${seed}_0`,
+      title: `AI 剧本 · ${pDef.label}`,
+      shortLabel: `AI1 ${pDef.shortLabel}`,
+      persona: pDef.key,
+      personaLabel: pDef.label,
+      source: 'ai',
+      steps: singleReplies.map((text, sIdx) => {
+        const stageDef =
+          BUYER_JOURNEY_STAGES[sIdx] || BUYER_JOURNEY_STAGES[BUYER_JOURNEY_STAGES.length - 1];
+        return {
+          stage: stageDef.key,
+          stageLabel: stageDef.label.split(' · ')[0],
+          item: {
+            id: `ai_jv_${seed}_0_${sIdx}`,
+            category: stageDef.label.split(' · ')[0],
+            text,
+            enabled: true,
+          },
+        };
+      }),
+    },
+  ];
 }
 
 export function extractCachedPromptTokens(usage: unknown): number | undefined {

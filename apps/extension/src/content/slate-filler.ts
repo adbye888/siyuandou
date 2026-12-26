@@ -204,25 +204,60 @@ export function findDouyinSendButton(
       return semantic ?? textButtons[textButtons.length - 1] ?? null;
     }
 
-    // Fallback for Douyin icon-only send button (arrow-up button after emoji button inside input bar)
-    const iconCandidates = [
-      ...container.querySelectorAll<HTMLElement>('button, [role="button"], [class*="send" i]'),
+    // Fallback for Douyin icon-only send button (arrow-up button after emoji button inside input bar),
+    // including hashed CSS-module <div>/<span> wrappers containing an <svg>.
+    const rawIconCandidates = [
+      ...container.querySelectorAll<HTMLElement>('button, [role="button"], [class*="send" i], div, span'),
     ].filter((el) => {
       if (el === editor || el.contains(editor) || !isElementVisible(el)) return false;
+      if (el.children.length > 2) return false;
       if (!el.querySelector('svg')) return false;
       const meta = [
         el.getAttribute('aria-label') || '',
         el.getAttribute('title') || '',
         typeof el.className === 'string' ? el.className : '',
       ].join(' ');
-      return !EXCLUDED_ICON_RE.test(meta);
+      if (EXCLUDED_ICON_RE.test(meta)) return false;
+      // Exclude broad wrappers that also contain the emoji icon or multiple svg elements
+      const svgCount = el.querySelectorAll('svg').length;
+      if (svgCount > 1) return false;
+      return true;
     });
-    if (iconCandidates.length > 0) {
-      return iconCandidates[iconCandidates.length - 1] ?? null;
+    if (rawIconCandidates.length > 0) {
+      // Prefer innermost semantic button/role="button", else rightmost wrapper
+      const semantic = rawIconCandidates.filter(
+        (el) => el.tagName === 'BUTTON' || el.getAttribute('role') === 'button',
+      );
+      const pickedList = semantic.length > 0 ? semantic : rawIconCandidates;
+      const candidate = pickedList[pickedList.length - 1] ?? null;
+      if (candidate) {
+        return candidate.closest<HTMLElement>('button, [role="button"]') || candidate;
+      }
     }
   }
 
   return null;
+}
+
+function dispatchEnterSend(editor: HTMLElement): void {
+  collapseCaretToEnd(editor);
+  const init: KeyboardEventInit = {
+    key: 'Enter',
+    code: 'Enter',
+    keyCode: 13,
+    which: 13,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    shiftKey: false,
+  };
+  for (const type of ['keydown', 'keypress', 'keyup'] as const) {
+    try {
+      editor.dispatchEvent(new KeyboardEvent(type, init));
+    } catch {
+      // ignore if KeyboardEvent constructor differs in test runtime
+    }
+  }
 }
 
 export async function sendPrefilledDouyinChat(
@@ -259,14 +294,6 @@ export async function sendPrefilledDouyinChat(
     }
   }
 
-  if (!btn) {
-    return {
-      ok: true,
-      sent: false,
-      message: '已预填编辑框，但未识别到可用发送按钮，请手动发送',
-    };
-  }
-
   if (!verifyInserted(editor, expectedText)) {
     return {
       ok: true,
@@ -275,21 +302,45 @@ export async function sendPrefilledDouyinChat(
     };
   }
 
-  btn.click();
-  await sleepMs(120);
+  if (btn) {
+    btn.click();
+    await sleepMs(220);
+    if (readEditorText(editor).length === 0) {
+      return {
+        ok: true,
+        sent: true,
+        message: '已自动预填并识别发送按钮发出',
+      };
+    }
+  }
+
+  // Fallback: dispatch synthetic Enter on Slate editor (only if text still matches)
+  if (!verifyInserted(editor, expectedText)) {
+    return {
+      ok: true,
+      sent: false,
+      message: '输入框内容已变化，已取消回车发送避免误发',
+    };
+  }
+  dispatchEnterSend(editor);
+  await sleepMs(200);
 
   if (readEditorText(editor).length === 0) {
     return {
       ok: true,
       sent: true,
-      message: '已自动预填并识别发送按钮发出',
+      message: btn
+        ? '按钮未清空输入框，已自动回退模拟回车发送成功'
+        : '未命中显式发送按钮，已自动模拟回车发送成功',
     };
   }
 
   return {
     ok: true,
     sent: false,
-    message: '已点击发送按钮但输入框未清空，请确认是否发送成功',
+    message: btn
+      ? '已尝试点击发送按钮与回车，但输入框仍未清空，请确认是否受频控限制'
+      : '未识别到发送按钮且模拟回车未发出，请手动发送',
   };
 }
 
@@ -339,6 +390,19 @@ export async function fillDouyinChatInput(
 
   const existingText = readEditorText(editor);
   if (options?.onlyIfEmpty && existingText.length > 0) {
+    if (existingText === text) {
+      collapseCaretToEnd(editor);
+      flashContainerHighlight(editor, options?.selectors);
+      if (options?.autoSend) {
+        return tryAutoSendAfterFill(editor, text, 'paste', options.selectors);
+      }
+      return {
+        ok: true,
+        method: 'paste',
+        message: '编辑框已有相同待发内容，已直接衔接发送校验',
+        textLength: text.length,
+      };
+    }
     return {
       ok: false,
       method: 'skipped-not-empty',

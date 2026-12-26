@@ -105,10 +105,30 @@ export type WarmupFlowMode = 'journey' | 'random';
 
 export type BuyerJourneyStageKey = 'entry' | 'specs' | 'concerns' | 'trust' | 'closing';
 
+export type BuyerJourneyPersonaKey =
+  | 'style'
+  | 'size'
+  | 'quality'
+  | 'easy_care'
+  | 'value'
+  | 'urgent';
+
 export interface BuyerJourneyStep {
   stage: BuyerJourneyStageKey;
   stageLabel: string;
   item: WarmupTopicItem;
+}
+
+export interface BuyerJourneyVersion {
+  id: string;
+  title: string;
+  shortLabel: string;
+  persona: BuyerJourneyPersonaKey;
+  personaLabel: string;
+  targetLinkNo?: string;
+  targetProductName?: string;
+  source: 'local' | 'ai';
+  steps: BuyerJourneyStep[];
 }
 
 export interface IdleWarmupConfig {
@@ -1224,6 +1244,7 @@ export interface LlmTestResult {
 export interface LlmDraftResult {
   ok: boolean;
   replies: string[];
+  journeyVersions?: BuyerJourneyVersion[];
   rawText?: string;
   latencyMs: number;
   ttftMs?: number;

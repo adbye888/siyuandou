@@ -23,7 +23,7 @@ import {
   type VisionVerifyResult,
 } from '@douyin-assistant/shared';
 import { AutoExplainController } from './auto-explain-controller.js';
-import { AssistantDrawer } from './drawer.js';
+import { AssistantDrawer, SHOW_IN_PAGE_DRAWER_STORAGE_KEY } from './drawer.js';
 import { DouyinChatObserver } from './douyin-observer.js';
 import {
   fillLiveControlChatInput,
@@ -774,6 +774,22 @@ async function bootstrap(): Promise<void> {
       await autoExplainController?.setVisualNote(linkIndex, note);
     },
   });
+
+  try {
+    const pref = await chrome.storage.local.get(SHOW_IN_PAGE_DRAWER_STORAGE_KEY);
+    drawer.setHostVisible(Boolean(pref?.[SHOW_IN_PAGE_DRAWER_STORAGE_KEY]));
+  } catch {
+    drawer.setHostVisible(false);
+  }
+  try {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'local' && SHOW_IN_PAGE_DRAWER_STORAGE_KEY in changes) {
+        drawer?.setHostVisible(Boolean(changes[SHOW_IN_PAGE_DRAWER_STORAGE_KEY]?.newValue));
+      }
+    });
+  } catch {
+    // ignore storage listener errors
+  }
 
   if (init?.liveProducts?.length) {
     drawer.setLiveProducts(init.liveProducts);

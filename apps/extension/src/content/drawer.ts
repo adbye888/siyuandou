@@ -181,6 +181,8 @@ function downloadText(filename: string, content: string, mime = 'text/plain;char
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export const SHOW_IN_PAGE_DRAWER_STORAGE_KEY = 'jjzl_show_in_page_drawer_v1';
+
 export class AssistantDrawer {
   private host: HTMLElement;
   private shadow: ShadowRoot;
@@ -309,6 +311,7 @@ export class AssistantDrawer {
 
   private commentFlushTimer: number | null = null;
   private timerHandle: number | null = null;
+  private hostVisible = false;
 
   constructor(initialState: AssistantStateBundle, callbacks: DrawerCallbacks) {
     this.state = initialState;
@@ -325,6 +328,8 @@ export class AssistantDrawer {
 
     this.host = document.createElement('div');
     this.host.id = 'douyin-live-assistant-host';
+    // Hidden by default so users get only the native squeezing Chrome Side Panel without duplicate UI.
+    this.host.style.display = 'none';
     this.shadow = this.host.attachShadow({ mode: 'open' });
 
     const style = document.createElement('style');
@@ -355,6 +360,15 @@ export class AssistantDrawer {
     this.host.remove();
   }
 
+  setHostVisible(visible: boolean): void {
+    this.hostVisible = Boolean(visible);
+    this.host.style.display = this.hostVisible ? '' : 'none';
+    this.syncPageDockOffset();
+    if (this.hostVisible) {
+      this.renderAll();
+    }
+  }
+
   private restorePageDockOffset(): void {
     if (this.prevHtmlPaddingRight !== null) {
       document.documentElement.style.paddingRight = this.prevHtmlPaddingRight;
@@ -368,7 +382,8 @@ export class AssistantDrawer {
 
   private syncPageDockOffset(): void {
     this.drawerEl?.classList.toggle('compact', this.consoleCompactWidth);
-    const shouldPush = this.isConsoleMode && !this.collapsed && this.consoleDockPush;
+    const shouldPush =
+      this.hostVisible && this.isConsoleMode && !this.collapsed && this.consoleDockPush;
     if (!shouldPush) {
       this.restorePageDockOffset();
       return;

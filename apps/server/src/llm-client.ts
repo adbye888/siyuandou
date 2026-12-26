@@ -9,6 +9,7 @@ import {
   filterWarmupsByBuyerPerspective,
   formatEmptyCompletionDiagnostic,
   generateId,
+  parseBuyerJourneyVersions,
   parseDraftReplies,
   parseSseStream,
   type ChatMessagePayload,
@@ -378,7 +379,12 @@ export class NodeLlmClient {
     config: LlmConfig,
     knowledgeDocs: KnowledgeDocItem[] = [],
     profiles: LlmProfile[] = [],
-    options?: { journeyMode?: boolean; targetLinkNo?: string; explainingSummary?: string },
+    options?: {
+      journeyMode?: boolean;
+      targetLinkNo?: string;
+      explainingSummary?: string;
+      versionCount?: number;
+    },
   ): Promise<LlmDraftResult> {
     const messages = buildWarmupMessages(
       products,
@@ -390,7 +396,32 @@ export class NodeLlmClient {
       options,
     );
     const res = await this.postChatCompletionRouted('warmup', config, messages, profiles);
-    const rawWarmups = parseDraftReplies(res.rawText, config.maxReplyChars);
+    const journeyMode = Boolean(options?.journeyMode);
+    const versionCount = journeyMode
+      ? Math.max(1, Math.min(4, Math.round(options?.versionCount ?? 1)))
+      : 1;
+    let journeyVersions: LlmDraftResult['journeyVersions'];
+    let rawWarmups: string[];
+    if (journeyMode && versionCount > 1) {
+      const parsedVersions = parseBuyerJourneyVersions(
+        res.rawText,
+        Math.min(24, config.maxReplyChars || 24),
+        versionCount,
+      );
+      journeyVersions = parsedVersions
+        .map((v) => ({
+          ...v,
+          steps: v.steps.filter((s) => {
+            const f1 = filterRepliesByForbiddenPhrases([s.item.text], config.forbiddenPhrases);
+            if (f1.safe.length === 0) return false;
+            return filterWarmupsByBuyerPerspective(f1.safe).safe.length > 0;
+          }),
+        }))
+        .filter((v) => v.steps.length >= 2);
+      rawWarmups = journeyVersions[0]?.steps.map((s) => s.item.text) || [];
+    } else {
+      rawWarmups = parseDraftReplies(res.rawText, config.maxReplyChars, journeyMode ? 5 : 3);
+    }
     const filtered = filterRepliesByForbiddenPhrases(rawWarmups, config.forbiddenPhrases);
     const perspectiveFiltered = filterWarmupsByBuyerPerspective(filtered.safe);
     const replies = perspectiveFiltered.safe;
@@ -403,6 +434,7 @@ export class NodeLlmClient {
     return {
       ok: res.ok && replies.length > 0,
       replies,
+      ...(journeyVersions?.length ? { journeyVersions } : {}),
       rawText: res.rawText,
       latencyMs: res.latencyMs,
       ttftMs: res.ttftMs,

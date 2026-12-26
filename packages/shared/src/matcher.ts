@@ -2,13 +2,16 @@ import { formatDateKey, generateId } from './presets.js';
 import type {
   AutoDraftMode,
   BlockRule,
+  BuyerJourneyPersonaKey,
   BuyerJourneyStageKey,
   BuyerJourneyStep,
+  BuyerJourneyVersion,
   CommentFilterVerdict,
   CommentItem,
   FaqItem,
   FaqMatchResult,
   FilterConfig,
+  ProductItem,
   RoomStatus,
   StoreProfile,
   StreamPauseSample,
@@ -430,6 +433,299 @@ export function wrapAiRepliesAsBuyerJourney(
       },
     };
   });
+}
+
+export const BUYER_JOURNEY_PERSONAS: ReadonlyArray<{
+  key: BuyerJourneyPersonaKey;
+  label: string;
+  shortLabel: string;
+  keywords: RegExp;
+  fallbacks: Record<BuyerJourneyStageKey, (prefix: string, linkNum: string) => string>;
+}> = [
+  {
+    key: 'style',
+    label: '颜值配色控',
+    shortLabel: '颜值',
+    keywords: /(颜色|配色|香槟|奶白|黑|白|樱桃|胡桃|枪灰|银色|百搭|风格|奶油|轻奢|高级|好看|细节|近景)/,
+    fallbacks: {
+      entry: (p) => `${p}还有什么颜色`,
+      specs: (p) => `${p}近景看看配色质感`,
+      concerns: (p) => `${p}放卧室显不显乱`,
+      trust: (p) => `${p}色差大不大包邮吗`,
+      closing: (_p, ln) => (ln ? `那我拍${ln}号主图色啦` : '主图这个颜色怎么拍'),
+    },
+  },
+  {
+    key: 'size',
+    label: '尺寸空间党',
+    shortLabel: '尺寸',
+    keywords: /(尺寸|多大|多宽|多高|多长|长宽高|净高|占地|cm|100m|米|小户型|卧室|玄关|墙角|长衣|拖地|放得下)/i,
+    fallbacks: {
+      entry: (p) => `${p}最小多大尺寸`,
+      specs: (p) => `${p}占地长宽多少`,
+      concerns: (p) => `${p}挂长风衣拖地吗`,
+      trust: (p) => `${p}买错尺寸能换吗`,
+      closing: (_p, ln) => (ln ? `${ln}号标准尺寸直接拍吗` : '拍多大尺寸合适呀'),
+    },
+  },
+  {
+    key: 'quality',
+    label: '材质承重控',
+    shortLabel: '材质',
+    keywords: /(材质|不锈钢|电镀|实木|胡桃|岩板|马鞍皮|铁|钢|框架|挂钩|镜子|承重|稳不稳|晃|厚|掉漆|氧化|生锈)/,
+    fallbacks: {
+      entry: (p) => `${p}拉近看下做工`,
+      specs: (p) => `${p}框架是什么材质`,
+      concerns: (p) => `${p}挂满冬衣会晃吗`,
+      trust: (p) => `${p}质保几年掉漆管吗`,
+      closing: (_p, ln) => (ln ? `${ln}号顶配款在哪拍` : '材质最好的那个选项'),
+    },
+  },
+  {
+    key: 'easy_care',
+    label: '省心安装党',
+    shortLabel: '安装',
+    keywords: /(安装|自己装|免装|工具|好打理|清洁|刮花|地板|万向轮|静音|固定|安全|勾坏|羊绒|毛刺|异味|环保)/,
+    fallbacks: {
+      entry: (p) => `${p}新手好不好上手`,
+      specs: (p) => `${p}配件细节结实吗`,
+      concerns: (p) => `${p}收到要自己装吗`,
+      trust: (p) => `${p}轮子或板压裂包赔吗`,
+      closing: (_p, ln) => (ln ? `${ln}号有安装视频直接拍` : '拍下来会发安装教程吗'),
+    },
+  },
+  {
+    key: 'value',
+    label: '精算优惠控',
+    shortLabel: '价保',
+    keywords: /(多少钱|到手|券后|优惠|活动|补贴|运费险|七天|退换|价保|赠品|送啥|划算|性价比|便宜)/,
+    fallbacks: {
+      entry: (p) => `${p}今天有活动吗`,
+      specs: (p) => `${p}比基础款升级了啥`,
+      concerns: (p) => `${p}家里不合适能退吗`,
+      trust: (p) => `${p}券后到手多少钱`,
+      closing: (_p, ln) => (ln ? `券领好了拍${ln}号吗` : '怎么领券拍最划算'),
+    },
+  },
+  {
+    key: 'urgent',
+    label: '急单现货控',
+    shortLabel: '现货',
+    keywords: /(现货|发货|多久发|几天到|从哪发|仓库|顺丰|物流|排单|加急|上楼|入户|包邮|直接拍|拍几号)/,
+    fallbacks: {
+      entry: (p) => `${p}现在有现货吗`,
+      specs: (p) => `${p}发整装还是散件`,
+      concerns: (p) => `${p}物流送货上门吗`,
+      trust: (p) => `${p}今天拍几天发出`,
+      closing: (_p, ln) => (ln ? `行我先冲${ln}号现货` : '现货直接拍哪一档'),
+    },
+  },
+];
+
+function resolveHotTargetLinks(
+  products: ProductItem[],
+  warmups: WarmupTopicItem[],
+  preferredLinkNo?: string,
+): Array<{ linkNum: string; linkNo: string; name: string }> {
+  const result: Array<{ linkNum: string; linkNo: string; name: string }> = [];
+  const seenNums = new Set<string>();
+
+  const pushTarget = (linkNo: string, name: string) => {
+    const ln = extractLinkNumber(linkNo);
+    const key = ln || '__general__';
+    if (seenNums.has(key)) return;
+    seenNums.add(key);
+    result.push({
+      linkNum: ln,
+      linkNo: ln ? `${ln}号` : '主推款',
+      name: (name || '').trim().slice(0, 14),
+    });
+  };
+
+  const prefNum = extractLinkNumber(preferredLinkNo || '');
+  if (prefNum) {
+    const matched = products.find((p) => p.enabled && extractLinkNumber(p.linkNo) === prefNum);
+    pushTarget(matched?.linkNo || `${prefNum}号`, matched?.name || '');
+  }
+
+  const warmupLinkCounts = new Map<string, number>();
+  for (const w of warmups) {
+    if (!w.enabled) continue;
+    const ln = extractLinkNumber(w.text);
+    if (ln) warmupLinkCounts.set(ln, (warmupLinkCounts.get(ln) || 0) + 1);
+  }
+  const scoredProducts = products
+    .filter((p) => p.enabled)
+    .map((p) => {
+      const ln = extractLinkNumber(p.linkNo);
+      const mentions = ln ? warmupLinkCounts.get(ln) || 0 : 0;
+      const richness =
+        (p.sellingPoints ? 2 : 0) +
+        (p.material ? 1 : 0) +
+        (p.dimensions ? 1 : 0) +
+        (p.priceInfo ? 1 : 0);
+      return { p, score: mentions * 2 + richness };
+    })
+    .sort((a, b) => b.score - a.score);
+  for (const entry of scoredProducts) {
+    pushTarget(entry.p.linkNo, entry.p.name);
+  }
+
+  const sortedWarmupLinks = [...warmupLinkCounts.entries()].sort((a, b) => b[1] - a[1]);
+  for (const [ln] of sortedWarmupLinks) {
+    pushTarget(`${ln}号`, '');
+  }
+
+  if (result.length === 0) {
+    pushTarget('', '');
+  }
+  return result.slice(0, 4);
+}
+
+/**
+ * Generates multiple genuinely distinct 5-step buyer-journey script versions
+ * across different buyer personas, automatically rotating through hot/main-push products.
+ */
+export function buildBuyerJourneyVersions(
+  warmups: WarmupTopicItem[],
+  faqs: FaqItem[],
+  products: ProductItem[],
+  recentTexts: string[],
+  groupFilter?: string,
+  preferredLinkNo?: string,
+  versionCount = 6,
+): BuyerJourneyVersion[] {
+  const safeCount = Math.max(1, Math.min(8, Math.round(versionCount)));
+  const targets = resolveHotTargetLinks(products, warmups, preferredLinkNo);
+  const cleanGroup = (groupFilter || '').trim();
+  const hasGroup = Boolean(cleanGroup && cleanGroup !== 'ALL');
+
+  const enabledWarmups = warmups.filter((w) => w.enabled && w.text.trim());
+  const pool: WarmupTopicItem[] = hasGroup
+    ? enabledWarmups.filter((w) => (w.category || '默认分组').trim() === cleanGroup)
+    : [...enabledWarmups];
+
+  if (pool.length < 10) {
+    for (const faq of faqs) {
+      if (!faq.enabled || !faq.question.trim()) continue;
+      if (hasGroup && (faq.category || '').trim() !== cleanGroup) continue;
+      if (!pool.some((p) => normalizeText(p.text) === normalizeText(faq.question))) {
+        pool.push({
+          id: `faq_warmup_${faq.id}`,
+          category: faq.category || '客户高频问题',
+          text: faq.question,
+          enabled: true,
+        });
+      }
+    }
+  }
+
+  const cumulativeUsed = new Set(recentTexts.map((t) => normalizeText(t)));
+  const versions: BuyerJourneyVersion[] = [];
+
+  for (let vIdx = 0; vIdx < safeCount; vIdx += 1) {
+    const persona = BUYER_JOURNEY_PERSONAS[vIdx % BUYER_JOURNEY_PERSONAS.length];
+    const target = targets[vIdx % targets.length];
+    const anchorLinkNum = target.linkNum;
+    const prefix = anchorLinkNum ? `${anchorLinkNum}号` : '这款';
+
+    const compatiblePool = anchorLinkNum
+      ? pool.filter((item) => {
+          const ln = extractLinkNumber(item.text);
+          return !ln || ln === anchorLinkNum;
+        })
+      : pool;
+    const effectivePool = compatiblePool.length > 0 ? compatiblePool : pool;
+
+    const usedInVersionIds = new Set<string>();
+    const usedInVersionNorms = new Set<string>();
+    const steps: BuyerJourneyStep[] = [];
+
+    for (const stageDef of BUYER_JOURNEY_STAGES) {
+      const scoreItem = (item: WarmupTopicItem): number => {
+        const norm = normalizeText(item.text);
+        const freshScore = cumulativeUsed.has(norm) ? 0 : 10;
+        const personaScore = persona.keywords.test(`${item.category} ${item.text}`) ? 5 : 0;
+        const linkScore = anchorLinkNum && extractLinkNumber(item.text) === anchorLinkNum ? 3 : 0;
+        return freshScore + personaScore + linkScore;
+      };
+
+      const stageMatches = effectivePool
+        .filter(
+          (item) =>
+            classifyWarmupJourneyStage(item) === stageDef.key &&
+            !usedInVersionIds.has(item.id) &&
+            !usedInVersionNorms.has(normalizeText(item.text)),
+        )
+        .sort((a, b) => scoreItem(b) - scoreItem(a));
+
+      const bestMatch = stageMatches[0];
+      const bestIsFresh =
+        bestMatch !== undefined && !cumulativeUsed.has(normalizeText(bestMatch.text));
+
+      if (bestMatch && bestIsFresh) {
+        const norm = normalizeText(bestMatch.text);
+        usedInVersionIds.add(bestMatch.id);
+        usedInVersionNorms.add(norm);
+        cumulativeUsed.add(norm);
+        steps.push({
+          stage: stageDef.key,
+          stageLabel: JOURNEY_STAGE_LABEL_MAP[stageDef.key],
+          item: bestMatch,
+        });
+      } else {
+        const fbText = persona.fallbacks[stageDef.key](prefix, anchorLinkNum);
+        const fbNorm = normalizeText(fbText);
+        if (!usedInVersionNorms.has(fbNorm) && !cumulativeUsed.has(fbNorm)) {
+          usedInVersionNorms.add(fbNorm);
+          cumulativeUsed.add(fbNorm);
+          steps.push({
+            stage: stageDef.key,
+            stageLabel: JOURNEY_STAGE_LABEL_MAP[stageDef.key],
+            item: {
+              id: `jv_${vIdx}_${persona.key}_${stageDef.key}_${anchorLinkNum || 'g'}`,
+              category: persona.shortLabel,
+              text: fbText,
+              enabled: true,
+            },
+          });
+        } else if (bestMatch) {
+          usedInVersionIds.add(bestMatch.id);
+          usedInVersionNorms.add(normalizeText(bestMatch.text));
+          steps.push({
+            stage: stageDef.key,
+            stageLabel: JOURNEY_STAGE_LABEL_MAP[stageDef.key],
+            item: bestMatch,
+          });
+        } else {
+          steps.push({
+            stage: stageDef.key,
+            stageLabel: JOURNEY_STAGE_LABEL_MAP[stageDef.key],
+            item: {
+              id: `jv_${vIdx}_${persona.key}_${stageDef.key}_alt`,
+              category: persona.shortLabel,
+              text: fbText,
+              enabled: true,
+            },
+          });
+        }
+      }
+    }
+
+    versions.push({
+      id: `journey_v_${vIdx + 1}_${persona.key}_${anchorLinkNum || 'main'}`,
+      title: `版本 ${vIdx + 1} · ${persona.label}（${target.linkNo}）`,
+      shortLabel: `V${vIdx + 1} ${persona.shortLabel}·${anchorLinkNum ? `${anchorLinkNum}号` : '主推'}`,
+      persona: persona.key,
+      personaLabel: persona.label,
+      targetLinkNo: anchorLinkNum ? `${anchorLinkNum}号` : undefined,
+      targetProductName: target.name || undefined,
+      source: 'local',
+      steps,
+    });
+  }
+
+  return versions;
 }
 
 export function hasSimilarWarmup(warmups: WarmupTopicItem[], text: string): boolean {

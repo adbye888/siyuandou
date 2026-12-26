@@ -135,8 +135,12 @@ function makeEl(
       if (sel === 'svg') return el.hasSvg ? el : collectDescendants(el).find((c) => c.hasSvg) ?? null;
       return collectDescendants(el).find((c) => matchesSelectorList(c, sel)) ?? null;
     },
-    querySelectorAll: (sel: string) =>
-      collectDescendants(el).filter((c) => matchesSelectorList(c, sel)),
+    querySelectorAll: (sel: string) => {
+      if (sel === 'svg') {
+        return collectDescendants(el).filter((c) => c.hasSvg);
+      }
+      return collectDescendants(el).filter((c) => matchesSelectorList(c, sel));
+    },
     dispatchEvent: (ev: unknown) => {
       opts.onDispatch?.(ev);
       return true;
@@ -205,6 +209,18 @@ function installFakeDom(root: FakeEl, editor: FakeEl) {
     constructor(type: string, init?: { clipboardData?: unknown }) {
       this.type = type;
       this.clipboardData = init?.clipboardData;
+    }
+  };
+  (globalThis as Record<string, unknown>).KeyboardEvent = class {
+    type: string;
+    key?: string;
+    code?: string;
+    keyCode?: number;
+    constructor(type: string, init?: KeyboardEventInit) {
+      this.type = type;
+      this.key = init?.key;
+      this.code = init?.code;
+      this.keyCode = init?.keyCode;
     }
   };
 }
@@ -373,5 +389,41 @@ describe('findDouyinSendButton and auto-send guardrails', () => {
     const sentRes = await sendPrefilledDouyinChat('2号链接什么材质');
     expect(sentRes.sent).toBe(true);
     expect(sendBtn.click).toHaveBeenCalledTimes(1);
+  });
+
+  it('detects hashed-class div+svg send button and falls back to synthetic Enter when needed', async () => {
+    let editor!: FakeEl;
+    const emojiWrap = makeEl('div', { attrs: { 'aria-label': '表情' }, hasSvg: true });
+    const hashedArrowWrap = makeEl('div', { className: 'xYz_123abc', hasSvg: true });
+    editor = makeEl('div', {
+      attrs: { 'data-slate-editor': 'true', contenteditable: 'true' },
+      onDispatch: (ev) => {
+        const e = ev as { type?: string; key?: string };
+        if (e.type === 'keydown' && e.key === 'Enter') {
+          editor.textContent = '';
+        }
+      },
+    });
+    const container = makeEl('div', {
+      className: 'webcast-chatroom___input-container',
+      children: [makeEl('div', { id: 'chatInput', children: [editor] }), emojiWrap, hashedArrowWrap],
+    });
+    installFakeDom(container, editor);
+
+    expect(findDouyinSendButton(editor as unknown as HTMLElement)).toBe(hashedArrowWrap);
+
+    // Same text already prefilled -> proceeds smoothly without skipping
+    editor.textContent = '3号多少钱';
+    const prefillSame = await fillDouyinChatInput('3号多少钱', {
+      onlyIfEmpty: true,
+      autoSend: false,
+    });
+    expect(prefillSame.ok).toBe(true);
+
+    // Button click doesn't clear editor -> falls back to Enter and clears
+    const sentRes = await sendPrefilledDouyinChat('3号多少钱');
+    expect(hashedArrowWrap.click).toHaveBeenCalledTimes(1);
+    expect(sentRes.sent).toBe(true);
+    expect(sentRes.message).toContain('回车');
   });
 });

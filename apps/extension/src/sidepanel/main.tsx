@@ -7,6 +7,7 @@ import {
   applyLlmProfileToConfig,
   buildBlankProductLinkTemplate,
   buildBuyerJourneySequence,
+  buildBuyerJourneyVersions,
   collectAllStoreWarmupTexts,
   copyStoreLibraryBetweenStores,
   computeOperatorKpi,
@@ -51,6 +52,7 @@ import {
   type BlockMatchMode,
   type BlockRule,
   type BuyerJourneyStep,
+  type BuyerJourneyVersion,
   type CloudClientStatus,
   type CommentFilterVerdict,
   type CommentItem,
@@ -145,6 +147,10 @@ function SidePanelApp() {
   const [recentWarmups, setRecentWarmups] = useState<string[]>([]);
   const [warmupList, setWarmupList] = useState<WarmupTopicItem[]>([]);
   const [journeySteps, setJourneySteps] = useState<BuyerJourneyStep[]>([]);
+  const [journeyVersions, setJourneyVersions] = useState<BuyerJourneyVersion[]>([]);
+  const [activeVersionIdx, setActiveVersionIdx] = useState(0);
+  const [editingStepIdx, setEditingStepIdx] = useState<number | null>(null);
+  const [editingStepText, setEditingStepText] = useState('');
   const [journeyStepIdx, setJourneyStepIdx] = useState(0);
   const [journeyRound, setJourneyRound] = useState(1);
   const [journeyStatuses, setJourneyStatuses] = useState<
@@ -156,6 +162,7 @@ function SidePanelApp() {
   const [journeyAutoRunning, setJourneyAutoRunning] = useState(false);
   const [journeyIntervalSec, setJourneyIntervalSec] = useState(15);
   const [loadingWarmup, setLoadingWarmup] = useState(false);
+  const [showInPageDrawer, setShowInPageDrawer] = useState(false);
   const lastAlertAtRef = useRef(0);
   const journeySigRef = useRef('');
   const journeyAutoRunningRef = useRef(false);
@@ -343,6 +350,13 @@ function SidePanelApp() {
 
   useEffect(() => {
     document.title = APP_FULL_TITLE;
+    try {
+      void chrome.storage.local.get('jjzl_show_in_page_drawer_v1').then((res) => {
+        setShowInPageDrawer(Boolean(res?.jjzl_show_in_page_drawer_v1));
+      });
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   useEffect(() => {
@@ -981,6 +995,45 @@ function SidePanelApp() {
     void runNext();
   };
 
+  const applyJourneyVersion = (versions: BuyerJourneyVersion[], idx: number) => {
+    const safeIdx = Math.max(0, Math.min(idx, Math.max(0, versions.length - 1)));
+    const target = versions[safeIdx];
+    stopJourneyAutoQueue();
+    setActiveVersionIdx(safeIdx);
+    const nextSteps = target ? target.steps : [];
+    journeyStepsRef.current = nextSteps;
+    journeyStepIdxRef.current = 0;
+    setJourneySteps(nextSteps);
+    setJourneyStepIdx(0);
+    setJourneyStatuses({});
+    setEditingStepIdx(null);
+    setEditingStepText('');
+  };
+
+  const saveEditedJourneyStep = (idx: number) => {
+    const cleaned = editingStepText.replace(/\r?\n/g, ' ').trim();
+    if (!cleaned) {
+      notify('待发内容不能为空', true);
+      return;
+    }
+    const nextSteps = journeyStepsRef.current.map((s, i) =>
+      i === idx ? { ...s, item: { ...s.item, text: cleaned } } : s,
+    );
+    journeyStepsRef.current = nextSteps;
+    setJourneySteps(nextSteps);
+    setJourneyVersions((prev) =>
+      prev.map((v, vIdx) => (vIdx === activeVersionIdx ? { ...v, steps: nextSteps } : v)),
+    );
+    setJourneyStatuses((prev) => {
+      const next = { ...prev };
+      delete next[idx];
+      return next;
+    });
+    setEditingStepIdx(null);
+    setEditingStepText('');
+    notify(`已更新第 ${idx + 1} 步待发话术`);
+  };
+
   const rebuildJourney = (
     srcState: AssistantStateBundle,
     opts?: {
@@ -994,26 +1047,48 @@ function SidePanelApp() {
     const used = opts?.usedTexts ?? recentWarmups;
     const grp = opts?.groupOverride ?? srcState.idleWarmupConfig.activeWarmupGroup ?? '';
     const link = opts?.linkOverride ?? explainingLinkNo;
-    const nextSteps = buildBuyerJourneySequence(srcState.warmups, srcState.faqs, used, grp, link);
-    journeyStepsRef.current = nextSteps;
+    const nextVersions = buildBuyerJourneyVersions(
+      srcState.warmups,
+      srcState.faqs,
+      srcState.products,
+      used,
+      grp,
+      link,
+      6,
+    );
+    setJourneyVersions(nextVersions);
+    const firstSteps =
+      nextVersions[0]?.steps ||
+      buildBuyerJourneySequence(srcState.warmups, srcState.faqs, used, grp, link);
+    journeyStepsRef.current = firstSteps;
     journeyStepIdxRef.current = 0;
-    setJourneySteps(nextSteps);
+    setActiveVersionIdx(0);
+    setJourneySteps(firstSteps);
     setJourneyStepIdx(0);
     setJourneyStatuses({});
+    setEditingStepIdx(null);
+    setEditingStepText('');
     if (opts?.nextRound) setJourneyRound((r) => r + 1);
-    journeySigRef.current = `${srcState.activeStoreId}|${srcState.warmups.length}|${grp}|${link}`;
+    journeySigRef.current = `${srcState.activeStoreId}|${srcState.warmups.length}|${srcState.products.length}|${grp}|${link}`;
   };
 
   useEffect(() => {
     const grp = state.idleWarmupConfig.activeWarmupGroup || '';
-    const sig = `${state.activeStoreId}|${state.warmups.length}|${grp}|${explainingLinkNo}`;
+    const sig = `${state.activeStoreId}|${state.warmups.length}|${state.products.length}|${grp}|${explainingLinkNo}`;
     if (journeySteps.length === 0 || journeySigRef.current !== sig) {
       rebuildJourney(state, { groupOverride: grp, linkOverride: explainingLinkNo });
     }
-  }, [state.activeStoreId, state.warmups.length, state.idleWarmupConfig.activeWarmupGroup, explainingLinkNo]);
+  }, [
+    state.activeStoreId,
+    state.warmups.length,
+    state.products.length,
+    state.idleWarmupConfig.activeWarmupGroup,
+    explainingLinkNo,
+  ]);
 
-  const handleAiWarmup = async () => {
+  const handleAiWarmup = async (versionCount = 1) => {
     const isJourney = state.idleWarmupConfig.warmupMode !== 'random';
+    const reqVersions = isJourney ? Math.max(1, Math.min(4, versionCount)) : 1;
     setLoadingWarmup(true);
     const recentTopics = [...new Set(comments.slice(0, 20).flatMap((c) => c.topics))].slice(0, 6);
     const res = await sendMessage<LlmDraftResult>('LLM_WARMUP', {
@@ -1021,19 +1096,34 @@ function SidePanelApp() {
       recentViewerTopics: recentTopics,
       journeyMode: isJourney,
       targetLinkNo: explainingLinkNo || undefined,
+      versionCount: reqVersions,
     });
     setLoadingWarmup(false);
     if (res?.ok && res.replies.length > 0) {
       if (isJourney) {
         stopJourneyAutoQueue();
-        const nextSteps = wrapAiRepliesAsBuyerJourney(res.replies);
-        journeyStepsRef.current = nextSteps;
-        journeyStepIdxRef.current = 0;
-        setJourneySteps(nextSteps);
-        setJourneyStepIdx(0);
-        setJourneyStatuses({});
-        journeySigRef.current = `${state.activeStoreId}|${state.warmups.length}|${state.idleWarmupConfig.activeWarmupGroup || ''}|${explainingLinkNo}`;
-        notify(`AI 已生成 ${nextSteps.length} 步连贯新买家剧本 (${res.ttftMs ?? res.latencyMs}ms)`);
+        if (res.journeyVersions && res.journeyVersions.length > 0) {
+          setJourneyVersions(res.journeyVersions);
+          applyJourneyVersion(res.journeyVersions, 0);
+          journeySigRef.current = `${state.activeStoreId}|${state.warmups.length}|${state.products.length}|${state.idleWarmupConfig.activeWarmupGroup || ''}|${explainingLinkNo}`;
+          notify(`AI 已针对主推热门款生成 ${res.journeyVersions.length} 套不同人设连贯剧本 (${res.ttftMs ?? res.latencyMs}ms)`);
+        } else {
+          const nextSteps = wrapAiRepliesAsBuyerJourney(res.replies);
+          const aiVer: BuyerJourneyVersion = {
+            id: `ai_single_${Date.now()}`,
+            title: `AI 剧本（${explainingLinkNo || '主推款'}）`,
+            shortLabel: `AI1 ${explainingLinkNo || '主推'}`,
+            persona: 'style',
+            personaLabel: 'AI 定制',
+            targetLinkNo: explainingLinkNo || undefined,
+            source: 'ai',
+            steps: nextSteps,
+          };
+          setJourneyVersions([aiVer]);
+          applyJourneyVersion([aiVer], 0);
+          journeySigRef.current = `${state.activeStoreId}|${state.warmups.length}|${state.products.length}|${state.idleWarmupConfig.activeWarmupGroup || ''}|${explainingLinkNo}`;
+          notify(`AI 已生成 ${nextSteps.length} 步连贯新买家剧本 (${res.ttftMs ?? res.latencyMs}ms)`);
+        }
       } else {
         setWarmupList(
           res.replies.map((text, idx) => ({
@@ -2698,20 +2788,26 @@ function SidePanelApp() {
                     </button>
                     <button
                       className="sp-btn xs"
+                      title="针对当前主推热门款本地秒换 6 套不同人设连贯剧本"
                       onClick={() => {
-                        const used = [...journeySteps.map((s) => s.item.text), ...recentWarmups].slice(0, 20);
+                        const used = [
+                          ...journeyVersions.flatMap((v) => v.steps.map((s) => s.item.text)),
+                          ...recentWarmups,
+                        ].slice(0, 40);
                         setRecentWarmups(used);
                         rebuildJourney(state, { usedTexts: used, nextRound: true });
+                        notify('已针对主推热门款重新生成 6 套不同人设剧本');
                       }}
                     >
-                      换一位
+                      换6套版本
                     </button>
                     <button
                       className="sp-btn xs amber"
                       disabled={loadingWarmup}
-                      onClick={() => void handleAiWarmup()}
+                      title="调用 AI 针对当前主推热门款创作 3 套完全不同人设的连贯新买家剧本"
+                      onClick={() => void handleAiWarmup(3)}
                     >
-                      {loadingWarmup ? '生成中...' : 'AI 剧本'}
+                      {loadingWarmup ? '生成中...' : 'AI生成3套'}
                     </button>
                   </>
                 ) : (
@@ -2804,6 +2900,22 @@ function SidePanelApp() {
               ))}
             </div>
 
+            {state.idleWarmupConfig.warmupMode !== 'random' && journeyVersions.length > 0 && (
+              <div className="sp-chips">
+                {journeyVersions.map((ver, vIdx) => (
+                  <button
+                    key={ver.id}
+                    type="button"
+                    className={`sp-chip ${vIdx === activeVersionIdx ? 'active amber' : ''}`}
+                    title={ver.title}
+                    onClick={() => applyJourneyVersion(journeyVersions, vIdx)}
+                  >
+                    {ver.shortLabel}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {state.idleWarmupConfig.warmupMode !== 'random' && (
               <div className="sp-card">
                 <div className="sp-between" style={{ flexWrap: 'wrap', gap: 6 }}>
@@ -2819,7 +2931,7 @@ function SidePanelApp() {
                     {state.idleWarmupConfig.autoPrefillWhenEmpty &&
                     state.idleWarmupConfig.autoSendAfterPrefill
                       ? '先预填校验→再自动发'
-                      : '仅依次预填'}
+                      : '仅依次预填（勾选自动发送可连发）'}
                     ）
                   </span>
                   <div className="sp-row" style={{ gap: 4 }}>
@@ -2880,13 +2992,14 @@ function SidePanelApp() {
                               : active
                                 ? ' · 待发#1'
                                 : ' · 待发';
+                  const isEditingThis = editingStepIdx === idx;
                   return (
                     <div
                       key={`${step.stage}-${step.item.id}-${idx}`}
                       className={`sp-card ${active ? 'amber' : ''}`}
                       style={status === 'sent' ? { opacity: 0.62 } : undefined}
                     >
-                      <div className="sp-between">
+                      <div className="sp-between" style={{ gap: 6 }}>
                         <span
                           className={`sp-tag ${
                             status === 'failed'
@@ -2901,20 +3014,75 @@ function SidePanelApp() {
                           {idx + 1}. {step.stageLabel}
                           {statusText}
                         </span>
-                        <button
-                          className={`sp-btn ${active ? 'primary' : 'xs'}`}
-                          onClick={() => {
-                            void runSidepanelJourneyStepTwoPhase(idx, allowAutoSend);
-                          }}
-                        >
-                          {status === 'sent'
-                            ? '重发'
-                            : allowAutoSend
-                              ? '预填并发'
-                              : `填入第 ${idx + 1} 步`}
-                        </button>
+                        <div className="sp-row" style={{ gap: 4 }}>
+                          {!isEditingThis && (
+                            <button
+                              type="button"
+                              className="sp-btn xs"
+                              onClick={() => {
+                                setEditingStepIdx(idx);
+                                setEditingStepText(step.item.text);
+                              }}
+                            >
+                              编辑
+                            </button>
+                          )}
+                          <button
+                            className={`sp-btn ${active ? 'primary' : 'xs'}`}
+                            disabled={isEditingThis}
+                            onClick={() => {
+                              void runSidepanelJourneyStepTwoPhase(idx, allowAutoSend);
+                            }}
+                          >
+                            {status === 'sent'
+                              ? '重发'
+                              : allowAutoSend
+                                ? '预填并发'
+                                : `填入第 ${idx + 1} 步`}
+                          </button>
+                        </div>
                       </div>
-                      <div>{step.item.text}</div>
+                      {isEditingThis ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                          <textarea
+                            className="sp-textarea"
+                            rows={2}
+                            value={editingStepText}
+                            autoFocus
+                            onChange={(e) => setEditingStepText(e.target.value)}
+                            onKeyDown={(e) => {
+                              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                e.preventDefault();
+                                saveEditedJourneyStep(idx);
+                              } else if (e.key === 'Escape') {
+                                setEditingStepIdx(null);
+                                setEditingStepText('');
+                              }
+                            }}
+                          />
+                          <div className="sp-row" style={{ justifyContent: 'flex-end', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="sp-btn xs"
+                              onClick={() => {
+                                setEditingStepIdx(null);
+                                setEditingStepText('');
+                              }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="sp-btn xs primary"
+                              onClick={() => saveEditedJourneyStep(idx)}
+                            >
+                              保存
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div>{step.item.text}</div>
+                      )}
                       {status === 'failed' && st?.note && (
                         <div style={{ fontSize: 10.5, color: '#f87171', marginTop: 2 }}>
                           {st.note}
@@ -3816,6 +3984,32 @@ function SidePanelApp() {
 
         {page === 'settings' && (
           <>
+            <div className="sp-card">
+              <div className="sp-between">
+                <strong>界面显示偏好</strong>
+                <span className="sp-tag ok">右侧侧边栏为主</span>
+              </div>
+              <label className="sp-row sp-muted" style={{ cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={showInPageDrawer}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setShowInPageDrawer(next);
+                    try {
+                      void chrome.storage.local.set({ jjzl_show_in_page_drawer_v1: next });
+                      notify(next ? '已开启网页内悬浮窗' : '已隐藏网页内悬浮窗，仅保留右侧侧边栏');
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                />
+                显示页内悬浮窗 / 最小化胶囊
+              </label>
+              <div className="sp-muted" style={{ fontSize: 11 }}>
+                默认关闭，避免在直播间同时出现「左侧悬浮窗」与「右侧挤压网页侧边栏」两个插件栏。
+              </div>
+            </div>
             <div className="sp-card">
               <div className="sp-between">
                 <strong>员工云端自动登录与本场考核</strong>

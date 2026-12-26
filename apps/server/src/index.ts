@@ -777,6 +777,7 @@ export function createAppServer(options: ServerOptions = {}) {
           explainingSummary?: string;
           journeyMode?: boolean;
           targetLinkNo?: string;
+          versionCount?: number;
           llmConfig?: LlmConfig;
           llmProfiles?: LlmProfile[];
         }>(req);
@@ -793,6 +794,7 @@ export function createAppServer(options: ServerOptions = {}) {
             journeyMode: Boolean(body.journeyMode),
             targetLinkNo: body.targetLinkNo,
             explainingSummary: body.explainingSummary,
+            versionCount: body.versionCount,
           },
         );
         if (result.logEntry) {

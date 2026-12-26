@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildBuyerJourneySequence,
+  buildBuyerJourneyVersions,
   buildWarmupMessages,
   BUYER_WARMUP_PERSPECTIVE_RULE,
   classifyWarmupJourneyStage,
   createDefaultStateBundle,
   normalizeStateBundle,
+  parseBuyerJourneyVersions,
+  parseDraftReplies,
   wrapAiRepliesAsBuyerJourney,
 } from '../index.js';
 
@@ -108,5 +111,64 @@ describe('buyer journey warmup flow', () => {
       'trust',
       'closing',
     ]);
+  });
+
+  it('generates 6 distinct buyer-journey versions across hot products and parses multi-version AI JSON', () => {
+    const state = createDefaultStateBundle();
+    const products = [
+      { ...state.products[0], id: 'p1', linkNo: '2号链接', name: '轻奢衣帽架', enabled: true },
+      { ...state.products[0], id: 'p2', linkNo: '3号链接', name: '岩板斗柜款', enabled: true },
+    ];
+    const versions = buildBuyerJourneyVersions(
+      state.warmups,
+      state.faqs,
+      products,
+      [],
+      '',
+      '2号链接',
+      6,
+    );
+    expect(versions).toHaveLength(6);
+    expect(new Set(versions.map((v) => v.persona)).size).toBe(6);
+    expect(versions[0].targetLinkNo).toBe('2号');
+    expect(versions[1].targetLinkNo).toBe('3号');
+    for (const v of versions) {
+      expect(v.steps).toHaveLength(5);
+      expect(v.steps.map((s) => s.stage)).toEqual([
+        'entry',
+        'specs',
+        'concerns',
+        'trust',
+        'closing',
+      ]);
+    }
+    expect(new Set(versions.map((v) => v.steps[0].item.text)).size).toBeGreaterThanOrEqual(4);
+
+    const fiveJson = JSON.stringify({ replies: ['a1', 'a2', 'a3', 'a4', 'a5'] });
+    expect(parseDraftReplies(fiveJson, 20)).toHaveLength(3);
+    expect(parseDraftReplies(fiveJson, 20, 5)).toHaveLength(5);
+
+    const multiJson = JSON.stringify({
+      versions: [
+        {
+          title: '颜值配色控·2号',
+          persona: 'style',
+          targetLinkNo: '2号',
+          replies: ['2号有奶白吗', '漆面质感咋样', '放卧室显乱吗', '有运费险吗', '那拍2号奶白'],
+        },
+        {
+          title: '尺寸空间党·3号',
+          persona: 'size',
+          targetLinkNo: '3号',
+          replies: ['3号多宽呀', '净高有多少', '小角落放得下吗', '买错能换吗', '我拍3号80cm'],
+        },
+      ],
+    });
+    const parsedMulti = parseBuyerJourneyVersions(multiJson, 24, 3);
+    expect(parsedMulti).toHaveLength(2);
+    expect(parsedMulti[0].persona).toBe('style');
+    expect(parsedMulti[0].steps).toHaveLength(5);
+    expect(parsedMulti[1].targetLinkNo).toBe('3号');
+    expect(parsedMulti[1].steps).toHaveLength(5);
   });
 });

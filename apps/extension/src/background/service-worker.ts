@@ -11,6 +11,7 @@ import {
   buildTopicRecordFromComment,
   buildVisionVerifyMessages,
   buildWarmupMessages,
+  parseBuyerJourneyVersions,
   classifyFillActionType,
   collectAllStoreWarmupTexts,
   collectAllWarmupAccountNicknames,
@@ -2908,6 +2909,7 @@ async function handleLlmWarmup(payload: {
   recentViewerTopics?: string[];
   journeyMode?: boolean;
   targetLinkNo?: string;
+  versionCount?: number;
 }): Promise<LlmDraftResult> {
   await ensureLiveConsoleCachesLoaded();
   const state = await getState();
@@ -2918,6 +2920,9 @@ async function handleLlmWarmup(payload: {
   const recentViewerTopics = payload.recentViewerTopics || [];
   const journeyMode = Boolean(payload.journeyMode);
   const targetLinkNo = String(payload.targetLinkNo || '').trim() || undefined;
+  const versionCount = journeyMode
+    ? Math.max(1, Math.min(4, Math.round(payload.versionCount ?? 1)))
+    : 1;
 
   if (state.mode === 'bridge') {
     const proxied = await callServerLlm<LlmDraftResult>(state, '/api/llm/warmup', {
@@ -2929,6 +2934,7 @@ async function handleLlmWarmup(payload: {
       explainingSummary: catalogMeta.explainingSummary,
       journeyMode,
       targetLinkNo,
+      versionCount,
       llmConfig: effectiveLlm,
       llmProfiles: state.llmProfiles,
     });
@@ -2952,6 +2958,7 @@ async function handleLlmWarmup(payload: {
       explainingSummary: catalogMeta.explainingSummary,
       journeyMode,
       targetLinkNo,
+      versionCount,
     },
   );
   const res = await executeDirectLlmRequest(
@@ -2960,7 +2967,29 @@ async function handleLlmWarmup(payload: {
     messages,
     state.llmProfiles,
   );
-  const rawWarmups = parseDraftReplies(res.rawText, effectiveLlm.maxReplyChars);
+  let journeyVersions: LlmDraftResult['journeyVersions'];
+  let rawWarmups: string[];
+  if (journeyMode && versionCount > 1) {
+    const parsedVersions = parseBuyerJourneyVersions(
+      res.rawText,
+      Math.min(24, effectiveLlm.maxReplyChars || 24),
+      versionCount,
+    );
+    journeyVersions = parsedVersions
+      .map((v) => {
+        const safeSteps = v.steps.filter((s) => {
+          const f1 = filterRepliesByForbiddenPhrases([s.item.text], effectiveLlm.forbiddenPhrases);
+          if (f1.safe.length === 0) return false;
+          const f2 = filterWarmupsByBuyerPerspective(f1.safe);
+          return f2.safe.length > 0;
+        });
+        return { ...v, steps: safeSteps };
+      })
+      .filter((v) => v.steps.length >= 2);
+    rawWarmups = journeyVersions[0]?.steps.map((s) => s.item.text) || [];
+  } else {
+    rawWarmups = parseDraftReplies(res.rawText, effectiveLlm.maxReplyChars, journeyMode ? 5 : 3);
+  }
   const filteredWarmups = filterRepliesByForbiddenPhrases(
     rawWarmups,
     effectiveLlm.forbiddenPhrases,
@@ -2983,6 +3012,7 @@ async function handleLlmWarmup(payload: {
   return {
     ok: res.ok && replies.length > 0,
     replies,
+    ...(journeyVersions?.length ? { journeyVersions } : {}),
     rawText: res.rawText,
     latencyMs: res.latencyMs,
     ttftMs: res.ttftMs,
@@ -4490,6 +4520,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           recentViewerTopics?: string[];
           journeyMode?: boolean;
           targetLinkNo?: string;
+          versionCount?: number;
         },
       );
       sendResponse(res);
