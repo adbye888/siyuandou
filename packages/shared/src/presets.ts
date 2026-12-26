@@ -5,6 +5,10 @@ import type {
   AsrRoutingConfig,
   AssistantStateBundle,
   BlockRule,
+  BuyerJourneyPersonaKey,
+  BuyerJourneyStageKey,
+  BuyerJourneyStep,
+  BuyerJourneyVersion,
   CloudSyncConfig,
   CloudUserPublic,
   CloudUserRole,
@@ -86,6 +90,103 @@ export function sanitizeAiMemories(raw?: unknown): AiMemoryItem[] {
     });
     if (out.length >= 50) break;
   }
+  return out;
+}
+
+const VALID_BUYER_JOURNEY_STAGE_LABELS: Record<BuyerJourneyStageKey, string> = {
+  entry: '进房破冰',
+  specs: '材质尺寸',
+  concerns: '细节顾虑',
+  trust: '价格售后',
+  closing: '拍下收口',
+};
+
+const VALID_BUYER_JOURNEY_PERSONA_LABELS: Record<BuyerJourneyPersonaKey, string> = {
+  style: '颜值配色控',
+  size: '尺寸空间党',
+  quality: '材质承重控',
+  easy_care: '省心安装党',
+  value: '精算优惠控',
+  urgent: '急单现货控',
+};
+
+export function sanitizeBuyerJourneyScripts(raw?: unknown): BuyerJourneyVersion[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BuyerJourneyVersion[] = [];
+  const stageFallbackOrder: BuyerJourneyStageKey[] = [
+    'entry',
+    'specs',
+    'concerns',
+    'trust',
+    'closing',
+  ];
+
+  for (const rawVer of raw) {
+    if (!rawVer || typeof rawVer !== 'object') continue;
+    const v = rawVer as Partial<BuyerJourneyVersion>;
+    if (!Array.isArray(v.steps)) continue;
+
+    const cleanSteps: BuyerJourneyStep[] = [];
+    for (let idx = 0; idx < v.steps.length; idx += 1) {
+      const rawStep = v.steps[idx];
+      if (!rawStep || typeof rawStep !== 'object') continue;
+      const s = rawStep as Partial<BuyerJourneyStep>;
+      const rawItem = s.item;
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const itemObj = rawItem as Partial<WarmupTopicItem>;
+      const text = String(itemObj.text ?? '').trim();
+      if (!text) continue;
+
+      const stageCandidate = String(s.stage ?? '').trim() as BuyerJourneyStageKey;
+      const stage: BuyerJourneyStageKey =
+        stageCandidate in VALID_BUYER_JOURNEY_STAGE_LABELS
+          ? stageCandidate
+          : stageFallbackOrder[idx % stageFallbackOrder.length];
+      const stageLabel =
+        String(s.stageLabel ?? '').trim() || VALID_BUYER_JOURNEY_STAGE_LABELS[stage];
+      const category = String(itemObj.category ?? '').trim() || stageLabel;
+      const id = String(itemObj.id ?? '').trim() || generateId('bjstep');
+
+      cleanSteps.push({
+        stage,
+        stageLabel,
+        item: {
+          id,
+          category,
+          text,
+          enabled: itemObj.enabled !== false,
+        },
+      });
+    }
+
+    if (cleanSteps.length === 0) continue;
+
+    const personaCandidate = String(v.persona ?? '').trim() as BuyerJourneyPersonaKey;
+    const persona: BuyerJourneyPersonaKey =
+      personaCandidate in VALID_BUYER_JOURNEY_PERSONA_LABELS ? personaCandidate : 'style';
+    const personaLabel =
+      String(v.personaLabel ?? '').trim() || VALID_BUYER_JOURNEY_PERSONA_LABELS[persona];
+    const title = String(v.title ?? '').trim() || `${personaLabel}剧本`;
+    const shortLabel = String(v.shortLabel ?? '').trim() || title.slice(0, 12);
+    const id = String(v.id ?? '').trim() || generateId('bjv');
+    const targetLinkNo = v.targetLinkNo ? String(v.targetLinkNo).trim() : undefined;
+    const targetProductName = v.targetProductName
+      ? String(v.targetProductName).trim()
+      : undefined;
+
+    out.push({
+      id,
+      title,
+      shortLabel,
+      persona,
+      personaLabel,
+      ...(targetLinkNo ? { targetLinkNo } : {}),
+      ...(targetProductName ? { targetProductName } : {}),
+      source: v.source === 'ai' ? 'ai' : 'local',
+      steps: cleanSteps,
+    });
+  }
+
   return out;
 }
 
@@ -673,6 +774,7 @@ export function createStoreProfile(options: {
     knowledgeDocs: src ? (src.knowledgeDocs || []).map((d) => ({ ...d, tags: [...d.tags] })) : [],
     scripts: src ? src.scripts.map((s) => ({ ...s })) : [],
     warmups: src ? src.warmups.map((w) => ({ ...w })) : [],
+    buyerJourneyScripts: src ? sanitizeBuyerJourneyScripts(src.buyerJourneyScripts) : [],
     reminders: src ? src.reminders.map((r) => ({ ...r })) : [],
     idleWarmupConfig: src
       ? { ...src.idleWarmupConfig }
@@ -725,6 +827,7 @@ export function extractStoreFromState(
     knowledgeDocs: (state.knowledgeDocs || []).map((d) => ({ ...d, tags: [...d.tags] })),
     scripts: state.scripts.map((s) => ({ ...s })),
     warmups: state.warmups.map((w) => ({ ...w })),
+    buyerJourneyScripts: sanitizeBuyerJourneyScripts(state.buyerJourneyScripts),
     reminders: state.reminders.map((r) => ({ ...r })),
     idleWarmupConfig: { ...state.idleWarmupConfig },
     filterConfig: {
@@ -826,6 +929,7 @@ export function applyStoreToState(
     knowledgeDocs: target.knowledgeDocs.map((d) => ({ ...d, tags: [...d.tags] })),
     scripts: target.scripts.map((s) => ({ ...s })),
     warmups: target.warmups.map((w) => ({ ...w })),
+    buyerJourneyScripts: sanitizeBuyerJourneyScripts(target.buyerJourneyScripts),
     reminders: target.reminders.map((r) => ({ ...r })),
     idleWarmupConfig: { ...target.idleWarmupConfig },
     filterConfig: {
@@ -1392,6 +1496,7 @@ export function createDefaultStateBundle(): AssistantStateBundle {
       { id: 'warmup_11', category: '物流售后', text: '多久发货从哪发', enabled: true },
       { id: 'warmup_12', category: '价格优惠', text: '今天有运费险吗', enabled: true },
     ],
+    buyerJourneyScripts: [],
     idleWarmupConfig: {
       enabled: true,
       idleSeconds: 60,
@@ -1641,6 +1746,7 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
     knowledgeDocs: Array.isArray(raw.knowledgeDocs) ? raw.knowledgeDocs : defaults.knowledgeDocs,
     scripts: Array.isArray(raw.scripts) ? raw.scripts : defaults.scripts,
     warmups: Array.isArray(raw.warmups) ? raw.warmups : defaults.warmups,
+    buyerJourneyScripts: sanitizeBuyerJourneyScripts(raw.buyerJourneyScripts),
     reminders: Array.isArray(raw.reminders) ? raw.reminders : defaults.reminders,
     idleWarmupConfig: normalizeIdleWarmupConfig(
       raw.idleWarmupConfig,
@@ -1716,6 +1822,7 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
         knowledgeDocs: Array.isArray(s.knowledgeDocs) ? s.knowledgeDocs : defaults.knowledgeDocs,
         scripts: Array.isArray(s.scripts) ? s.scripts : defaults.scripts,
         warmups: Array.isArray(s.warmups) ? s.warmups : defaults.warmups,
+        buyerJourneyScripts: sanitizeBuyerJourneyScripts(s.buyerJourneyScripts),
         reminders: Array.isArray(s.reminders) ? s.reminders : defaults.reminders,
         idleWarmupConfig: normalizeIdleWarmupConfig(
           s.idleWarmupConfig,
@@ -1770,6 +1877,13 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
     raw.activeStoreId && stores.some((s) => s.id === raw.activeStoreId)
       ? raw.activeStoreId
       : stores[0].id;
+
+  const resolvedActiveStore = stores.find((s) => s.id === resolvedActiveStoreId);
+  if (!Array.isArray(raw.buyerJourneyScripts) && resolvedActiveStore) {
+    baseNormalized.buyerJourneyScripts = sanitizeBuyerJourneyScripts(
+      resolvedActiveStore.buyerJourneyScripts,
+    );
+  }
 
   // Sync only the currently active store snapshot from top-level fields without overwriting sibling stores
   baseNormalized.activeStoreId = resolvedActiveStoreId;

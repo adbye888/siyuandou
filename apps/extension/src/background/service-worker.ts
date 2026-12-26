@@ -1,6 +1,7 @@
 import {
   ALL_BUNDLE_SECTION_KEYS,
   APP_SEMVER,
+  EXPLAINING_SOURCE_LABELS,
   applyConfigBundleImport,
   applyStoreToState,
   buildChatCompletionBody,
@@ -22,16 +23,19 @@ import {
   detectWarmupAccountNicknameFromMessage,
   evaluateCommentFilter,
   exportConfigBundle,
+  extractExplainingLinkFromSpeech,
   extractUserContext,
   filterRepliesByForbiddenPhrases,
   filterWarmupsByBuyerPerspective,
   formatDateKey,
   formatEmptyCompletionDiagnostic,
+  fuseExplainingSignals,
   generateId,
   isActiveOperatorAction,
   isLikelyUnmaskedNickname,
   isWarmupAccountMessage,
   matchFaqs,
+  matchPopcardToProduct,
   matchStoreForRoom,
   migrateLegacyBuiltinWarmupsInState,
   normalizeStateBundle,
@@ -60,6 +64,9 @@ import {
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
   type ConsoleVideoMode,
+  type DouyinPopcardRaw,
+  type ExplainingDetectionResult,
+  type ExplainingSignalSource,
   type ExtensionBuildInfo,
   type ExtensionPreconfig,
   type ExtensionUpdateInfo,
@@ -101,6 +108,7 @@ import {
   type OffscreenAudioChunkPayload,
   type OffscreenAudioLevelPayload,
 } from './audio-recording-controller.js';
+import type { DouyinEcomSnapshot } from '../content/douyin-ecom-observer.js';
 
 const STORAGE_KEYS = {
   state: 'assistantState',
@@ -216,6 +224,100 @@ let liveMetricsCache: {
 } | null = null;
 let latestAutoExplainSnapshot: AutoExplainUiSnapshot | null = null;
 let liveConsoleCachesHydrated = false;
+
+let explainingSignalStore: {
+  roomId: string;
+  liveControl?: ExplainingDetectionResult | null;
+  yellowCartList?: ExplainingDetectionResult | null;
+  yellowCartCard?: ExplainingDetectionResult | null;
+  audioAsr?: ExplainingDetectionResult | null;
+  anchorChat?: ExplainingDetectionResult | null;
+  fused: ExplainingDetectionResult | null;
+} = { roomId: '', fused: null };
+let lastExplainingFusedSig = '';
+let lastLiveRoomSignalId = '';
+let lastLiveControlSignalId = '';
+let lastProcessedAsrKey = '';
+
+function getExplainingSignature(det: ExplainingDetectionResult | null | undefined): string {
+  if (!det) return '';
+  return [
+    det.linkIndex ?? '',
+    det.linkNo ?? '',
+    det.productId ?? '',
+    det.title ?? '',
+    det.source,
+    det.priceYuan ?? '',
+  ].join('|');
+}
+
+function recomputeAndBroadcastExplaining(_state?: AssistantStateBundle): void {
+  const fused = fuseExplainingSignals({
+    liveControl: explainingSignalStore.liveControl,
+    yellowCartList: explainingSignalStore.yellowCartList,
+    yellowCartCard: explainingSignalStore.yellowCartCard,
+    audioAsr: explainingSignalStore.audioAsr,
+    anchorChat: explainingSignalStore.anchorChat,
+  });
+  explainingSignalStore.fused = fused;
+  const sig = getExplainingSignature(fused);
+  if (sig === lastExplainingFusedSig) return;
+  lastExplainingFusedSig = sig;
+  const msg = { type: 'EXPLAINING_PRODUCT_UPDATED', payload: fused };
+  broadcastToUi(msg);
+  broadcastToLiveTabs(msg);
+  void audioRecordingController.notifyExplainingProductChanged(
+    resolveCurrentExplainingProductMeta(),
+  );
+}
+
+function resetExplainingSignalsForRoomChange(roomId: string, pageMode?: PageMode): void {
+  const cleanRoomId = String(roomId || '').trim();
+  if (!cleanRoomId || cleanRoomId === 'unknown') return;
+
+  if (pageMode === 'live_control') {
+    if (lastLiveControlSignalId && lastLiveControlSignalId !== cleanRoomId) {
+      explainingSignalStore.liveControl = null;
+      const isDifferentNumericRoom =
+        /^\d+$/.test(cleanRoomId) &&
+        /^\d+$/.test(lastLiveRoomSignalId) &&
+        cleanRoomId !== lastLiveRoomSignalId;
+      if (isDifferentNumericRoom) {
+        explainingSignalStore.yellowCartList = null;
+        explainingSignalStore.yellowCartCard = null;
+        explainingSignalStore.audioAsr = null;
+        explainingSignalStore.anchorChat = null;
+        lastLiveRoomSignalId = cleanRoomId;
+      }
+      explainingSignalStore.roomId = cleanRoomId;
+      lastLiveControlSignalId = cleanRoomId;
+      recomputeAndBroadcastExplaining();
+      return;
+    }
+    lastLiveControlSignalId = cleanRoomId;
+    if (!explainingSignalStore.roomId) explainingSignalStore.roomId = cleanRoomId;
+    return;
+  }
+
+  if (lastLiveRoomSignalId && lastLiveRoomSignalId !== cleanRoomId) {
+    const controlMatchesNewRoom =
+      Boolean(lastLiveControlSignalId) && lastLiveControlSignalId === cleanRoomId;
+    explainingSignalStore = {
+      roomId: cleanRoomId,
+      liveControl: controlMatchesNewRoom ? explainingSignalStore.liveControl : null,
+      yellowCartList: null,
+      yellowCartCard: null,
+      audioAsr: null,
+      anchorChat: null,
+      fused: null,
+    };
+    lastLiveRoomSignalId = cleanRoomId;
+    recomputeAndBroadcastExplaining();
+    return;
+  }
+  lastLiveRoomSignalId = cleanRoomId;
+  explainingSignalStore.roomId = cleanRoomId;
+}
 
 async function saveLiveProductsCache(
   cache: typeof liveProductsCache,
@@ -2401,24 +2503,41 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
   const metricLinkRaw = String(liveMetricsCache?.snapshot?.explainingLinkNo || '').trim();
   const metricLinkMatch = metricLinkRaw.match(/(\d+)/);
   const metricLinkIdx = metricLinkMatch ? Number(metricLinkMatch[1]) : 0;
+  const fused = explainingSignalStore.fused;
+  const fusedLinkIdx = fused?.linkIndex && fused.linkIndex > 0 ? fused.linkIndex : 0;
+  const fusedProductId = fused?.productId?.trim() || '';
 
   if (liveItems.length === 0) {
     const fallbackIds: string[] = [];
     const fallbackIndices: number[] = [];
     let explainingLinkNo: string | undefined;
     let explainingSummary: string | undefined;
-    if (metricLinkIdx > 0) {
-      fallbackIndices.push(metricLinkIdx);
-      explainingLinkNo = `${metricLinkIdx}号链接`;
+    const effectiveLinkIdx = metricLinkIdx > 0 ? metricLinkIdx : fusedLinkIdx;
+    if (effectiveLinkIdx > 0 || fusedProductId || fused?.title) {
+      if (effectiveLinkIdx > 0) {
+        fallbackIndices.push(effectiveLinkIdx);
+        explainingLinkNo = fused?.linkNo || `${effectiveLinkIdx}号链接`;
+      } else if (fused?.linkNo) {
+        explainingLinkNo = fused.linkNo;
+      }
+      if (fusedProductId) fallbackIds.push(fusedProductId);
       const matched = storeProducts.find((sp) => {
-        const m = String(sp.linkNo || '').match(/(\d+)/);
-        return m && Number(m[1]) === metricLinkIdx;
+        if (fusedProductId && sp.douyinProductId?.trim() === fusedProductId) return true;
+        if (effectiveLinkIdx > 0) {
+          const m = String(sp.linkNo || '').match(/(\d+)/);
+          return Boolean(m && Number(m[1]) === effectiveLinkIdx);
+        }
+        return false;
       });
       if (matched) {
         fallbackIds.push(matched.id);
         if (matched.douyinProductId) fallbackIds.push(matched.douyinProductId.trim());
-        explainingSummary = `${matched.linkNo || explainingLinkNo} · ${matched.name}${matched.priceInfo ? `（${matched.priceInfo}）` : ''}`;
-      } else {
+        const prefix = matched.linkNo || explainingLinkNo || '当前主推';
+        explainingSummary = `${prefix} · ${matched.name}${matched.priceInfo ? `（${matched.priceInfo}）` : ''}`;
+      } else if (fused?.title) {
+        const pricePart = fused.priceYuan && fused.priceYuan > 0 ? `（到手价 ¥${fused.priceYuan}）` : '';
+        explainingSummary = `${explainingLinkNo ? `${explainingLinkNo} · ` : ''}${fused.title.slice(0, 36)}${pricePart}`;
+      } else if (explainingLinkNo) {
         explainingSummary = `${explainingLinkNo}（主播正在讲解）`;
       }
     }
@@ -2448,9 +2567,15 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
   let explainingSummary: string | undefined;
 
   for (const lp of liveItems) {
-    const isExplainingNow =
-      Boolean(lp.isExplaining) ||
-      (!hasExplicitExplaining && metricLinkIdx > 0 && lp.linkIndex === metricLinkIdx);
+    const matchesFused =
+      !hasExplicitExplaining &&
+      Boolean(fused) &&
+      ((fusedLinkIdx > 0 && lp.linkIndex === fusedLinkIdx) ||
+        (Boolean(fusedProductId) &&
+          (lp.productId === fusedProductId || lp.promotionId === fusedProductId)));
+    const matchesMetric =
+      !hasExplicitExplaining && !fused && metricLinkIdx > 0 && lp.linkIndex === metricLinkIdx;
+    const isExplainingNow = Boolean(lp.isExplaining) || matchesFused || matchesMetric;
     if (isExplainingNow) {
       if (lp.productId) explainingProductIds.push(lp.productId.trim());
       if (lp.linkIndex > 0) explainingLinkIndices.push(lp.linkIndex);
@@ -2485,7 +2610,15 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
     }
   }
 
-  if (!explainingSummary && metricLinkIdx > 0) {
+  if (!explainingSummary && fused && (fused.linkNo || fused.title)) {
+    if (fusedLinkIdx > 0) explainingLinkIndices.push(fusedLinkIdx);
+    if (fusedProductId) explainingProductIds.push(fusedProductId);
+    explainingLinkNo = fused.linkNo || (fusedLinkIdx > 0 ? `${fusedLinkIdx}号链接` : undefined);
+    const pricePart = fused.priceYuan && fused.priceYuan > 0 ? `（到手价 ¥${fused.priceYuan}）` : '';
+    explainingSummary = fused.title
+      ? `${explainingLinkNo ? `${explainingLinkNo} · ` : ''}${fused.title.slice(0, 36)}${pricePart}`
+      : `${explainingLinkNo}（主播正在讲解）`;
+  } else if (!explainingSummary && metricLinkIdx > 0) {
     explainingLinkIndices.push(metricLinkIdx);
     explainingLinkNo = `${metricLinkIdx}号链接`;
     explainingSummary = `${explainingLinkNo}（主播正在讲解）`;
@@ -3091,6 +3224,17 @@ const OFFSCREEN_OUTBOUND_COMMANDS = new Set([
 ]);
 
 function resolveCurrentExplainingProductMeta(): AudioExplainingProductMeta | undefined {
+  const fused = explainingSignalStore.fused;
+  if (fused && (fused.linkNo || fused.title)) {
+    return {
+      linkIndex: fused.linkIndex && fused.linkIndex > 0 ? fused.linkIndex : undefined,
+      linkNo: fused.linkNo || (fused.title ? fused.title.slice(0, 18) : ''),
+      productId: fused.productId || undefined,
+      title: fused.title || undefined,
+      priceYuan: fused.priceYuan,
+      source: fused.source,
+    };
+  }
   const liveItems = liveProductsCache?.products || [];
   const explainingProd = liveItems.find((p) => p.isExplaining);
   if (explainingProd) {
@@ -3258,6 +3402,30 @@ const audioRecordingController = new AudioRecordingController({
   },
   onStateChange: (state) => {
     broadcastToUi({ type: 'AUDIO_RECORDING_STATE', payload: state });
+    const latestAsr = state.recentTranscripts?.[0];
+    if (latestAsr && latestAsr.text && latestAsr.text.trim()) {
+      const asrKey = `${latestAsr.chunkIndex}:${latestAsr.at}`;
+      if (asrKey !== lastProcessedAsrKey) {
+        lastProcessedAsrKey = asrKey;
+        void getState()
+          .then((st) => {
+            const detected = extractExplainingLinkFromSpeech(
+              latestAsr.text,
+              st.products,
+              liveProductsCache?.products || [],
+              'audio_asr',
+              latestAsr.at || Date.now(),
+            );
+            if (detected) {
+              explainingSignalStore.audioAsr = detected;
+              recomputeAndBroadcastExplaining(st);
+            }
+          })
+          .catch(() => {
+            // ignore async ASR detection errors
+          });
+      }
+    }
   },
   notifyKeepaliveGuard: async (tabId, active) => {
     const msg = { type: 'AUDIO_RECORDING_KEEPALIVE_GUARD', payload: { active } };
@@ -3446,6 +3614,171 @@ async function dispatchSelectCommentToLiveTab(payload: {
   return { ok: false, error: '未检测到已连接的直播中控台标签页' };
 }
 
+async function handleDouyinEcomSnapshot(
+  ecomPayload: DouyinEcomSnapshot & { roomId?: string; roomTitle?: string },
+  stateOverride?: AssistantStateBundle,
+): Promise<void> {
+  await ensureLiveConsoleCachesLoaded();
+  const state = stateOverride || (await getState());
+  const roomId = String(ecomPayload.roomId || '').trim() || 'douyin-live';
+  const roomTitle = String(ecomPayload.roomTitle || '').trim() || '抖音直播间';
+  const now = Date.now();
+
+  if (Array.isArray(ecomPayload.cartProducts) && ecomPayload.cartProducts.length > 0) {
+    const existingProducts = liveProductsCache?.products || [];
+    const isSameRoomConsole = Boolean(
+      liveProductsCache &&
+        (liveProductsCache.roomId === roomId ||
+          liveProductsCache.roomId.startsWith('live-control') ||
+          liveProductsCache.roomId === 'cloud-live'),
+    );
+    const existingByPid = new Map<string, LiveConsoleProductItem>();
+    const existingByLink = new Map<number, LiveConsoleProductItem>();
+    if (isSameRoomConsole) {
+      for (const ep of existingProducts) {
+        if (ep.productId) existingByPid.set(ep.productId, ep);
+        if (ep.promotionId) existingByPid.set(ep.promotionId, ep);
+        if (ep.linkIndex > 0) existingByLink.set(ep.linkIndex, ep);
+      }
+    }
+
+    const hasCartExplaining = Boolean(ecomPayload.explainingCartItem);
+    const mergedByKey = new Map<string, LiveConsoleProductItem>();
+
+    for (const cartItem of ecomPayload.cartProducts) {
+      const existing =
+        (cartItem.productId ? existingByPid.get(cartItem.productId) : undefined) ??
+        (cartItem.promotionId ? existingByPid.get(cartItem.promotionId) : undefined) ??
+        (cartItem.linkIndex > 0 ? existingByLink.get(cartItem.linkIndex) : undefined);
+
+      const linkIndex = cartItem.linkIndex > 0 ? cartItem.linkIndex : existing?.linkIndex || 0;
+      const linkNo = linkIndex > 0 ? `${linkIndex}号链接` : existing?.linkNo || '未编号';
+      const productId = cartItem.productId || existing?.productId || `cart_${linkIndex}`;
+      const mergedItem: LiveConsoleProductItem = {
+        linkIndex,
+        linkNo,
+        productId,
+        promotionId: cartItem.promotionId || existing?.promotionId,
+        title: cartItem.title || existing?.title || `商品 ${linkNo}`,
+        thumbnailUrl: cartItem.cover || existing?.thumbnailUrl || '',
+        minPriceYuan:
+          cartItem.minPriceYuan > 0 ? cartItem.minPriceYuan : existing?.minPriceYuan || 0,
+        maxPriceYuan: cartItem.maxPriceYuan ?? existing?.maxPriceYuan,
+        priceText: cartItem.priceHeader || existing?.priceText || '到手价',
+        payOrderGmvYuan: existing?.payOrderGmvYuan ?? 0,
+        payOrderNum: existing?.payOrderNum ?? 0,
+        stockNum: existing?.stockNum,
+        exposureUcnt: existing?.exposureUcnt,
+        clickUcnt: existing?.clickUcnt,
+        createUcnt: existing?.createUcnt,
+        payUcnt: existing?.payUcnt,
+        conversionRatePct: existing?.conversionRatePct,
+        isExplaining: hasCartExplaining
+          ? Boolean(cartItem.isExplaining)
+          : Boolean(cartItem.isExplaining || existing?.isExplaining),
+        sellingPointNote: existing?.sellingPointNote,
+        updatedAt: now,
+      };
+      mergedByKey.set(`${linkIndex}:${productId}`, mergedItem);
+    }
+
+    if (isSameRoomConsole) {
+      const coveredKeys = new Set<string>();
+      for (const item of mergedByKey.values()) {
+        if (item.productId) coveredKeys.add(`pid:${item.productId}`);
+        if (item.promotionId) coveredKeys.add(`pid:${item.promotionId}`);
+        if (item.linkIndex > 0) coveredKeys.add(`idx:${item.linkIndex}`);
+      }
+      for (const ep of existingProducts) {
+        const covered =
+          (ep.productId && coveredKeys.has(`pid:${ep.productId}`)) ||
+          (ep.promotionId && coveredKeys.has(`pid:${ep.promotionId}`)) ||
+          (ep.linkIndex > 0 && coveredKeys.has(`idx:${ep.linkIndex}`));
+        if (!covered) {
+          mergedByKey.set(`${ep.linkIndex}:${ep.productId}`, {
+            ...ep,
+            isExplaining: hasCartExplaining ? false : ep.isExplaining,
+          });
+        }
+      }
+    }
+
+    const nextProducts = [...mergedByKey.values()].sort((a, b) => a.linkIndex - b.linkIndex);
+    liveProductsCache = {
+      roomId: isSameRoomConsole && liveProductsCache?.roomId ? liveProductsCache.roomId : roomId,
+      roomTitle:
+        isSameRoomConsole && liveProductsCache?.roomTitle
+          ? liveProductsCache.roomTitle
+          : roomTitle,
+      products: nextProducts,
+      updatedAt: now,
+    };
+    void saveLiveProductsCache(liveProductsCache);
+    const prodMsg = { type: 'LIVE_PRODUCTS_UPDATED', payload: liveProductsCache.products };
+    broadcastToUi(prodMsg);
+    broadcastToLiveTabs(prodMsg);
+  }
+
+  if (ecomPayload.explainingCartItem && ecomPayload.explainingCartItem.linkIndex > 0) {
+    const item = ecomPayload.explainingCartItem;
+    const listSource: ExplainingSignalSource = 'yellow_cart_list';
+    explainingSignalStore.yellowCartList = {
+      linkIndex: item.linkIndex,
+      linkNo: `${item.linkIndex}号链接`,
+      productId: item.productId || item.promotionId || undefined,
+      title: item.title || undefined,
+      priceYuan: item.minPriceYuan > 0 ? item.minPriceYuan : undefined,
+      source: listSource,
+      sourceLabel: EXPLAINING_SOURCE_LABELS[listSource],
+      confidence: 0.98,
+      matchedBy: 'yellow_cart_list_badge',
+      evidenceText: item.title || `${item.linkIndex}号链接`,
+      detectedAt: now,
+    };
+  }
+
+  explainingSignalStore.yellowCartCard = ecomPayload.popcard
+    ? matchPopcardToProduct(
+        ecomPayload.popcard as DouyinPopcardRaw,
+        liveProductsCache?.products || [],
+        state.products,
+        now,
+      )
+    : null;
+
+  recomputeAndBroadcastExplaining(state);
+}
+
+async function resolveLiveDouyinTabId(): Promise<number | null> {
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (
+      activeTab?.id !== undefined &&
+      typeof activeTab.url === 'string' &&
+      /^https:\/\/live\.douyin\.com\//i.test(activeTab.url)
+    ) {
+      return activeTab.id;
+    }
+  } catch {
+    // Ignore active tab query error
+  }
+  for (const [tabId, meta] of liveTabMeta.entries()) {
+    if (typeof meta.url === 'string' && /^https:\/\/live\.douyin\.com\//i.test(meta.url)) {
+      return tabId;
+    }
+  }
+  try {
+    const tabs = await chrome.tabs.query({ url: ['https://live.douyin.com/*'] });
+    const found =
+      tabs.find((t) => t.active && t.id !== undefined) ||
+      tabs.find((t) => t.id !== undefined);
+    if (found?.id !== undefined) return found.id;
+  } catch {
+    // Ignore tabs query error
+  }
+  return null;
+}
+
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name === 'douyin-live-tab') {
     const senderTabId = port.sender?.tab?.id;
@@ -3508,6 +3841,7 @@ chrome.runtime.onConnect.addListener((port) => {
           liveTabMeta.set(senderTabId, roomStatusPayload);
         }
         await setRoomStatus(roomStatusPayload);
+        resetExplainingSignalsForRoomChange(roomStatusPayload.roomId, roomStatusPayload.pageMode);
         const matchedState = await ensureActiveStoreMatchesRoom(roomStatusPayload);
         if (roomStatusPayload.pageMode !== 'live_control') {
           void syncLiveProductsFromCloudIfNeeded(matchedState);
@@ -3531,6 +3865,30 @@ chrome.runtime.onConnect.addListener((port) => {
             payload: liveProductsCache.products,
           });
           void uploadLiveProductsToCloud(syncPayload);
+
+          const explainingProd = syncPayload.products.find((p) => p.isExplaining);
+          if (explainingProd) {
+            const lcSource: ExplainingSignalSource = 'live_control';
+            explainingSignalStore.liveControl = {
+              linkIndex: explainingProd.linkIndex > 0 ? explainingProd.linkIndex : undefined,
+              linkNo:
+                explainingProd.linkNo ||
+                (explainingProd.linkIndex > 0 ? `${explainingProd.linkIndex}号链接` : undefined),
+              productId: explainingProd.productId || undefined,
+              title: explainingProd.title || undefined,
+              priceYuan:
+                explainingProd.minPriceYuan > 0 ? explainingProd.minPriceYuan : undefined,
+              source: lcSource,
+              sourceLabel: EXPLAINING_SOURCE_LABELS[lcSource],
+              confidence: 1.0,
+              matchedBy: 'live_control_product',
+              evidenceText: explainingProd.title || explainingProd.linkNo,
+              detectedAt: Date.now(),
+            };
+          } else if (!liveMetricsCache?.snapshot?.explainingLinkNo) {
+            explainingSignalStore.liveControl = null;
+          }
+          recomputeAndBroadcastExplaining();
           void audioRecordingController.notifyExplainingProductChanged(
             resolveCurrentExplainingProductMeta(),
           );
@@ -3554,9 +3912,43 @@ chrome.runtime.onConnect.addListener((port) => {
             payload: liveMetricsCache.snapshot,
           });
           void uploadLiveMetricsToCloud(snapPayload);
+
+          const metricLinkRaw = String(snapPayload.snapshot.explainingLinkNo || '').trim();
+          const metricMatch = metricLinkRaw.match(/(\d+)/);
+          const metricIdx = metricMatch ? Number(metricMatch[1]) : 0;
+          if (metricIdx > 0 || metricLinkRaw) {
+            const matchedProd =
+              metricIdx > 0
+                ? (liveProductsCache?.products || []).find((p) => p.linkIndex === metricIdx)
+                : undefined;
+            const lcSource: ExplainingSignalSource = 'live_control';
+            explainingSignalStore.liveControl = {
+              linkIndex: metricIdx > 0 ? metricIdx : undefined,
+              linkNo: matchedProd?.linkNo || (metricIdx > 0 ? `${metricIdx}号链接` : metricLinkRaw),
+              productId: matchedProd?.productId || undefined,
+              title: matchedProd?.title || undefined,
+              priceYuan:
+                matchedProd && matchedProd.minPriceYuan > 0 ? matchedProd.minPriceYuan : undefined,
+              source: lcSource,
+              sourceLabel: EXPLAINING_SOURCE_LABELS[lcSource],
+              confidence: 0.99,
+              matchedBy: 'live_control_metrics',
+              evidenceText: matchedProd?.title || metricLinkRaw,
+              detectedAt: Date.now(),
+            };
+            recomputeAndBroadcastExplaining();
+          }
+
           void audioRecordingController.notifyExplainingProductChanged(
             resolveCurrentExplainingProductMeta(),
           );
+        }
+      } else if (msg.type === 'DOUYIN_ECOM_SNAPSHOT') {
+        const ecomPayload = msg.payload as
+          | (DouyinEcomSnapshot & { roomId?: string; roomTitle?: string })
+          | undefined;
+        if (ecomPayload) {
+          void handleDouyinEcomSnapshot(ecomPayload);
         }
       } else if (msg.type === 'AUTO_EXPLAIN_SNAPSHOT') {
         const snap = msg.payload as AutoExplainUiSnapshot | undefined;
@@ -3668,6 +4060,20 @@ chrome.runtime.onConnect.addListener((port) => {
               : capturedComment;
             if (!finalComment.isSystem && !finalComment.isAnchor && !finalComment.isWarmupAccount) {
               lastCommentAt = Date.now();
+            }
+
+            if (finalComment.isAnchor) {
+              const anchorDetected = extractExplainingLinkFromSpeech(
+                finalComment.text,
+                effectiveState.products,
+                liveProductsCache?.products || [],
+                'anchor_chat',
+                finalComment.timestamp || Date.now(),
+              );
+              if (anchorDetected) {
+                explainingSignalStore.anchorChat = anchorDetected;
+                recomputeAndBroadcastExplaining(effectiveState);
+              }
             }
 
             const matches = matchFaqs(finalComment.text, effectiveState.faqs);
@@ -3821,6 +4227,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         autoAiQueueStatus: getAutoAiQueueStatusWithDiag(),
         liveProducts: liveProductsCache?.products || [],
         liveMetrics: liveMetricsCache?.snapshot || null,
+        explainingDetection: explainingSignalStore.fused,
         autoExplainSnapshot: latestAutoExplainSnapshot,
         audioRecordingState,
       });
@@ -4450,6 +4857,53 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       }
       sendResponse({ ok: false, error: '未连接到直播中控台页面' });
+      return;
+    }
+
+    if (type === 'SCAN_DOUYIN_YELLOW_CART') {
+      const tabId = await resolveLiveDouyinTabId();
+      if (tabId === null) {
+        sendResponse({
+          ok: false,
+          count: 0,
+          explaining: explainingSignalStore.fused,
+          error: '未检测到已打开的 live.douyin.com 直播间标签页',
+        });
+        return;
+      }
+      try {
+        const res = (await chrome.tabs.sendMessage(tabId, {
+          type: 'DOUYIN_SCAN_YELLOW_CART',
+        })) as
+          | {
+              ok?: boolean;
+              count?: number;
+              snapshot?: DouyinEcomSnapshot;
+              error?: string;
+            }
+          | undefined;
+        if (res?.snapshot) {
+          const meta = liveTabMeta.get(tabId);
+          await handleDouyinEcomSnapshot({
+            roomId: meta?.roomId,
+            roomTitle: meta?.roomTitle,
+            ...res.snapshot,
+          });
+        }
+        sendResponse({
+          ok: Boolean(res?.ok),
+          count: res?.count ?? 0,
+          explaining: explainingSignalStore.fused,
+          error: res?.error,
+        });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          count: 0,
+          explaining: explainingSignalStore.fused,
+          error: err instanceof Error ? err.message : '扫描小黄车失败，请刷新直播间页面后重试',
+        });
+      }
       return;
     }
 

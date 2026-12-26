@@ -24,6 +24,7 @@ import {
 } from '@douyin-assistant/shared';
 import { AutoExplainController } from './auto-explain-controller.js';
 import { AssistantDrawer, SHOW_IN_PAGE_DRAWER_STORAGE_KEY } from './drawer.js';
+import { DouyinEcomObserver } from './douyin-ecom-observer.js';
 import { DouyinChatObserver } from './douyin-observer.js';
 import {
   fillLiveControlChatInput,
@@ -39,6 +40,7 @@ let activePageMode: PageMode | null = null;
 let port: chrome.runtime.Port | null = null;
 let drawer: AssistantDrawer | null = null;
 let douyinObserver: DouyinChatObserver | null = null;
+let douyinEcomObserver: DouyinEcomObserver | null = null;
 let liveControlObserver: LiveControlObserver | null = null;
 let autoExplainController: AutoExplainController | null = null;
 let keepalive: DouyinStreamKeepalive | null = null;
@@ -163,6 +165,7 @@ function handleExtensionInvalidated(): void {
     heartbeatTimer = null;
   }
   douyinObserver?.stop();
+  douyinEcomObserver?.stop();
   liveControlObserver?.stop();
   keepalive?.stop();
   drawer?.showInvalidatedNotice();
@@ -321,6 +324,16 @@ function connectPort(): void {
       });
     }
   }
+  if (douyinEcomObserver) {
+    const latestEcom = douyinEcomObserver.getLatestSnapshot();
+    if (latestEcom) {
+      const meta = douyinObserver?.getRoomMeta() ?? getCurrentRoomMetaPayload();
+      port.postMessage({
+        type: 'DOUYIN_ECOM_SNAPSHOT',
+        payload: { roomId: meta.roomId, roomTitle: meta.roomTitle, ...latestEcom },
+      });
+    }
+  }
 
   port.onMessage.addListener(async (msg: { type: string; payload?: unknown }) => {
     if (msg.type === 'STATE_CHANGED') {
@@ -358,6 +371,11 @@ function connectPort(): void {
       if (msg.payload) {
         drawer?.setLiveMetrics(msg.payload as LiveConsoleMetricsSnapshot);
       }
+    } else if (msg.type === 'EXPLAINING_PRODUCT_UPDATED') {
+      const extDrawer = drawer as
+        | (AssistantDrawer & { setExplainingDetection?: (det: unknown) => void })
+        | null;
+      extDrawer?.setExplainingDetection?.(msg.payload ?? null);
     } else if (msg.type === 'AUTO_AI_QUEUE_STATUS') {
       drawer?.setAutoAiQueueStatus(msg.payload as AutoAiQueueStatus);
     } else if (msg.type === 'AUTO_AI_PREFILL') {
@@ -528,6 +546,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     (async () => {
       await liveControlObserver?.refreshSnapshotNow();
       sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (msg?.type === 'DOUYIN_SCAN_YELLOW_CART') {
+    (async () => {
+      if (!douyinEcomObserver) {
+        sendResponse({ ok: false, count: 0, error: '当前页面不是 live.douyin.com 直播间' });
+        return;
+      }
+      const res = await douyinEcomObserver.scanYellowCartNow();
+      sendResponse(res);
     })();
     return true;
   }
@@ -1022,8 +1051,29 @@ async function bootstrap(): Promise<void> {
     },
   });
 
+  if (location.hostname.toLowerCase() === 'live.douyin.com') {
+    douyinEcomObserver = new DouyinEcomObserver({
+      onEcomSnapshot: (snapshot) => {
+        const meta = douyinObserver?.getRoomMeta() ?? getCurrentRoomMetaPayload();
+        try {
+          port?.postMessage({
+            type: 'DOUYIN_ECOM_SNAPSHOT',
+            payload: {
+              roomId: meta.roomId,
+              roomTitle: meta.roomTitle,
+              ...snapshot,
+            },
+          });
+        } catch {
+          // wait for reconnect
+        }
+      },
+    });
+  }
+
   connectPort();
   douyinObserver.start();
+  douyinEcomObserver?.start();
   keepalive.start();
 }
 

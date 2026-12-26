@@ -46,6 +46,7 @@ import {
   type CloudClientStatus,
   type CommentItem,
   type ConsoleVideoMode,
+  type ExplainingDetectionResult,
   type ExtensionUpdateInfo,
   type FillResult,
   type KnowledgeDocItem,
@@ -225,6 +226,7 @@ export class AssistantDrawer {
   private selectedTagFilter = 'ALL';
   private liveProducts: LiveConsoleProductItem[] = [];
   private liveMetrics: LiveConsoleMetricsSnapshot | null = null;
+  private explainingDetection: ExplainingDetectionResult | null = null;
   private productSearchQuery = '';
   private consoleDockPush = true;
   private consoleCompactWidth = false;
@@ -489,7 +491,27 @@ export class AssistantDrawer {
     }
   }
 
+  setExplainingDetection(detection: ExplainingDetectionResult | null): void {
+    this.explainingDetection = detection;
+    const nextExplaining = this.getCurrentExplainingLinkNo();
+    const explainingChanged = nextExplaining !== this.lastExplainingLinkNo;
+    if (explainingChanged) {
+      this.lastExplainingLinkNo = nextExplaining;
+      this.refreshWarmupPool(false);
+    }
+    this.renderConsoleBar();
+    if (explainingChanged && this.page === 'workspace' && !this.isConsoleMode) {
+      this.renderPage();
+    }
+  }
+
   private getCurrentExplainingLinkNo(): string {
+    if (this.explainingDetection?.linkNo?.trim()) {
+      return this.explainingDetection.linkNo.trim();
+    }
+    if (this.explainingDetection?.linkIndex && this.explainingDetection.linkIndex > 0) {
+      return `${this.explainingDetection.linkIndex}号链接`;
+    }
     const prod = this.liveProducts.find((p) => p.isExplaining);
     if (prod?.linkNo) return prod.linkNo;
     if (prod && prod.linkIndex > 0) return `${prod.linkIndex}号链接`;
@@ -1459,13 +1481,28 @@ export class AssistantDrawer {
         this.journeyAiReady = false;
         this.journeyStatuses = {};
         this.stopJourneyAutoQueue();
-        this.journeySteps = buildBuyerJourneySequence(
-          this.state.warmups,
-          this.state.faqs,
-          this.recentUsedWarmups,
-          cfg.activeWarmupGroup,
-          curLink,
-        );
+        const savedScripts = Array.isArray(this.state?.buyerJourneyScripts)
+          ? this.state.buyerJourneyScripts.filter(
+              (v) => v && Array.isArray(v.steps) && v.steps.length > 0,
+            )
+          : [];
+        if (savedScripts.length > 0 && !forceNewBuyer) {
+          const targetNum = curLink.match(/(?:^|[^\d])(\d+)\s*号/)?.[1] || '';
+          const matched = targetNum
+            ? savedScripts.find(
+                (v) => (v.targetLinkNo || '').match(/(?:^|[^\d])(\d+)\s*号/)?.[1] === targetNum,
+              )
+            : undefined;
+          this.journeySteps = (matched || savedScripts[0]).steps;
+        } else {
+          this.journeySteps = buildBuyerJourneySequence(
+            this.state.warmups,
+            this.state.faqs,
+            this.recentUsedWarmups,
+            cfg.activeWarmupGroup,
+            curLink,
+          );
+        }
       }
       this.currentWarmupSuggestions = this.journeySteps.map((s) => s.item);
       return;

@@ -5,7 +5,10 @@ import {
   applyBuiltinWarmupsOnlyToState,
   applyStoreToState,
   buildBlankProductLinkTemplate,
+  buildBuyerJourneyVersions,
   BUILTIN_STORE_PRESETS,
+  BUYER_JOURNEY_PERSONAS,
+  BUYER_JOURNEY_STAGES,
   convertLiveProductToKnowledgeItem,
   duplicateProductForNextLink,
   FAQ_CATEGORY_OPTIONS,
@@ -20,6 +23,10 @@ import {
   WARMUP_CATEGORY_OPTIONS,
   type AssistantStateBundle,
   type BuiltinStorePresetKey,
+  type BuyerJourneyPersonaKey,
+  type BuyerJourneyStageKey,
+  type BuyerJourneyStep,
+  type BuyerJourneyVersion,
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
   type FaqItem,
@@ -30,16 +37,21 @@ import {
 } from '@douyin-assistant/shared';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Image as ImageIcon,
   PackageCheck,
   Plus,
   RefreshCw,
   Search,
+  Send,
   Sparkles,
   Tag,
+  Wand2,
 } from 'lucide-react';
 import { cloudAdminApi } from '../api';
 import { ConfirmActionModal, type ConfirmActionRequest } from './ConfirmActionModal';
@@ -72,7 +84,27 @@ interface KnowledgeLibraryEditorProps {
   onNotify: (msg: string, err?: boolean) => void;
 }
 
-type LibrarySubTab = 'products' | 'knowledge' | 'faqs' | 'warmups';
+type LibrarySubTab = 'products' | 'knowledge' | 'faqs' | 'warmups' | 'journeys';
+
+function createEmptyJourneySteps(): Array<{
+  stage: BuyerJourneyStageKey;
+  stageLabel: string;
+  text: string;
+}> {
+  return BUYER_JOURNEY_STAGES.map((s) => ({
+    stage: s.key,
+    stageLabel: s.label.split(' · ')[0],
+    text: '',
+  }));
+}
+
+function getJourneyStageMeta(stage: BuyerJourneyStageKey) {
+  return BUYER_JOURNEY_STAGES.find((s) => s.key === stage) || BUYER_JOURNEY_STAGES[0];
+}
+
+function getJourneyPersonaMeta(persona: BuyerJourneyPersonaKey) {
+  return BUYER_JOURNEY_PERSONAS.find((p) => p.key === persona) || BUYER_JOURNEY_PERSONAS[0];
+}
 
 function emptyProductDraft(
   linkNo = '1号链接',
@@ -306,6 +338,33 @@ export function KnowledgeLibraryEditor({
   const [newWarmupText, setNewWarmupText] = useState('');
   const [editingWarmup, setEditingWarmup] = useState<WarmupTopicItem | null>(null);
 
+  // Buyer Journey Scripts
+  const [journeyTargetLinkNo, setJourneyTargetLinkNo] = useState('');
+  const [journeyReplaceOnGen, setJourneyReplaceOnGen] = useState(false);
+  const [journeyAiLoading, setJourneyAiLoading] = useState(false);
+  const [showNewJourney, setShowNewJourney] = useState(false);
+  const [newJourneyTitle, setNewJourneyTitle] = useState('');
+  const [newJourneyPersona, setNewJourneyPersona] = useState<BuyerJourneyPersonaKey>('style');
+  const [newJourneyLinkNo, setNewJourneyLinkNo] = useState('');
+  const [newJourneySteps, setNewJourneySteps] = useState<
+    Array<{ stage: BuyerJourneyStageKey; stageLabel: string; text: string }>
+  >(() => createEmptyJourneySteps());
+  const [editingJourney, setEditingJourney] = useState<{
+    id: string;
+    title: string;
+    persona: BuyerJourneyPersonaKey;
+    targetLinkNo: string;
+    source: 'local' | 'ai';
+    steps: Array<{
+      id: string;
+      stage: BuyerJourneyStageKey;
+      stageLabel: string;
+      category: string;
+      text: string;
+      enabled: boolean;
+    }>;
+  } | null>(null);
+
   const commitState = async (
     nextState: AssistantStateBundle,
     options: {
@@ -327,7 +386,9 @@ export function KnowledgeLibraryEditor({
   };
 
   useEffect(() => {
-    const hasUnsavedInlineEditor = Boolean(editingProd || editingDoc || editingFaq || editingWarmup);
+    const hasUnsavedInlineEditor = Boolean(
+      editingProd || editingDoc || editingFaq || editingWarmup || editingJourney || showNewJourney,
+    );
     if (!hasUnsavedInlineEditor && !saving) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
@@ -335,7 +396,7 @@ export function KnowledgeLibraryEditor({
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [editingProd, editingDoc, editingFaq, editingWarmup, saving]);
+  }, [editingProd, editingDoc, editingFaq, editingWarmup, editingJourney, showNewJourney, saving]);
 
   const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
   const activeStoreName = activeStore?.name || '默认店铺';
@@ -590,6 +651,9 @@ export function KnowledgeLibraryEditor({
     setEditingDoc(null);
     setEditingFaq(null);
     setEditingWarmup(null);
+    setEditingJourney(null);
+    setShowNewJourney(false);
+    setJourneyTargetLinkNo('');
     setSelectedLivePreview(null);
     setNewProd(emptyProductDraft(suggestNextLinkNo(nextState.products)));
     onChangeState(nextState);
@@ -620,6 +684,8 @@ export function KnowledgeLibraryEditor({
         setEditingDoc(null);
         setEditingFaq(null);
         setEditingWarmup(null);
+        setEditingJourney(null);
+        setShowNewJourney(false);
         setNewProd(emptyProductDraft(suggestNextLinkNo(nextState.products)));
         void commitState(nextState, {
           pushImmediately: true,
@@ -804,6 +870,308 @@ export function KnowledgeLibraryEditor({
     );
   };
 
+  const journeys = state.buyerJourneyScripts || [];
+  const enabledProducts = useMemo(() => state.products.filter((p) => p.enabled), [state.products]);
+
+  const mergeGeneratedJourneys = (
+    incoming: BuyerJourneyVersion[],
+    replaceExisting: boolean,
+  ): { next: BuyerJourneyVersion[]; addedCount: number } => {
+    if (replaceExisting) {
+      const usedIds = new Set<string>();
+      const next = incoming.map((item) => {
+        let id = item.id || generateId('bjv');
+        if (usedIds.has(id)) id = generateId('bjv');
+        usedIds.add(id);
+        return { ...item, id };
+      });
+      return { next, addedCount: next.length };
+    }
+
+    const usedIds = new Set(journeys.map((item) => item.id));
+    const sigSet = new Set(
+      journeys.map((item) =>
+        item.steps.map((s) => s.item.text.trim().toLowerCase()).join('|'),
+      ),
+    );
+    const toAppend: BuyerJourneyVersion[] = [];
+    for (const item of incoming) {
+      const sig = item.steps.map((s) => s.item.text.trim().toLowerCase()).join('|');
+      if (sig && sigSet.has(sig)) continue;
+      if (sig) sigSet.add(sig);
+      let id = item.id || generateId('bjv');
+      if (usedIds.has(id)) id = generateId('bjv');
+      usedIds.add(id);
+      toAppend.push({ ...item, id });
+    }
+    return { next: [...journeys, ...toAppend], addedCount: toAppend.length };
+  };
+
+  const resolveProductNameForLink = (linkNo?: string): string | undefined => {
+    const clean = String(linkNo || '').trim();
+    if (!clean) return undefined;
+    const norm = normalizeLinkMatchKey(clean);
+    return enabledProducts.find(
+      (p) => p.linkNo.trim() === clean || (norm && normalizeLinkMatchKey(p.linkNo) === norm),
+    )?.name;
+  };
+
+  const handleGenerateLocalJourneys = () => {
+    const targetName = resolveProductNameForLink(journeyTargetLinkNo);
+    const generated = buildBuyerJourneyVersions(
+      state.warmups,
+      state.faqs,
+      state.products,
+      [],
+      state.idleWarmupConfig?.activeWarmupGroup,
+      journeyTargetLinkNo || undefined,
+      6,
+      {
+        focusPreferredLink: Boolean(journeyTargetLinkNo),
+        preferredProductTitle: targetName,
+      },
+    );
+    const { next, addedCount } = mergeGeneratedJourneys(generated, journeyReplaceOnGen);
+    if (addedCount === 0 && !journeyReplaceOnGen) {
+      onNotify('生成的 6 套剧本与现有剧本内容完全重复；如需刷新请勾选「生成时覆盖旧剧本」');
+      return;
+    }
+    void commitState(
+      { ...state, buyerJourneyScripts: next },
+      {
+        pushImmediately: false,
+        successMessage: `已为「${activeStoreName}」生成并保存 ${addedCount} 套连贯剧本，点「一键同步下发」即可推送给员工`,
+      },
+    );
+  };
+
+  const handleGenerateAiJourneys = async () => {
+    setJourneyAiLoading(true);
+    try {
+      const res = await cloudAdminApi.generateBuyerJourneyScripts({
+        storeId: state.activeStoreId,
+        targetLinkNo: journeyTargetLinkNo || undefined,
+        versionCount: 3,
+        mode: 'ai',
+        focusTargetLink: Boolean(journeyTargetLinkNo),
+      });
+      if (!res.ok || !res.versions?.length) {
+        onNotify(
+          res.error || 'AI 生成连贯剧本失败，请检查 AI 模型配置或改用「本地一键生成 6 套」',
+          true,
+        );
+        return;
+      }
+      const { next, addedCount } = mergeGeneratedJourneys(res.versions, journeyReplaceOnGen);
+      if (addedCount === 0 && !journeyReplaceOnGen) {
+        onNotify('AI 生成的剧本与现有内容重复，如需替换请勾选「生成时覆盖旧剧本」');
+        return;
+      }
+      await commitState(
+        { ...state, buyerJourneyScripts: next },
+        {
+          pushImmediately: false,
+          successMessage: `AI 已为「${activeStoreName}」生成并保存 ${addedCount} 套连贯剧本${res.model ? `（模型：${res.model}）` : ''}，点「一键同步下发」即可推送给员工`,
+        },
+      );
+    } finally {
+      setJourneyAiLoading(false);
+    }
+  };
+
+  const handleSaveJourneysOnly = () => {
+    void commitState(
+      { ...state, buyerJourneyScripts: journeys },
+      {
+        pushImmediately: false,
+        successMessage: `已保存「${activeStoreName}」连贯剧本库（共 ${journeys.length} 套）`,
+      },
+    );
+  };
+
+  const handlePushJourneysNow = () => {
+    void commitState(
+      { ...state, buyerJourneyScripts: journeys },
+      {
+        pushImmediately: true,
+        pushSectionsOverride: ['warmups', 'stores'],
+        pushModeOverride: 'overwrite',
+        successMessage: '已保存并一键同步连贯剧本库给在线员工',
+      },
+    );
+  };
+
+  const handleCreateManualJourney = async (pushImmediately: boolean) => {
+    const cleanSteps = newJourneySteps
+      .map((step, idx): BuyerJourneyStep | null => {
+        const text = step.text.trim();
+        if (!text) return null;
+        const stageMeta = getJourneyStageMeta(step.stage);
+        const stageLabel = step.stageLabel.trim() || stageMeta.label.split(' · ')[0];
+        return {
+          stage: step.stage,
+          stageLabel,
+          item: {
+            id: generateId(`manual_step_${idx}`),
+            category: stageLabel,
+            text,
+            enabled: true,
+          },
+        };
+      })
+      .filter((s): s is BuyerJourneyStep => Boolean(s));
+
+    if (cleanSteps.length === 0) {
+      onNotify('请至少填写 1 条步骤话术内容', true);
+      return;
+    }
+
+    const personaMeta = getJourneyPersonaMeta(newJourneyPersona);
+    const linkNo = newJourneyLinkNo.trim();
+    const linkBadge = normalizeLinkMatchKey(linkNo) || '主推';
+    const title =
+      newJourneyTitle.trim() ||
+      `${personaMeta.label}${linkNo ? `（${linkNo}）` : ''}`;
+    const created: BuyerJourneyVersion = {
+      id: generateId('manual_jv'),
+      title,
+      shortLabel: `手动 ${personaMeta.shortLabel}·${linkBadge}`,
+      persona: personaMeta.key,
+      personaLabel: personaMeta.label,
+      ...(linkNo ? { targetLinkNo: linkNo } : {}),
+      ...(resolveProductNameForLink(linkNo)
+        ? { targetProductName: resolveProductNameForLink(linkNo) }
+        : {}),
+      source: 'local',
+      steps: cleanSteps,
+    };
+
+    const ok = await commitState(
+      { ...state, buyerJourneyScripts: [created, ...journeys] },
+      {
+        pushImmediately,
+        ...(pushImmediately
+          ? {
+              pushSectionsOverride: ['warmups', 'stores'] as ConfigBundleSectionKey[],
+              pushModeOverride: 'overwrite' as ConfigBundleImportMode,
+            }
+          : {}),
+        successMessage: pushImmediately
+          ? `已新增连贯剧本「${title}」并同步给在线员工`
+          : `已新增并保存连贯剧本「${title}」`,
+      },
+    );
+    if (ok) {
+      setShowNewJourney(false);
+      setNewJourneyTitle('');
+      setNewJourneyLinkNo('');
+      setNewJourneyPersona('style');
+      setNewJourneySteps(createEmptyJourneySteps());
+    }
+  };
+
+  const handleSaveEditedJourney = async (pushImmediately: boolean) => {
+    if (!editingJourney) return;
+    const cleanSteps = editingJourney.steps
+      .map((step) => {
+        const text = step.text.trim();
+        if (!text) return null;
+        const stageMeta = getJourneyStageMeta(step.stage);
+        const stageLabel = step.stageLabel.trim() || stageMeta.label.split(' · ')[0];
+        return {
+          stage: step.stage,
+          stageLabel,
+          item: {
+            id: step.id || generateId('bjstep'),
+            category: step.category || stageLabel,
+            text,
+            enabled: step.enabled !== false,
+          },
+        } satisfies BuyerJourneyStep;
+      })
+      .filter((s): s is BuyerJourneyStep => Boolean(s));
+
+    if (cleanSteps.length === 0) {
+      onNotify('请至少保留 1 条非空步骤话术', true);
+      return;
+    }
+
+    const personaMeta = getJourneyPersonaMeta(editingJourney.persona);
+    const linkNo = editingJourney.targetLinkNo.trim();
+    const linkBadge = normalizeLinkMatchKey(linkNo) || '主推';
+    const title =
+      editingJourney.title.trim() ||
+      `${personaMeta.label}${linkNo ? `（${linkNo}）` : ''}`;
+    const isManual = editingJourney.id.startsWith('manual_');
+    const updated: BuyerJourneyVersion = {
+      id: editingJourney.id,
+      title,
+      shortLabel: `${isManual ? '手动' : editingJourney.source === 'ai' ? 'AI' : '本地'} ${personaMeta.shortLabel}·${linkBadge}`,
+      persona: personaMeta.key,
+      personaLabel: personaMeta.label,
+      ...(linkNo ? { targetLinkNo: linkNo } : {}),
+      ...(resolveProductNameForLink(linkNo)
+        ? { targetProductName: resolveProductNameForLink(linkNo) }
+        : {}),
+      source: editingJourney.source,
+      steps: cleanSteps,
+    };
+
+    const ok = await commitState(
+      {
+        ...state,
+        buyerJourneyScripts: journeys.map((item) =>
+          item.id === editingJourney.id ? updated : item,
+        ),
+      },
+      {
+        pushImmediately,
+        ...(pushImmediately
+          ? {
+              pushSectionsOverride: ['warmups', 'stores'] as ConfigBundleSectionKey[],
+              pushModeOverride: 'overwrite' as ConfigBundleImportMode,
+            }
+          : {}),
+        successMessage: pushImmediately
+          ? `已保存连贯剧本「${title}」并同步下发`
+          : `已保存连贯剧本「${title}」`,
+      },
+    );
+    if (ok) setEditingJourney(null);
+  };
+
+  const handleMoveJourney = (index: number, delta: -1 | 1) => {
+    const targetIdx = index + delta;
+    if (targetIdx < 0 || targetIdx >= journeys.length) return;
+    const next = [...journeys];
+    const [moved] = next.splice(index, 1);
+    next.splice(targetIdx, 0, moved);
+    void commitState(
+      { ...state, buyerJourneyScripts: next },
+      { pushImmediately: false, successMessage: '已调整连贯剧本顺序并保存' },
+    );
+  };
+
+  const handleDuplicateJourney = (v: BuyerJourneyVersion) => {
+    const isManual = v.id.startsWith('manual_');
+    const copy: BuyerJourneyVersion = {
+      ...v,
+      id: generateId(isManual ? 'manual_jv' : 'bjv'),
+      title: `${v.title}（副本）`,
+      steps: v.steps.map((s) => ({
+        ...s,
+        item: { ...s.item, id: generateId('bjstep') },
+      })),
+    };
+    const idx = journeys.findIndex((item) => item.id === v.id);
+    const next = [...journeys];
+    next.splice(idx >= 0 ? idx + 1 : 0, 0, copy);
+    void commitState(
+      { ...state, buyerJourneyScripts: next },
+      { pushImmediately: false, successMessage: `已复制剧本「${v.title}」` },
+    );
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {/* Step 1: Store Picker Bar */}
@@ -826,7 +1194,8 @@ export function KnowledgeLibraryEditor({
           <span className="tag ok">当前：{activeStoreName}</span>
           <span className="tag">
             链接 {state.products.length} · 知识 {state.knowledgeDocs.length} · FAQ{' '}
-            {state.faqs.length} · 暖场 {state.warmups.length}
+            {state.faqs.length} · 暖场 {state.warmups.length} · 剧本{' '}
+            {(state.buyerJourneyScripts || []).length}
           </span>
         </div>
         <div className="row wrap" style={{ gap: 8 }}>
@@ -959,6 +1328,13 @@ export function KnowledgeLibraryEditor({
               onClick={() => setSubTab('warmups')}
             >
               4. 暖场话术库 ({state.warmups.length})
+            </button>
+            <button
+              type="button"
+              className={`btn ${subTab === 'journeys' ? 'primary' : ''}`}
+              onClick={() => setSubTab('journeys')}
+            >
+              5. 连贯剧本库 ({(state.buyerJourneyScripts || []).length})
             </button>
           </div>
           {subTab === 'products' && (
@@ -2280,6 +2656,581 @@ export function KnowledgeLibraryEditor({
                   </div>
                 </div>
               ),
+            )}
+          </>
+        )}
+
+        {/* SubTab 5: Buyer Journey Scripts */}
+        {subTab === 'journeys' && (
+          <>
+            <div className="subbox">
+              <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <strong>「{activeStoreName}」连贯剧本库（共 {journeys.length} 套）</strong>
+                  <div className="muted" style={{ marginTop: 2 }}>
+                    每套剧本模拟同 1 位新买家按「进房破冰 → 材质尺寸 → 细节顾虑 → 价格售后 → 拍下收口」5 步递进发问，一键同步后员工端冷场自动暖场优先使用此库
+                  </div>
+                </div>
+                <div className="row wrap" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={saving}
+                    onClick={handleSaveJourneysOnly}
+                  >
+                    {saving ? '保存中...' : '仅保存剧本库'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn success"
+                    disabled={saving}
+                    onClick={handlePushJourneysNow}
+                    title="保存当前剧本库并以覆盖校准模式立即推送给所有在线员工"
+                  >
+                    <Send size={13} />
+                    <span>一键同步下发给在线员工</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="row wrap" style={{ gap: 8, marginTop: 4 }}>
+                <select
+                  className="select"
+                  style={{ width: 250 }}
+                  value={journeyTargetLinkNo}
+                  onChange={(e) => setJourneyTargetLinkNo(e.target.value)}
+                  title="选择主推商品链接，生成围绕该款的 5 步连贯剧本"
+                >
+                  <option value="">全部主推款（智能轮换）</option>
+                  {enabledProducts.map((p) => (
+                    <option key={p.id} value={p.linkNo}>
+                      {p.linkNo} · {p.name.slice(0, 22)}
+                    </option>
+                  ))}
+                </select>
+
+                <label className="row" style={{ gap: 5, cursor: 'pointer', fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={journeyReplaceOnGen}
+                    onChange={(e) => setJourneyReplaceOnGen(e.target.checked)}
+                  />
+                  <span>生成时覆盖旧剧本</span>
+                </label>
+
+                <button
+                  type="button"
+                  className="btn amber"
+                  disabled={saving || journeyAiLoading}
+                  onClick={handleGenerateLocalJourneys}
+                >
+                  <Wand2 size={13} />
+                  <span>本地一键生成 6 套</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={saving || journeyAiLoading}
+                  onClick={() => void handleGenerateAiJourneys()}
+                >
+                  <Sparkles size={13} />
+                  <span>{journeyAiLoading ? 'AI 生成中...' : 'AI 智能生成 3 套'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowNewJourney((prev) => !prev)}
+                >
+                  <Plus size={13} />
+                  <span>{showNewJourney ? '收起新增表单' : '新增自定义剧本'}</span>
+                </button>
+              </div>
+            </div>
+
+            {showNewJourney && (
+              <div className="subbox editing">
+                <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <strong>新增自定义 5 步连贯剧本</strong>
+                  <span className="muted">可只填 1 步或填满 5 步，空步骤会自动跳过</span>
+                </div>
+                <div className="grid-3">
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span className="muted">剧本标题</span>
+                    <input
+                      className="input"
+                      placeholder="例如：颜值配色控·2号主推款"
+                      value={newJourneyTitle}
+                      onChange={(e) => setNewJourneyTitle(e.target.value)}
+                    />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span className="muted">买家画像 / 人设</span>
+                    <select
+                      className="select"
+                      value={newJourneyPersona}
+                      onChange={(e) =>
+                        setNewJourneyPersona(e.target.value as BuyerJourneyPersonaKey)
+                      }
+                    >
+                      {BUYER_JOURNEY_PERSONAS.map((p) => (
+                        <option key={p.key} value={p.key}>
+                          {p.label}（{p.shortLabel}）
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <span className="muted">关联链接（选填）</span>
+                    <select
+                      className="select"
+                      value={newJourneyLinkNo}
+                      onChange={(e) => setNewJourneyLinkNo(e.target.value)}
+                    >
+                      <option value="">不限定链接（通用款）</option>
+                      {enabledProducts.map((p) => (
+                        <option key={p.id} value={p.linkNo}>
+                          {p.linkNo} · {p.name.slice(0, 20)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {newJourneySteps.map((step, idx) => (
+                    <div key={`${step.stage}_${idx}`} className="row wrap" style={{ gap: 8 }}>
+                      <select
+                        className="select"
+                        style={{ width: 170 }}
+                        value={step.stage}
+                        onChange={(e) => {
+                          const nextStage = e.target.value as BuyerJourneyStageKey;
+                          const meta = getJourneyStageMeta(nextStage);
+                          setNewJourneySteps((prev) =>
+                            prev.map((item, i) =>
+                              i === idx
+                                ? {
+                                    ...item,
+                                    stage: nextStage,
+                                    stageLabel: meta.label.split(' · ')[0],
+                                  }
+                                : item,
+                            ),
+                          );
+                        }}
+                      >
+                        {BUYER_JOURNEY_STAGES.map((s) => (
+                          <option key={s.key} value={s.key}>
+                            步骤 {idx + 1} · {s.label.split(' · ')[0]}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        className="input"
+                        style={{ flex: 1, minWidth: 220 }}
+                        placeholder={`输入第 ${idx + 1} 步买家短问（5~16字，如：${
+                          idx === 0
+                            ? '2号还有奶白吗'
+                            : idx === 1
+                              ? '2号岩板看下细节'
+                              : idx === 2
+                                ? '挂冬衣会摇晃吗'
+                                : idx === 3
+                                  ? '券后多少有运费险吗'
+                                  : '那我先拍2号奶白啦'
+                        }）`}
+                        value={step.text}
+                        onChange={(e) =>
+                          setNewJourneySteps((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, text: e.target.value } : item,
+                            ),
+                          )
+                        }
+                      />
+                      {newJourneySteps.length > 1 && (
+                        <button
+                          type="button"
+                          className="btn danger"
+                          onClick={() =>
+                            setNewJourneySteps((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                        >
+                          删步
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={newJourneySteps.length >= 8}
+                    onClick={() => {
+                      const nextIdx = newJourneySteps.length % BUYER_JOURNEY_STAGES.length;
+                      const meta = BUYER_JOURNEY_STAGES[nextIdx];
+                      setNewJourneySteps((prev) => [
+                        ...prev,
+                        {
+                          stage: meta.key,
+                          stageLabel: meta.label.split(' · ')[0],
+                          text: '',
+                        },
+                      ]);
+                    }}
+                  >
+                    + 添加一步
+                  </button>
+                  <div className="row wrap" style={{ gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={saving}
+                      onClick={() => void handleCreateManualJourney(false)}
+                    >
+                      {saving ? '保存中...' : '完成并保存'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn success"
+                      disabled={saving}
+                      onClick={() => void handleCreateManualJourney(true)}
+                    >
+                      保存并下发
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setShowNewJourney(false)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {journeys.length === 0 ? (
+              <div className="subbox">
+                <strong>当前店铺尚未保存自定义连贯剧本（插件端将按暖场库自动生成）。</strong>
+                <div className="muted">
+                  可点击上方「本地一键生成 6 套」或「AI 智能生成 3 套」快速建库，再点击「一键同步下发给在线员工」同步给所有员工。
+                </div>
+              </div>
+            ) : (
+              journeys.map((v, vIdx) =>
+                editingJourney?.id === v.id ? (
+                  <div key={v.id} className="subbox editing">
+                    <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                      <strong>编辑连贯剧本 #{vIdx + 1}</strong>
+                      <span className="muted">修改步骤话术后点「完成并保存」或「保存并下发」</span>
+                    </div>
+                    <div className="grid-3">
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <span className="muted">剧本标题</span>
+                        <input
+                          className="input"
+                          value={editingJourney.title}
+                          onChange={(e) =>
+                            setEditingJourney({ ...editingJourney, title: e.target.value })
+                          }
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <span className="muted">买家画像 / 人设</span>
+                        <select
+                          className="select"
+                          value={editingJourney.persona}
+                          onChange={(e) =>
+                            setEditingJourney({
+                              ...editingJourney,
+                              persona: e.target.value as BuyerJourneyPersonaKey,
+                            })
+                          }
+                        >
+                          {BUYER_JOURNEY_PERSONAS.map((p) => (
+                            <option key={p.key} value={p.key}>
+                              {p.label}（{p.shortLabel}）
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <span className="muted">关联链接（可直接输入如 2号）</span>
+                        <div className="row" style={{ gap: 6 }}>
+                          <select
+                            className="select"
+                            style={{ width: 130 }}
+                            value={
+                              enabledProducts.some(
+                                (p) => p.linkNo === editingJourney.targetLinkNo,
+                              )
+                                ? editingJourney.targetLinkNo
+                                : ''
+                            }
+                            onChange={(e) =>
+                              setEditingJourney({
+                                ...editingJourney,
+                                targetLinkNo: e.target.value,
+                              })
+                            }
+                          >
+                            <option value="">选择链接...</option>
+                            {enabledProducts.map((p) => (
+                              <option key={p.id} value={p.linkNo}>
+                                {p.linkNo}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            className="input"
+                            placeholder="如 2号 或留空"
+                            value={editingJourney.targetLinkNo}
+                            onChange={(e) =>
+                              setEditingJourney({
+                                ...editingJourney,
+                                targetLinkNo: e.target.value,
+                              })
+                            }
+                          />
+                        </div>
+                      </label>
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {editingJourney.steps.map((step, sIdx) => (
+                        <div key={step.id || sIdx} className="row wrap" style={{ gap: 8 }}>
+                          <select
+                            className="select"
+                            style={{ width: 170 }}
+                            value={step.stage}
+                            onChange={(e) => {
+                              const nextStage = e.target.value as BuyerJourneyStageKey;
+                              const meta = getJourneyStageMeta(nextStage);
+                              setEditingJourney({
+                                ...editingJourney,
+                                steps: editingJourney.steps.map((item, i) =>
+                                  i === sIdx
+                                    ? {
+                                        ...item,
+                                        stage: nextStage,
+                                        stageLabel: meta.label.split(' · ')[0],
+                                      }
+                                    : item,
+                                ),
+                              });
+                            }}
+                          >
+                            {BUYER_JOURNEY_STAGES.map((s) => (
+                              <option key={s.key} value={s.key}>
+                                步骤 {sIdx + 1} · {s.label.split(' · ')[0]}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            className="input"
+                            style={{ flex: 1, minWidth: 220 }}
+                            value={step.text}
+                            onChange={(e) =>
+                              setEditingJourney({
+                                ...editingJourney,
+                                steps: editingJourney.steps.map((item, i) =>
+                                  i === sIdx ? { ...item, text: e.target.value } : item,
+                                ),
+                              })
+                            }
+                          />
+                          {editingJourney.steps.length > 1 && (
+                            <button
+                              type="button"
+                              className="btn danger"
+                              onClick={() =>
+                                setEditingJourney({
+                                  ...editingJourney,
+                                  steps: editingJourney.steps.filter((_, i) => i !== sIdx),
+                                })
+                              }
+                            >
+                              删步
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={editingJourney.steps.length >= 8}
+                        onClick={() => {
+                          const nextIdx =
+                            editingJourney.steps.length % BUYER_JOURNEY_STAGES.length;
+                          const meta = BUYER_JOURNEY_STAGES[nextIdx];
+                          const label = meta.label.split(' · ')[0];
+                          setEditingJourney({
+                            ...editingJourney,
+                            steps: [
+                              ...editingJourney.steps,
+                              {
+                                id: generateId('bjstep'),
+                                stage: meta.key,
+                                stageLabel: label,
+                                category: label,
+                                text: '',
+                                enabled: true,
+                              },
+                            ],
+                          });
+                        }}
+                      >
+                        + 添加一步
+                      </button>
+                      <div className="row wrap" style={{ gap: 8 }}>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={saving}
+                          onClick={() => void handleSaveEditedJourney(false)}
+                        >
+                          {saving ? '保存中...' : '完成并保存'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn success"
+                          disabled={saving}
+                          onClick={() => void handleSaveEditedJourney(true)}
+                        >
+                          保存并下发
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setEditingJourney(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div key={v.id} className="suggest-card">
+                    <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                      <div className="row wrap" style={{ gap: 6 }}>
+                        <span className="tag">#{vIdx + 1}</span>
+                        <strong>{v.title}</strong>
+                        <span className="tag ok">{v.personaLabel}</span>
+                        {v.targetLinkNo && <span className="tag q">{v.targetLinkNo}</span>}
+                        <span
+                          className={`tag ${
+                            v.id.startsWith('manual_')
+                              ? 'ok'
+                              : v.source === 'ai'
+                                ? 'q'
+                                : 'amber'
+                          }`}
+                        >
+                          {v.id.startsWith('manual_')
+                            ? '手动'
+                            : v.source === 'ai'
+                              ? 'AI 生成'
+                              : '本地生成'}
+                        </span>
+                        <span className="tag">{v.steps.length} 步</span>
+                      </div>
+                      <div className="row wrap" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            setEditingJourney({
+                              id: v.id,
+                              title: v.title,
+                              persona: v.persona,
+                              targetLinkNo: v.targetLinkNo || '',
+                              source: v.source,
+                              steps: v.steps.map((s) => ({
+                                id: s.item.id,
+                                stage: s.stage,
+                                stageLabel: s.stageLabel,
+                                category: s.item.category,
+                                text: s.item.text,
+                                enabled: s.item.enabled,
+                              })),
+                            })
+                          }
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => handleDuplicateJourney(v)}
+                        >
+                          <Copy size={12} />
+                          <span>复制</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={vIdx === 0}
+                          onClick={() => handleMoveJourney(vIdx, -1)}
+                          title="上移"
+                        >
+                          <ArrowUp size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={vIdx === journeys.length - 1}
+                          onClick={() => handleMoveJourney(vIdx, 1)}
+                          title="下移"
+                        >
+                          <ArrowDown size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn danger"
+                          onClick={() =>
+                            void commitState(
+                              {
+                                ...state,
+                                buyerJourneyScripts: journeys.filter((x) => x.id !== v.id),
+                              },
+                              { successMessage: `已删除连贯剧本「${v.title}」`, isDeletion: true },
+                            )
+                          }
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 4,
+                        marginTop: 6,
+                        paddingLeft: 4,
+                      }}
+                    >
+                      {v.steps.map((step, sIdx) => (
+                        <div key={step.item.id || sIdx} className="row wrap" style={{ gap: 6 }}>
+                          <span className="tag" style={{ minWidth: 82, justifyContent: 'center' }}>
+                            {sIdx + 1}. {step.stageLabel}
+                          </span>
+                          <span>{step.item.text}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ),
+              )
             )}
           </>
         )}

@@ -594,9 +594,42 @@ export function buildBuyerJourneyVersions(
   groupFilter?: string,
   preferredLinkNo?: string,
   versionCount = 6,
+  options?: { focusPreferredLink?: boolean; preferredProductTitle?: string },
 ): BuyerJourneyVersion[] {
   const safeCount = Math.max(1, Math.min(8, Math.round(versionCount)));
   const targets = resolveHotTargetLinks(products, warmups, preferredLinkNo);
+  const prefNum = extractLinkNumber(preferredLinkNo || '');
+  const prefTitle = (options?.preferredProductTitle || '').trim().slice(0, 14);
+  if (prefNum && prefTitle && targets[0] && !targets[0].name) {
+    targets[0] = { ...targets[0], name: prefTitle };
+  }
+
+  const focusCount =
+    options?.focusPreferredLink === true
+      ? safeCount
+      : safeCount >= 4
+        ? Math.max(3, Math.ceil(safeCount / 2))
+        : Math.ceil(safeCount / 2);
+  const otherTargets = targets.slice(1);
+  const unmappedFocusedTarget = prefTitle
+    ? { linkNum: '', linkNo: '这款', name: prefTitle }
+    : null;
+
+  const pickTargetForVersion = (vIdx: number) => {
+    if (prefNum && options?.focusPreferredLink !== false) {
+      if (vIdx < focusCount) return targets[0];
+      if (otherTargets.length > 0) {
+        return otherTargets[(vIdx - focusCount) % otherTargets.length];
+      }
+      return targets[0];
+    }
+    if (!prefNum && unmappedFocusedTarget && options?.focusPreferredLink !== false) {
+      if (vIdx < focusCount) return unmappedFocusedTarget;
+      return targets[(vIdx - focusCount) % targets.length];
+    }
+    return targets[vIdx % targets.length];
+  };
+
   const cleanGroup = (groupFilter || '').trim();
   const hasGroup = Boolean(cleanGroup && cleanGroup !== 'ALL');
 
@@ -625,7 +658,7 @@ export function buildBuyerJourneyVersions(
 
   for (let vIdx = 0; vIdx < safeCount; vIdx += 1) {
     const persona = BUYER_JOURNEY_PERSONAS[vIdx % BUYER_JOURNEY_PERSONAS.length];
-    const target = targets[vIdx % targets.length];
+    const target = pickTargetForVersion(vIdx);
     const anchorLinkNum = target.linkNum;
     const prefix = anchorLinkNum ? `${anchorLinkNum}号` : '这款';
 
@@ -634,7 +667,9 @@ export function buildBuyerJourneyVersions(
           const ln = extractLinkNumber(item.text);
           return !ln || ln === anchorLinkNum;
         })
-      : pool;
+      : target.linkNo === '这款'
+        ? pool.filter((item) => !extractLinkNumber(item.text))
+        : pool;
     const effectivePool = compatiblePool.length > 0 ? compatiblePool : pool;
 
     const usedInVersionIds = new Set<string>();
@@ -712,10 +747,11 @@ export function buildBuyerJourneyVersions(
       }
     }
 
+    const linkBadge = anchorLinkNum ? `${anchorLinkNum}号` : target.linkNo === '这款' ? '这款' : '主推';
     versions.push({
       id: `journey_v_${vIdx + 1}_${persona.key}_${anchorLinkNum || 'main'}`,
       title: `版本 ${vIdx + 1} · ${persona.label}（${target.linkNo}）`,
-      shortLabel: `V${vIdx + 1} ${persona.shortLabel}·${anchorLinkNum ? `${anchorLinkNum}号` : '主推'}`,
+      shortLabel: `V${vIdx + 1} ${persona.shortLabel}·${linkBadge}`,
       persona: persona.key,
       personaLabel: persona.label,
       targetLinkNo: anchorLinkNum ? `${anchorLinkNum}号` : undefined,

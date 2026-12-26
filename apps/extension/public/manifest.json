@@ -74,6 +74,16 @@
       ],
       "run_at": "document_idle",
       "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://live.douyin.com/*"
+      ],
+      "js": [
+        "douyin-ecom-page-bridge.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN"
     }
   ]
 }

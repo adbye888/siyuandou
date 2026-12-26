@@ -203,7 +203,6 @@ export function AudioRecorderCard({
     if (
       recordingState.phase !== 'recording' ||
       recordingState.captureHost !== 'sidepanel' ||
-      recordingState.mode !== 'own_review' ||
       !captureRef.current?.isActive()
     ) {
       lastExplainingKeyRef.current = '';
@@ -644,11 +643,23 @@ export function AudioRecorderCard({
                       )}`
                     : ''}
                 </span>
-                {recordingState.mode === 'own_review' && recordingState.explainingProduct?.linkNo && (
-                  <span className="sp-explaining-pill">
-                    讲解中：{recordingState.explainingProduct.linkNo}
-                  </span>
-                )}
+                {(recordingState.mode === 'own_review' ||
+                  recordingState.mode === 'competitor_deconstruct') &&
+                  recordingState.explainingProduct &&
+                  (recordingState.explainingProduct.linkNo ||
+                    recordingState.explainingProduct.title) && (
+                    <span className="sp-explaining-pill">
+                      讲解中：
+                      {recordingState.explainingProduct.linkNo ||
+                        recordingState.explainingProduct.title?.slice(0, 14)}
+                      {recordingState.explainingProduct.source === 'yellow_cart_card' ||
+                      recordingState.explainingProduct.source === 'yellow_cart_list'
+                        ? ' · 小黄车'
+                        : recordingState.explainingProduct.source === 'audio_asr'
+                          ? ' · 口播'
+                          : ''}
+                    </span>
+                  )}
               </div>
               <div className="sp-rec-meter">
                 <div className="sp-rec-meter-fill" style={{ width: `${levelPct}%` }} />

@@ -357,6 +357,7 @@ export interface StoreProfile {
   knowledgeDocs: KnowledgeDocItem[];
   scripts: QuickScriptItem[];
   warmups: WarmupTopicItem[];
+  buyerJourneyScripts?: BuyerJourneyVersion[];
   reminders: ReminderRule[];
   idleWarmupConfig: IdleWarmupConfig;
   filterConfig: FilterConfig;
@@ -480,6 +481,7 @@ export interface ConfigBundleData {
   products?: ProductItem[];
   knowledgeDocs?: KnowledgeDocItem[];
   warmups?: WarmupTopicItem[];
+  buyerJourneyScripts?: BuyerJourneyVersion[];
   scripts?: QuickScriptItem[];
   reminders?: ReminderRule[];
   filterConfig?: FilterConfig;
@@ -1102,6 +1104,7 @@ export interface AssistantStateBundle {
   knowledgeDocs: KnowledgeDocItem[];
   scripts: QuickScriptItem[];
   warmups: WarmupTopicItem[];
+  buyerJourneyScripts?: BuyerJourneyVersion[];
   idleWarmupConfig: IdleWarmupConfig;
   reminders: ReminderRule[];
   llmProfiles: LlmProfile[];
@@ -2132,11 +2135,46 @@ export interface ClientAudioQuotaSummary {
   autoStopSilenceMin: number;
 }
 
+export type ExplainingSignalSource =
+  | 'live_control'
+  | 'yellow_cart_list'
+  | 'yellow_cart_card'
+  | 'audio_asr'
+  | 'anchor_chat';
+
+export interface DouyinPopcardRaw {
+  productId?: string;
+  promotionId?: string;
+  title?: string;
+  priceYuan?: number;
+  maxPriceYuan?: number;
+  priceHeader?: string;
+  cover?: string;
+  linkIndex?: number;
+  capturedAt?: number;
+}
+
+export interface ExplainingDetectionResult {
+  linkIndex?: number;
+  linkNo?: string;
+  productId?: string;
+  title?: string;
+  priceYuan?: number;
+  source: ExplainingSignalSource;
+  sourceLabel: string;
+  confidence: number;
+  matchedBy?: string;
+  evidenceText?: string;
+  detectedAt: number;
+}
+
 export interface AudioExplainingProductMeta {
   linkIndex?: number;
   linkNo: string;
   productId?: string;
   title?: string;
+  priceYuan?: number;
+  source?: ExplainingSignalSource;
 }
 
 export interface AudioChunkRecord {

@@ -1,15 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyConfigBundleImport,
+  applyStoreToState,
   buildBuyerJourneySequence,
   buildBuyerJourneyVersions,
   buildWarmupMessages,
   BUYER_WARMUP_PERSPECTIVE_RULE,
   classifyWarmupJourneyStage,
   createDefaultStateBundle,
+  createStoreProfile,
+  exportConfigBundle,
   normalizeStateBundle,
   parseBuyerJourneyVersions,
+  parseConfigBundle,
   parseDraftReplies,
+  syncActiveStoreFromState,
   wrapAiRepliesAsBuyerJourney,
+  type BuyerJourneyVersion,
 } from '../index.js';
 
 describe('buyer journey warmup flow', () => {
@@ -127,6 +134,7 @@ describe('buyer journey warmup flow', () => {
       '',
       '2号链接',
       6,
+      { focusPreferredLink: false },
     );
     expect(versions).toHaveLength(6);
     expect(new Set(versions.map((v) => v.persona)).size).toBe(6);
@@ -170,5 +178,290 @@ describe('buyer journey warmup flow', () => {
     expect(parsedMulti[0].steps).toHaveLength(5);
     expect(parsedMulti[1].targetLinkNo).toBe('3号');
     expect(parsedMulti[1].steps).toHaveLength(5);
+  });
+});
+
+function makeJourneyScript(
+  id: string,
+  title: string,
+  linkNo: string,
+  firstText: string,
+  source: 'local' | 'ai' = 'ai',
+): BuyerJourneyVersion {
+  return {
+    id,
+    title,
+    shortLabel: title.slice(0, 8),
+    persona: 'style',
+    personaLabel: '颜值配色控',
+    targetLinkNo: linkNo,
+    source,
+    steps: [
+      {
+        stage: 'entry',
+        stageLabel: '进房破冰',
+        item: { id: `${id}_s1`, category: '进房破冰', text: firstText, enabled: true },
+      },
+      {
+        stage: 'specs',
+        stageLabel: '材质尺寸',
+        item: { id: `${id}_s2`, category: '材质尺寸', text: `${linkNo}什么材质`, enabled: true },
+      },
+      {
+        stage: 'concerns',
+        stageLabel: '细节顾虑',
+        item: { id: `${id}_s3`, category: '细节顾虑', text: `${linkNo}稳不稳`, enabled: true },
+      },
+      {
+        stage: 'trust',
+        stageLabel: '价格售后',
+        item: { id: `${id}_s4`, category: '价格售后', text: `${linkNo}有运费险吗`, enabled: true },
+      },
+      {
+        stage: 'closing',
+        stageLabel: '拍下收口',
+        item: { id: `${id}_s5`, category: '拍下收口', text: `那拍${linkNo}`, enabled: true },
+      },
+    ],
+  };
+}
+
+describe('store-scoped buyerJourneyScripts persistence & cloud bundle sync', () => {
+  it('normalizeStateBundle preserves and sanitizes buyerJourneyScripts per store', () => {
+    const base = createDefaultStateBundle();
+    const validScriptA = makeJourneyScript('bj_a1', 'A店颜值剧本', '2号', '2号有奶白吗');
+    const validScriptB = makeJourneyScript('bj_b1', 'B店尺寸剧本', '5号', '5号多宽呀', 'local');
+
+    const storeA = {
+      ...createStoreProfile({ id: 'store_a', name: 'A店', isDefault: true, cloneFrom: base }),
+      buyerJourneyScripts: [
+        validScriptA,
+        // Invalid version with empty steps should be filtered out
+        {
+          id: 'bj_invalid_empty',
+          title: '无效剧本',
+          shortLabel: '无效',
+          persona: 'style' as const,
+          personaLabel: '颜值配色控',
+          source: 'ai' as const,
+          steps: [],
+        },
+        // Invalid version with only blank text steps should be filtered out
+        {
+          id: 'bj_invalid_blank',
+          title: '空白步骤剧本',
+          shortLabel: '空白',
+          persona: 'size' as const,
+          personaLabel: '尺寸空间党',
+          source: 'ai' as const,
+          steps: [
+            {
+              stage: 'entry' as const,
+              stageLabel: '进房破冰',
+              item: { id: 'bad_step', category: '破冰', text: '   ', enabled: true },
+            },
+          ],
+        },
+      ],
+    };
+    const storeB = {
+      ...createStoreProfile({ id: 'store_b', name: 'B店', cloneFrom: base }),
+      buyerJourneyScripts: [validScriptB],
+    };
+
+    // Omitting top-level buyerJourneyScripts should sync from the active store (store_a)
+    const { buyerJourneyScripts: _omitTop, ...restBase } = base;
+    const normalized = normalizeStateBundle({
+      ...restBase,
+      stores: [storeA, storeB],
+      activeStoreId: 'store_a',
+    });
+
+    expect(normalized.buyerJourneyScripts).toHaveLength(1);
+    expect(normalized.buyerJourneyScripts?.[0].id).toBe('bj_a1');
+    expect(normalized.stores.find((s) => s.id === 'store_a')?.buyerJourneyScripts).toHaveLength(1);
+    expect(normalized.stores.find((s) => s.id === 'store_b')?.buyerJourneyScripts).toHaveLength(1);
+    expect(normalized.stores.find((s) => s.id === 'store_b')?.buyerJourneyScripts?.[0].id).toBe(
+      'bj_b1',
+    );
+
+    // Omitting buyerJourneyScripts everywhere defaults safely to []
+    const legacyNormalized = normalizeStateBundle({
+      ...restBase,
+      stores: [createStoreProfile({ id: 'store_legacy', name: '旧版店铺', cloneFrom: base })],
+      activeStoreId: 'store_legacy',
+    });
+    expect(legacyNormalized.buyerJourneyScripts).toEqual([]);
+    expect(legacyNormalized.stores[0].buyerJourneyScripts).toEqual([]);
+  });
+
+  it('switching stores via applyStoreToState and syncActiveStoreFromState isolates buyerJourneyScripts per store', () => {
+    const base = createDefaultStateBundle();
+    const scriptA = makeJourneyScript('bj_a', '敬杰专属剧本', '3号', '3号纯实木吗');
+    const scriptB = makeJourneyScript('bj_b', '振林专属剧本', '1号', '1号黑金岩板吗');
+
+    const storeA = createStoreProfile({
+      id: 'store_a',
+      name: '敬杰店铺',
+      isDefault: true,
+      cloneFrom: { ...base, buyerJourneyScripts: [scriptA] },
+    });
+    const storeB = createStoreProfile({
+      id: 'store_b',
+      name: '振林店铺',
+      cloneFrom: { ...base, buyerJourneyScripts: [scriptB] },
+    });
+
+    const initial = normalizeStateBundle({
+      ...base,
+      stores: [storeA, storeB],
+      activeStoreId: 'store_a',
+      buyerJourneyScripts: [scriptA],
+    });
+
+    // Switch to Store B -> Store B receives only Store B scripts, never Store A's
+    const onStoreB = applyStoreToState(initial, 'store_b');
+    expect(onStoreB.activeStoreId).toBe('store_b');
+    expect(onStoreB.buyerJourneyScripts?.map((v) => v.id)).toEqual(['bj_b']);
+
+    // Mutate top-level buyerJourneyScripts on Store B and sync, then switch back to Store A
+    const extraB = makeJourneyScript('bj_b2', '振林新增剧本', '4号', '4号带洞洞板吗');
+    const syncedB = syncActiveStoreFromState({
+      ...onStoreB,
+      buyerJourneyScripts: [scriptB, extraB],
+    });
+    expect(syncedB.stores.find((s) => s.id === 'store_b')?.buyerJourneyScripts).toHaveLength(2);
+    expect(syncedB.stores.find((s) => s.id === 'store_a')?.buyerJourneyScripts?.map((v) => v.id)).toEqual([
+      'bj_a',
+    ]);
+
+    const backToA = applyStoreToState(syncedB, 'store_a');
+    expect(backToA.activeStoreId).toBe('store_a');
+    expect(backToA.buyerJourneyScripts?.map((v) => v.id)).toEqual(['bj_a']);
+    expect(backToA.stores.find((s) => s.id === 'store_b')?.buyerJourneyScripts?.map((v) => v.id)).toEqual([
+      'bj_b',
+      'bj_b2',
+    ]);
+  });
+
+  it('exportConfigBundle + importConfigBundle syncs buyerJourneyScripts in merge/overwrite and preserves legacy bundles', () => {
+    const base = createDefaultStateBundle();
+    const localA = makeJourneyScript('bj_shared', 'A店共享标题', '2号', '旧版A文案');
+    const localOnlyA = makeJourneyScript('bj_local_only', 'A店本地独有剧本', '2号', '本地独有开场');
+    const localB = makeJourneyScript('bj_b_local', 'B店本地剧本', '5号', 'B店旧文案');
+
+    const clientStoreA = {
+      ...createStoreProfile({ id: 'store_a', name: 'A店', isDefault: true, cloneFrom: base }),
+      buyerJourneyScripts: [localA, localOnlyA],
+    };
+    const clientStoreB = {
+      ...createStoreProfile({ id: 'store_b', name: 'B店', cloneFrom: base }),
+      buyerJourneyScripts: [localB],
+    };
+    const clientState = normalizeStateBundle({
+      ...base,
+      stores: [clientStoreA, clientStoreB],
+      activeStoreId: 'store_a',
+      buyerJourneyScripts: [localA, localOnlyA],
+    });
+
+    // Server updates shared script (same id, new text) + adds new script for A, and clears B's scripts
+    const incomingAUpdated = makeJourneyScript('bj_shared', 'A店共享标题', '2号', '服务端新版A文案');
+    const incomingANew = makeJourneyScript('bj_server_new', '服务端新增剧本', '3号', '服务端新开场');
+
+    const serverStoreA = {
+      ...createStoreProfile({ id: 'store_a', name: 'A店', isDefault: true, cloneFrom: base }),
+      buyerJourneyScripts: [incomingAUpdated, incomingANew],
+    };
+    const serverStoreB = {
+      ...createStoreProfile({ id: 'store_b', name: 'B店', cloneFrom: base }),
+      buyerJourneyScripts: [],
+    };
+    const serverState = normalizeStateBundle({
+      ...base,
+      stores: [serverStoreA, serverStoreB],
+      activeStoreId: 'store_a',
+      buyerJourneyScripts: [incomingAUpdated, incomingANew],
+    });
+
+    const exported = exportConfigBundle(serverState, { sections: ['warmups', 'stores'] });
+    expect(exported.data.buyerJourneyScripts).toHaveLength(2);
+    const parsed = parseConfigBundle(JSON.stringify(exported));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    // 1. Merge mode: incoming overwrites matching id/title, keeps unique local scripts
+    const merged = applyConfigBundleImport(clientState, parsed.bundle, { mode: 'merge' });
+    const mergedA = merged.nextState.stores.find((s) => s.id === 'store_a')?.buyerJourneyScripts || [];
+    expect(mergedA.map((s) => s.id)).toEqual(['bj_server_new', 'bj_shared', 'bj_local_only']);
+    expect(mergedA.find((s) => s.id === 'bj_shared')?.steps[0].item.text).toBe('服务端新版A文案');
+    expect(merged.nextState.buyerJourneyScripts?.map((s) => s.id)).toEqual([
+      'bj_server_new',
+      'bj_shared',
+      'bj_local_only',
+    ]);
+    // Store B keeps its local script in merge mode even when server B has []
+    expect(
+      merged.nextState.stores.find((s) => s.id === 'store_b')?.buyerJourneyScripts?.map((s) => s.id),
+    ).toEqual(['bj_b_local']);
+
+    // 2. Overwrite mode: replaces Store A and explicitly clears Store B when incoming has []
+    const overwritten = applyConfigBundleImport(clientState, parsed.bundle, { mode: 'overwrite' });
+    const overA =
+      overwritten.nextState.stores.find((s) => s.id === 'store_a')?.buyerJourneyScripts || [];
+    expect(overA.map((s) => s.id)).toEqual(['bj_shared', 'bj_server_new']);
+    expect(overwritten.nextState.buyerJourneyScripts?.map((s) => s.id)).toEqual([
+      'bj_shared',
+      'bj_server_new',
+    ]);
+    expect(
+      overwritten.nextState.stores.find((s) => s.id === 'store_b')?.buyerJourneyScripts,
+    ).toEqual([]);
+
+    // 3. Legacy payload without buyerJourneyScripts preserves existing scripts in overwrite mode
+    const legacyBundle = structuredClone(parsed.bundle);
+    delete legacyBundle.data.buyerJourneyScripts;
+    legacyBundle.data.stores = legacyBundle.data.stores?.map((s) => {
+      const { buyerJourneyScripts: _drop, ...rest } = s;
+      return rest;
+    });
+    const legacyApplied = applyConfigBundleImport(clientState, legacyBundle, { mode: 'overwrite' });
+    expect(legacyApplied.nextState.buyerJourneyScripts?.map((s) => s.id)).toEqual([
+      'bj_shared',
+      'bj_local_only',
+    ]);
+    expect(
+      legacyApplied.nextState.stores
+        .find((s) => s.id === 'store_a')
+        ?.buyerJourneyScripts?.map((s) => s.id),
+    ).toEqual(['bj_shared', 'bj_local_only']);
+    expect(
+      legacyApplied.nextState.stores
+        .find((s) => s.id === 'store_b')
+        ?.buyerJourneyScripts?.map((s) => s.id),
+    ).toEqual(['bj_b_local']);
+
+    // 4. Warmups-only partial bundle push syncs target store's buyerJourneyScripts cleanly
+    const partialBundle = exportConfigBundle(serverState, { sections: ['warmups'] });
+    expect(partialBundle.data.buyerJourneyScripts).toHaveLength(2);
+    const partialMerged = applyConfigBundleImport(clientState, partialBundle, { mode: 'merge' });
+    expect(partialMerged.nextState.buyerJourneyScripts?.map((s) => s.id)).toEqual([
+      'bj_server_new',
+      'bj_shared',
+      'bj_local_only',
+    ]);
+    const partialOverwritten = applyConfigBundleImport(clientState, partialBundle, {
+      mode: 'overwrite',
+    });
+    expect(partialOverwritten.nextState.buyerJourneyScripts?.map((s) => s.id)).toEqual([
+      'bj_shared',
+      'bj_server_new',
+    ]);
+    // Store B remains untouched by Store A's warmups-only push
+    expect(
+      partialOverwritten.nextState.stores
+        .find((s) => s.id === 'store_b')
+        ?.buyerJourneyScripts?.map((s) => s.id),
+    ).toEqual(['bj_b_local']);
   });
 });

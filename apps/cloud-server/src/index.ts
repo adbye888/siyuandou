@@ -75,6 +75,7 @@ import { AsrPoolManager, type AsrExecutorFn } from './asr-pool.js';
 import { handleAudioAndAsrRoutes } from './audio-routes.js';
 import { AudioSessionsStore } from './audio-sessions-store.js';
 import { signToken, verifyPassword, verifyToken, type CloudTokenClaims } from './auth.js';
+import { generateBuyerJourneyScripts } from './buyer-journey.js';
 import {
   readDeployStatus,
   triggerWebhookDeploy,
@@ -169,6 +170,7 @@ export interface CloudServerOptions {
   deployRestartCommand?: string;
   asrExecutor?: AsrExecutorFn;
   audioChatExecutor?: typeof executeCloudChatCompletion;
+  buyerJourneyChatExecutor?: typeof executeCloudChatCompletion;
 }
 
 interface ConnectedOperatorClient {
@@ -2278,6 +2280,29 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           Number(body.runs) || 3,
         );
         sendJson(res, 200, { ok: true, benchmark });
+        return;
+      }
+
+      if (pathname === '/api/admin/buyer-journey/generate' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const body = await readJsonBody<{
+          storeId?: string;
+          targetLinkNo?: string;
+          versionCount?: number;
+          mode?: 'ai' | 'local';
+          focusTargetLink?: boolean;
+        }>(req);
+        const result = await generateBuyerJourneyScripts({
+          state: store.getTeamRawState().state,
+          storeId: body.storeId,
+          targetLinkNo: body.targetLinkNo,
+          versionCount: body.versionCount,
+          mode: body.mode,
+          focusTargetLink: body.focusTargetLink,
+          chatExecutor: options.buyerJourneyChatExecutor,
+        });
+        sendJson(res, 200, result);
         return;
       }
 

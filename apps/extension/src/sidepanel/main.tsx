@@ -58,6 +58,7 @@ import {
   type CommentItem,
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
+  type ExplainingDetectionResult,
   type ExtensionUpdateInfo,
   type FillResult,
   type KnowledgeDocItem,
@@ -117,6 +118,13 @@ function formatClock(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
+function extractLinkNumber(text: string): string {
+  const s = String(text || '').trim();
+  const m = s.match(/(?:^|[^\d])(\d+)\s*号/);
+  if (m) return m[1];
+  return /^\d+$/.test(s) ? s : '';
+}
+
 function SidePanelApp() {
   const [page, setPage] = useState<PageKey>('workspace');
   const [state, setState] = useState<AssistantStateBundle>(createDefaultStateBundle);
@@ -163,6 +171,18 @@ function SidePanelApp() {
   const [journeyIntervalSec, setJourneyIntervalSec] = useState(15);
   const [loadingWarmup, setLoadingWarmup] = useState(false);
   const [showInPageDrawer, setShowInPageDrawer] = useState(false);
+  const [explainingDetection, setExplainingDetection] = useState<ExplainingDetectionResult | null>(null);
+  const [followExplainingLink, setFollowExplainingLink] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('jjzl_follow_explaining_link_v1') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [scanningCart, setScanningCart] = useState(false);
+  const [usingLocalRegen, setUsingLocalRegen] = useState(false);
+  const prevExplainingSigRef = useRef<string>('');
+  const explainingHydratedRef = useRef(false);
   const lastAlertAtRef = useRef(0);
   const journeySigRef = useRef('');
   const journeyAutoRunningRef = useRef(false);
@@ -306,13 +326,65 @@ function SidePanelApp() {
   };
 
   const explainingLinkNo = useMemo(() => {
+    if (explainingDetection?.linkNo?.trim()) return explainingDetection.linkNo.trim();
+    if (explainingDetection?.linkIndex && explainingDetection.linkIndex > 0) {
+      return `${explainingDetection.linkIndex}号链接`;
+    }
     const prod = liveProducts.find((p) => p.isExplaining);
-    if (prod?.linkNo) return prod.linkNo;
+    if (prod?.linkNo?.trim()) return prod.linkNo.trim();
     if (prod && prod.linkIndex > 0) return `${prod.linkIndex}号链接`;
     return String(liveMetrics?.explainingLinkNo || '').trim();
-  }, [liveProducts, liveMetrics]);
+  }, [explainingDetection, liveProducts, liveMetrics]);
+
+  const explainingTitle = useMemo(
+    () =>
+      explainingDetection?.title?.trim() ||
+      liveProducts.find((p) => p.isExplaining)?.title?.trim() ||
+      '',
+    [explainingDetection, liveProducts],
+  );
+
+  const explainingPriceYuan = useMemo(
+    () =>
+      explainingDetection?.priceYuan ??
+      liveProducts.find((p) => p.isExplaining)?.minPriceYuan,
+    [explainingDetection, liveProducts],
+  );
+
+  const explainingSourceLabel = useMemo(
+    () =>
+      explainingDetection?.sourceLabel ||
+      (liveProducts.some((p) => p.isExplaining) ? '中控台' : ''),
+    [explainingDetection, liveProducts],
+  );
 
   const notify = (msg: string, err = false) => setToast({ msg, err });
+
+  const handleScanYellowCart = async () => {
+    if (scanningCart) return;
+    setScanningCart(true);
+    try {
+      const res = await sendMessage<{
+        ok: boolean;
+        count?: number;
+        explaining?: ExplainingDetectionResult | null;
+        error?: string;
+      }>('SCAN_DOUYIN_YELLOW_CART');
+      if (res?.ok) {
+        if (res.explaining) setExplainingDetection(res.explaining);
+        notify(
+          `已同步小黄车 ${res.count || 0} 款商品${res.explaining?.linkNo ? `，当前讲解：${res.explaining.linkNo}` : ''}`,
+        );
+      } else {
+        notify(
+          res?.error || '未检测到抖音直播间小黄车，请确认当前已打开 live.douyin.com 直播页',
+          true,
+        );
+      }
+    } finally {
+      setScanningCart(false);
+    }
+  };
 
   const handleCloudOverwriteCalibration = async () => {
     setCloudBusy(true);
@@ -415,6 +487,7 @@ function SidePanelApp() {
         autoAiQueueStatus?: AutoAiQueueStatus;
         liveProducts?: LiveConsoleProductItem[];
         liveMetrics?: LiveConsoleMetricsSnapshot | null;
+        explainingDetection?: ExplainingDetectionResult | null;
         autoExplainSnapshot?: AutoExplainUiSnapshot | null;
         audioRecordingState?: ExtensionAudioRecordingState;
       }>('GET_INIT_DATA');
@@ -440,6 +513,7 @@ function SidePanelApp() {
       }
       if (init?.liveProducts) setLiveProducts(init.liveProducts);
       if (init?.liveMetrics) setLiveMetrics(init.liveMetrics);
+      if (init?.explainingDetection) setExplainingDetection(init.explainingDetection);
       if (init?.autoExplainSnapshot) setAutoExplainSnap(init.autoExplainSnapshot);
       if (init?.audioRecordingState) setAudioRecState(init.audioRecordingState);
       if (init?.keepaliveStatus) setKeepaliveStatus(init.keepaliveStatus);
@@ -501,6 +575,8 @@ function SidePanelApp() {
           setLiveProducts(Array.isArray(msg.payload) ? (msg.payload as LiveConsoleProductItem[]) : []);
         } else if (msg.type === 'LIVE_METRICS_UPDATED') {
           setLiveMetrics((msg.payload as LiveConsoleMetricsSnapshot) || null);
+        } else if (msg.type === 'EXPLAINING_PRODUCT_UPDATED') {
+          setExplainingDetection((msg.payload as ExplainingDetectionResult) || null);
         } else if (msg.type === 'AUTO_EXPLAIN_SNAPSHOT') {
           setAutoExplainSnap((msg.payload as AutoExplainUiSnapshot) || null);
         } else if (msg.type === 'AUDIO_RECORDING_STATE') {
@@ -646,7 +722,8 @@ function SidePanelApp() {
   ]);
 
   useEffect(() => {
-    if (!explainingLinkNo) return;
+    const activeLink = followExplainingLink ? explainingLinkNo : '';
+    if (!activeLink) return;
     setWarmupList(
       pickWarmupSuggestions(
         state.warmups,
@@ -654,10 +731,28 @@ function SidePanelApp() {
         recentWarmups,
         3,
         state.idleWarmupConfig.activeWarmupGroup,
-        explainingLinkNo,
+        activeLink,
       ),
     );
-  }, [explainingLinkNo]);
+  }, [explainingLinkNo, followExplainingLink]);
+
+  useEffect(() => {
+    if (!initLoaded) return;
+    const curSig = `${explainingLinkNo}|${explainingTitle}`;
+    if (!explainingHydratedRef.current) {
+      explainingHydratedRef.current = true;
+      prevExplainingSigRef.current = curSig;
+      return;
+    }
+    if (curSig !== prevExplainingSigRef.current) {
+      prevExplainingSigRef.current = curSig;
+      if (followExplainingLink && (explainingLinkNo || explainingTitle)) {
+        notify(
+          `🎯 识别当前讲解：${explainingLinkNo || explainingTitle.slice(0, 14)}${explainingSourceLabel ? `（${explainingSourceLabel}）` : ''}，待发剧本已对齐`,
+        );
+      }
+    }
+  }, [initLoaded, explainingLinkNo, explainingTitle, explainingSourceLabel, followExplainingLink]);
 
   const persistState = async (next: AssistantStateBundle, showMsg?: string) => {
     setState(next);
@@ -1114,6 +1209,22 @@ function SidePanelApp() {
     notify(`已更新第 ${idx + 1} 步待发话术`);
   };
 
+  const computeJourneySig = (
+    srcState: AssistantStateBundle,
+    grp: string,
+    shouldFollow: boolean,
+    effectiveLink: string,
+    title: string,
+  ) => {
+    const savedScripts = Array.isArray(srcState.buyerJourneyScripts)
+      ? srcState.buyerJourneyScripts.filter((v) => v && Array.isArray(v.steps) && v.steps.length > 0)
+      : [];
+    const savedSig = savedScripts
+      .map((s) => `${s.id}:${s.steps.length}:${s.steps[0]?.item?.text?.slice(0, 12) || ''}`)
+      .join(',');
+    return `${srcState.activeStoreId}|${srcState.warmups.length}|${srcState.products.length}|${savedScripts.length}|${savedSig}|${grp}|${shouldFollow ? `${effectiveLink}:${title.slice(0, 16)}` : 'manual'}`;
+  };
+
   const rebuildJourney = (
     srcState: AssistantStateBundle,
     opts?: {
@@ -1121,25 +1232,69 @@ function SidePanelApp() {
       groupOverride?: string;
       linkOverride?: string;
       nextRound?: boolean;
+      forceLocalRegen?: boolean;
+      followOverride?: boolean;
     },
   ) => {
     stopJourneyAutoQueue();
     const used = opts?.usedTexts ?? recentWarmups;
     const grp = opts?.groupOverride ?? srcState.idleWarmupConfig.activeWarmupGroup ?? '';
-    const link = opts?.linkOverride ?? explainingLinkNo;
-    const nextVersions = buildBuyerJourneyVersions(
-      srcState.warmups,
-      srcState.faqs,
-      srcState.products,
-      used,
-      grp,
-      link,
-      6,
-    );
+    const shouldFollow = opts?.followOverride ?? followExplainingLink;
+    const effectiveLink =
+      opts?.linkOverride !== undefined ? opts.linkOverride : shouldFollow ? explainingLinkNo : '';
+    const savedScripts = Array.isArray(srcState.buyerJourneyScripts)
+      ? srcState.buyerJourneyScripts.filter((v) => v && Array.isArray(v.steps) && v.steps.length > 0)
+      : [];
+
+    let nextVersions: BuyerJourneyVersion[];
+    if (savedScripts.length > 0 && !opts?.forceLocalRegen) {
+      setUsingLocalRegen(false);
+      if (effectiveLink) {
+        const targetNum = extractLinkNumber(effectiveLink);
+        const matched = savedScripts.filter((v) => {
+          const vNum = extractLinkNumber(v.targetLinkNo || '');
+          return targetNum
+            ? vNum === targetNum
+            : Boolean(v.targetLinkNo && v.targetLinkNo.trim() === effectiveLink.trim());
+        });
+        if (matched.length > 0) {
+          const matchedSet = new Set(matched);
+          const rest = savedScripts.filter((v) => !matchedSet.has(v));
+          nextVersions = [...matched, ...rest];
+        } else {
+          const targeted = buildBuyerJourneyVersions(
+            srcState.warmups,
+            srcState.faqs,
+            srcState.products,
+            used,
+            grp,
+            effectiveLink,
+            2,
+            { focusPreferredLink: true, preferredProductTitle: explainingTitle },
+          );
+          nextVersions = [...targeted, ...savedScripts];
+        }
+      } else {
+        nextVersions = savedScripts;
+      }
+    } else {
+      setUsingLocalRegen(Boolean(opts?.forceLocalRegen && savedScripts.length > 0));
+      nextVersions = buildBuyerJourneyVersions(
+        srcState.warmups,
+        srcState.faqs,
+        srcState.products,
+        used,
+        grp,
+        effectiveLink,
+        6,
+        { focusPreferredLink: Boolean(effectiveLink), preferredProductTitle: explainingTitle },
+      );
+    }
+
     setJourneyVersions(nextVersions);
     const firstSteps =
       nextVersions[0]?.steps ||
-      buildBuyerJourneySequence(srcState.warmups, srcState.faqs, used, grp, link);
+      buildBuyerJourneySequence(srcState.warmups, srcState.faqs, used, grp, effectiveLink);
     journeyStepsRef.current = firstSteps;
     journeyStepIdxRef.current = 0;
     setActiveVersionIdx(0);
@@ -1149,59 +1304,88 @@ function SidePanelApp() {
     setEditingStepIdx(null);
     setEditingStepText('');
     if (opts?.nextRound) setJourneyRound((r) => r + 1);
-    journeySigRef.current = `${srcState.activeStoreId}|${srcState.warmups.length}|${srcState.products.length}|${grp}|${link}`;
+    journeySigRef.current = computeJourneySig(
+      srcState,
+      grp,
+      shouldFollow,
+      effectiveLink,
+      explainingTitle,
+    );
   };
 
   useEffect(() => {
+    if (journeyAutoRunningRef.current) return;
     const grp = state.idleWarmupConfig.activeWarmupGroup || '';
-    const sig = `${state.activeStoreId}|${state.warmups.length}|${state.products.length}|${grp}|${explainingLinkNo}`;
+    const effectiveLink = followExplainingLink ? explainingLinkNo : '';
+    const sig = computeJourneySig(state, grp, followExplainingLink, effectiveLink, explainingTitle);
     if (journeySteps.length === 0 || journeySigRef.current !== sig) {
-      rebuildJourney(state, { groupOverride: grp, linkOverride: explainingLinkNo });
+      rebuildJourney(state, {
+        groupOverride: grp,
+        linkOverride: effectiveLink,
+        followOverride: followExplainingLink,
+      });
     }
   }, [
     state.activeStoreId,
     state.warmups.length,
     state.products.length,
+    state.buyerJourneyScripts,
     state.idleWarmupConfig.activeWarmupGroup,
+    followExplainingLink,
     explainingLinkNo,
+    explainingTitle,
   ]);
 
   const handleAiWarmup = async (versionCount = 1) => {
     const isJourney = state.idleWarmupConfig.warmupMode !== 'random';
     const reqVersions = isJourney ? Math.max(1, Math.min(4, versionCount)) : 1;
+    const activeLink = followExplainingLink ? explainingLinkNo : '';
     setLoadingWarmup(true);
     const recentTopics = [...new Set(comments.slice(0, 20).flatMap((c) => c.topics))].slice(0, 6);
     const res = await sendMessage<LlmDraftResult>('LLM_WARMUP', {
       recentWarmups,
       recentViewerTopics: recentTopics,
       journeyMode: isJourney,
-      targetLinkNo: explainingLinkNo || undefined,
+      targetLinkNo: activeLink || undefined,
       versionCount: reqVersions,
     });
     setLoadingWarmup(false);
     if (res?.ok && res.replies.length > 0) {
       if (isJourney) {
         stopJourneyAutoQueue();
+        const grp = state.idleWarmupConfig.activeWarmupGroup || '';
         if (res.journeyVersions && res.journeyVersions.length > 0) {
           setJourneyVersions(res.journeyVersions);
           applyJourneyVersion(res.journeyVersions, 0);
-          journeySigRef.current = `${state.activeStoreId}|${state.warmups.length}|${state.products.length}|${state.idleWarmupConfig.activeWarmupGroup || ''}|${explainingLinkNo}`;
+          journeySigRef.current = computeJourneySig(
+            state,
+            grp,
+            followExplainingLink,
+            activeLink,
+            explainingTitle,
+          );
           notify(`AI 已针对主推热门款生成 ${res.journeyVersions.length} 套不同人设连贯剧本 (${res.ttftMs ?? res.latencyMs}ms)`);
         } else {
           const nextSteps = wrapAiRepliesAsBuyerJourney(res.replies);
           const aiVer: BuyerJourneyVersion = {
             id: `ai_single_${Date.now()}`,
-            title: `AI 剧本（${explainingLinkNo || '主推款'}）`,
-            shortLabel: `AI1 ${explainingLinkNo || '主推'}`,
+            title: `AI 剧本（${activeLink || '主推款'}）`,
+            shortLabel: `AI1 ${activeLink || '主推'}`,
             persona: 'style',
             personaLabel: 'AI 定制',
-            targetLinkNo: explainingLinkNo || undefined,
+            targetLinkNo: activeLink || undefined,
             source: 'ai',
             steps: nextSteps,
           };
           setJourneyVersions([aiVer]);
           applyJourneyVersion([aiVer], 0);
-          journeySigRef.current = `${state.activeStoreId}|${state.warmups.length}|${state.products.length}|${state.idleWarmupConfig.activeWarmupGroup || ''}|${explainingLinkNo}`;
+          journeySigRef.current = computeJourneySig(
+            state,
+            grp,
+            followExplainingLink,
+            activeLink,
+            explainingTitle,
+          );
           notify(`AI 已生成 ${nextSteps.length} 步连贯新买家剧本 (${res.ttftMs ?? res.latencyMs}ms)`);
         }
       } else {
@@ -2843,8 +3027,10 @@ function SidePanelApp() {
                     ? `第 ${journeyRound} 位新买家 · 步骤 ${Math.min(journeyStepIdx + 1, Math.max(1, journeySteps.length))}/${journeySteps.length}`
                     : `推荐暖场 (${activeWarmupGroup || '全部'})`}
                 </strong>
-                {explainingLinkNo && (
-                  <span className="sp-explaining-pill">🎙️ 讲解中 {explainingLinkNo}</span>
+                {(state.buyerJourneyScripts?.length || 0) > 0 && (
+                  <span className="sp-tag" style={{ fontSize: 10.5 }}>
+                    ☁️ 云端剧本 {state.buyerJourneyScripts!.length} 套
+                  </span>
                 )}
               </div>
               <div className="sp-row wrap">
@@ -2880,12 +3066,29 @@ function SidePanelApp() {
                           ...recentWarmups,
                         ].slice(0, 40);
                         setRecentWarmups(used);
-                        rebuildJourney(state, { usedTexts: used, nextRound: true });
+                        rebuildJourney(state, {
+                          usedTexts: used,
+                          nextRound: true,
+                          forceLocalRegen: true,
+                        });
                         notify('已针对主推热门款重新生成 6 套不同人设剧本');
                       }}
                     >
                       换6套版本
                     </button>
+                    {(state.buyerJourneyScripts?.length || 0) > 0 && usingLocalRegen && (
+                      <button
+                        type="button"
+                        className="sp-btn xs"
+                        title="切回云端同步保存的多套买家剧本"
+                        onClick={() => {
+                          rebuildJourney(state, { nextRound: false, forceLocalRegen: false });
+                          notify('已切回云端同步剧本');
+                        }}
+                      >
+                        用云端剧本
+                      </button>
+                    )}
                     <button
                       className="sp-btn xs amber"
                       disabled={loadingWarmup}
@@ -2936,6 +3139,68 @@ function SidePanelApp() {
                       {loadingWarmup ? '生成中...' : 'AI 出题'}
                     </button>
                   </>
+                )}
+              </div>
+            </div>
+
+            <div className="sp-between" style={{ flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+              <div className="sp-row wrap" style={{ gap: 6 }}>
+                {explainingLinkNo || explainingTitle ? (
+                  <span
+                    className="sp-explaining-pill"
+                    title={[
+                      explainingLinkNo,
+                      explainingTitle,
+                      explainingPriceYuan ? `¥${explainingPriceYuan}` : '',
+                      explainingSourceLabel ? `来源：${explainingSourceLabel}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  >
+                    🎯 讲解中 {explainingLinkNo || explainingTitle.slice(0, 14)}
+                    {explainingPriceYuan ? ` ¥${explainingPriceYuan}` : ''}
+                    {explainingSourceLabel ? ` · ${explainingSourceLabel}` : ''}
+                  </span>
+                ) : roomStatus.pageMode !== 'live_control' ? (
+                  <span className="sp-muted" style={{ fontSize: 10.5 }}>
+                    🎯 等待识别小黄车/口播讲解款
+                  </span>
+                ) : null}
+              </div>
+              <div className="sp-row wrap" style={{ gap: 6 }}>
+                <label
+                  className="sp-row sp-muted"
+                  style={{ fontSize: 10.5, gap: 3, cursor: 'pointer' }}
+                  title="开启后，识别到直播间当前讲解款时自动将待发剧本对齐到对应链接"
+                >
+                  <input
+                    type="checkbox"
+                    checked={followExplainingLink}
+                    onChange={(e) => {
+                      const nextFollow = e.target.checked;
+                      setFollowExplainingLink(nextFollow);
+                      try {
+                        window.localStorage.setItem(
+                          'jjzl_follow_explaining_link_v1',
+                          nextFollow ? '1' : '0',
+                        );
+                      } catch {
+                        // ignore storage errors
+                      }
+                    }}
+                  />
+                  跟随讲解款
+                </label>
+                {roomStatus.pageMode !== 'live_control' && (
+                  <button
+                    type="button"
+                    className="sp-btn xs"
+                    disabled={scanningCart}
+                    title="一键读取当前抖音直播间全部小黄车链接编号，精准对齐讲解款"
+                    onClick={() => void handleScanYellowCart()}
+                  >
+                    {scanningCart ? '扫描中...' : '扫小黄车'}
+                  </button>
                 )}
               </div>
             </div>

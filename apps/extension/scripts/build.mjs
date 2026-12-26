@@ -80,6 +80,18 @@ async function main() {
     minify: false,
   });
 
+  // 2c. Bundle Main-World React bridge for Douyin live room yellow cart & popcard
+  await esbuild({
+    entryPoints: [resolve(rootDir, 'src/content/douyin-ecom-page-bridge.ts')],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: 'chrome120',
+    outfile: resolve(distDir, 'douyin-ecom-page-bridge.js'),
+    sourcemap: false,
+    minify: false,
+  });
+
   // 3. Bundle Background Service Worker as ESM
   await esbuild({
     entryPoints: [resolve(rootDir, 'src/background/service-worker.ts')],

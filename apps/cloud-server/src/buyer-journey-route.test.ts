@@ -1,0 +1,257 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { BuyerJourneyVersion } from '@douyin-assistant/shared';
+import { createCloudServer } from './index.js';
+import type { CloudChatExecutionResult } from './llm-executor.js';
+
+const cleanupDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of cleanupDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function rawJsonRequest<T>(
+  url: string,
+  options: RequestInit & { token?: string } = {},
+): Promise<{ status: number; data: T }> {
+  const { token, ...init } = options;
+  const resp = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init.headers || {}),
+    },
+  });
+  return {
+    status: resp.status,
+    data: (await resp.json()) as T,
+  };
+}
+
+describe('POST /api/admin/buyer-journey/generate', () => {
+  it('enforces admin auth, generates local scripts, handles missing API key fallback, and parses mocked AI versions', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-bj-route-'));
+    cleanupDirs.push(tempRoot);
+
+    let mockMode: 'success' | 'fail' = 'success';
+    const mockChatExecutor = async (): Promise<CloudChatExecutionResult> => {
+      if (mockMode === 'fail') {
+        return {
+          ok: false,
+          status: 502,
+          latencyMs: 32,
+          thinkingEnabled: false,
+          streamed: false,
+          url: 'https://mock.llm.local/v1/chat/completions',
+          rawText: '',
+          error: 'HTTP 502: Bad Gateway',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        latencyMs: 145,
+        thinkingEnabled: false,
+        streamed: false,
+        url: 'https://mock.llm.local/v1/chat/completions',
+        rawText: JSON.stringify({
+          versions: [
+            {
+              title: '颜值配色控·2号',
+              persona: 'style',
+              targetLinkNo: '2号',
+              replies: [
+                '2号还有奶白吗',
+                '2号岩板看下质感',
+                '2号放卧室显乱吗',
+                '2号券后多少包邮吗',
+                '那我先拍2号奶白',
+              ],
+            },
+            {
+              title: '材质承重控·2号',
+              persona: 'quality',
+              targetLinkNo: '2号',
+              replies: [
+                '2号拉近看下做工',
+                '2号不锈钢多厚呀',
+                '挂冬衣会摇晃吗',
+                '破损包赔几年质保',
+                '行拍2号顶配款',
+              ],
+            },
+          ],
+        }),
+      };
+    };
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'cloud-data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-123456',
+      adminPassword: 'admin-test-pass',
+      buyerJourneyChatExecutor: mockChatExecutor,
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Unauthenticated -> 401
+      const unauth = await rawJsonRequest<{ ok: boolean }>(`${base}/api/admin/buyer-journey/generate`, {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'local' }),
+      });
+      expect(unauth.status).toBe(401);
+      expect(unauth.data.ok).toBe(false);
+
+      // Login as admin and create an operator user
+      const adminLogin = await rawJsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      expect(adminLogin.data.ok).toBe(true);
+      const adminToken = adminLogin.data.token;
+
+      await rawJsonRequest(`${base}/api/admin/users`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          username: 'op1',
+          password: 'op1password',
+          displayName: '运营1',
+          role: 'operator',
+        }),
+      });
+      const opLogin = await rawJsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'op1', password: 'op1password' }),
+      });
+      const opForbidden = await rawJsonRequest<{ ok: boolean }>(`${base}/api/admin/buyer-journey/generate`, {
+        method: 'POST',
+        token: opLogin.data.token,
+        body: JSON.stringify({ mode: 'local' }),
+      });
+      expect(opForbidden.status).toBe(403);
+      expect(opForbidden.data.ok).toBe(false);
+
+      // 2. Local mode -> 6 distinct versions anchored to 2号链接
+      const localRes = await rawJsonRequest<{
+        ok: boolean;
+        source?: string;
+        versions?: BuyerJourneyVersion[];
+      }>(`${base}/api/admin/buyer-journey/generate`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          mode: 'local',
+          targetLinkNo: '2号链接',
+          versionCount: 6,
+          focusTargetLink: true,
+        }),
+      });
+      expect(localRes.status).toBe(200);
+      expect(localRes.data.ok).toBe(true);
+      expect(localRes.data.source).toBe('local');
+      expect(localRes.data.versions).toHaveLength(6);
+      expect(localRes.data.versions?.[0].steps.length).toBe(5);
+      expect(localRes.data.versions?.[0].targetLinkNo).toBe('2号');
+
+      // 3. AI mode without API key -> ok: false + fallbackVersions
+      const noKeyRes = await rawJsonRequest<{
+        ok: boolean;
+        error?: string;
+        fallbackVersions?: BuyerJourneyVersion[];
+      }>(`${base}/api/admin/buyer-journey/generate`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          mode: 'ai',
+          targetLinkNo: '2号链接',
+          versionCount: 3,
+        }),
+      });
+      expect(noKeyRes.status).toBe(200);
+      expect(noKeyRes.data.ok).toBe(false);
+      expect(noKeyRes.data.error).toContain('API Key');
+      expect(noKeyRes.data.fallbackVersions).toHaveLength(3);
+
+      // Configure API key in team config
+      const teamState = app.store.getTeamRawState().state;
+      app.store.updateTeamRawState(
+        {
+          state: {
+            ...teamState,
+            llmConfig: {
+              ...teamState.llmConfig,
+              baseUrl: 'https://mock.llm.local/v1',
+              model: 'mock-fast-model',
+              apiKey: 'sk-mock-123456',
+            },
+          },
+        },
+        'test',
+      );
+
+      // 4. AI mode with mocked chatExecutor success
+      mockMode = 'success';
+      const aiRes = await rawJsonRequest<{
+        ok: boolean;
+        source?: string;
+        model?: string;
+        latencyMs?: number;
+        versions?: BuyerJourneyVersion[];
+      }>(`${base}/api/admin/buyer-journey/generate`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          mode: 'ai',
+          targetLinkNo: '2号链接',
+          versionCount: 3,
+        }),
+      });
+      expect(aiRes.status).toBe(200);
+      expect(aiRes.data.ok).toBe(true);
+      expect(aiRes.data.source).toBe('ai');
+      expect(aiRes.data.model).toBe('mock-fast-model');
+      expect(aiRes.data.latencyMs).toBe(145);
+      expect(aiRes.data.versions).toHaveLength(2);
+      expect(aiRes.data.versions?.[0].steps.map((s) => s.item.text)).toEqual([
+        '2号还有奶白吗',
+        '2号岩板看下质感',
+        '2号放卧室显乱吗',
+        '2号券后多少包邮吗',
+        '那我先拍2号奶白',
+      ]);
+
+      // 5. AI mode failure -> ok: false + fallbackVersions
+      mockMode = 'fail';
+      const aiFailRes = await rawJsonRequest<{
+        ok: boolean;
+        error?: string;
+        fallbackVersions?: BuyerJourneyVersion[];
+      }>(`${base}/api/admin/buyer-journey/generate`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          mode: 'ai',
+          targetLinkNo: '2号链接',
+          versionCount: 3,
+        }),
+      });
+      expect(aiFailRes.status).toBe(200);
+      expect(aiFailRes.data.ok).toBe(false);
+      expect(aiFailRes.data.error).toContain('HTTP 502');
+      expect(aiFailRes.data.fallbackVersions).toHaveLength(3);
+    } finally {
+      await app.close();
+    }
+  });
+});

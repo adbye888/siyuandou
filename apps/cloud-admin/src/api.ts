@@ -14,6 +14,7 @@ import type {
   AudioScriptShortcutSuggestion,
   AudioSessionRecord,
   AudioSessionSummary,
+  BuyerJourneyVersion,
   CloudAiAnalysisJob,
   CloudAiAnalysisResult,
   CloudDeployStatus,
@@ -913,5 +914,25 @@ export const cloudAdminApi = {
     }>('/api/admin/asr/routing', {
       method: 'PUT',
       body: JSON.stringify(patch),
+    }),
+
+  generateBuyerJourneyScripts: (payload: {
+    storeId?: string;
+    targetLinkNo?: string;
+    versionCount?: number;
+    mode?: 'ai' | 'local';
+    focusTargetLink?: boolean;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      versions?: BuyerJourneyVersion[];
+      fallbackVersions?: BuyerJourneyVersion[];
+      source?: 'ai' | 'local';
+      model?: string;
+      latencyMs?: number;
+      error?: string;
+    }>('/api/admin/buyer-journey/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };

@@ -7,6 +7,7 @@ import {
   mergeKeepalivePromptKeywords,
   normalizeStateBundle,
   sanitizeAiMemories,
+  sanitizeBuyerJourneyScripts,
 } from './presets.js';
 import type {
   AssistantStateBundle,
@@ -247,6 +248,7 @@ export function exportConfigBundle(
         break;
       case 'warmups':
         data.warmups = cloneJson(normalized.warmups);
+        data.buyerJourneyScripts = cloneJson(normalized.buyerJourneyScripts || []);
         break;
       case 'scripts':
         data.scripts = cloneJson(normalized.scripts);
@@ -303,7 +305,9 @@ function detectSectionsFromData(data: ConfigBundleData): ConfigBundleSectionKey[
   if (Array.isArray(data.faqs)) found.push('faqs');
   if (Array.isArray(data.products)) found.push('products');
   if (Array.isArray(data.knowledgeDocs)) found.push('knowledgeDocs');
-  if (Array.isArray(data.warmups)) found.push('warmups');
+  if (Array.isArray(data.warmups) || Array.isArray(data.buyerJourneyScripts)) {
+    found.push('warmups');
+  }
   if (Array.isArray(data.scripts)) found.push('scripts');
   if (Array.isArray(data.reminders)) found.push('reminders');
   if (data.filterConfig) found.push('filterConfig');
@@ -419,6 +423,9 @@ export function parseConfigBundle(
   if (Array.isArray(obj.products)) dataObj.products = obj.products as ProductItem[];
   if (Array.isArray(obj.knowledgeDocs)) dataObj.knowledgeDocs = obj.knowledgeDocs as KnowledgeDocItem[];
   if (Array.isArray(obj.warmups)) dataObj.warmups = obj.warmups as WarmupTopicItem[];
+  if (Array.isArray(obj.buyerJourneyScripts)) {
+    dataObj.buyerJourneyScripts = sanitizeBuyerJourneyScripts(obj.buyerJourneyScripts);
+  }
   if (Array.isArray(obj.scripts)) dataObj.scripts = obj.scripts as QuickScriptItem[];
   if (Array.isArray(obj.reminders)) dataObj.reminders = obj.reminders as ReminderRule[];
   if (obj.filterConfig && typeof obj.filterConfig === 'object') {
@@ -773,6 +780,13 @@ function mergeSingleStore(
     ? mergeArrayByKey(existing.warmups || [], incoming.warmups || [], (x) => normalizeText(x.text))
         .merged
     : existing.warmups;
+  const buyerJourneyScripts = has('warmups')
+    ? mergeArrayByKey(
+        sanitizeBuyerJourneyScripts(existing.buyerJourneyScripts),
+        sanitizeBuyerJourneyScripts(incoming.buyerJourneyScripts),
+        (x) => normalizeText(x.title),
+      ).merged
+    : existing.buyerJourneyScripts;
   const reminders = has('reminders')
     ? mergeArrayByKey(
         existing.reminders || [],
@@ -833,6 +847,7 @@ function mergeSingleStore(
       knowledgeDocs,
       scripts,
       warmups,
+      buyerJourneyScripts,
       reminders,
       filterConfig,
       idleWarmupConfig,
@@ -874,6 +889,10 @@ function overwriteStoreScopedFields(
       : existing.knowledgeDocs,
     scripts: scopedFilter.has('scripts') ? cloneJson(incoming.scripts || []) : existing.scripts,
     warmups: scopedFilter.has('warmups') ? cloneJson(incoming.warmups || []) : existing.warmups,
+    buyerJourneyScripts:
+      scopedFilter.has('warmups') && Array.isArray(incoming.buyerJourneyScripts)
+        ? sanitizeBuyerJourneyScripts(incoming.buyerJourneyScripts)
+        : existing.buyerJourneyScripts,
     reminders: scopedFilter.has('reminders')
       ? cloneJson(incoming.reminders || [])
       : existing.reminders,
@@ -1159,6 +1178,11 @@ export function applyConfigBundleImport(
         const existingCount = base.warmups.length;
         if (mode === 'overwrite') {
           base.warmups = cloneJson(inc);
+          if (Array.isArray(bundle.data.buyerJourneyScripts)) {
+            base.buyerJourneyScripts = sanitizeBuyerJourneyScripts(
+              bundle.data.buyerJourneyScripts,
+            );
+          }
           previews.push({
             section,
             label,
@@ -1172,6 +1196,13 @@ export function applyConfigBundleImport(
         } else {
           const res = mergeArrayByKey(base.warmups, inc, (x) => normalizeText(x.text));
           base.warmups = res.merged;
+          if (Array.isArray(bundle.data.buyerJourneyScripts)) {
+            base.buyerJourneyScripts = mergeArrayByKey(
+              sanitizeBuyerJourneyScripts(base.buyerJourneyScripts),
+              sanitizeBuyerJourneyScripts(bundle.data.buyerJourneyScripts),
+              (x) => normalizeText(x.title),
+            ).merged;
+          }
           previews.push({
             section,
             label,
@@ -1419,7 +1450,21 @@ export function applyConfigBundleImport(
           scopedFilter.size < STORE_SCOPED_SECTIONS.size;
 
         if (mode === 'overwrite' && !isPartialScopedOverwrite) {
-          base.stores = cloneJson(incStores);
+          const prevStores = base.stores;
+          base.stores = incStores.map((incStore) => {
+            const cloned = cloneJson(incStore);
+            if (cloned.buyerJourneyScripts === undefined) {
+              const prevMatch = prevStores.find(
+                (s) =>
+                  s.id === cloned.id ||
+                  normalizeText(s.name) === normalizeText(cloned.name),
+              );
+              if (prevMatch?.buyerJourneyScripts !== undefined) {
+                cloned.buyerJourneyScripts = cloneJson(prevMatch.buyerJourneyScripts);
+              }
+            }
+            return cloned;
+          });
           const preserved =
             (prevActive && base.stores.find((s) => s.id === prevActive.id)) ||
             (prevActive &&
@@ -1501,6 +1546,7 @@ export function applyConfigBundleImport(
           base.knowledgeDocs = cloneJson(activeStore.knowledgeDocs);
           base.scripts = cloneJson(activeStore.scripts);
           base.warmups = cloneJson(activeStore.warmups);
+          base.buyerJourneyScripts = cloneJson(activeStore.buyerJourneyScripts || []);
           base.reminders = cloneJson(activeStore.reminders);
           base.idleWarmupConfig = cloneJson(activeStore.idleWarmupConfig);
           base.filterConfig = cloneJson(activeStore.filterConfig);
