@@ -89,6 +89,12 @@ import {
 } from '../background/audio-recording-controller.js';
 import { AudioRecorderCard } from './AudioRecorderCard.js';
 import { AutoExplainPanel } from './AutoExplainPanel.js';
+import {
+  buildStepStatusesFromSent,
+  normalizeWarmupKey,
+  pickBestVersionAndProgress,
+  shouldDeferAutoLinkSwitch,
+} from './journey-progress.js';
 import './sidepanel.css';
 
 type PageKey = 'workspace' | 'topics' | 'settings';
@@ -181,6 +187,10 @@ function SidePanelApp() {
   });
   const [scanningCart, setScanningCart] = useState(false);
   const [usingLocalRegen, setUsingLocalRegen] = useState(false);
+  const [pendingExplainingSwitch, setPendingExplainingSwitch] = useState<{
+    linkNo: string;
+    title: string;
+  } | null>(null);
   const prevExplainingSigRef = useRef<string>('');
   const explainingHydratedRef = useRef(false);
   const lastAlertAtRef = useRef(0);
@@ -189,9 +199,25 @@ function SidePanelApp() {
   const journeyTimerRef = useRef<number | null>(null);
   const journeyStepsRef = useRef<BuyerJourneyStep[]>([]);
   const journeyStepIdxRef = useRef(0);
+  const journeyStatusesRef = useRef<
+    Record<
+      number,
+      { status: 'pending' | 'prefilling' | 'prefilled' | 'sending' | 'sent' | 'failed'; note?: string }
+    >
+  >({});
+  const editingStepIdxRef = useRef<number | null>(null);
+  const sentWarmupNormsRef = useRef<Set<string>>(new Set());
+  const versionsByLinkKeyRef = useRef<
+    Map<string, { versions: BuyerJourneyVersion[]; activeIdx: number }>
+  >(new Map());
+  const activeJourneyLinkKeyRef = useRef<string>('');
+  const activeJourneyCacheKeyRef = useRef<string>('');
+  const lastStoreContentSigRef = useRef<string>('');
   const autoSendFlagRef = useRef(false);
   const journeyIntervalRef = useRef(15);
   const stateRef = useRef(state);
+  journeyStatusesRef.current = journeyStatuses;
+  editingStepIdxRef.current = editingStepIdx;
 
   // Warmup add & edit
   const [newWarmupCat, setNewWarmupCat] = useState('暖场引导');
@@ -679,7 +705,11 @@ function SidePanelApp() {
             fillRes.method !== 'skipped-not-empty'
           ) {
             setLastInteractionAt(Date.now());
-            setRecentWarmups((prev) => [firstText, ...prev].slice(0, 20));
+            setRecentWarmups((prev) => [firstText, ...prev].slice(0, 120));
+            const firstNorm = normalizeWarmupKey(firstText);
+            if (!cfg.autoSendAfterPrefill && firstNorm) {
+              sentWarmupNormsRef.current.add(firstNorm);
+            }
             if (cfg.autoSendAfterPrefill) {
               await new Promise((r) => window.setTimeout(r, 260));
               const sendRes = await sendMessage<{ ok: boolean; sent: boolean; message: string }>(
@@ -687,6 +717,7 @@ function SidePanelApp() {
                 { text: firstText },
               );
               if (sendRes?.sent) {
+                if (firstNorm) sentWarmupNormsRef.current.add(firstNorm);
                 notify(`已自动预填并发送暖场：${firstText}`);
               } else {
                 notify(sendRes?.message || '自动发送未成功，请手动确认', true);
@@ -735,24 +766,6 @@ function SidePanelApp() {
       ),
     );
   }, [explainingLinkNo, followExplainingLink]);
-
-  useEffect(() => {
-    if (!initLoaded) return;
-    const curSig = `${explainingLinkNo}|${explainingTitle}`;
-    if (!explainingHydratedRef.current) {
-      explainingHydratedRef.current = true;
-      prevExplainingSigRef.current = curSig;
-      return;
-    }
-    if (curSig !== prevExplainingSigRef.current) {
-      prevExplainingSigRef.current = curSig;
-      if (followExplainingLink && (explainingLinkNo || explainingTitle)) {
-        notify(
-          `🎯 识别当前讲解：${explainingLinkNo || explainingTitle.slice(0, 14)}${explainingSourceLabel ? `（${explainingSourceLabel}）` : ''}，待发剧本已对齐`,
-        );
-      }
-    }
-  }, [initLoaded, explainingLinkNo, explainingTitle, explainingSourceLabel, followExplainingLink]);
 
   const persistState = async (next: AssistantStateBundle, showMsg?: string) => {
     setState(next);
@@ -942,6 +955,11 @@ function SidePanelApp() {
     });
     if (res?.ok) {
       setLastInteractionAt(Date.now());
+      if (source === 'warmup') {
+        const norm = normalizeWarmupKey(text);
+        if (norm) sentWarmupNormsRef.current.add(norm);
+        setRecentWarmups((prev) => [text, ...prev].slice(0, 120));
+      }
       if (commentId) setFilledReplies((prev) => ({ ...prev, [commentId]: text }));
       if (
         source === 'composer' &&
@@ -1073,17 +1091,20 @@ function SidePanelApp() {
     }
 
     setLastInteractionAt(Date.now());
-    setRecentWarmups((prev) => [text, ...prev].slice(0, 20));
+    setRecentWarmups((prev) => [text, ...prev].slice(0, 120));
+    const prefilledStatus = { status: 'prefilled' as const, note: '预填成功' };
+    journeyStatusesRef.current = { ...journeyStatusesRef.current, [idx]: prefilledStatus };
     setJourneyStatuses((prev) => ({
       ...prev,
-      [idx]: { status: 'prefilled', note: '预填成功' },
+      [idx]: prefilledStatus,
     }));
 
     if (!allowAutoSend) {
-      if (idx + 1 < journeyStepsRef.current.length) {
-        journeyStepIdxRef.current = idx + 1;
-        setJourneyStepIdx(idx + 1);
-      }
+      const norm = normalizeWarmupKey(text);
+      if (norm) sentWarmupNormsRef.current.add(norm);
+      const nextIdx = Math.min(idx + 1, journeyStepsRef.current.length);
+      journeyStepIdxRef.current = nextIdx;
+      setJourneyStepIdx(nextIdx);
       notify(`已预填第 ${idx + 1} 步（未开启自动发送）`);
       return true;
     }
@@ -1096,14 +1117,20 @@ function SidePanelApp() {
     );
     if (!sendRes?.sent) {
       const msg = sendRes?.message || '未检测到发送成功，已暂停';
-      setJourneyStatuses((prev) => ({ ...prev, [idx]: { status: 'failed', note: msg } }));
+      const failedStatus = { status: 'failed' as const, note: msg };
+      journeyStatusesRef.current = { ...journeyStatusesRef.current, [idx]: failedStatus };
+      setJourneyStatuses((prev) => ({ ...prev, [idx]: failedStatus }));
       stopJourneyAutoQueue();
       notify(msg, true);
       return false;
     }
 
     setLastInteractionAt(Date.now());
-    setJourneyStatuses((prev) => ({ ...prev, [idx]: { status: 'sent', note: '已发出' } }));
+    const norm = normalizeWarmupKey(text);
+    if (norm) sentWarmupNormsRef.current.add(norm);
+    const sentStatus = { status: 'sent' as const, note: '已发出' };
+    journeyStatusesRef.current = { ...journeyStatusesRef.current, [idx]: sentStatus };
+    setJourneyStatuses((prev) => ({ ...prev, [idx]: sentStatus }));
     const total = journeyStepsRef.current.length;
     const isLastStep = idx + 1 >= total;
     const nextIdx = isLastStep ? total : idx + 1;
@@ -1176,13 +1203,21 @@ function SidePanelApp() {
     stopJourneyAutoQueue();
     setActiveVersionIdx(safeIdx);
     const nextSteps = target ? target.steps : [];
+    const progress = buildStepStatusesFromSent(nextSteps, sentWarmupNormsRef.current);
     journeyStepsRef.current = nextSteps;
-    journeyStepIdxRef.current = 0;
+    journeyStepIdxRef.current = progress.nextUnsentIdx;
+    journeyStatusesRef.current = progress.statuses;
     setJourneySteps(nextSteps);
-    setJourneyStepIdx(0);
-    setJourneyStatuses({});
+    setJourneyStepIdx(progress.nextUnsentIdx);
+    setJourneyStatuses(progress.statuses);
     setEditingStepIdx(null);
     setEditingStepText('');
+    if (activeJourneyCacheKeyRef.current) {
+      versionsByLinkKeyRef.current.set(activeJourneyCacheKeyRef.current, {
+        versions,
+        activeIdx: safeIdx,
+      });
+    }
   };
 
   const saveEditedJourneyStep = (idx: number) => {
@@ -1196,17 +1231,53 @@ function SidePanelApp() {
     );
     journeyStepsRef.current = nextSteps;
     setJourneySteps(nextSteps);
-    setJourneyVersions((prev) =>
-      prev.map((v, vIdx) => (vIdx === activeVersionIdx ? { ...v, steps: nextSteps } : v)),
-    );
+    setJourneyVersions((prev) => {
+      const updated = prev.map((v, vIdx) =>
+        vIdx === activeVersionIdx ? { ...v, steps: nextSteps } : v,
+      );
+      if (activeJourneyCacheKeyRef.current) {
+        versionsByLinkKeyRef.current.set(activeJourneyCacheKeyRef.current, {
+          versions: updated,
+          activeIdx: activeVersionIdx,
+        });
+      }
+      return updated;
+    });
     setJourneyStatuses((prev) => {
       const next = { ...prev };
       delete next[idx];
+      journeyStatusesRef.current = next;
       return next;
     });
     setEditingStepIdx(null);
     setEditingStepText('');
     notify(`已更新第 ${idx + 1} 步待发话术`);
+  };
+
+  const computeStoreContentSig = (srcState: AssistantStateBundle, grp: string) => {
+    const savedScripts = Array.isArray(srcState.buyerJourneyScripts)
+      ? srcState.buyerJourneyScripts.filter(
+          (v) => v && Array.isArray(v.steps) && v.steps.length > 0,
+        )
+      : [];
+    const savedSig = savedScripts
+      .map((s) => `${s.id}:${s.steps.length}:${s.steps[0]?.item?.text?.slice(0, 12) || ''}`)
+      .join(',');
+    return `${srcState.activeStoreId}|${srcState.warmups.length}|${srcState.products.length}|${savedScripts.length}|${savedSig}|${grp}`;
+  };
+
+  const resolveJourneyLinkKey = (
+    shouldFollow: boolean,
+    effectiveLink: string,
+    title: string,
+  ): string => {
+    if (!shouldFollow) return 'manual';
+    const trimmedLink = effectiveLink.trim();
+    if (trimmedLink) {
+      const num = extractLinkNumber(trimmedLink);
+      return num ? `${num}号` : trimmedLink;
+    }
+    return title.trim().slice(0, 16);
   };
 
   const computeJourneySig = (
@@ -1215,15 +1286,8 @@ function SidePanelApp() {
     shouldFollow: boolean,
     effectiveLink: string,
     title: string,
-  ) => {
-    const savedScripts = Array.isArray(srcState.buyerJourneyScripts)
-      ? srcState.buyerJourneyScripts.filter((v) => v && Array.isArray(v.steps) && v.steps.length > 0)
-      : [];
-    const savedSig = savedScripts
-      .map((s) => `${s.id}:${s.steps.length}:${s.steps[0]?.item?.text?.slice(0, 12) || ''}`)
-      .join(',');
-    return `${srcState.activeStoreId}|${srcState.warmups.length}|${srcState.products.length}|${savedScripts.length}|${savedSig}|${grp}|${shouldFollow ? `${effectiveLink}:${title.slice(0, 16)}` : 'manual'}`;
-  };
+  ) =>
+    `${computeStoreContentSig(srcState, grp)}|${resolveJourneyLinkKey(shouldFollow, effectiveLink, title)}`;
 
   const rebuildJourney = (
     srcState: AssistantStateBundle,
@@ -1231,101 +1295,246 @@ function SidePanelApp() {
       usedTexts?: string[];
       groupOverride?: string;
       linkOverride?: string;
+      titleOverride?: string;
       nextRound?: boolean;
       forceLocalRegen?: boolean;
       followOverride?: boolean;
+      preserveCache?: boolean;
     },
   ) => {
     stopJourneyAutoQueue();
-    const used = opts?.usedTexts ?? recentWarmups;
     const grp = opts?.groupOverride ?? srcState.idleWarmupConfig.activeWarmupGroup ?? '';
     const shouldFollow = opts?.followOverride ?? followExplainingLink;
     const effectiveLink =
       opts?.linkOverride !== undefined ? opts.linkOverride : shouldFollow ? explainingLinkNo : '';
+    const effectiveTitle =
+      opts?.titleOverride !== undefined ? opts.titleOverride : explainingTitle;
+    const storeContentSig = computeStoreContentSig(srcState, grp);
+    const linkKey = resolveJourneyLinkKey(shouldFollow, effectiveLink, effectiveTitle);
+    const cacheKey = `${storeContentSig}|${linkKey}`;
+
+    if (lastStoreContentSigRef.current !== storeContentSig) {
+      versionsByLinkKeyRef.current.clear();
+      lastStoreContentSigRef.current = storeContentSig;
+    } else if (opts?.forceLocalRegen) {
+      versionsByLinkKeyRef.current.delete(cacheKey);
+    }
+
     const savedScripts = Array.isArray(srcState.buyerJourneyScripts)
-      ? srcState.buyerJourneyScripts.filter((v) => v && Array.isArray(v.steps) && v.steps.length > 0)
+      ? srcState.buyerJourneyScripts.filter(
+          (v) => v && Array.isArray(v.steps) && v.steps.length > 0,
+        )
       : [];
 
+    const cached =
+      !opts?.forceLocalRegen && opts?.preserveCache !== false
+        ? versionsByLinkKeyRef.current.get(cacheKey)
+        : undefined;
+
     let nextVersions: BuyerJourneyVersion[];
-    if (savedScripts.length > 0 && !opts?.forceLocalRegen) {
-      setUsingLocalRegen(false);
-      if (effectiveLink) {
-        const targetNum = extractLinkNumber(effectiveLink);
-        const matched = savedScripts.filter((v) => {
-          const vNum = extractLinkNumber(v.targetLinkNo || '');
-          return targetNum
-            ? vNum === targetNum
-            : Boolean(v.targetLinkNo && v.targetLinkNo.trim() === effectiveLink.trim());
-        });
-        if (matched.length > 0) {
-          const matchedSet = new Set(matched);
-          const rest = savedScripts.filter((v) => !matchedSet.has(v));
-          nextVersions = [...matched, ...rest];
+    let preferredIdx = 0;
+
+    if (cached && cached.versions.length > 0) {
+      nextVersions = cached.versions;
+      preferredIdx = cached.activeIdx;
+    } else {
+      const used = [
+        ...new Set([...(opts?.usedTexts ?? recentWarmups), ...sentWarmupNormsRef.current]),
+      ];
+      if (savedScripts.length > 0 && !opts?.forceLocalRegen) {
+        setUsingLocalRegen(false);
+        if (effectiveLink) {
+          const targetNum = extractLinkNumber(effectiveLink);
+          const matched = savedScripts.filter((v) => {
+            const vNum = extractLinkNumber(v.targetLinkNo || '');
+            return targetNum
+              ? vNum === targetNum
+              : Boolean(v.targetLinkNo && v.targetLinkNo.trim() === effectiveLink.trim());
+          });
+          if (matched.length > 0) {
+            const matchedSet = new Set(matched);
+            const rest = savedScripts.filter((v) => !matchedSet.has(v));
+            nextVersions = [...matched, ...rest];
+          } else {
+            const targeted = buildBuyerJourneyVersions(
+              srcState.warmups,
+              srcState.faqs,
+              srcState.products,
+              used,
+              grp,
+              effectiveLink,
+              2,
+              { focusPreferredLink: true, preferredProductTitle: effectiveTitle },
+            );
+            nextVersions = [...targeted, ...savedScripts];
+          }
         } else {
-          const targeted = buildBuyerJourneyVersions(
+          nextVersions = savedScripts;
+        }
+      } else {
+        setUsingLocalRegen(Boolean(opts?.forceLocalRegen && savedScripts.length > 0));
+        nextVersions = buildBuyerJourneyVersions(
+          srcState.warmups,
+          srcState.faqs,
+          srcState.products,
+          used,
+          grp,
+          effectiveLink,
+          6,
+          { focusPreferredLink: Boolean(effectiveLink), preferredProductTitle: effectiveTitle },
+        );
+      }
+    }
+
+    if (nextVersions.length === 0) {
+      const used = [
+        ...new Set([...(opts?.usedTexts ?? recentWarmups), ...sentWarmupNormsRef.current]),
+      ];
+      nextVersions = [
+        {
+          id: `journey_fallback_${Date.now()}`,
+          title: '默认新买家剧本',
+          shortLabel: 'V1 默认',
+          persona: 'style',
+          personaLabel: '新买家',
+          targetLinkNo: effectiveLink || undefined,
+          source: 'local',
+          steps: buildBuyerJourneySequence(
             srcState.warmups,
             srcState.faqs,
-            srcState.products,
             used,
             grp,
             effectiveLink,
-            2,
-            { focusPreferredLink: true, preferredProductTitle: explainingTitle },
-          );
-          nextVersions = [...targeted, ...savedScripts];
-        }
-      } else {
-        nextVersions = savedScripts;
-      }
-    } else {
-      setUsingLocalRegen(Boolean(opts?.forceLocalRegen && savedScripts.length > 0));
-      nextVersions = buildBuyerJourneyVersions(
-        srcState.warmups,
-        srcState.faqs,
-        srcState.products,
-        used,
-        grp,
-        effectiveLink,
-        6,
-        { focusPreferredLink: Boolean(effectiveLink), preferredProductTitle: explainingTitle },
-      );
+          ),
+        },
+      ];
     }
 
+    const picked = pickBestVersionAndProgress(
+      nextVersions,
+      sentWarmupNormsRef.current,
+      preferredIdx,
+    );
+    const nextSteps = nextVersions[picked.versionIdx]?.steps || [];
+
     setJourneyVersions(nextVersions);
-    const firstSteps =
-      nextVersions[0]?.steps ||
-      buildBuyerJourneySequence(srcState.warmups, srcState.faqs, used, grp, effectiveLink);
-    journeyStepsRef.current = firstSteps;
-    journeyStepIdxRef.current = 0;
-    setActiveVersionIdx(0);
-    setJourneySteps(firstSteps);
-    setJourneyStepIdx(0);
-    setJourneyStatuses({});
+    journeyStepsRef.current = nextSteps;
+    journeyStepIdxRef.current = picked.nextUnsentIdx;
+    journeyStatusesRef.current = picked.statuses;
+    setActiveVersionIdx(picked.versionIdx);
+    setJourneySteps(nextSteps);
+    setJourneyStepIdx(picked.nextUnsentIdx);
+    setJourneyStatuses(picked.statuses);
     setEditingStepIdx(null);
     setEditingStepText('');
     if (opts?.nextRound) setJourneyRound((r) => r + 1);
-    journeySigRef.current = computeJourneySig(
-      srcState,
-      grp,
-      shouldFollow,
-      effectiveLink,
-      explainingTitle,
-    );
+
+    versionsByLinkKeyRef.current.set(cacheKey, {
+      versions: nextVersions,
+      activeIdx: picked.versionIdx,
+    });
+    activeJourneyLinkKeyRef.current = linkKey;
+    activeJourneyCacheKeyRef.current = cacheKey;
+    journeySigRef.current = cacheKey;
+    setPendingExplainingSwitch(null);
   };
 
   useEffect(() => {
-    if (journeyAutoRunningRef.current) return;
     const grp = state.idleWarmupConfig.activeWarmupGroup || '';
     const effectiveLink = followExplainingLink ? explainingLinkNo : '';
-    const sig = computeJourneySig(state, grp, followExplainingLink, effectiveLink, explainingTitle);
-    if (journeySteps.length === 0 || journeySigRef.current !== sig) {
-      rebuildJourney(state, {
-        groupOverride: grp,
-        linkOverride: effectiveLink,
-        followOverride: followExplainingLink,
-      });
+    const storeContentSig = computeStoreContentSig(state, grp);
+    const linkKey = resolveJourneyLinkKey(followExplainingLink, effectiveLink, explainingTitle);
+    const storeOrLibChanged = storeContentSig !== lastStoreContentSigRef.current;
+
+    if (storeOrLibChanged || journeyStepsRef.current.length === 0) {
+      if (!journeyAutoRunningRef.current) {
+        rebuildJourney(state, {
+          groupOverride: grp,
+          linkOverride: effectiveLink,
+          titleOverride: explainingTitle,
+          followOverride: followExplainingLink,
+          preserveCache: !storeOrLibChanged,
+        });
+      }
+      if (initLoaded && !explainingHydratedRef.current) {
+        explainingHydratedRef.current = true;
+        prevExplainingSigRef.current = `${explainingLinkNo}|${explainingTitle}`;
+      }
+      return;
+    }
+
+    if (!followExplainingLink) {
+      setPendingExplainingSwitch(null);
+      return;
+    }
+
+    if (linkKey === activeJourneyLinkKeyRef.current) {
+      setPendingExplainingSwitch(null);
+      if (initLoaded) {
+        explainingHydratedRef.current = true;
+        prevExplainingSigRef.current = `${explainingLinkNo}|${explainingTitle}`;
+      }
+      return;
+    }
+
+    const sentCountInCurrent = journeyStepsRef.current.reduce((acc, step, idx) => {
+      const st = journeyStatusesRef.current[idx]?.status;
+      const norm = normalizeWarmupKey(step.item.text);
+      const isSent =
+        st === 'sent' ||
+        st === 'prefilled' ||
+        (Boolean(norm) && sentWarmupNormsRef.current.has(norm));
+      return isSent ? acc + 1 : acc;
+    }, 0);
+
+    const deferred = shouldDeferAutoLinkSwitch({
+      autoRunning: journeyAutoRunningRef.current,
+      editingStep: editingStepIdxRef.current !== null,
+      stepIdx: journeyStepIdxRef.current,
+      totalSteps: journeyStepsRef.current.length,
+      sentCountInCurrent,
+      nextLinkKey: linkKey,
+      currentLinkKey: activeJourneyLinkKeyRef.current,
+    });
+
+    if (deferred) {
+      if (linkKey) {
+        setPendingExplainingSwitch({ linkNo: explainingLinkNo, title: explainingTitle });
+      } else {
+        setPendingExplainingSwitch(null);
+      }
+      return;
+    }
+
+    if (!linkKey) {
+      setPendingExplainingSwitch(null);
+      return;
+    }
+
+    rebuildJourney(state, {
+      groupOverride: grp,
+      linkOverride: effectiveLink,
+      titleOverride: explainingTitle,
+      followOverride: followExplainingLink,
+      preserveCache: true,
+    });
+
+    const curSig = `${explainingLinkNo}|${explainingTitle}`;
+    if (initLoaded) {
+      if (!explainingHydratedRef.current) {
+        explainingHydratedRef.current = true;
+        prevExplainingSigRef.current = curSig;
+      } else if (curSig !== prevExplainingSigRef.current) {
+        prevExplainingSigRef.current = curSig;
+        if (explainingLinkNo || explainingTitle) {
+          notify(
+            `🎯 识别当前讲解：${explainingLinkNo || explainingTitle.slice(0, 14)}${explainingSourceLabel ? `（${explainingSourceLabel}）` : ''}，待发剧本已对齐`,
+          );
+        }
+      }
     }
   }, [
+    initLoaded,
     state.activeStoreId,
     state.warmups.length,
     state.products.length,
@@ -1334,6 +1543,7 @@ function SidePanelApp() {
     followExplainingLink,
     explainingLinkNo,
     explainingTitle,
+    explainingSourceLabel,
   ]);
 
   const handleAiWarmup = async (versionCount = 1) => {
@@ -1354,6 +1564,13 @@ function SidePanelApp() {
       if (isJourney) {
         stopJourneyAutoQueue();
         const grp = state.idleWarmupConfig.activeWarmupGroup || '';
+        const storeContentSig = computeStoreContentSig(state, grp);
+        const linkKey = resolveJourneyLinkKey(followExplainingLink, activeLink, explainingTitle);
+        const cacheKey = `${storeContentSig}|${linkKey}`;
+        lastStoreContentSigRef.current = storeContentSig;
+        activeJourneyLinkKeyRef.current = linkKey;
+        activeJourneyCacheKeyRef.current = cacheKey;
+        setPendingExplainingSwitch(null);
         if (res.journeyVersions && res.journeyVersions.length > 0) {
           setJourneyVersions(res.journeyVersions);
           applyJourneyVersion(res.journeyVersions, 0);
@@ -3047,7 +3264,7 @@ function SidePanelApp() {
                       className="sp-btn xs"
                       onClick={() => {
                         if (journeyStepIdx + 1 >= journeySteps.length) {
-                          const used = [...journeySteps.map((s) => s.item.text), ...recentWarmups].slice(0, 20);
+                          const used = [...journeySteps.map((s) => s.item.text), ...recentWarmups].slice(0, 120);
                           setRecentWarmups(used);
                           rebuildJourney(state, { usedTexts: used, nextRound: true });
                         } else {
@@ -3064,7 +3281,7 @@ function SidePanelApp() {
                         const used = [
                           ...journeyVersions.flatMap((v) => v.steps.map((s) => s.item.text)),
                           ...recentWarmups,
-                        ].slice(0, 40);
+                        ].slice(0, 120);
                         setRecentWarmups(used);
                         rebuildJourney(state, {
                           usedTexts: used,
@@ -3082,7 +3299,11 @@ function SidePanelApp() {
                         className="sp-btn xs"
                         title="切回云端同步保存的多套买家剧本"
                         onClick={() => {
-                          rebuildJourney(state, { nextRound: false, forceLocalRegen: false });
+                          rebuildJourney(state, {
+                            nextRound: false,
+                            forceLocalRegen: false,
+                            preserveCache: false,
+                          });
                           notify('已切回云端同步剧本');
                         }}
                       >
@@ -3106,7 +3327,7 @@ function SidePanelApp() {
                         const pool = filteredWarmups.filter((w) => w.enabled && w.text.trim());
                         if (pool.length === 0) return notify('当前分组暂无可用话术', true);
                         const pick = pool[Math.floor(Math.random() * pool.length)];
-                        setRecentWarmups((prev) => [pick.text, ...prev].slice(0, 20));
+                        setRecentWarmups((prev) => [pick.text, ...prev].slice(0, 120));
                         void handleFill(pick.text, undefined, 'warmup');
                       }}
                     >
@@ -3115,7 +3336,7 @@ function SidePanelApp() {
                     <button
                       className="sp-btn"
                       onClick={() => {
-                        const used = [...warmupList.map((w) => w.text), ...recentWarmups].slice(0, 20);
+                        const used = [...warmupList.map((w) => w.text), ...recentWarmups].slice(0, 120);
                         setRecentWarmups(used);
                         setWarmupList(
                           pickWarmupSuggestions(
@@ -3166,6 +3387,24 @@ function SidePanelApp() {
                     🎯 等待识别小黄车/口播讲解款
                   </span>
                 ) : null}
+                {pendingExplainingSwitch && state.idleWarmupConfig.warmupMode !== 'random' && (
+                  <button
+                    type="button"
+                    className="sp-btn xs amber"
+                    title="当前剧本正在发送中已锁定，点击可手动切换到新讲解款的剧本"
+                    onClick={() => {
+                      rebuildJourney(state, {
+                        linkOverride: pendingExplainingSwitch.linkNo,
+                        titleOverride: pendingExplainingSwitch.title,
+                        followOverride: true,
+                        preserveCache: true,
+                      });
+                      setPendingExplainingSwitch(null);
+                    }}
+                  >
+                    切到 {pendingExplainingSwitch.linkNo || pendingExplainingSwitch.title.slice(0, 8)} 剧本
+                  </button>
+                )}
               </div>
               <div className="sp-row wrap" style={{ gap: 6 }}>
                 <label
@@ -3448,7 +3687,7 @@ function SidePanelApp() {
                       <button
                         className="sp-btn primary"
                         onClick={() => {
-                          setRecentWarmups((prev) => [w.text, ...prev].slice(0, 20));
+                          setRecentWarmups((prev) => [w.text, ...prev].slice(0, 120));
                           void handleFill(w.text, undefined, 'warmup');
                         }}
                       >

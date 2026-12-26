@@ -63,6 +63,11 @@ import {
   type WarmupTopicItem,
   type WorkspaceRoleMode,
 } from '@douyin-assistant/shared';
+import {
+  buildStepStatusesFromSent,
+  normalizeWarmupKey,
+  pickBestVersionAndProgress,
+} from '../sidepanel/journey-progress.js';
 import { renderAutoExplainSlotDom } from './auto-explain-ui.js';
 import { DRAWER_CSS } from './drawer-styles.js';
 
@@ -259,6 +264,7 @@ export class AssistantDrawer {
   private lastInteractionAt = Date.now();
   private lastWarmupAlertAt = 0;
   private recentUsedWarmups: string[] = [];
+  private sentWarmupNorms = new Set<string>();
   private currentWarmupSuggestions: WarmupTopicItem[] = [];
   private journeySteps: BuyerJourneyStep[] = [];
   private journeyStepIdx = 0;
@@ -461,13 +467,27 @@ export class AssistantDrawer {
     }
   }
 
+  private isJourneyInProgress(): boolean {
+    if (this.journeyAutoRunning) return true;
+    if (this.journeySteps.length === 0) return false;
+    const sentCountInCurrent = Object.values(this.journeyStatuses).filter(
+      (s) => s.status === 'sent' || s.status === 'prefilled',
+    ).length;
+    return (
+      (this.journeyStepIdx > 0 || sentCountInCurrent > 0) &&
+      this.journeyStepIdx < this.journeySteps.length
+    );
+  }
+
   setLiveProducts(products: LiveConsoleProductItem[]): void {
     this.liveProducts = products;
     const nextExplaining = this.getCurrentExplainingLinkNo();
     const explainingChanged = nextExplaining !== this.lastExplainingLinkNo;
     if (explainingChanged) {
       this.lastExplainingLinkNo = nextExplaining;
-      this.refreshWarmupPool(false);
+      if (!this.isJourneyInProgress()) {
+        this.refreshWarmupPool(false);
+      }
     }
     this.renderConsoleBar();
     if (this.page === 'workspace') {
@@ -483,7 +503,9 @@ export class AssistantDrawer {
     const explainingChanged = nextExplaining !== this.lastExplainingLinkNo;
     if (explainingChanged) {
       this.lastExplainingLinkNo = nextExplaining;
-      this.refreshWarmupPool(false);
+      if (!this.isJourneyInProgress()) {
+        this.refreshWarmupPool(false);
+      }
     }
     this.renderConsoleBar();
     if (explainingChanged && this.page === 'workspace' && !this.isConsoleMode) {
@@ -497,7 +519,9 @@ export class AssistantDrawer {
     const explainingChanged = nextExplaining !== this.lastExplainingLinkNo;
     if (explainingChanged) {
       this.lastExplainingLinkNo = nextExplaining;
-      this.refreshWarmupPool(false);
+      if (!this.isJourneyInProgress()) {
+        this.refreshWarmupPool(false);
+      }
     }
     this.renderConsoleBar();
     if (explainingChanged && this.page === 'workspace' && !this.isConsoleMode) {
@@ -1468,19 +1492,22 @@ export class AssistantDrawer {
 
     if (isJourney) {
       const linkChanged = Boolean(curLink && this.journeyLinkNo && curLink !== this.journeyLinkNo);
+      if (!forceNewBuyer && this.journeySteps.length > 0 && this.isJourneyInProgress()) {
+        this.currentWarmupSuggestions = this.journeySteps.map((s) => s.item);
+        return;
+      }
       if (forceNewBuyer || this.journeySteps.length === 0 || linkChanged) {
         if (markOldUsed && this.journeySteps.length > 0) {
           const used = this.journeySteps.map((s) => s.item.text);
-          this.recentUsedWarmups = [...used, ...this.recentUsedWarmups].slice(0, 20);
+          this.recentUsedWarmups = [...used, ...this.recentUsedWarmups].slice(0, 120);
         }
         if (forceNewBuyer) {
           this.journeyRound += 1;
         }
         this.journeyLinkNo = curLink;
-        this.journeyStepIdx = 0;
         this.journeyAiReady = false;
-        this.journeyStatuses = {};
         this.stopJourneyAutoQueue();
+        const usedAll = [...new Set([...this.recentUsedWarmups, ...this.sentWarmupNorms])];
         const savedScripts = Array.isArray(this.state?.buyerJourneyScripts)
           ? this.state.buyerJourneyScripts.filter(
               (v) => v && Array.isArray(v.steps) && v.steps.length > 0,
@@ -1489,19 +1516,27 @@ export class AssistantDrawer {
         if (savedScripts.length > 0 && !forceNewBuyer) {
           const targetNum = curLink.match(/(?:^|[^\d])(\d+)\s*号/)?.[1] || '';
           const matched = targetNum
-            ? savedScripts.find(
+            ? savedScripts.filter(
                 (v) => (v.targetLinkNo || '').match(/(?:^|[^\d])(\d+)\s*号/)?.[1] === targetNum,
               )
-            : undefined;
-          this.journeySteps = (matched || savedScripts[0]).steps;
+            : [];
+          const rest = matched.length > 0 ? savedScripts.filter((v) => !matched.includes(v)) : [];
+          const candidateVersions = matched.length > 0 ? [...matched, ...rest] : savedScripts;
+          const picked = pickBestVersionAndProgress(candidateVersions, this.sentWarmupNorms, 0);
+          this.journeySteps = candidateVersions[picked.versionIdx]?.steps || [];
+          this.journeyStepIdx = picked.nextUnsentIdx;
+          this.journeyStatuses = picked.statuses;
         } else {
           this.journeySteps = buildBuyerJourneySequence(
             this.state.warmups,
             this.state.faqs,
-            this.recentUsedWarmups,
+            usedAll,
             cfg.activeWarmupGroup,
             curLink,
           );
+          const progress = buildStepStatusesFromSent(this.journeySteps, this.sentWarmupNorms);
+          this.journeyStepIdx = progress.nextUnsentIdx;
+          this.journeyStatuses = progress.statuses;
         }
       }
       this.currentWarmupSuggestions = this.journeySteps.map((s) => s.item);
@@ -1510,7 +1545,7 @@ export class AssistantDrawer {
 
     if (markOldUsed && this.currentWarmupSuggestions.length > 0) {
       const used = this.currentWarmupSuggestions.map((w) => w.text);
-      this.recentUsedWarmups = [...used, ...this.recentUsedWarmups].slice(0, 20);
+      this.recentUsedWarmups = [...used, ...this.recentUsedWarmups].slice(0, 120);
     }
     this.currentWarmupSuggestions = pickWarmupSuggestions(
       this.state.warmups,
@@ -1559,14 +1594,14 @@ export class AssistantDrawer {
     }
 
     this.resetInteractionTimer();
-    this.recentUsedWarmups = [text, ...this.recentUsedWarmups].slice(0, 20);
+    this.recentUsedWarmups = [text, ...this.recentUsedWarmups].slice(0, 120);
     this.journeyStatuses[idx] = { status: 'prefilled', note: '预填成功' };
     this.renderPage();
 
     if (!allowAutoSend || !this.callbacks.onSendPrefilled) {
-      if (idx + 1 < this.journeySteps.length) {
-        this.journeyStepIdx = idx + 1;
-      }
+      const norm = normalizeWarmupKey(text);
+      if (norm) this.sentWarmupNorms.add(norm);
+      this.journeyStepIdx = Math.min(idx + 1, this.journeySteps.length);
       this.showToast(`已预填第 ${idx + 1} 步（未开启自动发送）`);
       this.renderPage();
       return true;
@@ -1586,6 +1621,8 @@ export class AssistantDrawer {
     }
 
     this.resetInteractionTimer();
+    const norm = normalizeWarmupKey(text);
+    if (norm) this.sentWarmupNorms.add(norm);
     this.journeyStatuses[idx] = { status: 'sent', note: '已发出' };
     const total = this.journeySteps.length;
     const isLastStep = idx + 1 >= total;
@@ -1660,7 +1697,7 @@ export class AssistantDrawer {
 
   private advanceJourneyStep(stepIdxUsed?: number, textUsed?: string): void {
     if (textUsed) {
-      this.recentUsedWarmups = [textUsed, ...this.recentUsedWarmups].slice(0, 20);
+      this.recentUsedWarmups = [textUsed, ...this.recentUsedWarmups].slice(0, 120);
     }
     const nextIdx = (stepIdxUsed ?? this.journeyStepIdx) + 1;
     if (nextIdx >= this.journeySteps.length) {
@@ -1707,6 +1744,11 @@ export class AssistantDrawer {
     });
     if (res.ok) {
       this.resetInteractionTimer();
+      if (source === 'warmup') {
+        const norm = normalizeWarmupKey(cleaned);
+        if (norm) this.sentWarmupNorms.add(norm);
+        this.recentUsedWarmups = [cleaned, ...this.recentUsedWarmups].slice(0, 120);
+      }
       if (commentId) this.filledReplies.set(commentId, cleaned);
       if (
         journeyStepIdxUsed !== undefined &&
@@ -3187,7 +3229,7 @@ export class AssistantDrawer {
           return;
         }
         const pick = filteredWarmups[Math.floor(Math.random() * filteredWarmups.length)];
-        this.recentUsedWarmups = [pick.text, ...this.recentUsedWarmups].slice(0, 20);
+        this.recentUsedWarmups = [pick.text, ...this.recentUsedWarmups].slice(0, 120);
         void this.handleFillAction(pick.text, undefined, 'warmup');
       });
       const swapBtn = el('button', 'btn', '换一批');
@@ -3208,7 +3250,7 @@ export class AssistantDrawer {
         head.append(el('span', 'tag amber', w.category));
         const fillBtn = el('button', 'btn btn-primary', '填入暖场');
         fillBtn.addEventListener('click', () => {
-          this.recentUsedWarmups = [w.text, ...this.recentUsedWarmups].slice(0, 20);
+          this.recentUsedWarmups = [w.text, ...this.recentUsedWarmups].slice(0, 120);
           void this.handleFillAction(w.text, undefined, 'warmup');
         });
         head.appendChild(fillBtn);
