@@ -10,15 +10,18 @@ import {
   BUYER_JOURNEY_PERSONAS,
   BUYER_JOURNEY_STAGES,
   convertLiveProductToKnowledgeItem,
+  detectStoreProductDomain,
   duplicateProductForNextLink,
   FAQ_CATEGORY_OPTIONS,
   formatProductAsTemplateText,
   generateId,
   getProductMissingRecommendedFields,
+  isCrossDomainWarmupText,
   KNOWLEDGE_CATEGORY_OPTIONS,
   KNOWLEDGE_DOC_TEMPLATES,
   parseProductLinkTemplates,
   RECOMMENDED_LINK_KNOWLEDGE_FIELDS,
+  sanitizeBuyerJourneyVersionsForStore,
   suggestNextLinkNo,
   WARMUP_CATEGORY_OPTIONS,
   type AssistantStateBundle,
@@ -872,6 +875,17 @@ export function KnowledgeLibraryEditor({
 
   const journeys = state.buyerJourneyScripts || [];
   const enabledProducts = useMemo(() => state.products.filter((p) => p.enabled), [state.products]);
+  const storeDomain = useMemo(
+    () => detectStoreProductDomain(state.products, state.warmups),
+    [state.products, state.warmups],
+  );
+  const contaminatedJourneyCount = useMemo(
+    () =>
+      journeys.filter((v) =>
+        v.steps.some((s) => isCrossDomainWarmupText(s.item.text, storeDomain)),
+      ).length,
+    [journeys, storeDomain],
+  );
 
   const mergeGeneratedJourneys = (
     incoming: BuyerJourneyVersion[],
@@ -997,6 +1011,23 @@ export function KnowledgeLibraryEditor({
         pushSectionsOverride: ['warmups', 'stores'],
         pushModeOverride: 'overwrite',
         successMessage: '已保存并一键同步连贯剧本库给在线员工',
+      },
+    );
+  };
+
+  const handleCleanContaminatedJourneys = () => {
+    const cleaned = sanitizeBuyerJourneyVersionsForStore(
+      journeys,
+      state.products,
+      state.warmups,
+    );
+    void commitState(
+      { ...state, buyerJourneyScripts: cleaned },
+      {
+        pushImmediately: true,
+        pushSectionsOverride: ['warmups', 'stores'],
+        pushModeOverride: 'overwrite',
+        successMessage: `已清洗 ${contaminatedJourneyCount} 套跨品类剧本并一键同步下发给在线员工`,
       },
     );
   };
@@ -2748,6 +2779,34 @@ export function KnowledgeLibraryEditor({
                 </button>
               </div>
             </div>
+
+            {contaminatedJourneyCount > 0 && (
+              <div
+                className="subbox"
+                style={{
+                  borderColor: 'rgba(245, 158, 11, 0.45)',
+                  background: 'rgba(245, 158, 11, 0.08)',
+                }}
+              >
+                <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+                    <AlertTriangle size={15} style={{ color: '#d97706', flexShrink: 0 }} />
+                    <span style={{ fontSize: 12.5, fontWeight: 500 }}>
+                      检测到 {contaminatedJourneyCount} 套旧剧本含有跨品类词（如衣帽架/衣架类），点击一键清洗可自动替换为当前店铺专属话术
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn amber"
+                    disabled={saving}
+                    onClick={handleCleanContaminatedJourneys}
+                  >
+                    <Wand2 size={13} />
+                    <span>一键清洗并同步下发</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {showNewJourney && (
               <div className="subbox editing">

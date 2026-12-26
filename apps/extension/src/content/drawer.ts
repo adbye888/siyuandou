@@ -32,6 +32,7 @@ import {
   pickWarmupSuggestions,
   PROMPT_STYLE_PRESETS,
   PROMPT_VARIABLES,
+  sanitizeBuyerJourneyVersionsForStore,
   suggestNextLinkNo,
   summarizePauseSamples,
   summarizeTopics,
@@ -1510,8 +1511,12 @@ export class AssistantDrawer {
         this.stopJourneyAutoQueue();
         const usedAll = [...new Set([...this.recentUsedWarmups, ...this.sentWarmupNorms])];
         const savedScripts = Array.isArray(this.state?.buyerJourneyScripts)
-          ? this.state.buyerJourneyScripts.filter(
-              (v) => v && Array.isArray(v.steps) && v.steps.length > 0,
+          ? sanitizeBuyerJourneyVersionsForStore(
+              this.state.buyerJourneyScripts.filter(
+                (v) => v && Array.isArray(v.steps) && v.steps.length > 0,
+              ),
+              this.state.products,
+              this.state.warmups,
             )
           : [];
         if (savedScripts.length > 0 && !forceNewBuyer) {
@@ -1534,6 +1539,7 @@ export class AssistantDrawer {
             usedAll,
             cfg.activeWarmupGroup,
             curLink,
+            this.state.products,
           );
           const progress = buildStepStatusesFromSent(this.journeySteps, this.sentWarmupNorms);
           this.journeyStepIdx = progress.nextUnsentIdx;

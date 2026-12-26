@@ -9,11 +9,14 @@ import {
   classifyWarmupJourneyStage,
   createDefaultStateBundle,
   createStoreProfile,
+  detectStoreProductDomain,
   exportConfigBundle,
+  getBuiltinStorePreset,
   normalizeStateBundle,
   parseBuyerJourneyVersions,
   parseConfigBundle,
   parseDraftReplies,
+  sanitizeBuyerJourneyVersionsForStore,
   syncActiveStoreFromState,
   wrapAiRepliesAsBuyerJourney,
   type BuyerJourneyVersion,
@@ -548,5 +551,187 @@ describe('store-scoped buyerJourneyScripts persistence & cloud bundle sync', () 
     );
     expect(msgs[1].content).toContain('"versions"');
     expect(msgs[1].content).not.toContain('{"replies": ["第1步破冰"');
+  });
+});
+
+describe('store product domain isolation & cross-domain sanitization', () => {
+  it('detectStoreProductDomain classifies cabinet, coat_rack, and empty/mixed stores accurately', () => {
+    const zhenlin = getBuiltinStorePreset('zhenlin_sideboard')!;
+    const jiaoshe = getBuiltinStorePreset('jiaoshe_luxury_metal_rack')!;
+    const jingjie = getBuiltinStorePreset('jingjie_solid_wood_rack')!;
+
+    expect(detectStoreProductDomain(zhenlin.products, zhenlin.warmups)).toBe('cabinet');
+    expect(detectStoreProductDomain(jiaoshe.products, jiaoshe.warmups)).toBe('coat_rack');
+    expect(detectStoreProductDomain(jingjie.products, jingjie.warmups)).toBe('coat_rack');
+
+    expect(detectStoreProductDomain([], [])).toBe('general');
+    expect(
+      detectStoreProductDomain(
+        [
+          { ...zhenlin.products[0], name: '实木餐边柜', productType: '餐边柜', sellingPoints: '', material: '实木' },
+          { ...jiaoshe.products[0], name: '落地衣帽架', productType: '衣帽架', sellingPoints: '', material: '不锈钢' },
+        ],
+        [],
+      ),
+    ).toBe('general');
+  });
+
+  it('buildBuyerJourneyVersions for cabinet store filters out coat-rack/hanger items and emits cabinet-native fallbacks', () => {
+    const zhenlin = getBuiltinStorePreset('zhenlin_sideboard')!;
+    const contaminatedWarmups = [
+      { id: 'wu_bad_1', category: '赠品', text: '今天下单送什么赠品？摆件或者衣架有吗？', enabled: true },
+      { id: 'wu_bad_2', category: '承重', text: '4号挂满冬衣会晃吗', enabled: true },
+      { id: 'wu_clean_1', category: '找款', text: '4号矮柜看看细节', enabled: true },
+    ];
+    const contaminatedFaqs = [
+      {
+        id: 'faq_bad_1',
+        category: '赠品活动',
+        question: '今天下单送什么赠品？摆件或者衣架怎么发？',
+        keywords: ['赠品'],
+        answer: '以直播间为准',
+        enabled: true,
+      },
+    ];
+    const cabinetProducts = [
+      {
+        ...zhenlin.products[0],
+        id: 'zl_4',
+        linkNo: '4号链接',
+        name: '振林实木餐边柜矮柜款',
+        enabled: true,
+      },
+    ];
+
+    const versions = buildBuyerJourneyVersions(
+      contaminatedWarmups,
+      contaminatedFaqs,
+      cabinetProducts,
+      [],
+      '',
+      '4号链接',
+      6,
+      { focusPreferredLink: true },
+    );
+
+    expect(versions).toHaveLength(6);
+    const allTexts = versions.flatMap((v) => v.steps.map((s) => s.item.text));
+    for (const txt of allTexts) {
+      expect(txt).not.toContain('挂满冬衣');
+      expect(txt).not.toContain('长风衣');
+      expect(txt).not.toContain('轮子');
+      expect(txt).not.toContain('衣架');
+    }
+
+    expect(allTexts).toContain('4号承重稳不稳台面耐烫吗');
+    expect(allTexts).toContain('4号台面深度够放小家电吗');
+    expect(allTexts).toContain('4号柜体和台面是什么材质');
+    expect(allTexts).toContain('4号放餐厅客厅显不显乱');
+    expect(allTexts).toContain('4号运输磕碰或岩板破损包赔吗');
+  });
+
+  it('buildBuyerJourneyVersions for coat_rack store emits coat-rack fallbacks and filters out cabinet items', () => {
+    const jiaoshe = getBuiltinStorePreset('jiaoshe_luxury_metal_rack')!;
+    const warmups = [
+      { id: 'wu_cab_1', category: '找款', text: '2号矮柜在几号', enabled: true },
+      { id: 'wu_cab_2', category: '配置', text: '2号带电力滑轨吗', enabled: true },
+      { id: 'wu_ok', category: '看款', text: '2号看看配色', enabled: true },
+    ];
+    const rackProducts = [
+      {
+        ...jiaoshe.products[0],
+        id: 'js_2',
+        linkNo: '2号链接',
+        name: '轻奢落地衣帽架',
+        enabled: true,
+      },
+    ];
+
+    const versions = buildBuyerJourneyVersions(
+      warmups,
+      [],
+      rackProducts,
+      [],
+      '',
+      '2号链接',
+      6,
+      { focusPreferredLink: true },
+    );
+
+    const allTexts = versions.flatMap((v) => v.steps.map((s) => s.item.text));
+    for (const txt of allTexts) {
+      expect(txt).not.toContain('餐边柜');
+      expect(txt).not.toContain('矮柜');
+      expect(txt).not.toContain('电力滑轨');
+    }
+
+    expect(allTexts).toContain('2号挂满冬衣会晃吗');
+    expect(allTexts).toContain('2号挂长风衣拖地吗');
+  });
+
+  it('sanitizeBuyerJourneyVersionsForStore cleans contaminated steps for cabinet stores while keeping clean steps untouched', () => {
+    const zhenlin = getBuiltinStorePreset('zhenlin_sideboard')!;
+    const dirtySaved: BuyerJourneyVersion[] = [
+      {
+        id: 'old_dirty_1',
+        title: '材质承重控（4号）',
+        shortLabel: 'V3 材质·4号',
+        persona: 'quality',
+        personaLabel: '材质承重控',
+        targetLinkNo: '4号',
+        source: 'local',
+        steps: [
+          {
+            stage: 'entry',
+            stageLabel: '进房破冰',
+            item: { id: 's1', category: '破冰', text: '4号矮柜看看细节', enabled: true },
+          },
+          {
+            stage: 'specs',
+            stageLabel: '材质尺寸',
+            item: { id: 's2', category: '材质', text: '4号黑金岩板是哪一块', enabled: true },
+          },
+          {
+            stage: 'concerns',
+            stageLabel: '细节顾虑',
+            item: { id: 's3', category: '材质', text: '4号挂满冬衣会晃吗', enabled: true },
+          },
+          {
+            stage: 'trust',
+            stageLabel: '价格售后',
+            item: {
+              id: 's4',
+              category: '赠品',
+              text: '今天下单送什么赠品？摆件或者衣架有吗？',
+              enabled: true,
+            },
+          },
+          {
+            stage: 'closing',
+            stageLabel: '拍下收口',
+            item: { id: 's5', category: '下单', text: '4号直接拍就行吗', enabled: true },
+          },
+        ],
+      },
+    ];
+
+    const sanitized = sanitizeBuyerJourneyVersionsForStore(
+      dirtySaved,
+      zhenlin.products,
+      zhenlin.warmups,
+    );
+
+    expect(sanitized).toHaveLength(1);
+    const steps = sanitized[0].steps;
+    expect(steps[0].item.text).toBe('4号矮柜看看细节');
+    expect(steps[1].item.text).toBe('4号黑金岩板是哪一块');
+    expect(steps[2].item.id).toBe('s3');
+    expect(steps[2].stage).toBe('concerns');
+    expect(steps[2].stageLabel).toBe('细节顾虑');
+    expect(steps[2].item.text).toBe('4号承重稳不稳台面耐烫吗');
+    expect(steps[3].item.id).toBe('s4');
+    expect(steps[3].stage).toBe('trust');
+    expect(steps[3].item.text).toBe('4号质保几年掉漆管吗');
+    expect(steps[4].item.text).toBe('4号直接拍就行吗');
   });
 });

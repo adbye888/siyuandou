@@ -269,14 +269,78 @@ export function classifyWarmupJourneyStage(
   return 'entry';
 }
 
+export type StoreProductDomain = 'cabinet' | 'coat_rack' | 'general';
+
+const CABINET_DOMAIN_SIGNAL_RE =
+  /(餐边柜|矮柜|高柜|酒柜|茶水柜|电视柜|鞋柜|斗柜|边柜|橱柜|洞洞板|餐桌|吧台|换鞋凳|电力滑轨|黑金岩板)/g;
+const COAT_RACK_DOMAIN_SIGNAL_RE =
+  /(衣帽架|挂衣架|落地挂衣|穿衣镜|旋转镜|挂长风衣|挂满冬衣|勾坏羊绒)/g;
+
+const CABINET_CROSS_DOMAIN_WARMUP_RE =
+  /(衣帽架|挂衣架|落地挂衣|挂满冬衣|冬天大衣|长风衣|羊绒大衣|羽绒服|勾坏羊绒|或者衣架|送.*衣架|穿衣镜|旋转镜|挂钩会勾|放卧室显不显乱|轮子或板压裂)/;
+const COAT_RACK_CROSS_DOMAIN_WARMUP_RE =
+  /(餐边柜|矮柜|茶水柜|酒柜|电视柜|电力滑轨|黑金岩板|台面深度|小家电|餐桌一体|抽屉底板)/;
+
+export function detectStoreProductDomain(
+  products: ProductItem[],
+  warmups?: WarmupTopicItem[],
+): StoreProductDomain {
+  let cabinetScore = 0;
+  let coatRackScore = 0;
+
+  for (const product of products || []) {
+    if (!product?.enabled) continue;
+    const text = `${product.name || ''} ${product.productType || ''} ${product.sellingPoints || ''} ${product.material || ''}`;
+    cabinetScore += (text.match(CABINET_DOMAIN_SIGNAL_RE)?.length || 0) * 3;
+    coatRackScore += (text.match(COAT_RACK_DOMAIN_SIGNAL_RE)?.length || 0) * 3;
+  }
+
+  for (const warmup of warmups || []) {
+    if (!warmup?.enabled) continue;
+    const text = warmup.text || '';
+    cabinetScore += text.match(CABINET_DOMAIN_SIGNAL_RE)?.length || 0;
+    coatRackScore += text.match(COAT_RACK_DOMAIN_SIGNAL_RE)?.length || 0;
+  }
+
+  if (cabinetScore > 0 && (coatRackScore === 0 || cabinetScore >= coatRackScore * 1.5)) {
+    return 'cabinet';
+  }
+  if (coatRackScore > 0 && (cabinetScore === 0 || coatRackScore >= cabinetScore * 1.5)) {
+    return 'coat_rack';
+  }
+  return 'general';
+}
+
+export function isCrossDomainWarmupText(
+  text: string,
+  domain: StoreProductDomain,
+): boolean {
+  const clean = (text || '').trim();
+  if (!clean) return false;
+  if (domain === 'cabinet') {
+    return CABINET_CROSS_DOMAIN_WARMUP_RE.test(clean);
+  }
+  if (domain === 'coat_rack') {
+    return COAT_RACK_CROSS_DOMAIN_WARMUP_RE.test(clean);
+  }
+  return false;
+}
+
 function buildStageFallbackItem(
   stage: BuyerJourneyStageKey,
   linkNum: string,
+  domain: StoreProductDomain = 'general',
 ): WarmupTopicItem {
   const prefix = linkNum ? `${linkNum}号` : '这款';
+  const specsText =
+    domain === 'cabinet'
+      ? `${prefix}柜体和台面是什么材质`
+      : domain === 'coat_rack'
+        ? `${prefix}框架是什么材质`
+        : `${prefix}主体和细节是什么材质`;
   const textByStage: Record<BuyerJourneyStageKey, string> = {
     entry: `${prefix}能拉近看看吗`,
-    specs: `${prefix}框架是什么材质`,
+    specs: specsText,
     concerns: `${prefix}收到要自己装吗`,
     trust: `${prefix}到手价多少有运费险吗`,
     closing: linkNum ? `${linkNum}号直接拍就行吗` : '拍哪个选项怎么领券呀',
@@ -299,12 +363,16 @@ export function buildBuyerJourneySequence(
   recentTexts: string[],
   groupFilter?: string,
   preferredLinkNo?: string,
+  products?: ProductItem[],
 ): BuyerJourneyStep[] {
   const recentSet = new Set(recentTexts.map((t) => normalizeText(t)));
   const cleanGroup = (groupFilter || '').trim();
   const hasGroup = Boolean(cleanGroup && cleanGroup !== 'ALL');
+  const domain = detectStoreProductDomain(products || [], warmups);
 
-  const enabledWarmups = warmups.filter((w) => w.enabled && w.text.trim());
+  const enabledWarmups = warmups.filter(
+    (w) => w.enabled && w.text.trim() && !isCrossDomainWarmupText(w.text, domain),
+  );
   const pool: WarmupTopicItem[] = hasGroup
     ? enabledWarmups.filter((w) => (w.category || '默认分组').trim() === cleanGroup)
     : [...enabledWarmups];
@@ -312,6 +380,7 @@ export function buildBuyerJourneySequence(
   if (pool.length < 5) {
     for (const faq of faqs) {
       if (!faq.enabled || !faq.question.trim()) continue;
+      if (isCrossDomainWarmupText(faq.question, domain)) continue;
       if (hasGroup && (faq.category || '').trim() !== cleanGroup) continue;
       const exists = pool.some((p) => normalizeText(p.text) === normalizeText(faq.question));
       if (!exists) {
@@ -386,7 +455,7 @@ export function buildBuyerJourneySequence(
       });
     } else if (stageDef.key === 'closing' || effectivePool.length < 5) {
       // Synthesize a minimal grounded closing/missing-stage prompt only when the library has none
-      const fb = buildStageFallbackItem(stageDef.key, anchorLinkNum);
+      const fb = buildStageFallbackItem(stageDef.key, anchorLinkNum, domain);
       if (!usedNormTexts.has(normalizeText(fb.text))) {
         usedNormTexts.add(normalizeText(fb.text));
         steps.push({
@@ -435,13 +504,21 @@ export function wrapAiRepliesAsBuyerJourney(
   });
 }
 
-export const BUYER_JOURNEY_PERSONAS: ReadonlyArray<{
+export type BuyerJourneyPersonaDefinition = {
   key: BuyerJourneyPersonaKey;
   label: string;
   shortLabel: string;
   keywords: RegExp;
   fallbacks: Record<BuyerJourneyStageKey, (prefix: string, linkNum: string) => string>;
-}> = [
+  domainFallbacks?: Partial<
+    Record<
+      StoreProductDomain,
+      Partial<Record<BuyerJourneyStageKey, (prefix: string, linkNum: string) => string>>
+    >
+  >;
+};
+
+export const BUYER_JOURNEY_PERSONAS: ReadonlyArray<BuyerJourneyPersonaDefinition> = [
   {
     key: 'style',
     label: '颜值配色控',
@@ -450,9 +527,17 @@ export const BUYER_JOURNEY_PERSONAS: ReadonlyArray<{
     fallbacks: {
       entry: (p) => `${p}还有什么颜色`,
       specs: (p) => `${p}近景看看配色质感`,
-      concerns: (p) => `${p}放卧室显不显乱`,
+      concerns: (p) => `${p}放家里显不显占地方`,
       trust: (p) => `${p}色差大不大包邮吗`,
       closing: (_p, ln) => (ln ? `那我拍${ln}号主图色啦` : '主图这个颜色怎么拍'),
+    },
+    domainFallbacks: {
+      cabinet: {
+        concerns: (p) => `${p}放餐厅客厅显不显乱`,
+      },
+      coat_rack: {
+        concerns: (p) => `${p}放卧室显不显乱`,
+      },
     },
   },
   {
@@ -463,9 +548,17 @@ export const BUYER_JOURNEY_PERSONAS: ReadonlyArray<{
     fallbacks: {
       entry: (p) => `${p}最小多大尺寸`,
       specs: (p) => `${p}占地长宽多少`,
-      concerns: (p) => `${p}挂长风衣拖地吗`,
+      concerns: (p) => `${p}日常使用尺寸够不够用`,
       trust: (p) => `${p}买错尺寸能换吗`,
       closing: (_p, ln) => (ln ? `${ln}号标准尺寸直接拍吗` : '拍多大尺寸合适呀'),
+    },
+    domainFallbacks: {
+      cabinet: {
+        concerns: (p) => `${p}台面深度够放小家电吗`,
+      },
+      coat_rack: {
+        concerns: (p) => `${p}挂长风衣拖地吗`,
+      },
     },
   },
   {
@@ -475,10 +568,20 @@ export const BUYER_JOURNEY_PERSONAS: ReadonlyArray<{
     keywords: /(材质|不锈钢|电镀|实木|胡桃|岩板|马鞍皮|铁|钢|框架|挂钩|镜子|承重|稳不稳|晃|厚|掉漆|氧化|生锈)/,
     fallbacks: {
       entry: (p) => `${p}拉近看下做工`,
-      specs: (p) => `${p}框架是什么材质`,
-      concerns: (p) => `${p}挂满冬衣会晃吗`,
+      specs: (p) => `${p}主体和细节是什么材质`,
+      concerns: (p) => `${p}承重稳不稳用久会晃吗`,
       trust: (p) => `${p}质保几年掉漆管吗`,
       closing: (_p, ln) => (ln ? `${ln}号顶配款在哪拍` : '材质最好的那个选项'),
+    },
+    domainFallbacks: {
+      cabinet: {
+        specs: (p) => `${p}柜体和台面是什么材质`,
+        concerns: (p) => `${p}承重稳不稳台面耐烫吗`,
+      },
+      coat_rack: {
+        specs: (p) => `${p}框架是什么材质`,
+        concerns: (p) => `${p}挂满冬衣会晃吗`,
+      },
     },
   },
   {
@@ -490,8 +593,16 @@ export const BUYER_JOURNEY_PERSONAS: ReadonlyArray<{
       entry: (p) => `${p}新手好不好上手`,
       specs: (p) => `${p}配件细节结实吗`,
       concerns: (p) => `${p}收到要自己装吗`,
-      trust: (p) => `${p}轮子或板压裂包赔吗`,
+      trust: (p) => `${p}运输破损或少件包赔吗`,
       closing: (_p, ln) => (ln ? `${ln}号有安装视频直接拍` : '拍下来会发安装教程吗'),
+    },
+    domainFallbacks: {
+      cabinet: {
+        trust: (p) => `${p}运输磕碰或岩板破损包赔吗`,
+      },
+      coat_rack: {
+        trust: (p) => `${p}轮子或板压裂包赔吗`,
+      },
     },
   },
   {
@@ -521,6 +632,18 @@ export const BUYER_JOURNEY_PERSONAS: ReadonlyArray<{
     },
   },
 ];
+
+export function resolvePersonaFallback(
+  persona: BuyerJourneyPersonaDefinition,
+  stageKey: BuyerJourneyStageKey,
+  domain: StoreProductDomain,
+  prefix: string,
+  linkNum: string,
+): string {
+  const domainFn = persona.domainFallbacks?.[domain]?.[stageKey];
+  if (domainFn) return domainFn(prefix, linkNum);
+  return persona.fallbacks[stageKey](prefix, linkNum);
+}
 
 function resolveHotTargetLinks(
   products: ProductItem[],
@@ -632,8 +755,11 @@ export function buildBuyerJourneyVersions(
 
   const cleanGroup = (groupFilter || '').trim();
   const hasGroup = Boolean(cleanGroup && cleanGroup !== 'ALL');
+  const domain = detectStoreProductDomain(products, warmups);
 
-  const enabledWarmups = warmups.filter((w) => w.enabled && w.text.trim());
+  const enabledWarmups = warmups.filter(
+    (w) => w.enabled && w.text.trim() && !isCrossDomainWarmupText(w.text, domain),
+  );
   const pool: WarmupTopicItem[] = hasGroup
     ? enabledWarmups.filter((w) => (w.category || '默认分组').trim() === cleanGroup)
     : [...enabledWarmups];
@@ -641,6 +767,7 @@ export function buildBuyerJourneyVersions(
   if (pool.length < 10) {
     for (const faq of faqs) {
       if (!faq.enabled || !faq.question.trim()) continue;
+      if (isCrossDomainWarmupText(faq.question, domain)) continue;
       if (hasGroup && (faq.category || '').trim() !== cleanGroup) continue;
       if (!pool.some((p) => normalizeText(p.text) === normalizeText(faq.question))) {
         pool.push({
@@ -709,7 +836,13 @@ export function buildBuyerJourneyVersions(
           item: bestMatch,
         });
       } else {
-        const fbText = persona.fallbacks[stageDef.key](prefix, anchorLinkNum);
+        const fbText = resolvePersonaFallback(
+          persona,
+          stageDef.key,
+          domain,
+          prefix,
+          anchorLinkNum,
+        );
         const fbNorm = normalizeText(fbText);
         if (!usedInVersionNorms.has(fbNorm) && !cumulativeUsed.has(fbNorm)) {
           usedInVersionNorms.add(fbNorm);
@@ -762,6 +895,54 @@ export function buildBuyerJourneyVersions(
   }
 
   return versions;
+}
+
+export function sanitizeBuyerJourneyVersionsForStore(
+  versions: BuyerJourneyVersion[],
+  products: ProductItem[],
+  warmups: WarmupTopicItem[],
+): BuyerJourneyVersion[] {
+  const domain = detectStoreProductDomain(products, warmups);
+  if (domain === 'general') return versions;
+
+  let anyChanged = false;
+  const next = versions.map((version) => {
+    const persona =
+      BUYER_JOURNEY_PERSONAS.find((p) => p.key === version.persona) ||
+      BUYER_JOURNEY_PERSONAS[0];
+    const verLinkNum = extractLinkNumber(version.targetLinkNo || '');
+    let versionChanged = false;
+
+    const nextSteps = version.steps.map((step) => {
+      const text = step?.item?.text || '';
+      if (!isCrossDomainWarmupText(text, domain)) {
+        return step;
+      }
+      versionChanged = true;
+      anyChanged = true;
+      const stepLinkNum = extractLinkNumber(text);
+      const linkNum = stepLinkNum || verLinkNum;
+      const prefix = linkNum ? `${linkNum}号` : '这款';
+      const replacementText = resolvePersonaFallback(
+        persona,
+        step.stage,
+        domain,
+        prefix,
+        linkNum,
+      );
+      return {
+        ...step,
+        item: {
+          ...step.item,
+          text: replacementText,
+        },
+      };
+    });
+
+    return versionChanged ? { ...version, steps: nextSteps } : version;
+  });
+
+  return anyChanged ? next : versions;
 }
 
 export function hasSimilarWarmup(warmups: WarmupTopicItem[], text: string): boolean {

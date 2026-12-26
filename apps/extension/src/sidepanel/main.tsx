@@ -39,6 +39,7 @@ import {
   pickWarmupSuggestions,
   PROMPT_STYLE_PRESETS,
   PROMPT_VARIABLES,
+  sanitizeBuyerJourneyVersionsForStore,
   suggestNextLinkNo,
   summarizeLlmMetrics,
   summarizePauseSamples,
@@ -1284,8 +1285,12 @@ function SidePanelApp() {
 
   const computeStoreContentSig = (srcState: AssistantStateBundle, grp: string) => {
     const savedScripts = Array.isArray(srcState.buyerJourneyScripts)
-      ? srcState.buyerJourneyScripts.filter(
-          (v) => v && Array.isArray(v.steps) && v.steps.length > 0,
+      ? sanitizeBuyerJourneyVersionsForStore(
+          srcState.buyerJourneyScripts.filter(
+            (v) => v && Array.isArray(v.steps) && v.steps.length > 0,
+          ),
+          srcState.products,
+          srcState.warmups,
         )
       : [];
     const savedSig = savedScripts
@@ -1352,8 +1357,12 @@ function SidePanelApp() {
     }
 
     const savedScripts = Array.isArray(srcState.buyerJourneyScripts)
-      ? srcState.buyerJourneyScripts.filter(
-          (v) => v && Array.isArray(v.steps) && v.steps.length > 0,
+      ? sanitizeBuyerJourneyVersionsForStore(
+          srcState.buyerJourneyScripts.filter(
+            (v) => v && Array.isArray(v.steps) && v.steps.length > 0,
+          ),
+          srcState.products,
+          srcState.warmups,
         )
       : [];
 
@@ -1436,6 +1445,7 @@ function SidePanelApp() {
             used,
             grp,
             effectiveLink,
+            srcState.products,
           ),
         },
       ];
