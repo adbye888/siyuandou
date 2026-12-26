@@ -271,7 +271,11 @@ function recomputeAndBroadcastExplaining(_state?: AssistantStateBundle): void {
   );
 }
 
-function resetExplainingSignalsForRoomChange(roomId: string, pageMode?: PageMode): void {
+function resetExplainingSignalsForRoomChange(
+  roomId: string,
+  pageMode?: PageMode,
+  roomTitle?: string,
+): void {
   const cleanRoomId = String(roomId || '').trim();
   if (!cleanRoomId || cleanRoomId === 'unknown') return;
 
@@ -311,6 +315,38 @@ function resetExplainingSignalsForRoomChange(roomId: string, pageMode?: PageMode
       anchorChat: null,
       fused: null,
     };
+    if (!controlMatchesNewRoom && liveProductsCache && liveProductsCache.roomId !== cleanRoomId) {
+      const cacheRoomId = String(liveProductsCache.roomId || '').trim();
+      const matchesActiveControlShop = (() => {
+        if (!cacheRoomId.startsWith('live-control:')) return false;
+        const isActiveControl =
+          lastLiveControlSignalId === cacheRoomId ||
+          Array.from(liveTabMeta.values()).some(
+            (meta) => meta.pageMode === 'live_control' && meta.roomId === cacheRoomId,
+          );
+        if (!isActiveControl) return false;
+        const controlShop = cacheRoomId.slice('live-control:'.length).trim();
+        const newTitle = String(roomTitle || '').trim();
+        return Boolean(
+          controlShop &&
+            newTitle &&
+            (newTitle.includes(controlShop) || controlShop.includes(newTitle)),
+        );
+      })();
+      if (!matchesActiveControlShop) {
+        liveProductsCache = null;
+        try {
+          if (chrome.storage?.session?.remove) {
+            void chrome.storage.session.remove(SESSION_LIVE_PRODUCTS_KEY).catch(() => undefined);
+          }
+        } catch {
+          // Ignore session storage errors in restricted environments
+        }
+        const emptyProdMsg = { type: 'LIVE_PRODUCTS_UPDATED', payload: [] };
+        broadcastToUi(emptyProdMsg);
+        broadcastToLiveTabs(emptyProdMsg);
+      }
+    }
     lastLiveRoomSignalId = cleanRoomId;
     recomputeAndBroadcastExplaining();
     return;
@@ -2561,6 +2597,7 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
   });
 
   const hasExplicitExplaining = liveItems.some((lp) => lp.isExplaining);
+  const hasAuthoritativeFused = fusedLinkIdx > 0 || Boolean(fusedProductId);
   const explainingProductIds: string[] = [];
   const explainingLinkIndices: number[] = [];
   let explainingLinkNo: string | undefined;
@@ -2568,14 +2605,14 @@ function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
 
   for (const lp of liveItems) {
     const matchesFused =
-      !hasExplicitExplaining &&
-      Boolean(fused) &&
+      hasAuthoritativeFused &&
       ((fusedLinkIdx > 0 && lp.linkIndex === fusedLinkIdx) ||
         (Boolean(fusedProductId) &&
           (lp.productId === fusedProductId || lp.promotionId === fusedProductId)));
-    const matchesMetric =
-      !hasExplicitExplaining && !fused && metricLinkIdx > 0 && lp.linkIndex === metricLinkIdx;
-    const isExplainingNow = Boolean(lp.isExplaining) || matchesFused || matchesMetric;
+    const isExplainingNow = hasAuthoritativeFused
+      ? matchesFused
+      : Boolean(lp.isExplaining) ||
+        (!hasExplicitExplaining && metricLinkIdx > 0 && lp.linkIndex === metricLinkIdx);
     if (isExplainingNow) {
       if (lp.productId) explainingProductIds.push(lp.productId.trim());
       if (lp.linkIndex > 0) explainingLinkIndices.push(lp.linkIndex);
@@ -3737,14 +3774,14 @@ async function handleDouyinEcomSnapshot(
     };
   }
 
-  explainingSignalStore.yellowCartCard = ecomPayload.popcard
-    ? matchPopcardToProduct(
-        ecomPayload.popcard as DouyinPopcardRaw,
-        liveProductsCache?.products || [],
-        state.products,
-        now,
-      )
-    : null;
+  if (ecomPayload.popcard) {
+    explainingSignalStore.yellowCartCard = matchPopcardToProduct(
+      ecomPayload.popcard as DouyinPopcardRaw,
+      liveProductsCache?.products || [],
+      state.products,
+      now,
+    );
+  }
 
   recomputeAndBroadcastExplaining(state);
 }
@@ -3841,7 +3878,11 @@ chrome.runtime.onConnect.addListener((port) => {
           liveTabMeta.set(senderTabId, roomStatusPayload);
         }
         await setRoomStatus(roomStatusPayload);
-        resetExplainingSignalsForRoomChange(roomStatusPayload.roomId, roomStatusPayload.pageMode);
+        resetExplainingSignalsForRoomChange(
+          roomStatusPayload.roomId,
+          roomStatusPayload.pageMode,
+          roomStatusPayload.roomTitle,
+        );
         const matchedState = await ensureActiveStoreMatchesRoom(roomStatusPayload);
         if (roomStatusPayload.pageMode !== 'live_control') {
           void syncLiveProductsFromCloudIfNeeded(matchedState);

@@ -104,3 +104,20 @@ export function shouldDeferAutoLinkSwitch(params: {
   }
   return false;
 }
+
+export function findNextUnsentStepIdx(
+  steps: BuyerJourneyStep[],
+  statuses: Record<number, { status?: string }>,
+  sentNorms: ReadonlySet<string>,
+  startIdx: number,
+): number {
+  const start = Math.max(0, startIdx);
+  for (let i = start; i < steps.length; i += 1) {
+    const status = statuses[i]?.status;
+    const key = normalizeWarmupKey(steps[i]?.item?.text || '');
+    if (status !== 'sent' && (!key || !sentNorms.has(key))) {
+      return i;
+    }
+  }
+  return steps.length;
+}

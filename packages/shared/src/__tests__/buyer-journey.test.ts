@@ -464,4 +464,89 @@ describe('store-scoped buyerJourneyScripts persistence & cloud bundle sync', () 
         ?.buyerJourneyScripts?.map((s) => s.id),
     ).toEqual(['bj_b_local']);
   });
+
+  it('full merge bundle import (including stores-only without section filter) merges buyerJourneyScripts instead of overwriting', () => {
+    const base = createDefaultStateBundle();
+    const scriptA = makeJourneyScript('bj_existing_a', '现有店铺剧本A', '2号', '2号有奶白吗');
+    const scriptB = makeJourneyScript('bj_incoming_b', '导入店铺剧本B', '5号', '5号承重多少');
+
+    const clientStore = {
+      ...createStoreProfile({ id: 'store_a', name: '主店铺', isDefault: true, cloneFrom: base }),
+      buyerJourneyScripts: [scriptA],
+    };
+    const clientState = normalizeStateBundle({
+      ...base,
+      stores: [clientStore],
+      activeStoreId: 'store_a',
+      buyerJourneyScripts: [scriptA],
+    });
+
+    const serverStore = {
+      ...createStoreProfile({ id: 'store_a', name: '主店铺', isDefault: true, cloneFrom: base }),
+      buyerJourneyScripts: [scriptB],
+    };
+    const serverState = normalizeStateBundle({
+      ...base,
+      stores: [serverStore],
+      activeStoreId: 'store_a',
+      buyerJourneyScripts: [scriptB],
+    });
+
+    // Case 1: stores-only bundle (scopedFilter is empty -> !filterActive branch in mergeSingleStore)
+    const storesOnlyBundle = exportConfigBundle(serverState, { sections: ['stores'] });
+    const parsedStoresOnly = parseConfigBundle(JSON.stringify(storesOnlyBundle));
+    expect(parsedStoresOnly.ok).toBe(true);
+    if (!parsedStoresOnly.ok) return;
+
+    const mergedStoresOnly = applyConfigBundleImport(clientState, parsedStoresOnly.bundle, {
+      mode: 'merge',
+    });
+    expect(
+      mergedStoresOnly.nextState.stores
+        .find((s) => s.id === 'store_a')
+        ?.buyerJourneyScripts?.map((s) => s.id),
+    ).toEqual(['bj_incoming_b', 'bj_existing_a']);
+    expect(mergedStoresOnly.nextState.buyerJourneyScripts?.map((s) => s.id)).toEqual([
+      'bj_incoming_b',
+      'bj_existing_a',
+    ]);
+
+    // Case 2: full bundle export (all sections including stores) in merge mode
+    const fullBundle = exportConfigBundle(serverState);
+    const parsedFull = parseConfigBundle(JSON.stringify(fullBundle));
+    expect(parsedFull.ok).toBe(true);
+    if (!parsedFull.ok) return;
+
+    const mergedFull = applyConfigBundleImport(clientState, parsedFull.bundle, {
+      mode: 'merge',
+    });
+    expect(
+      mergedFull.nextState.stores
+        .find((s) => s.id === 'store_a')
+        ?.buyerJourneyScripts?.map((s) => s.id),
+    ).toEqual(['bj_incoming_b', 'bj_existing_a']);
+    expect(mergedFull.nextState.buyerJourneyScripts?.map((s) => s.id)).toEqual([
+      'bj_incoming_b',
+      'bj_existing_a',
+    ]);
+  });
+
+  it('uses versions JSON instruction for custom warmupUserPromptTemplate in cache-optimized multi-version journey mode', () => {
+    const state = createDefaultStateBundle();
+    const msgs = buildWarmupMessages(
+      state.products,
+      state.faqs,
+      [],
+      [],
+      {
+        ...state.llmConfig,
+        promptCacheOptimized: true,
+        warmupUserPromptTemplate: '商品：{{product_catalog}}\n字数：{{max_chars}}',
+      },
+      state.knowledgeDocs,
+      { journeyMode: true, targetLinkNo: '2号链接', versionCount: 3 },
+    );
+    expect(msgs[1].content).toContain('"versions"');
+    expect(msgs[1].content).not.toContain('{"replies": ["第1步破冰"');
+  });
 });

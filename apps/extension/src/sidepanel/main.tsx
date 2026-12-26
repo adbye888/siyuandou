@@ -91,6 +91,7 @@ import { AudioRecorderCard } from './AudioRecorderCard.js';
 import { AutoExplainPanel } from './AutoExplainPanel.js';
 import {
   buildStepStatusesFromSent,
+  findNextUnsentStepIdx,
   normalizeWarmupKey,
   pickBestVersionAndProgress,
   shouldDeferAutoLinkSwitch,
@@ -1102,7 +1103,12 @@ function SidePanelApp() {
     if (!allowAutoSend) {
       const norm = normalizeWarmupKey(text);
       if (norm) sentWarmupNormsRef.current.add(norm);
-      const nextIdx = Math.min(idx + 1, journeyStepsRef.current.length);
+      const nextIdx = findNextUnsentStepIdx(
+        journeyStepsRef.current,
+        journeyStatusesRef.current,
+        sentWarmupNormsRef.current,
+        idx + 1,
+      );
       journeyStepIdxRef.current = nextIdx;
       setJourneyStepIdx(nextIdx);
       notify(`已预填第 ${idx + 1} 步（未开启自动发送）`);
@@ -1129,11 +1135,17 @@ function SidePanelApp() {
     const norm = normalizeWarmupKey(text);
     if (norm) sentWarmupNormsRef.current.add(norm);
     const sentStatus = { status: 'sent' as const, note: '已发出' };
-    journeyStatusesRef.current = { ...journeyStatusesRef.current, [idx]: sentStatus };
-    setJourneyStatuses((prev) => ({ ...prev, [idx]: sentStatus }));
+    const nextStatuses = { ...journeyStatusesRef.current, [idx]: sentStatus };
+    journeyStatusesRef.current = nextStatuses;
+    setJourneyStatuses(nextStatuses);
     const total = journeyStepsRef.current.length;
-    const isLastStep = idx + 1 >= total;
-    const nextIdx = isLastStep ? total : idx + 1;
+    const nextIdx = findNextUnsentStepIdx(
+      journeyStepsRef.current,
+      nextStatuses,
+      sentWarmupNormsRef.current,
+      idx + 1,
+    );
+    const isLastStep = nextIdx >= total;
     journeyStepIdxRef.current = nextIdx;
     setJourneyStepIdx(nextIdx);
 
@@ -1164,9 +1176,20 @@ function SidePanelApp() {
 
   const startSidepanelJourneyAutoQueue = () => {
     if (journeyAutoRunningRef.current || journeyStepsRef.current.length === 0) return;
-    if (journeyStepIdxRef.current >= journeyStepsRef.current.length) {
+    const firstUnsentIdx = findNextUnsentStepIdx(
+      journeyStepsRef.current,
+      journeyStatusesRef.current,
+      sentWarmupNormsRef.current,
+      journeyStepIdxRef.current,
+    );
+    const hasUnsent = firstUnsentIdx < journeyStepsRef.current.length;
+    if (!hasUnsent) {
       notify('本组剧本已全部发完，请点击上方版本胶囊切换下一套或点「换6套版本」');
       return;
+    }
+    if (firstUnsentIdx !== journeyStepIdxRef.current) {
+      journeyStepIdxRef.current = firstUnsentIdx;
+      setJourneyStepIdx(firstUnsentIdx);
     }
     journeyAutoRunningRef.current = true;
     setJourneyAutoRunning(true);
@@ -1182,7 +1205,7 @@ function SidePanelApp() {
       const wasAutoSend = autoSendFlagRef.current;
       const ok = await runSidepanelJourneyStepTwoPhase(idx, wasAutoSend);
       if (!ok || !journeyAutoRunningRef.current) return;
-      if (idx + 1 >= journeyStepsRef.current.length) {
+      if (journeyStepIdxRef.current >= journeyStepsRef.current.length) {
         stopJourneyAutoQueue();
         if (!wasAutoSend) {
           notify('本组剧本已全部预填完成，点上方版本胶囊或「换6套版本」可开启下一位');
@@ -1243,12 +1266,17 @@ function SidePanelApp() {
       }
       return updated;
     });
-    setJourneyStatuses((prev) => {
-      const next = { ...prev };
-      delete next[idx];
-      journeyStatusesRef.current = next;
-      return next;
-    });
+    const nextStatuses = { ...journeyStatusesRef.current };
+    delete nextStatuses[idx];
+    journeyStatusesRef.current = nextStatuses;
+    setJourneyStatuses(nextStatuses);
+    if (
+      idx < journeyStepIdxRef.current &&
+      !sentWarmupNormsRef.current.has(normalizeWarmupKey(cleaned))
+    ) {
+      journeyStepIdxRef.current = idx;
+      setJourneyStepIdx(idx);
+    }
     setEditingStepIdx(null);
     setEditingStepText('');
     notify(`已更新第 ${idx + 1} 步待发话术`);
@@ -1261,7 +1289,10 @@ function SidePanelApp() {
         )
       : [];
     const savedSig = savedScripts
-      .map((s) => `${s.id}:${s.steps.length}:${s.steps[0]?.item?.text?.slice(0, 12) || ''}`)
+      .map(
+        (s) =>
+          `${s.id}:${s.targetLinkNo || ''}:${s.title || ''}:${s.steps.map((st) => st.item?.text || '').join('~')}`,
+      )
       .join(',');
     return `${srcState.activeStoreId}|${srcState.warmups.length}|${srcState.products.length}|${savedScripts.length}|${savedSig}|${grp}`;
   };
@@ -3264,9 +3295,37 @@ function SidePanelApp() {
                       className="sp-btn xs"
                       onClick={() => {
                         if (journeyStepIdx + 1 >= journeySteps.length) {
-                          const used = [...journeySteps.map((s) => s.item.text), ...recentWarmups].slice(0, 120);
-                          setRecentWarmups(used);
-                          rebuildJourney(state, { usedTexts: used, nextRound: true });
+                          const totalVersions = journeyVersions.length;
+                          let nextVIdx = -1;
+                          if (totalVersions > 1) {
+                            for (let offset = 1; offset < totalVersions; offset += 1) {
+                              const candidateIdx = (activeVersionIdx + offset) % totalVersions;
+                              const v = journeyVersions[candidateIdx];
+                              if (
+                                v &&
+                                v.steps.length > 0 &&
+                                !buildStepStatusesFromSent(v.steps, sentWarmupNormsRef.current)
+                                  .allSent
+                              ) {
+                                nextVIdx = candidateIdx;
+                                break;
+                              }
+                            }
+                          }
+                          if (nextVIdx >= 0) {
+                            applyJourneyVersion(journeyVersions, nextVIdx);
+                          } else {
+                            const used = [
+                              ...journeyVersions.flatMap((v) => v.steps.map((s) => s.item.text)),
+                              ...recentWarmups,
+                            ].slice(0, 120);
+                            setRecentWarmups(used);
+                            rebuildJourney(state, {
+                              usedTexts: used,
+                              nextRound: true,
+                              forceLocalRegen: true,
+                            });
+                          }
                         } else {
                           setJourneyStepIdx((i) => i + 1);
                         }
@@ -3561,7 +3620,7 @@ function SidePanelApp() {
             {state.idleWarmupConfig.warmupMode !== 'random'
               ? journeySteps.map((step, idx) => {
                   const st = journeyStatuses[idx];
-                  const status = st?.status || (idx < journeyStepIdx ? 'sent' : 'pending');
+                  const status = st?.status || 'pending';
                   const active = idx === journeyStepIdx && status !== 'sent';
                   const allowAutoSend = Boolean(
                     state.idleWarmupConfig.autoPrefillWhenEmpty &&

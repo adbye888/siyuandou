@@ -866,6 +866,7 @@ function mergeSingleStore(
     knowledgeDocs,
     scripts,
     warmups,
+    buyerJourneyScripts,
     reminders,
     filterConfig,
     idleWarmupConfig,

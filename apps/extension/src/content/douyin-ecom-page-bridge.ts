@@ -607,17 +607,38 @@ export interface DouyinEcomBridgeSnapshot {
         '*',
       );
     } else if (data.type === ACTION_SCAN_CART) {
-      void scanYellowCart().then((payload) => {
-        window.postMessage(
-          {
-            source: RES_SOURCE,
-            type: ACTION_SCAN_CART,
-            requestId: data.requestId,
-            payload,
-          },
-          '*',
-        );
-      });
+      void scanYellowCart()
+        .then((payload) => {
+          window.postMessage(
+            {
+              source: RES_SOURCE,
+              type: ACTION_SCAN_CART,
+              requestId: data.requestId,
+              payload,
+            },
+            '*',
+          );
+        })
+        .catch((err) => {
+          window.postMessage(
+            {
+              source: RES_SOURCE,
+              type: ACTION_SCAN_CART,
+              requestId: data.requestId,
+              payload: {
+                ok: false,
+                popcard: null,
+                cartProducts: [],
+                explainingCartItem: null,
+                cartCacheSize: cartIndexByProductId.size,
+                roomPath: location.pathname,
+                count: 0,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            },
+            '*',
+          );
+        });
     }
   });
 })();

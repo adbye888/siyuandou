@@ -254,4 +254,122 @@ describe('POST /api/admin/buyer-journey/generate', () => {
       await app.close();
     }
   });
+
+  it('includes the 8th product in LLM prompt messages when store has 8 products and targetLinkNo is 8号链接', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-bj-8th-'));
+    cleanupDirs.push(tempRoot);
+
+    let capturedMessages: Array<{ role: string; content: unknown }> = [];
+    const mockChatExecutor: typeof import('./llm-executor.js').executeCloudChatCompletion = async (
+      params,
+    ) => {
+      capturedMessages = params.messages as Array<{ role: string; content: unknown }>;
+      return {
+        ok: true,
+        status: 200,
+        latencyMs: 50,
+        thinkingEnabled: false,
+        streamed: false,
+        url: 'https://mock.llm.local/v1/chat/completions',
+        rawText: JSON.stringify({
+          versions: [
+            {
+              title: '颜值配色控·8号',
+              persona: 'style',
+              targetLinkNo: '8号',
+              replies: [
+                '8号玄关架看看',
+                '8号多层实木吗',
+                '8号靠墙占地方吗',
+                '8号券后多少包邮',
+                '那拍8号胡桃色',
+              ],
+            },
+          ],
+        }),
+      };
+    };
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'cloud-data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-123456',
+      adminPassword: 'admin-test-pass',
+      buyerJourneyChatExecutor: mockChatExecutor,
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const adminLogin = await rawJsonRequest<{ ok: boolean; token: string }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+        },
+      );
+      expect(adminLogin.data.ok).toBe(true);
+      const adminToken = adminLogin.data.token;
+
+      const teamState = app.store.getTeamRawState().state;
+      const baseProd = teamState.products[0];
+      const eightProducts = Array.from({ length: 8 }, (_, idx) => {
+        const num = idx + 1;
+        return {
+          ...baseProd,
+          id: `prod_eight_${num}`,
+          linkNo: `${num}号链接`,
+          name: num === 8 ? '第8款胡桃木悬浮玄关架' : `测试商品${num}号`,
+          priceInfo: num === 8 ? '券后399元' : `${100 + num * 10}元`,
+          enabled: true,
+        };
+      });
+
+      const activeStore = teamState.stores.find((s) => s.id === teamState.activeStoreId);
+      app.store.updateTeamRawState(
+        {
+          state: {
+            ...teamState,
+            products: eightProducts,
+            stores: teamState.stores.map((s) =>
+              s.id === activeStore?.id ? { ...s, products: eightProducts } : s,
+            ),
+            llmConfig: {
+              ...teamState.llmConfig,
+              baseUrl: 'https://mock.llm.local/v1',
+              model: 'mock-fast-model',
+              apiKey: 'sk-mock-123456',
+              maxProductsInPrompt: 5,
+            },
+          },
+        },
+        'test',
+      );
+
+      const res = await rawJsonRequest<{
+        ok: boolean;
+        versions?: BuyerJourneyVersion[];
+      }>(`${base}/api/admin/buyer-journey/generate`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          mode: 'ai',
+          targetLinkNo: '8号链接',
+          versionCount: 3,
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(res.data.ok).toBe(true);
+      expect(capturedMessages.length).toBeGreaterThanOrEqual(2);
+      const userPrompt = String(capturedMessages[1]?.content || '');
+      expect(userPrompt).toContain('8号链接');
+      expect(userPrompt).toContain('第8款胡桃木悬浮玄关架');
+      expect(userPrompt).toContain('券后399元');
+    } finally {
+      await app.close();
+    }
+  });
 });

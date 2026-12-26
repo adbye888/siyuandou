@@ -65,6 +65,7 @@ import {
 } from '@douyin-assistant/shared';
 import {
   buildStepStatusesFromSent,
+  findNextUnsentStepIdx,
   normalizeWarmupKey,
   pickBestVersionAndProgress,
 } from '../sidepanel/journey-progress.js';
@@ -1601,7 +1602,12 @@ export class AssistantDrawer {
     if (!allowAutoSend || !this.callbacks.onSendPrefilled) {
       const norm = normalizeWarmupKey(text);
       if (norm) this.sentWarmupNorms.add(norm);
-      this.journeyStepIdx = Math.min(idx + 1, this.journeySteps.length);
+      this.journeyStepIdx = findNextUnsentStepIdx(
+        this.journeySteps,
+        this.journeyStatuses,
+        this.sentWarmupNorms,
+        idx + 1,
+      );
       this.showToast(`已预填第 ${idx + 1} 步（未开启自动发送）`);
       this.renderPage();
       return true;
@@ -1625,8 +1631,14 @@ export class AssistantDrawer {
     if (norm) this.sentWarmupNorms.add(norm);
     this.journeyStatuses[idx] = { status: 'sent', note: '已发出' };
     const total = this.journeySteps.length;
-    const isLastStep = idx + 1 >= total;
-    this.journeyStepIdx = isLastStep ? total : idx + 1;
+    const nextIdx = findNextUnsentStepIdx(
+      this.journeySteps,
+      this.journeyStatuses,
+      this.sentWarmupNorms,
+      idx + 1,
+    );
+    const isLastStep = nextIdx >= total;
+    this.journeyStepIdx = nextIdx;
     if (isLastStep) {
       this.stopJourneyAutoQueue();
       if (this.state.idleWarmupConfig.autoSendAfterPrefill) {
@@ -1656,10 +1668,17 @@ export class AssistantDrawer {
       this.refreshWarmupPool(false, false);
     }
     if (this.journeySteps.length === 0) return;
-    if (this.journeyStepIdx >= this.journeySteps.length) {
+    const firstUnsentIdx = findNextUnsentStepIdx(
+      this.journeySteps,
+      this.journeyStatuses,
+      this.sentWarmupNorms,
+      this.journeyStepIdx,
+    );
+    if (firstUnsentIdx >= this.journeySteps.length) {
       this.showToast('本组剧本已全部发完，请点击「换一位」或「AI 剧本」切换下一组');
       return;
     }
+    this.journeyStepIdx = firstUnsentIdx;
 
     this.journeyAutoRunning = true;
     this.renderPage();
@@ -1679,7 +1698,7 @@ export class AssistantDrawer {
       );
       const ok = await this.runJourneyStepTwoPhase(idx, allowAutoSend);
       if (!ok || !this.journeyAutoRunning) return;
-      if (idx + 1 >= this.journeySteps.length) {
+      if (this.journeyStepIdx >= this.journeySteps.length) {
         this.stopJourneyAutoQueue();
         if (!allowAutoSend) {
           this.showToast('本组剧本已全部预填完成，点「换一位」或「AI 剧本」可开启下一位');

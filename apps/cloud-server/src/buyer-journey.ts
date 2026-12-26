@@ -122,6 +122,18 @@ export async function generateBuyerJourneyScripts(
       journeyMode: true,
       targetLinkNo: targetLinkNo || undefined,
       versionCount,
+      explainingProductIds: matchedProduct
+        ? [
+            matchedProduct.id,
+            ...(matchedProduct.douyinProductId ? [matchedProduct.douyinProductId] : []),
+          ]
+        : undefined,
+      explainingLinkIndices: targetNum ? [Number(targetNum)] : undefined,
+      explainingSummary: matchedProduct
+        ? `${matchedProduct.linkNo || `${targetNum}号链接`} · ${matchedProduct.name}${matchedProduct.priceInfo ? `（${matchedProduct.priceInfo}）` : ''}`
+        : targetLinkNo
+          ? `${targetLinkNo}（指定生成目标款）`
+          : undefined,
     },
   );
 

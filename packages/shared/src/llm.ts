@@ -1325,7 +1325,9 @@ export function buildWarmupMessages(
       explainingWarmupBanner,
       renderedWarmup,
       journeyMode
-        ? `请严格按上述 5 步连贯新买家链路输出 JSON：{"replies": ["第1步破冰", "第2步材质尺寸", "第3步细节顾虑", "第4步价格售后", "第5步拍下收口"]}（共 5 条，每条 5~${warmupMaxChars} 字）。`
+        ? isMultiVersion
+          ? `请针对主推/热门款生成 ${versionCount} 套不同人设的 5 步连贯新买家剧本（每条 5~${warmupMaxChars} 字，严禁跨套重复），只返回 JSON：{"versions": [{"title": "颜值配色控·X号", "persona": "style", "targetLinkNo": "X号", "replies": ["破冰", "材质尺寸", "细节顾虑", "价格售后", "拍下收口"]}]}。`
+          : `请严格按上述 5 步连贯新买家链路输出 JSON：{"replies": ["第1步破冰", "第2步材质尺寸", "第3步细节顾虑", "第4步价格售后", "第5步拍下收口"]}（共 5 条，每条 5~${warmupMaxChars} 字，只围绕同一款商品）。`
         : '',
     ]
       .filter(Boolean)

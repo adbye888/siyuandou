@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { BuyerJourneyStep, BuyerJourneyVersion } from '@douyin-assistant/shared';
 import {
   buildStepStatusesFromSent,
+  findNextUnsentStepIdx,
   normalizeWarmupKey,
   pickBestVersionAndProgress,
   shouldDeferAutoLinkSwitch,
@@ -230,5 +231,39 @@ describe('journey-progress', () => {
       0: { status: 'sent', note: '本场已发' },
       2: { status: 'sent', note: '本场已发' },
     });
+  });
+
+  it('findNextUnsentStepIdx skips non-contiguous sent steps and returns steps.length at end', () => {
+    const steps = makeSteps(['问题1', '问题2', '问题3', '问题4']);
+    const statuses: Record<number, { status?: string }> = {
+      0: { status: 'sent' },
+      2: { status: 'sent' },
+    };
+    const sent = new Set([normalizeWarmupKey('问题1'), normalizeWarmupKey('问题3')]);
+
+    expect(findNextUnsentStepIdx(steps, statuses, sent, 0)).toBe(1);
+    expect(findNextUnsentStepIdx(steps, statuses, sent, 2)).toBe(3);
+    expect(findNextUnsentStepIdx(steps, statuses, sent, -2)).toBe(1);
+
+    statuses[3] = { status: 'sent' };
+    sent.add(normalizeWarmupKey('问题4'));
+    expect(findNextUnsentStepIdx(steps, statuses, sent, 1)).toBe(1);
+    expect(findNextUnsentStepIdx(steps, statuses, sent, 2)).toBe(4);
+  });
+
+  it('findNextUnsentStepIdx allows re-send when a previously sent step is edited to new text', () => {
+    const steps = makeSteps(['问题1-改写后', '问题2', '问题3']);
+    const statuses: Record<number, { status?: string }> = {
+      1: { status: 'sent' },
+      2: { status: 'sent' },
+    };
+    const sent = new Set([
+      normalizeWarmupKey('问题1'),
+      normalizeWarmupKey('问题2'),
+      normalizeWarmupKey('问题3'),
+    ]);
+
+    expect(findNextUnsentStepIdx(steps, statuses, sent, 0)).toBe(0);
+    expect(findNextUnsentStepIdx(steps, statuses, sent, 1)).toBe(3);
   });
 });
