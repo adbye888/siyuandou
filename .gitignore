@@ -11,3 +11,5 @@ data/*.local.json
 data/logs/
 data/kpi-events/
 tmp/
+.worktrees/
+.superpowers/
