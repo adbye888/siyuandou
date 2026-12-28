@@ -3,11 +3,40 @@ import { createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { inflateRawSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
-import { formatDateKey, type CloudTopicRecord, type ConfigBundlePackage } from '@douyin-assistant/shared';
+import {
+  formatDateKey,
+  type CloudOnlineOperator,
+  type CloudTopicRecord,
+  type ConfigBundlePackage,
+  type LiveAutomationConfig,
+} from '@douyin-assistant/shared';
 import { createCloudServer } from './index.js';
 import { CloudDataStore } from './store.js';
+
+function extractZipEntryText(zipBuffer: Buffer, targetPath: string): string | null {
+  let offset = 0;
+  while (offset + 30 <= zipBuffer.length) {
+    const sig = zipBuffer.readUInt32LE(offset);
+    if (sig !== 0x04034b50) break;
+    const method = zipBuffer.readUInt16LE(offset + 8);
+    const compressedSize = zipBuffer.readUInt32LE(offset + 18);
+    const nameLen = zipBuffer.readUInt16LE(offset + 26);
+    const extraLen = zipBuffer.readUInt16LE(offset + 28);
+    const nameStart = offset + 30;
+    const name = zipBuffer.subarray(nameStart, nameStart + nameLen).toString('utf8');
+    const dataStart = nameStart + nameLen + extraLen;
+    const payload = zipBuffer.subarray(dataStart, dataStart + compressedSize);
+    if (name === targetPath) {
+      const raw = method === 8 ? inflateRawSync(payload) : payload;
+      return raw.toString('utf8');
+    }
+    offset = dataStart + compressedSize;
+  }
+  return null;
+}
 
 const cleanupDirs: string[] = [];
 
@@ -2259,6 +2288,406 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(receivedWebhookBodies[0]?.msg_type).toBe('interactive');
     } finally {
       webhookServer.close();
+      await app.close();
+    }
+  });
+
+  it('normalizes liveAutomationConfig on save/import, includes liveAutomation in effective user bundle, and embeds it in preconfigured extension ZIP preconfig.json', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-live-auto-test-'));
+    cleanupDirs.push(tempRoot);
+    const extensionDistDir = resolve(tempRoot, 'extension-dist');
+    mkdirSync(extensionDistDir, { recursive: true });
+    writeFileSync(
+      resolve(extensionDistDir, 'manifest.json'),
+      JSON.stringify({
+        manifest_version: 3,
+        name: 'test-extension',
+        version: '1.0.0',
+        background: { service_worker: 'background.js' },
+      }),
+    );
+    writeFileSync(resolve(extensionDistDir, 'background.js'), 'console.log("ok");\n');
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir,
+      jwtSecret: 'test-secret-that-is-long-enough-live-auto',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const login = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      expect(login.ok).toBe(true);
+      const adminToken = login.token;
+
+      const cfgRes = await jsonRequest<{
+        ok: boolean;
+        state: {
+          activeStoreId: string;
+          stores: Array<{
+            id: string;
+            name: string;
+            liveAutomationConfig?: LiveAutomationConfig;
+          }>;
+        };
+      }>(`${base}/api/admin/config`, { token: adminToken });
+      expect(cfgRes.ok).toBe(true);
+      const targetStore = cfgRes.state.stores[0];
+
+      const createdUser = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: adminToken,
+          body: JSON.stringify({
+            username: 'auto_operator',
+            password: 'pass1234',
+            displayName: '自动化中控',
+            role: 'operator',
+            boundStoreId: targetStore.id,
+          }),
+        },
+      );
+      expect(createdUser.ok).toBe(true);
+
+      const rawLiveAutomation = {
+        dataPanel: {
+          primaryMetric: 'gmv',
+          secondaryMetrics: [
+            'avg_watch_duration',
+            'new_fans',
+            'pay_users',
+            'gpm',
+            'qc_cost',
+            'qc_roi_1h',
+          ],
+          defaultDetailTab: 'traffic',
+          qianchuanAavid: '  1737597317264398  ',
+          refreshIntervalSec: 1,
+        },
+        commentGroups: [
+          {
+            id: 'cg_promo',
+            name: '主推逼单组',
+            items: ['  拍下今天顺丰包邮发出  ', '', '   ', '1号链接现在有立减券'],
+            updatedAt: 1700000000000,
+          },
+        ],
+        autoComment: {
+          persistent: true,
+          intervalSec: 2,
+          cycleIntervalSec: 3,
+          order: 'sequential',
+          activeGroupId: 'cg_promo',
+          autoPinIndices: [1, 0, -2, 1],
+        },
+        explainCarousel: {
+          persistent: true,
+          singleMode: 'periodic',
+          intervalSec: 10,
+          durationSec: 9,
+          autoPromptBoard: true,
+          autoSendSellingPoint: true,
+          autoPinSellingPoint: true,
+          multiEnabled: true,
+          order: 'sequential',
+          loopRestart: true,
+          selectionMode: 'by_index',
+          selectedProductIds: [],
+          selectedIndices: [1, 2, 4, 5],
+          interleaveWithAiExplain: true,
+        },
+        autoLuckyBag: {
+          persistent: false,
+          intervalSec: 999,
+          mode: 'multi_loop',
+          maxConcurrent: 9,
+        },
+      };
+
+      // Update store's liveAutomationConfig directly via PUT /api/admin/config
+      const nextStores = cfgRes.state.stores.map((s) =>
+        s.id === targetStore.id ? { ...s, liveAutomationConfig: rawLiveAutomation } : s,
+      );
+      const saved = await jsonRequest<{
+        ok: boolean;
+        state: {
+          liveAutomationConfig?: LiveAutomationConfig;
+          stores: Array<{ id: string; liveAutomationConfig?: LiveAutomationConfig }>;
+        };
+      }>(`${base}/api/admin/config`, {
+        method: 'PUT',
+        token: adminToken,
+        body: JSON.stringify({
+          state: {
+            stores: nextStores,
+          },
+        }),
+      });
+      expect(saved.ok).toBe(true);
+      const persistedStoreCfg = saved.state.stores.find(
+        (s) => s.id === targetStore.id,
+      )?.liveAutomationConfig;
+      expect(persistedStoreCfg).toBeDefined();
+      expect(persistedStoreCfg?.autoLuckyBag.maxConcurrent).toBe(2);
+      expect(persistedStoreCfg?.autoLuckyBag.intervalSec).toBe(120);
+      expect(persistedStoreCfg?.autoComment.intervalSec).toBe(5);
+      expect(persistedStoreCfg?.autoComment.cycleIntervalSec).toBe(5);
+      expect(persistedStoreCfg?.autoComment.autoPinIndices).toEqual([1]);
+      expect(persistedStoreCfg?.dataPanel.refreshIntervalSec).toBe(3);
+      expect(persistedStoreCfg?.dataPanel.qianchuanAavid).toBe('1737597317264398');
+      expect(persistedStoreCfg?.explainCarousel.selectedIndices).toEqual([1, 2, 4, 5]);
+      expect(persistedStoreCfg?.commentGroups[0]?.items).toEqual([
+        '拍下今天顺丰包邮发出',
+        '1号链接现在有立减券',
+      ]);
+      expect(saved.state.liveAutomationConfig?.autoLuckyBag.maxConcurrent).toBe(2);
+      expect(saved.state.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe('1737597317264398');
+
+      // Verify buildEffectiveBundleForUser includes 'liveAutomation' with normalized payload
+      const effective = app.store.buildEffectiveBundleForUser(createdUser.user.id, {
+        includeApiKeys: false,
+      });
+      expect(effective.bundle.sections).toContain('liveAutomation');
+      expect(effective.bundle.data.liveAutomationConfig?.autoLuckyBag.maxConcurrent).toBe(2);
+      expect(effective.bundle.data.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe(
+        '1737597317264398',
+      );
+      expect(effective.bundle.data.liveAutomationConfig?.explainCarousel.selectedIndices).toEqual([
+        1, 2, 4, 5,
+      ]);
+      expect(effective.bundle.data.liveAutomationConfig?.commentGroups[0]?.items).toEqual([
+        '拍下今天顺丰包邮发出',
+        '1号链接现在有立减券',
+      ]);
+
+      // Verify preconfigured extension ZIP embeds normalized liveAutomationConfig in preconfig.json
+      const createdPkg = await jsonRequest<{
+        ok: boolean;
+        package: { id: string };
+      }>(`${base}/api/admin/extension-packages`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          name: '中控自动化预配置包',
+          userId: createdUser.user.id,
+          storeId: targetStore.id,
+          expiresInDays: 30,
+        }),
+      });
+      expect(createdPkg.ok).toBe(true);
+
+      const downloadResp = await fetch(
+        `${base}/api/admin/extension-packages/${createdPkg.package.id}/download?token=${encodeURIComponent(adminToken)}`,
+      );
+      expect(downloadResp.status).toBe(200);
+      const zipBuffer = Buffer.from(await downloadResp.arrayBuffer());
+      const preconfigRaw = extractZipEntryText(zipBuffer, 'preconfig.json');
+      expect(preconfigRaw).not.toBeNull();
+      const preconfig = JSON.parse(preconfigRaw!) as {
+        liveAutomationConfig?: LiveAutomationConfig;
+      };
+      expect(preconfig.liveAutomationConfig).toBeDefined();
+      expect(preconfig.liveAutomationConfig?.autoLuckyBag.maxConcurrent).toBe(2);
+      expect(preconfig.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe('1737597317264398');
+      expect(preconfig.liveAutomationConfig?.explainCarousel.selectedIndices).toEqual([1, 2, 4, 5]);
+      expect(preconfig.liveAutomationConfig?.commentGroups[0]?.items).toEqual([
+        '拍下今天顺丰包邮发出',
+        '1号链接现在有立减券',
+      ]);
+
+      // Verify import-bundle path also normalizes liveAutomationConfig (maxConcurrent: 7 -> 2, empty lines stripped)
+      const imported = await jsonRequest<{
+        ok: boolean;
+        state: {
+          liveAutomationConfig?: LiveAutomationConfig;
+          stores: Array<{ id: string; liveAutomationConfig?: LiveAutomationConfig }>;
+        };
+      }>(`${base}/api/admin/config/import-bundle`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          mode: 'overwrite',
+          selectedSections: ['liveAutomation'],
+          bundle: {
+            bundleFormat: 'jjzl-douyin-assistant-bundle',
+            bundleVersion: 1,
+            appVersion: '1.1.21',
+            exportedAt: Date.now(),
+            includeApiKeys: false,
+            sections: ['liveAutomation'],
+            data: {
+              liveAutomationConfig: {
+                ...rawLiveAutomation,
+                commentGroups: [
+                  {
+                    id: 'cg_import',
+                    name: '导入测试组',
+                    items: ['  导入有效话术  ', '   ', ''],
+                    updatedAt: Date.now(),
+                  },
+                ],
+                autoLuckyBag: {
+                  persistent: true,
+                  intervalSec: 0,
+                  mode: 'multi_loop',
+                  maxConcurrent: 7,
+                },
+              },
+            },
+          },
+        }),
+      });
+      expect(imported.ok).toBe(true);
+      expect(imported.state.liveAutomationConfig?.autoLuckyBag.maxConcurrent).toBe(2);
+      expect(imported.state.liveAutomationConfig?.autoLuckyBag.intervalSec).toBe(1);
+      expect(imported.state.liveAutomationConfig?.commentGroups[0]?.items).toEqual([
+        '导入有效话术',
+      ]);
+      expect(
+        imported.state.stores.find((s) => s.id === targetStore.id)?.liveAutomationConfig
+          ?.autoLuckyBag.maxConcurrent,
+      ).toBe(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('exposes detectedQianchuanAavid and detectedQianchuanRoomId from CLIENT_HEARTBEAT on /api/admin/operators without mutating stored teamConfig', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-qc-heartbeat-test-'));
+    cleanupDirs.push(tempRoot);
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-qc-hb',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const adminLogin = await jsonRequest<{ ok: boolean; token: string }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+        },
+      );
+      const adminToken = adminLogin.token;
+
+      const cfgBefore = await jsonRequest<{
+        ok: boolean;
+        configVersion: number;
+        state: {
+          liveAutomationConfig?: LiveAutomationConfig;
+          stores: Array<{ id: string; name: string; liveAutomationConfig?: LiveAutomationConfig }>;
+        };
+      }>(`${base}/api/admin/config`, { token: adminToken });
+      expect(cfgBefore.ok).toBe(true);
+      const targetStore = cfgBefore.state.stores[0];
+      expect(targetStore.liveAutomationConfig?.dataPanel.qianchuanAavid).toBeUndefined();
+
+      const createdUser = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: adminToken,
+          body: JSON.stringify({
+            username: 'qc_operator',
+            password: 'pass1234',
+            displayName: '千川值班中控',
+            role: 'operator',
+            boundStoreId: targetStore.id,
+          }),
+        },
+      );
+      expect(createdUser.ok).toBe(true);
+
+      const opLogin = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'qc_operator', password: 'pass1234' }),
+      });
+      expect(opLogin.ok).toBe(true);
+
+      const ws = new WebSocket(
+        `${base.replace(/^http/, 'ws')}/ws/cloud?clientType=extension&token=${encodeURIComponent(opLogin.token)}`,
+      );
+      await new Promise<void>((resolveOpen, rejectOpen) => {
+        ws.once('open', () => resolveOpen());
+        ws.once('error', rejectOpen);
+      });
+
+      ws.send(
+        JSON.stringify({
+          type: 'CLIENT_HEARTBEAT',
+          payload: {
+            clientType: 'extension',
+            roomId: '7724153917747055387',
+            roomTitle: `${targetStore.name}直播间`,
+            storeName: targetStore.name,
+            roleMode: 'admin',
+            idleSeconds: 5,
+            configVersion: cfgBefore.configVersion * 10_000,
+            sessionOps: 12,
+            sessionWarmups: 3,
+            sessionReplies: 9,
+            detectedQianchuanAavid: '1737597317264398',
+            detectedQianchuanRoomId: '7724153917747055387',
+          },
+        }),
+      );
+
+      // Give WS frame a brief tick to process
+      await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+
+      const operatorsRes = await jsonRequest<{
+        ok: boolean;
+        operators: CloudOnlineOperator[];
+      }>(`${base}/api/admin/operators`, { token: adminToken });
+      expect(operatorsRes.ok).toBe(true);
+      const opEntry = operatorsRes.operators.find((o) => o.userId === createdUser.user.id);
+      expect(opEntry).toBeDefined();
+      expect(opEntry?.detectedQianchuanAavid).toBe('1737597317264398');
+      expect(opEntry?.detectedQianchuanRoomId).toBe('7724153917747055387');
+
+      const overviewRes = await jsonRequest<{
+        ok: boolean;
+        online: CloudOnlineOperator[];
+      }>(`${base}/api/admin/overview`, { token: adminToken });
+      expect(overviewRes.ok).toBe(true);
+      const overviewOp = overviewRes.online.find((o) => o.userId === createdUser.user.id);
+      expect(overviewOp?.detectedQianchuanAavid).toBe('1737597317264398');
+      expect(overviewOp?.detectedQianchuanRoomId).toBe('7724153917747055387');
+
+      // Stored teamConfig must NOT be mutated by ephemeral heartbeat fields
+      const cfgAfter = await jsonRequest<{
+        ok: boolean;
+        configVersion: number;
+        state: {
+          liveAutomationConfig?: LiveAutomationConfig;
+          stores: Array<{ id: string; liveAutomationConfig?: LiveAutomationConfig }>;
+        };
+      }>(`${base}/api/admin/config`, { token: adminToken });
+      expect(cfgAfter.configVersion).toBe(cfgBefore.configVersion);
+      expect(cfgAfter.state.liveAutomationConfig?.dataPanel.qianchuanAavid).toBeUndefined();
+      expect(
+        cfgAfter.state.stores.find((s) => s.id === targetStore.id)?.liveAutomationConfig?.dataPanel
+          .qianchuanAavid,
+      ).toBeUndefined();
+
+      ws.close();
+    } finally {
       await app.close();
     }
   });

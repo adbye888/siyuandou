@@ -20,6 +20,7 @@ import {
   STORE_LIBRARY_SECTIONS,
   type AssistantStateBundle,
   type AutoDraftMode,
+  type CloudOnlineOperator,
   type CloudUserPublic,
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
@@ -37,13 +38,16 @@ import { cloudAdminApi } from '../api';
 import { AiMemoryEditor } from './AiMemoryEditor';
 import { ConfirmActionModal, type ConfirmActionRequest } from './ConfirmActionModal';
 import { ForbiddenPhrasesEditor } from './ForbiddenPhrasesEditor';
-import { KnowledgeLibraryEditor } from './KnowledgeLibraryEditor';
+import { KnowledgeLibraryEditor, type LibrarySubTab } from './KnowledgeLibraryEditor';
 
 export type RemoteConfigSection = 'knowledge' | 'stores' | 'ai_config' | 'remote_dispatch';
 
 interface RemoteControlViewProps {
   section: RemoteConfigSection;
   users: CloudUserPublic[];
+  onlineOperators?: CloudOnlineOperator[];
+  initialLibrarySubTab?: LibrarySubTab;
+  initialLibrarySubTabNonce?: number;
   focusUserId?: string;
   onClearFocusUser: () => void;
   onStoresUpdated?: (stores: StoreProfile[]) => void;
@@ -54,6 +58,9 @@ interface RemoteControlViewProps {
 export function RemoteControlView({
   section,
   users,
+  onlineOperators = [],
+  initialLibrarySubTab,
+  initialLibrarySubTabNonce,
   focusUserId,
   onClearFocusUser,
   onStoresUpdated,
@@ -755,6 +762,9 @@ export function RemoteControlView({
           onChangeState={setState}
           onCommitState={handleCommitState}
           saving={saving || autoSaving}
+          initialSubTab={initialLibrarySubTab}
+          initialSubTabNonce={initialLibrarySubTabNonce}
+          onlineOperators={onlineOperators}
           onOpenDailyDigest={onOpenDailyDigest}
           onNotify={onNotify}
         />

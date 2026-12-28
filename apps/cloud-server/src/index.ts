@@ -32,6 +32,7 @@ import {
   matchStoreForRoom,
   normalizeAdminPermissions,
   normalizeBuyerTags,
+  normalizeLiveAutomationConfig,
   normalizeWarmupNickname,
   parseConfigBundle,
   type AdminPermissions,
@@ -179,6 +180,8 @@ interface ConnectedOperatorClient {
   username: string;
   displayName: string;
   online: CloudOnlineOperator;
+  detectedQianchuanAavid?: string;
+  detectedQianchuanRoomId?: string;
   lastAutoPushAt?: number;
 }
 
@@ -248,6 +251,25 @@ export function createCloudServer(options: CloudServerOptions = {}) {
   ): void => {
     const serverUrl = resolvePublicServerUrl(req);
     const latestExtension = getLatestExtensionInfo();
+    const packageSections: ConfigBundleSectionKey[] =
+      pkg.sections && pkg.sections.length > 0 ? pkg.sections : ALL_BUNDLE_SECTION_KEYS;
+    const includesLiveAutomation =
+      packageSections.includes('liveAutomation') || packageSections.includes('stores');
+    const effectiveForPkg = includesLiveAutomation
+      ? store.buildEffectiveBundleForUser(pkg.userId, {
+          sections: ['liveAutomation', 'stores'],
+          includeApiKeys: false,
+        })
+      : null;
+    const pkgStore =
+      pkg.storeId && effectiveForPkg?.bundle.data.stores
+        ? effectiveForPkg.bundle.data.stores.find((s) => s.id === pkg.storeId)
+        : undefined;
+    const embeddedLiveAutomation = effectiveForPkg
+      ? normalizeLiveAutomationConfig(
+          pkgStore?.liveAutomationConfig ?? effectiveForPkg.bundle.data.liveAutomationConfig,
+        )
+      : undefined;
     const preconfig: ExtensionPreconfig = {
       format: 'jjzl-extension-preconfig',
       version: 1,
@@ -259,6 +281,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       storeId: pkg.storeId,
       configVersion: pkg.configVersion,
       createdAt: pkg.createdAt,
+      ...(embeddedLiveAutomation ? { liveAutomationConfig: embeddedLiveAutomation } : {}),
     };
     const zip = buildPreconfiguredExtensionZip({
       extensionDistDir,
@@ -499,6 +522,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       };
       client.socket.send(JSON.stringify(msg));
       pushedSockets += 1;
+    }
+    if (pushedSockets > 0 && options.sections?.includes('liveAutomation')) {
+      const teamState = store.getTeamRawState().state;
+      const activeCfg = normalizeLiveAutomationConfig(teamState.liveAutomationConfig);
+      console.log(
+        `[cloud-server] liveAutomation 下发完成: mode=${options.mode} clients=${pushedSockets} groups=${activeCfg.commentGroups.length} carousel=${activeCfg.explainCarousel.selectedIndices.length} aavid=${activeCfg.dataPanel.qianchuanAavid ? 'set' : 'none'} luckyBagMax=${activeCfg.autoLuckyBag.maxConcurrent}`,
+      );
     }
     return pushedSockets;
   };
@@ -1441,6 +1471,14 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
         sendJson(res, 200, { ok: true, online: getOnlineOperators() });
+        return;
+      }
+
+      if (pathname === '/api/admin/operators' && req.method === 'GET') {
+        const auth = authenticateRequest(req, res, true);
+        if (!auth) return;
+        const operators = getOnlineOperators();
+        sendJson(res, 200, { ok: true, operators, online: operators });
         return;
       }
 
@@ -3115,6 +3153,16 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         }
         if (msg.type === 'CLIENT_HEARTBEAT') {
           const p = msg.payload;
+          const detectedQianchuanAavid =
+            typeof p.detectedQianchuanAavid === 'string' && p.detectedQianchuanAavid.trim()
+              ? p.detectedQianchuanAavid.trim().slice(0, 64)
+              : clientInfo.detectedQianchuanAavid;
+          const detectedQianchuanRoomId =
+            typeof p.detectedQianchuanRoomId === 'string' && p.detectedQianchuanRoomId.trim()
+              ? p.detectedQianchuanRoomId.trim().slice(0, 64)
+              : clientInfo.detectedQianchuanRoomId;
+          clientInfo.detectedQianchuanAavid = detectedQianchuanAavid;
+          clientInfo.detectedQianchuanRoomId = detectedQianchuanRoomId;
           clientInfo.online = {
             ...clientInfo.online,
             clientType: p.clientType || clientInfo.online.clientType,
@@ -3132,6 +3180,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             ...(p.buildId ? { buildId: p.buildId } : {}),
             ...(p.lastActionAt ? { lastActionAt: p.lastActionAt } : {}),
             ...(p.lastActionText ? { lastActionText: p.lastActionText } : {}),
+            ...(detectedQianchuanAavid ? { detectedQianchuanAavid } : {}),
+            ...(detectedQianchuanRoomId ? { detectedQianchuanRoomId } : {}),
           };
           broadcastOnlineSnapshot();
 

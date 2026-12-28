@@ -41,6 +41,7 @@ import { DashboardView } from './components/DashboardView';
 import { ExtensionCenterView } from './components/ExtensionCenterView';
 import { HelpView } from './components/HelpView';
 import { InsightsView } from './components/InsightsView';
+import type { LibrarySubTab } from './components/KnowledgeLibraryEditor';
 import { LiveWarRoomView } from './components/live-war-room/LiveWarRoomView';
 import { LoginView } from './components/LoginView';
 import { RemoteControlView, type RemoteConfigSection } from './components/RemoteControlView';
@@ -203,7 +204,44 @@ function isRemoteConfigTab(tab: TabKey): tab is RemoteConfigSection {
 const ACTIVE_TAB_STORAGE_KEY = 'douyin_admin_active_tab_v1';
 const MOBILE_PRIMARY_TABS: TabKey[] = ['dashboard', 'live_screen', 'insights', 'knowledge'];
 
+const VALID_LIBRARY_SUB_TABS: ReadonlySet<LibrarySubTab> = new Set([
+  'products',
+  'knowledge',
+  'faqs',
+  'warmups',
+  'journeys',
+  'liveAutomation',
+]);
+
+function parseAdminHashRoute(
+  hash: string,
+): { tab: TabKey; librarySubTab?: LibrarySubTab } | null {
+  const clean = (hash || '').replace(/^#\/?/, '').trim();
+  if (!clean) return null;
+  const [rawRoute, rawQuery = ''] = clean.split('?');
+  const route = rawRoute.trim().toLowerCase();
+  const params = new URLSearchParams(rawQuery);
+  const rawSub = (params.get('tab') || params.get('subTab') || '').trim();
+  const librarySubTab = VALID_LIBRARY_SUB_TABS.has(rawSub as LibrarySubTab)
+    ? (rawSub as LibrarySubTab)
+    : undefined;
+
+  if (route === 'library' || route === 'knowledge') {
+    return { tab: 'knowledge', librarySubTab };
+  }
+  if (route === 'liveautomation') {
+    return { tab: 'knowledge', librarySubTab: 'liveAutomation' };
+  }
+  return null;
+}
+
 function getInitialTab(): TabKey {
+  try {
+    const hashRoute = parseAdminHashRoute(window.location.hash);
+    if (hashRoute) return hashRoute.tab;
+  } catch {
+    // ignore
+  }
   try {
     const raw = window.localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
     if (raw && NAV_ITEMS.some((item) => item.key === raw)) {
@@ -215,10 +253,26 @@ function getInitialTab(): TabKey {
   return 'dashboard';
 }
 
+function getInitialLibrarySubTabRequest(): { subTab: LibrarySubTab; nonce: number } | null {
+  try {
+    const hashRoute = parseAdminHashRoute(window.location.hash);
+    if (hashRoute?.librarySubTab) {
+      return { subTab: hashRoute.librarySubTab, nonce: 1 };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export function App() {
   const [user, setUser] = useState<CloudUserPublic | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [tab, setTab] = useState<TabKey>(getInitialTab);
+  const [librarySubTabReq, setLibrarySubTabReq] = useState<{
+    subTab: LibrarySubTab;
+    nonce: number;
+  } | null>(getInitialLibrarySubTabRequest);
   const [theme, setTheme] = useState<AdminThemeId>(getSavedTheme);
   const [users, setUsers] = useState<CloudUserPublic[]>([]);
   const [stores, setStores] = useState<StoreProfile[]>([]);
@@ -246,10 +300,38 @@ export function App() {
     setMobileDrawerOpen(false);
     try {
       window.localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, next);
+      if (next !== 'knowledge' && window.location.hash) {
+        const parsed = parseAdminHashRoute(window.location.hash);
+        if (parsed) {
+          window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+        }
+      }
     } catch {
       // ignore
     }
     window.requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'smooth' }));
+  }, []);
+
+  useEffect(() => {
+    const handleHashChange = () => {
+      const parsed = parseAdminHashRoute(window.location.hash);
+      if (!parsed) return;
+      setTab(parsed.tab);
+      setMobileDrawerOpen(false);
+      if (parsed.librarySubTab) {
+        setLibrarySubTabReq((prev) => ({
+          subTab: parsed.librarySubTab!,
+          nonce: (prev?.nonce || 0) + 1,
+        }));
+      }
+      try {
+        window.localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, parsed.tab);
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
   useEffect(() => {
@@ -679,6 +761,9 @@ export function App() {
             <RemoteControlView
               section={tab}
               users={users}
+              onlineOperators={onlineOperators}
+              initialLibrarySubTab={librarySubTabReq?.subTab}
+              initialLibrarySubTabNonce={librarySubTabReq?.nonce}
               focusUserId={focusUserId}
               onClearFocusUser={() => setFocusUserId(undefined)}
               onStoresUpdated={setStores}

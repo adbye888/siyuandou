@@ -33,6 +33,7 @@ import {
   normalizeAdminPermissions,
   normalizeDailyDigestConfig,
   normalizeForbiddenPhrases,
+  normalizeLiveAutomationConfig,
   normalizeStateBundle,
   normalizeUserFeaturePermissions,
   normalizeWarmupNickname,
@@ -697,25 +698,83 @@ export class CloudDataStore {
     },
     updatedBy: string,
   ): StoredTeamConfig {
-    const nextState = patch.state
-      ? normalizeStateBundle({
-          ...this.teamConfig.state,
-          ...patch.state,
-          llmConfig: { ...this.teamConfig.state.llmConfig, ...(patch.state.llmConfig || {}) },
-          filterConfig: {
-            ...this.teamConfig.state.filterConfig,
-            ...(patch.state.filterConfig || {}),
-          },
-          idleWarmupConfig: {
-            ...this.teamConfig.state.idleWarmupConfig,
-            ...(patch.state.idleWarmupConfig || {}),
-          },
-          streamKeepaliveConfig: {
-            ...this.teamConfig.state.streamKeepaliveConfig,
-            ...(patch.state.streamKeepaliveConfig || {}),
-          },
-        })
-      : this.teamConfig.state;
+    let nextState = this.teamConfig.state;
+    if (patch.state) {
+      const prevState = this.teamConfig.state;
+      const candidateStores = Array.isArray(patch.state.stores)
+        ? patch.state.stores
+        : prevState.stores;
+      const resolvedActiveStoreId =
+        patch.state.activeStoreId &&
+        candidateStores.some((s) => s.id === patch.state!.activeStoreId)
+          ? patch.state.activeStoreId
+          : prevState.activeStoreId;
+
+      const prevTopNorm = normalizeLiveAutomationConfig(prevState.liveAutomationConfig);
+      const incomingTopNorm =
+        patch.state.liveAutomationConfig !== undefined
+          ? normalizeLiveAutomationConfig(patch.state.liveAutomationConfig)
+          : undefined;
+      const incomingTopChanged =
+        incomingTopNorm !== undefined &&
+        JSON.stringify(incomingTopNorm) !== JSON.stringify(prevTopNorm);
+
+      const prevActiveStore = prevState.stores.find((s) => s.id === resolvedActiveStoreId);
+      const incomingActiveStore = Array.isArray(patch.state.stores)
+        ? patch.state.stores.find((s) => s.id === resolvedActiveStoreId)
+        : undefined;
+      const prevStoreNorm = normalizeLiveAutomationConfig(prevActiveStore?.liveAutomationConfig);
+      const incomingStoreNorm =
+        incomingActiveStore?.liveAutomationConfig !== undefined
+          ? normalizeLiveAutomationConfig(incomingActiveStore.liveAutomationConfig)
+          : undefined;
+      const incomingStoreChanged =
+        incomingStoreNorm !== undefined &&
+        JSON.stringify(incomingStoreNorm) !== JSON.stringify(prevStoreNorm);
+
+      const resolvedLiveAutomation = incomingTopChanged
+        ? incomingTopNorm!
+        : incomingStoreChanged
+          ? incomingStoreNorm!
+          : incomingTopNorm ??
+            incomingStoreNorm ??
+            (resolvedActiveStoreId !== prevState.activeStoreId ? prevStoreNorm : prevTopNorm);
+
+      const normalizedPatchStores = Array.isArray(patch.state.stores)
+        ? patch.state.stores.map((s) => ({
+            ...s,
+            liveAutomationConfig: normalizeLiveAutomationConfig(s.liveAutomationConfig),
+          }))
+        : undefined;
+
+      const normalized = normalizeStateBundle({
+        ...prevState,
+        ...patch.state,
+        ...(normalizedPatchStores ? { stores: normalizedPatchStores } : {}),
+        liveAutomationConfig: resolvedLiveAutomation,
+        llmConfig: { ...prevState.llmConfig, ...(patch.state.llmConfig || {}) },
+        filterConfig: {
+          ...prevState.filterConfig,
+          ...(patch.state.filterConfig || {}),
+        },
+        idleWarmupConfig: {
+          ...prevState.idleWarmupConfig,
+          ...(patch.state.idleWarmupConfig || {}),
+        },
+        streamKeepaliveConfig: {
+          ...prevState.streamKeepaliveConfig,
+          ...(patch.state.streamKeepaliveConfig || {}),
+        },
+      });
+      nextState = {
+        ...normalized,
+        liveAutomationConfig: normalizeLiveAutomationConfig(normalized.liveAutomationConfig),
+        stores: normalized.stores.map((s) => ({
+          ...s,
+          liveAutomationConfig: normalizeLiveAutomationConfig(s.liveAutomationConfig),
+        })),
+      };
+    }
 
     const nextKpiTargets: KpiTargetsConfig = {
       ...this.teamConfig.kpiTargets,
@@ -755,14 +814,22 @@ export class CloudDataStore {
       ? { ...this.teamConfig.kpiTargets, ...bundle.data.kpiTargets }
       : this.teamConfig.kpiTargets;
 
-    applied.nextState.kpiTargets = nextKpiTargets;
+    const normalizedNextState: AssistantStateBundle = {
+      ...applied.nextState,
+      liveAutomationConfig: normalizeLiveAutomationConfig(applied.nextState.liveAutomationConfig),
+      stores: applied.nextState.stores.map((s) => ({
+        ...s,
+        liveAutomationConfig: normalizeLiveAutomationConfig(s.liveAutomationConfig),
+      })),
+      kpiTargets: nextKpiTargets,
+    };
     this.teamConfig = {
       configVersion: this.teamConfig.configVersion + 1,
       updatedAt: Date.now(),
       updatedBy: options.updatedBy,
       notice: options.notice ?? this.teamConfig.notice,
       lastPushMode: options.mode || 'merge',
-      state: applied.nextState,
+      state: normalizedNextState,
       kpiTargets: nextKpiTargets,
     };
     this.saveTeamConfig();
@@ -838,6 +905,15 @@ export class CloudDataStore {
         preserveLocalApiKeys: false,
       }).nextState;
     }
+
+    effectiveState = {
+      ...effectiveState,
+      liveAutomationConfig: normalizeLiveAutomationConfig(effectiveState.liveAutomationConfig),
+      stores: effectiveState.stores.map((s) => ({
+        ...s,
+        liveAutomationConfig: normalizeLiveAutomationConfig(s.liveAutomationConfig),
+      })),
+    };
 
     const bundle = exportConfigBundle(effectiveState, {
       sections:

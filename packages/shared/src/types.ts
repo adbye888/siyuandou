@@ -774,6 +774,7 @@ export interface ExtensionPreconfig {
   storeId?: string;
   configVersion: number;
   createdAt: number;
+  liveAutomationConfig?: LiveAutomationConfig;
 }
 
 export interface ExtensionBuildInfo {

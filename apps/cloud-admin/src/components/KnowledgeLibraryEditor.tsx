@@ -30,6 +30,7 @@ import {
   type BuyerJourneyStageKey,
   type BuyerJourneyStep,
   type BuyerJourneyVersion,
+  type CloudOnlineOperator,
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
   type FaqItem,
@@ -68,6 +69,15 @@ import {
 } from '../productQuickTags';
 import { QuickTagFieldInput } from './QuickTagFieldInput';
 import { QuickTagManagerModal } from './QuickTagManagerModal';
+import { LiveAutomationEditor } from './LiveAutomationEditor';
+
+export type LibrarySubTab =
+  | 'products'
+  | 'knowledge'
+  | 'faqs'
+  | 'warmups'
+  | 'journeys'
+  | 'liveAutomation';
 
 interface KnowledgeLibraryEditorProps {
   state: AssistantStateBundle;
@@ -83,11 +93,12 @@ interface KnowledgeLibraryEditorProps {
     },
   ) => Promise<boolean>;
   saving?: boolean;
+  initialSubTab?: LibrarySubTab;
+  initialSubTabNonce?: number;
+  onlineOperators?: CloudOnlineOperator[];
   onOpenDailyDigest?: () => void;
   onNotify: (msg: string, err?: boolean) => void;
 }
-
-type LibrarySubTab = 'products' | 'knowledge' | 'faqs' | 'warmups' | 'journeys';
 
 function createEmptyJourneySteps(): Array<{
   stage: BuyerJourneyStageKey;
@@ -277,10 +288,19 @@ export function KnowledgeLibraryEditor({
   onChangeState,
   onCommitState,
   saving = false,
+  initialSubTab,
+  initialSubTabNonce,
+  onlineOperators = [],
   onOpenDailyDigest,
   onNotify,
 }: KnowledgeLibraryEditorProps) {
-  const [subTab, setSubTab] = useState<LibrarySubTab>('products');
+  const [subTab, setSubTab] = useState<LibrarySubTab>(initialSubTab || 'products');
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setSubTab(initialSubTab);
+    }
+  }, [initialSubTab, initialSubTabNonce]);
   const [newProd, setNewProd] = useState<Omit<ProductItem, 'id' | 'enabled'>>(() =>
     emptyProductDraft(suggestNextLinkNo(state.products)),
   );
@@ -1366,6 +1386,13 @@ export function KnowledgeLibraryEditor({
               onClick={() => setSubTab('journeys')}
             >
               5. 连贯剧本库 ({(state.buyerJourneyScripts || []).length})
+            </button>
+            <button
+              type="button"
+              className={`btn ${subTab === 'liveAutomation' ? 'primary' : ''}`}
+              onClick={() => setSubTab('liveAutomation')}
+            >
+              6. 中控自动化 ({(state.liveAutomationConfig?.commentGroups || activeStore?.liveAutomationConfig?.commentGroups || []).length}组)
             </button>
           </div>
           {subTab === 'products' && (
@@ -3292,6 +3319,19 @@ export function KnowledgeLibraryEditor({
               )
             )}
           </>
+        )}
+
+        {/* SubTab 6: Live Automation */}
+        {subTab === 'liveAutomation' && (
+          <LiveAutomationEditor
+            state={state}
+            activeStoreName={activeStoreName}
+            onlineOperators={onlineOperators}
+            saving={saving}
+            onChangeState={onChangeState}
+            onCommitState={commitState}
+            onNotify={onNotify}
+          />
         )}
       </div>
 
