@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  findSimilarLuckyBagTemplateDiffs,
   generateId,
   resolveEffectiveCommentGroups,
   type AutoCommentGroup,
@@ -103,6 +104,36 @@ function getModuleLogTag(mod: LiveAutoLogEntry['module']): string {
     default:
       return '系统';
   }
+}
+
+function renderHighlightedCondition(text: string, diffIndices?: number[]): React.ReactNode {
+  if (!text) return '无';
+  if (!diffIndices || diffIndices.length === 0) return text;
+  const diffSet = new Set(diffIndices);
+  const chars = Array.from(text);
+  const nodes: React.ReactNode[] = [];
+  let plainBuf = '';
+
+  const flushPlain = (keySuffix: number) => {
+    if (!plainBuf) return;
+    nodes.push(<React.Fragment key={`p-${keySuffix}`}>{plainBuf}</React.Fragment>);
+    plainBuf = '';
+  };
+
+  chars.forEach((ch, idx) => {
+    if (diffSet.has(idx)) {
+      flushPlain(idx);
+      nodes.push(
+        <mark key={`d-${idx}`} className="zkb-diff-mark">
+          {ch}
+        </mark>,
+      );
+    } else {
+      plainBuf += ch;
+    }
+  });
+  flushPlain(chars.length);
+  return nodes;
 }
 
 interface SwitchProps {
@@ -687,6 +718,10 @@ export function LiveAutomationPanel({
 
   // --- Lucky Bag helpers ---
   const templateGroups = snap?.autoLuckyBag.templateGroups ?? [];
+  const templateDiffs = useMemo(
+    () => findSimilarLuckyBagTemplateDiffs(templateGroups),
+    [templateGroups],
+  );
   const runningActivities = snap?.autoLuckyBag.runningActivities ?? [];
   const copyLogs = snap?.autoLuckyBag.copyLogs ?? runtime.luckyBagCopyLogs ?? [];
   const inFlightBagIds = useMemo(
@@ -2164,10 +2199,13 @@ export function LiveAutomationPanel({
                           : undefined;
                       const drawLabel =
                         group.drawTimeText || `${group.drawDurationMin || 0}分钟开奖`;
+                      const diff = templateDiffs[group.templateKey];
                       return (
                         <div
                           key={group.templateKey}
-                          className={`zkb-bag-card ${checked ? 'selected' : ''}`}
+                          className={`zkb-bag-card ${checked ? 'selected' : ''} ${
+                            diff ? 'has-diff' : ''
+                          }`}
                         >
                           <div className="zkb-bag-card-top">
                             <input
@@ -2193,18 +2231,36 @@ export function LiveAutomationPanel({
                                 <strong className="zkb-bag-title zkb-ellipsis" title={group.prizeName}>
                                   {group.prizeName}
                                 </strong>
-                                {group.runningCount > 0 && (
-                                  <span className="zkb-bag-running-pill zkb-tabular">
-                                    投放中 {group.runningCount}
-                                    {nearestCountdown !== undefined
-                                      ? ` · ${formatCountdown(nearestCountdown)}`
-                                      : ''}
-                                  </span>
-                                )}
+                                <div className="zkb-bag-badges">
+                                  {diff && (
+                                    <span className="zkb-bag-diff-badge" title={diff.summary}>
+                                      ⚠️ 口令差{diff.diffCount}字
+                                    </span>
+                                  )}
+                                  {group.runningCount > 0 && (
+                                    <span className="zkb-bag-running-pill zkb-tabular">
+                                      投放中 {group.runningCount}
+                                      {nearestCountdown !== undefined
+                                        ? ` · ${formatCountdown(nearestCountdown)}`
+                                        : ''}
+                                    </span>
+                                  )}
+                                </div>
                               </div>
                               <div className="zkb-bag-meta">
-                                <span className="zkb-ellipsis" title={group.conditionText}>
-                                  条件：{group.conditionText || '无'}
+                                <span
+                                  className="zkb-ellipsis"
+                                  title={
+                                    diff
+                                      ? `${group.conditionText || '无'}（${diff.summary}）`
+                                      : group.conditionText
+                                  }
+                                >
+                                  条件：
+                                  {renderHighlightedCondition(
+                                    group.conditionText || '',
+                                    diff?.diffIndices,
+                                  )}
                                 </span>
                                 <span>开奖：{drawLabel}</span>
                               </div>

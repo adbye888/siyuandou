@@ -1,12 +1,16 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  DEFAULT_LIVE_DATA_ALERT_CONFIG,
   LIVE_DATA_METRIC_META,
   formatLiveDataMetricValue,
   type LiveAggregatedScreenData,
   type LiveConsoleProductItem,
+  type LiveDataAlertConfig,
+  type LiveDataAlertItem,
   type LiveDataMetricKey,
   type LiveDataOnlinePoint,
   type LiveDataPanelDefaults,
+  type LiveDataQianchuanTrendPoint,
   type LiveDataTrafficChannel,
 } from '@douyin-assistant/shared';
 
@@ -16,6 +20,7 @@ export interface LiveDataPanelProps {
   config: LiveDataPanelDefaults;
   roomId: string;
   refreshing?: boolean;
+  alerts?: LiveDataAlertItem[];
   onUpdateDataPanelConfig: (patch: Partial<LiveDataPanelDefaults>) => void;
   onOpenScreen: (target: 'compass' | 'qianchuan') => void;
   onRefreshNow: () => void;
@@ -77,12 +82,35 @@ function isLiveRecommendChannel(ch: LiveDataTrafficChannel): boolean {
   return ch.name.includes('直播推荐') || Boolean(ch.children?.length);
 }
 
+function resolveChannelEfficiency(ch: LiveDataTrafficChannel): {
+  text: string;
+  tone: 'high' | 'mid' | 'low' | 'none';
+} {
+  if (!(ch.trafficRatioPct >= 0.5 && ch.gmvRatioPct > 0)) {
+    return { text: '--', tone: 'none' };
+  }
+  const eff = ch.gmvRatioPct / ch.trafficRatioPct;
+  const text = `${eff.toFixed(1)}×`;
+  if (eff >= 1.5) return { text, tone: 'high' };
+  if (eff < 0.8 && ch.trafficRatioPct >= 10) return { text, tone: 'low' };
+  return { text, tone: 'mid' };
+}
+
+type TrendChartMode = 'online' | 'qc_trend';
+
 interface OnlineSparklineProps {
   points: LiveDataOnlinePoint[];
   latestFallback?: number;
+  chartMode: TrendChartMode;
+  onChangeChartMode: (mode: TrendChartMode) => void;
 }
 
-function OnlineSparkline({ points, latestFallback }: OnlineSparklineProps) {
+function OnlineSparkline({
+  points,
+  latestFallback,
+  chartMode,
+  onChangeChartMode,
+}: OnlineSparklineProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const gradId = useId().replace(/:/g, '_');
 
@@ -174,7 +202,26 @@ function OnlineSparkline({ points, latestFallback }: OnlineSparklineProps) {
   return (
     <div className="zkb-card zkb-spark-card">
       <div className="zkb-spark-header">
-        <span className="zkb-card-title">在线人数</span>
+        <div className="zkb-chart-switch" role="tablist" aria-label="趋势图切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={chartMode === 'online'}
+            className={`zkb-chart-pill ${chartMode === 'online' ? 'active' : ''}`}
+            onClick={() => onChangeChartMode('online')}
+          >
+            在线人数
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={chartMode === 'qc_trend'}
+            className={`zkb-chart-pill ${chartMode === 'qc_trend' ? 'active' : ''}`}
+            onClick={() => onChangeChartMode('qc_trend')}
+          >
+            ROI·成交
+          </button>
+        </div>
         <div className="zkb-spark-readout zkb-tabular">
           <span>
             最低 <strong>{formatCount(stats.min)}</strong>
@@ -292,23 +339,391 @@ function OnlineSparkline({ points, latestFallback }: OnlineSparklineProps) {
   );
 }
 
+interface QianchuanTrendChartProps {
+  points: LiveDataQianchuanTrendPoint[];
+  minRoiThreshold?: number;
+  chartMode: TrendChartMode;
+  onChangeChartMode: (mode: TrendChartMode) => void;
+}
+
+function QianchuanTrendChart({
+  points,
+  minRoiThreshold,
+  chartMode,
+  onChangeChartMode,
+}: QianchuanTrendChartProps) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const stats = useMemo(() => {
+    if (points.length === 0) {
+      return {
+        maxRoi: undefined as number | undefined,
+        latestRoi: undefined as number | undefined,
+        latestPayAmt: undefined as number | undefined,
+      };
+    }
+    let maxRoi = -Infinity;
+    for (const p of points) {
+      if (p.roi1h > maxRoi) maxRoi = p.roi1h;
+    }
+    const last = points[points.length - 1];
+    return {
+      maxRoi: Number.isFinite(maxRoi) ? maxRoi : undefined,
+      latestRoi: last.roi1h,
+      latestPayAmt: last.payAmt1hYuan,
+    };
+  }, [points]);
+
+  const width = 320;
+  const height = 96;
+  const padL = 6;
+  const padR = 6;
+  const padT = 10;
+  const padB = 8;
+  const innerW = width - padL - padR;
+  const innerH = height - padT - padB;
+  const baseY = padT + innerH;
+
+  const hasThreshold =
+    typeof minRoiThreshold === 'number' &&
+    Number.isFinite(minRoiThreshold) &&
+    minRoiThreshold > 0;
+
+  const geometry = useMemo(() => {
+    if (points.length === 0) return null;
+    const rois = points.map((p) => (Number.isFinite(p.roi1h) ? p.roi1h : 0));
+    const pays = points.map((p) => (Number.isFinite(p.payAmt1hYuan) ? Math.max(0, p.payAmt1hYuan) : 0));
+    const maxPay = Math.max(1, ...pays);
+
+    let minRoi = Math.min(...rois);
+    let maxRoi = Math.max(...rois);
+    if (hasThreshold && minRoiThreshold !== undefined) {
+      minRoi = Math.min(minRoi, minRoiThreshold);
+      maxRoi = Math.max(maxRoi, minRoiThreshold);
+    }
+    const range = maxRoi - minRoi;
+    const safeMin = range === 0 ? Math.max(0, minRoi - 0.5) : Math.max(0, minRoi - range * 0.12);
+    const safeMax = range === 0 ? maxRoi + 0.5 : maxRoi + range * 0.12;
+    const span = Math.max(0.01, safeMax - safeMin);
+
+    const barW = Math.min(18, Math.max(3, (innerW / Math.max(points.length, 1)) * 0.54));
+
+    const coords = points.map((p, idx) => {
+      const x =
+        points.length === 1
+          ? padL + innerW / 2
+          : padL + (idx / (points.length - 1)) * innerW;
+      const roiVal = Number.isFinite(p.roi1h) ? p.roi1h : 0;
+      const payVal = Number.isFinite(p.payAmt1hYuan) ? Math.max(0, p.payAmt1hYuan) : 0;
+      const y = padT + innerH - ((roiVal - safeMin) / span) * innerH;
+      const barH = (payVal / maxPay) * innerH * 0.82;
+      const barX = Math.max(padL, Math.min(width - padR - barW, x - barW / 2));
+      const barY = baseY - barH;
+      return { x, y, barX, barY, barW, barH, point: p };
+    });
+
+    const linePath = coords
+      .map((c, idx) => `${idx === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`)
+      .join(' ');
+
+    const thresholdY =
+      hasThreshold && minRoiThreshold !== undefined
+        ? padT + innerH - ((minRoiThreshold - safeMin) / span) * innerH
+        : null;
+
+    return { coords, linePath, thresholdY };
+  }, [points, hasThreshold, minRoiThreshold, innerW, innerH, baseY]);
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!geometry || geometry.coords.length === 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const relX = ((e.clientX - rect.left) / rect.width) * width;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < geometry.coords.length; i += 1) {
+      const dist = Math.abs(geometry.coords[i].x - relX);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    setHoverIdx(bestIdx);
+  };
+
+  const active =
+    hoverIdx !== null && geometry && geometry.coords[hoverIdx]
+      ? geometry.coords[hoverIdx]
+      : null;
+
+  const isLatestLow =
+    hasThreshold &&
+    minRoiThreshold !== undefined &&
+    stats.latestRoi !== undefined &&
+    stats.latestRoi < minRoiThreshold;
+
+  const tooltipStyle: React.CSSProperties | undefined = active
+    ? active.x / width < 0.34
+      ? { left: '6px', transform: 'none' }
+      : active.x / width > 0.66
+        ? { right: '6px', left: 'auto', transform: 'none' }
+        : { left: `${(active.x / width) * 100}%`, transform: 'translateX(-50%)' }
+    : undefined;
+
+  return (
+    <div className="zkb-card zkb-spark-card">
+      <div className="zkb-spark-header">
+        <div className="zkb-chart-switch" role="tablist" aria-label="趋势图切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={chartMode === 'online'}
+            className={`zkb-chart-pill ${chartMode === 'online' ? 'active' : ''}`}
+            onClick={() => onChangeChartMode('online')}
+          >
+            在线人数
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={chartMode === 'qc_trend'}
+            className={`zkb-chart-pill ${chartMode === 'qc_trend' ? 'active' : ''}`}
+            onClick={() => onChangeChartMode('qc_trend')}
+          >
+            ROI·成交
+          </button>
+        </div>
+        <div className="zkb-spark-readout zkb-tabular">
+          <span>
+            最高ROI{' '}
+            <strong>{stats.maxRoi !== undefined ? stats.maxRoi.toFixed(2) : '--'}</strong>
+          </span>
+          <span className={isLatestLow ? 'warn' : 'latest'}>
+            当前ROI{' '}
+            <strong>{stats.latestRoi !== undefined ? stats.latestRoi.toFixed(2) : '--'}</strong>
+          </span>
+          <span>
+            1h净成交 <strong>{formatShortCurrency(stats.latestPayAmt)}</strong>
+          </span>
+        </div>
+      </div>
+
+      {geometry ? (
+        <div className="zkb-spark-stage">
+          <svg
+            viewBox={`0 0 ${width} ${height}`}
+            className="zkb-spark-svg qc-trend"
+            preserveAspectRatio="none"
+            role="img"
+            aria-label="千川 5 分钟 ROI 与 1h 净成交趋势图"
+            onPointerMove={handlePointerMove}
+            onPointerLeave={() => setHoverIdx(null)}
+          >
+            <line
+              x1={padL}
+              y1={padT}
+              x2={width - padR}
+              y2={padT}
+              className="zkb-spark-grid"
+            />
+            <line
+              x1={padL}
+              y1={padT + innerH / 2}
+              x2={width - padR}
+              y2={padT + innerH / 2}
+              className="zkb-spark-grid"
+            />
+            <line
+              x1={padL}
+              y1={baseY}
+              x2={width - padR}
+              y2={baseY}
+              className="zkb-spark-grid"
+            />
+
+            {geometry.coords.map((c, idx) => (
+              <rect
+                key={`${c.point.ts}-${idx}`}
+                x={c.barX}
+                y={c.barY}
+                width={c.barW}
+                height={Math.max(0, c.barH)}
+                rx={1.5}
+                className={`zkb-qc-bar ${hoverIdx === idx ? 'active' : ''}`}
+              />
+            ))}
+
+            {geometry.thresholdY !== null && (
+              <line
+                x1={padL}
+                y1={geometry.thresholdY}
+                x2={width - padR}
+                y2={geometry.thresholdY}
+                className="zkb-qc-threshold"
+                vectorEffect="non-scaling-stroke"
+              />
+            )}
+
+            <path
+              d={geometry.linePath}
+              className={`zkb-qc-roi-line ${isLatestLow ? 'warn' : ''}`}
+              vectorEffect="non-scaling-stroke"
+            />
+
+            {active ? (
+              <>
+                <line
+                  x1={active.x}
+                  y1={padT - 2}
+                  x2={active.x}
+                  y2={baseY}
+                  className="zkb-spark-cursor"
+                  vectorEffect="non-scaling-stroke"
+                />
+                <circle
+                  cx={active.x}
+                  cy={active.y}
+                  r={4}
+                  className={`zkb-qc-roi-dot active ${isLatestLow ? 'warn' : ''}`}
+                />
+              </>
+            ) : (
+              geometry.coords.length > 0 && (
+                <circle
+                  cx={geometry.coords[geometry.coords.length - 1].x}
+                  cy={geometry.coords[geometry.coords.length - 1].y}
+                  r={3.2}
+                  className={`zkb-qc-roi-dot ${isLatestLow ? 'warn' : ''}`}
+                />
+              )
+            )}
+          </svg>
+
+          <div className="zkb-spark-axis-row zkb-tabular">
+            <span>{geometry.coords[0].point.label || '--:--'}</span>
+            {hasThreshold && minRoiThreshold !== undefined && (
+              <span className="zkb-qc-threshold-label">
+                预警线 ROI {minRoiThreshold.toFixed(2)}
+              </span>
+            )}
+            {geometry.coords.length > 1 && (
+              <span>{geometry.coords[geometry.coords.length - 1].point.label || '--:--'}</span>
+            )}
+          </div>
+
+          {active && (
+            <div className="zkb-spark-tooltip zkb-tabular" style={tooltipStyle}>
+              <span className="time">{active.point.label || '--:--'}</span>
+              <strong>ROI {active.point.roi1h.toFixed(2)}</strong>
+              <span className="gmv">1h净成交 {formatShortCurrency(active.point.payAmt1hYuan)}</span>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="zkb-empty-inline">等待千川 5 分钟 ROI / 净成交趋势同步...</div>
+      )}
+    </div>
+  );
+}
+
 export function LiveDataPanel({
   data,
   products,
   config,
   roomId,
   refreshing = false,
+  alerts = [],
   onUpdateDataPanelConfig,
   onOpenScreen,
   onRefreshNow,
   onManualExplain,
 }: LiveDataPanelProps) {
   const [selectorOpen, setSelectorOpen] = useState(false);
+  const [alertEditorOpen, setAlertEditorOpen] = useState(false);
+  const [chartMode, setChartMode] = useState<TrendChartMode>('online');
+  const [channelSortBy, setChannelSortBy] = useState<'traffic' | 'gmv'>('traffic');
   const [detailTab, setDetailTab] = useState<DetailTabKey>(config.defaultDetailTab || 'traffic');
   const [expandedChannels, setExpandedChannels] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [justUpdated, setJustUpdated] = useState(false);
   const prevUpdatedAtRef = useRef<number | undefined>(data?.updatedAt);
+
+  const alertConfig = useMemo<LiveDataAlertConfig>(
+    () => ({
+      ...DEFAULT_LIVE_DATA_ALERT_CONFIG,
+      ...(config.alerts || {}),
+    }),
+    [config.alerts],
+  );
+
+  const [alertDraft, setAlertDraft] = useState({
+    minRoi1h: String(alertConfig.minRoi1h),
+    minOnlineUsers: String(alertConfig.minOnlineUsers),
+    minLuckyBagRemaining: String(alertConfig.minLuckyBagRemaining),
+    maxQcCostYuan: String(alertConfig.maxQcCostYuan),
+  });
+
+  useEffect(() => {
+    setAlertDraft({
+      minRoi1h: String(alertConfig.minRoi1h),
+      minOnlineUsers: String(alertConfig.minOnlineUsers),
+      minLuckyBagRemaining: String(alertConfig.minLuckyBagRemaining),
+      maxQcCostYuan: String(alertConfig.maxQcCostYuan),
+    });
+  }, [
+    alertConfig.minRoi1h,
+    alertConfig.minOnlineUsers,
+    alertConfig.minLuckyBagRemaining,
+    alertConfig.maxQcCostYuan,
+    alertEditorOpen,
+  ]);
+
+  const commitAlertPatch = (patch: Partial<LiveDataAlertConfig>) => {
+    onUpdateDataPanelConfig({
+      alerts: {
+        ...alertConfig,
+        ...patch,
+      },
+    });
+  };
+
+  const commitAlertDraftNumbers = () => {
+    const parseNonNeg = (raw: string, fallback: number, decimals = 0) => {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 0) return fallback;
+      return decimals > 0 ? Number(n.toFixed(decimals)) : Math.round(n);
+    };
+    const next: LiveDataAlertConfig = {
+      ...alertConfig,
+      minRoi1h: Math.min(100, parseNonNeg(alertDraft.minRoi1h, alertConfig.minRoi1h, 2)),
+      minOnlineUsers: Math.min(
+        100000,
+        parseNonNeg(alertDraft.minOnlineUsers, alertConfig.minOnlineUsers, 0),
+      ),
+      minLuckyBagRemaining: Math.min(
+        500,
+        parseNonNeg(alertDraft.minLuckyBagRemaining, alertConfig.minLuckyBagRemaining, 0),
+      ),
+      maxQcCostYuan: Math.min(
+        1000000,
+        parseNonNeg(alertDraft.maxQcCostYuan, alertConfig.maxQcCostYuan, 2),
+      ),
+    };
+    onUpdateDataPanelConfig({ alerts: next });
+  };
+
+  const hasActiveAlertRule =
+    alertConfig.enabled &&
+    (alertConfig.minRoi1h > 0 ||
+      alertConfig.minOnlineUsers > 0 ||
+      alertConfig.minLuckyBagRemaining > 0 ||
+      alertConfig.maxQcCostYuan > 0);
+
+  const productHistoryRef = useRef<
+    Map<string, Array<{ ts: number; orders: number; gmv: number }>>
+  >(new Map());
+  const productHistoryRoomRef = useRef<string>('');
+  const [productDelta5m, setProductDelta5m] = useState<Record<string, number>>({});
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -338,6 +753,48 @@ export function LiveDataPanel({
   }, [config.defaultDetailTab]);
 
   const effectiveRoomId = roomId || data?.roomId || '';
+  const isPayUsersEstimated = data?.sources.payUsersSource === 'qianchuan_est';
+
+  useEffect(() => {
+    if (
+      effectiveRoomId &&
+      productHistoryRoomRef.current &&
+      productHistoryRoomRef.current !== effectiveRoomId
+    ) {
+      productHistoryRef.current.clear();
+    }
+    if (effectiveRoomId) {
+      productHistoryRoomRef.current = effectiveRoomId;
+    }
+
+    const now = Date.now();
+    const cutoff = now - 5 * 60 * 1000;
+    const nextDeltas: Record<string, number> = {};
+
+    for (const p of products) {
+      const key = p.productId || p.linkNo || String(p.linkIndex);
+      const prevSamples = productHistoryRef.current.get(key) || [];
+      const pruned = prevSamples.filter((s) => s.ts >= cutoff);
+      const last = pruned[pruned.length - 1];
+      if (
+        !last ||
+        last.orders !== p.payOrderNum ||
+        last.gmv !== p.payOrderGmvYuan ||
+        now - last.ts >= 15_000
+      ) {
+        pruned.push({ ts: now, orders: p.payOrderNum, gmv: p.payOrderGmvYuan });
+      }
+      productHistoryRef.current.set(key, pruned);
+      const earliest = pruned[0];
+      if (earliest) {
+        const delta = p.payOrderNum - earliest.orders;
+        if (delta > 0) {
+          nextDeltas[key] = delta;
+        }
+      }
+    }
+    setProductDelta5m(nextDeltas);
+  }, [products, effectiveRoomId]);
   const secondarySlots = useMemo<Array<LiveDataMetricKey | null>>(
     () =>
       Array.from({ length: 6 }, (_, idx) => {
@@ -470,6 +927,24 @@ export function LiveDataPanel({
   }, [funnel, qcOrderCost]);
 
   const channels = data?.trafficChannels || [];
+  const sortedChannels = useMemo(() => {
+    const sortList = (list: LiveDataTrafficChannel[]): LiveDataTrafficChannel[] =>
+      [...list]
+        .map((ch) =>
+          ch.children && ch.children.length > 0
+            ? { ...ch, children: sortList(ch.children) }
+            : ch,
+        )
+        .sort((a, b) => {
+          const primaryA = channelSortBy === 'gmv' ? a.gmvRatioPct : a.trafficRatioPct;
+          const primaryB = channelSortBy === 'gmv' ? b.gmvRatioPct : b.trafficRatioPct;
+          if (primaryB !== primaryA) return primaryB - primaryA;
+          const secondaryA = channelSortBy === 'gmv' ? a.trafficRatioPct : a.gmvRatioPct;
+          const secondaryB = channelSortBy === 'gmv' ? b.trafficRatioPct : b.gmvRatioPct;
+          return secondaryB - secondaryA;
+        });
+    return sortList(channels);
+  }, [channels, channelSortBy]);
   const channelSource = data?.channelSource || 'none';
   const liveStatusText = data?.liveStatus || '';
   const autoRefreshEnabled = config.autoRefreshEnabled !== false;
@@ -518,6 +993,14 @@ export function LiveDataPanel({
         <div className="zkb-hero-top">
           <div className="zkb-hero-label-wrap">
             <span className="zkb-hero-label">{primaryMeta.label}</span>
+            {primaryKey === 'pay_users' && isPayUsersEstimated && (
+              <span
+                className="zkb-est-tag hero"
+                title="由千川观看人数×观转率反算，挂罗盘大屏可获取实值"
+              >
+                估
+              </span>
+            )}
             {liveStatusText && (
               <span
                 className={`zkb-live-chip ${liveStatusText.includes('直播中') ? 'live' : ''}`}
@@ -526,13 +1009,43 @@ export function LiveDataPanel({
               </span>
             )}
           </div>
-          <button
-            type="button"
-            className={`zkb-metric-picker-btn ${selectorOpen ? 'open' : ''}`}
-            onClick={() => setSelectorOpen((v) => !v)}
-          >
-            {selectorOpen ? '收起指标' : '选择指标'}
-          </button>
+          <div className="zkb-hero-actions">
+            <button
+              type="button"
+              className={`zkb-metric-picker-btn ${alertEditorOpen ? 'open' : ''} ${
+                alerts.length > 0 ? 'has-alert' : ''
+              }`}
+              title="配置经营异常预警阈值与提示音"
+              onClick={() => {
+                setAlertEditorOpen((prev) => {
+                  const next = !prev;
+                  if (next) setSelectorOpen(false);
+                  return next;
+                });
+              }}
+            >
+              {(hasActiveAlertRule || alerts.length > 0) && (
+                <span
+                  className={`zkb-btn-dot ${alerts.length > 0 ? 'danger' : 'active'}`}
+                  aria-hidden="true"
+                />
+              )}
+              {alertEditorOpen ? '收起预警' : '预警'}
+            </button>
+            <button
+              type="button"
+              className={`zkb-metric-picker-btn ${selectorOpen ? 'open' : ''}`}
+              onClick={() => {
+                setSelectorOpen((prev) => {
+                  const next = !prev;
+                  if (next) setAlertEditorOpen(false);
+                  return next;
+                });
+              }}
+            >
+              {selectorOpen ? '收起指标' : '选择指标'}
+            </button>
+          </div>
         </div>
 
         <div className="zkb-hero-value zkb-tabular">{primaryValText}</div>
@@ -625,7 +1138,164 @@ export function LiveDataPanel({
             </div>
           </div>
         )}
+
+        {alertEditorOpen && (
+          <div className="zkb-alert-editor">
+            <div className="zkb-alert-editor-toggles">
+              <label className="zkb-alert-check">
+                <input
+                  type="checkbox"
+                  checked={alertConfig.enabled}
+                  onChange={(e) => commitAlertPatch({ enabled: e.target.checked })}
+                />
+                <span>开启经营预警</span>
+              </label>
+              <label className="zkb-alert-check">
+                <input
+                  type="checkbox"
+                  checked={alertConfig.soundEnabled}
+                  disabled={!alertConfig.enabled}
+                  onChange={(e) => commitAlertPatch({ soundEnabled: e.target.checked })}
+                />
+                <span>异常提示音</span>
+              </label>
+            </div>
+
+            <div className="zkb-alert-editor-grid">
+              <div className="zkb-alert-field">
+                <label htmlFor="zkb-alert-min-roi">1h ROI 下限</label>
+                <input
+                  id="zkb-alert-min-roi"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="0.1"
+                  className="zkb-select zkb-tabular"
+                  value={alertDraft.minRoi1h}
+                  onChange={(e) =>
+                    setAlertDraft((prev) => ({ ...prev, minRoi1h: e.target.value }))
+                  }
+                  onBlur={commitAlertDraftNumbers}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitAlertDraftNumbers();
+                      (e.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                />
+              </div>
+              <div className="zkb-alert-field">
+                <label htmlFor="zkb-alert-min-online">在线人数下限</label>
+                <input
+                  id="zkb-alert-min-online"
+                  type="number"
+                  min={0}
+                  max={100000}
+                  step="1"
+                  className="zkb-select zkb-tabular"
+                  value={alertDraft.minOnlineUsers}
+                  onChange={(e) =>
+                    setAlertDraft((prev) => ({ ...prev, minOnlineUsers: e.target.value }))
+                  }
+                  onBlur={commitAlertDraftNumbers}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitAlertDraftNumbers();
+                      (e.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                />
+              </div>
+              <div className="zkb-alert-field">
+                <label htmlFor="zkb-alert-min-bag">福袋余量下限</label>
+                <input
+                  id="zkb-alert-min-bag"
+                  type="number"
+                  min={0}
+                  max={500}
+                  step="1"
+                  className="zkb-select zkb-tabular"
+                  value={alertDraft.minLuckyBagRemaining}
+                  onChange={(e) =>
+                    setAlertDraft((prev) => ({ ...prev, minLuckyBagRemaining: e.target.value }))
+                  }
+                  onBlur={commitAlertDraftNumbers}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitAlertDraftNumbers();
+                      (e.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                />
+              </div>
+              <div className="zkb-alert-field">
+                <label htmlFor="zkb-alert-max-cost">千川消耗上限(¥)</label>
+                <input
+                  id="zkb-alert-max-cost"
+                  type="number"
+                  min={0}
+                  max={1000000}
+                  step="10"
+                  className="zkb-select zkb-tabular"
+                  value={alertDraft.maxQcCostYuan}
+                  onChange={(e) =>
+                    setAlertDraft((prev) => ({ ...prev, maxQcCostYuan: e.target.value }))
+                  }
+                  onBlur={commitAlertDraftNumbers}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitAlertDraftNumbers();
+                      (e.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="zkb-metric-selector-foot">
+              <span className="zkb-alert-hint">填 0 表示关闭该项</span>
+              <div className="zkb-hero-actions">
+                <button
+                  type="button"
+                  className="zkb-btn xs"
+                  onClick={() =>
+                    onUpdateDataPanelConfig({
+                      alerts: { ...DEFAULT_LIVE_DATA_ALERT_CONFIG },
+                    })
+                  }
+                >
+                  恢复默认
+                </button>
+                <button
+                  type="button"
+                  className="zkb-btn xs primary"
+                  onClick={() => {
+                    commitAlertDraftNumbers();
+                    setAlertEditorOpen(false);
+                  }}
+                >
+                  完成
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* Anomaly Alerts Strip */}
+      {alerts.length > 0 && (
+        <div className="zkb-alert-strip" role="alert">
+          {alerts.map((alert) => (
+            <div key={alert.id} className={`zkb-alert-item severity-${alert.severity}`}>
+              <span className={`zkb-alert-dot severity-${alert.severity}`} aria-hidden="true" />
+              <div className="zkb-alert-copy">
+                <strong>{alert.title}</strong>
+                <span>{alert.detail}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* 2x3 Secondary Metric Grid */}
       <div className="zkb-sec-grid">
@@ -648,18 +1318,39 @@ export function LiveDataPanel({
           const valText = formatLiveDataMetricValue(slotKey, data?.metrics[slotKey]);
           return (
             <div key={`${slotKey}-${idx}`} className="zkb-sec-tile" title={meta.label}>
-              <span className="zkb-sec-label">{meta.shortLabel}</span>
+              <span className="zkb-sec-label">
+                <span className="zkb-ellipsis">{meta.shortLabel}</span>
+                {slotKey === 'pay_users' && isPayUsersEstimated && (
+                  <span
+                    className="zkb-est-tag"
+                    title="由千川观看人数×观转率反算，挂罗盘大屏可获取实值"
+                  >
+                    估
+                  </span>
+                )}
+              </span>
               <strong className="zkb-sec-val zkb-tabular">{valText}</strong>
             </div>
           );
         })}
       </div>
 
-      {/* Online Users Sparkline */}
-      <OnlineSparkline
-        points={data?.onlineTrend || []}
-        latestFallback={data?.metrics.online_users}
-      />
+      {/* Trend Chart (Online Users / 5m Qianchuan ROI & PayAmt) */}
+      {chartMode === 'online' ? (
+        <OnlineSparkline
+          points={data?.onlineTrend || []}
+          latestFallback={data?.metrics.online_users}
+          chartMode={chartMode}
+          onChangeChartMode={setChartMode}
+        />
+      ) : (
+        <QianchuanTrendChart
+          points={data?.qianchuanTrend || []}
+          minRoiThreshold={alertConfig.enabled ? alertConfig.minRoi1h : undefined}
+          chartMode={chartMode}
+          onChangeChartMode={setChartMode}
+        />
+      )}
 
       {/* Detail Sub-tabs */}
       <div className="zkb-card zkb-detail-card">
@@ -703,20 +1394,36 @@ export function LiveDataPanel({
               </div>
             )}
 
-            {channels.length > 0 ? (
+            {sortedChannels.length > 0 ? (
               <div className="zkb-traffic-table">
                 <div className="zkb-traffic-head">
                   <span>渠道来源</span>
-                  <span className="num">流量占比</span>
-                  <span className="num">成交占比</span>
+                  <button
+                    type="button"
+                    className={`zkb-sort-head-btn num ${channelSortBy === 'traffic' ? 'active' : ''}`}
+                    onClick={() => setChannelSortBy('traffic')}
+                  >
+                    流量占比{channelSortBy === 'traffic' ? ' ↓' : ''}
+                  </button>
+                  <button
+                    type="button"
+                    className={`zkb-sort-head-btn num ${channelSortBy === 'gmv' ? 'active' : ''}`}
+                    onClick={() => setChannelSortBy('gmv')}
+                  >
+                    成交占比{channelSortBy === 'gmv' ? ' ↓' : ''}
+                  </button>
+                  <span className="num" title="成交转化效率 = 成交占比 ÷ 流量占比">
+                    效率
+                  </span>
                 </div>
-                {channels.map((ch, idx) => {
+                {sortedChannels.map((ch, idx) => {
                   const color =
                     ch.color || FALLBACK_CHANNEL_COLORS[idx % FALLBACK_CHANNEL_COLORS.length];
                   const hasChildren = Boolean(ch.children && ch.children.length > 0);
                   const channelKey = ch.id || ch.name;
                   const defaultExpanded = isLiveRecommendChannel(ch);
                   const isExpanded = expandedChannels[channelKey] ?? defaultExpanded;
+                  const eff = resolveChannelEfficiency(ch);
 
                   return (
                     <React.Fragment key={channelKey || `${idx}`}>
@@ -776,48 +1483,67 @@ export function LiveDataPanel({
                             />
                           </div>
                         </div>
+                        <div className="zkb-eff-cell zkb-tabular">
+                          <span
+                            className={`zkb-eff-badge tone-${eff.tone}`}
+                            title="成交转化效率 = 成交占比 ÷ 流量占比"
+                          >
+                            {eff.text}
+                          </span>
+                        </div>
                       </div>
 
                       {hasChildren && isExpanded && (
                         <div className="zkb-subchannel-group">
-                          {ch.children!.map((sub, subIdx) => (
-                            <div
-                              key={sub.id || `${ch.id}-sub-${subIdx}`}
-                              className="zkb-traffic-row sub"
-                            >
-                              <div className="zkb-channel-name">
-                                <span
-                                  className="zkb-channel-dot sub"
-                                  style={{ backgroundColor: sub.color || color }}
-                                />
-                                <span className="zkb-ellipsis" title={sub.name}>
-                                  {sub.name}
-                                </span>
-                              </div>
-                              <div className="zkb-ratio-cell zkb-tabular">
-                                <span>{formatPct(sub.trafficRatioPct)}</span>
-                                <div className="zkb-ratio-track thin">
-                                  <div
-                                    className="zkb-ratio-fill traffic"
-                                    style={{
-                                      width: `${Math.min(100, Math.max(0, sub.trafficRatioPct))}%`,
-                                    }}
+                          {ch.children!.map((sub, subIdx) => {
+                            const subEff = resolveChannelEfficiency(sub);
+                            return (
+                              <div
+                                key={sub.id || `${ch.id}-sub-${subIdx}`}
+                                className="zkb-traffic-row sub"
+                              >
+                                <div className="zkb-channel-name">
+                                  <span
+                                    className="zkb-channel-dot sub"
+                                    style={{ backgroundColor: sub.color || color }}
                                   />
+                                  <span className="zkb-ellipsis" title={sub.name}>
+                                    {sub.name}
+                                  </span>
+                                </div>
+                                <div className="zkb-ratio-cell zkb-tabular">
+                                  <span>{formatPct(sub.trafficRatioPct)}</span>
+                                  <div className="zkb-ratio-track thin">
+                                    <div
+                                      className="zkb-ratio-fill traffic"
+                                      style={{
+                                        width: `${Math.min(100, Math.max(0, sub.trafficRatioPct))}%`,
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                                <div className="zkb-ratio-cell zkb-tabular">
+                                  <span>{formatPct(sub.gmvRatioPct)}</span>
+                                  <div className="zkb-ratio-track thin">
+                                    <div
+                                      className="zkb-ratio-fill gmv"
+                                      style={{
+                                        width: `${Math.min(100, Math.max(0, sub.gmvRatioPct))}%`,
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                                <div className="zkb-eff-cell zkb-tabular">
+                                  <span
+                                    className={`zkb-eff-badge sub tone-${subEff.tone}`}
+                                    title="成交转化效率 = 成交占比 ÷ 流量占比"
+                                  >
+                                    {subEff.text}
+                                  </span>
                                 </div>
                               </div>
-                              <div className="zkb-ratio-cell zkb-tabular">
-                                <span>{formatPct(sub.gmvRatioPct)}</span>
-                                <div className="zkb-ratio-track thin">
-                                  <div
-                                    className="zkb-ratio-fill gmv"
-                                    style={{
-                                      width: `${Math.min(100, Math.max(0, sub.gmvRatioPct))}%`,
-                                    }}
-                                  />
-                                </div>
-                              </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </React.Fragment>
@@ -836,37 +1562,74 @@ export function LiveDataPanel({
           <div className="zkb-sales-section">
             {rankedProducts.length > 0 ? (
               <div className="zkb-sales-list">
-                {rankedProducts.map((p, idx) => (
-                  <div
-                    key={`${p.productId || p.linkNo}_${p.linkIndex}`}
-                    className={`zkb-sales-row ${p.isExplaining ? 'explaining' : ''}`}
-                  >
-                    <div className={`zkb-rank-badge ${idx < 3 ? `top-${idx + 1}` : ''}`}>
-                      {idx + 1}
-                    </div>
-                    <div className="zkb-sales-main">
-                      <div className="zkb-sales-title-line">
-                        <span className="zkb-link-chip">{p.linkNo || `${p.linkIndex}号`}</span>
-                        <span className="zkb-sales-title" title={p.title}>
-                          {p.title}
-                        </span>
-                      </div>
-                      <div className="zkb-sales-meta zkb-tabular">
-                        <span>售 {p.payOrderNum}</span>
-                        {p.stockNum !== undefined && <span>库 {p.stockNum}</span>}
-                        <strong className="gmv">{formatShortCurrency(p.payOrderGmvYuan)}</strong>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className={`zkb-btn xs ${p.isExplaining ? 'active' : 'accent'}`}
-                      disabled={Boolean(p.isExplaining)}
-                      onClick={() => onManualExplain(p.linkIndex)}
+                {rankedProducts.map((p, idx) => {
+                  const prodKey = p.productId || p.linkNo || String(p.linkIndex);
+                  const deltaOrders5m = productDelta5m[prodKey] || 0;
+                  const highClickNoPay = (p.clickUcnt ?? 0) >= 30 && p.payOrderNum === 0;
+                  const ctrPct =
+                    p.exposureUcnt && p.exposureUcnt > 0 && p.clickUcnt !== undefined
+                      ? (p.clickUcnt / p.exposureUcnt) * 100
+                      : undefined;
+                  const cvrPct =
+                    p.clickUcnt && p.clickUcnt > 0 && p.payUcnt !== undefined
+                      ? (p.payUcnt / p.clickUcnt) * 100
+                      : p.conversionRatePct;
+                  const hasFunnel = p.exposureUcnt !== undefined || p.clickUcnt !== undefined;
+
+                  return (
+                    <div
+                      key={`${p.productId || p.linkNo}_${p.linkIndex}`}
+                      className={`zkb-sales-row ${p.isExplaining ? 'explaining' : ''}`}
                     >
-                      {p.isExplaining ? '讲解中' : '讲解'}
-                    </button>
-                  </div>
-                ))}
+                      <div className={`zkb-rank-badge ${idx < 3 ? `top-${idx + 1}` : ''}`}>
+                        {idx + 1}
+                      </div>
+                      <div className="zkb-sales-main">
+                        <div className="zkb-sales-title-line">
+                          <span className="zkb-link-chip">{p.linkNo || `${p.linkIndex}号`}</span>
+                          <span className="zkb-sales-title" title={p.title}>
+                            {p.title}
+                          </span>
+                        </div>
+                        <div className="zkb-sales-meta zkb-tabular">
+                          <span>售 {p.payOrderNum}</span>
+                          {p.stockNum !== undefined && <span>库 {p.stockNum}</span>}
+                          <strong className="gmv">{formatShortCurrency(p.payOrderGmvYuan)}</strong>
+                          {deltaOrders5m > 0 ? (
+                            <span
+                              className="zkb-sales-badge spike"
+                              title="近5分钟新增成交单数"
+                            >
+                              🔥 +{deltaOrders5m}单
+                            </span>
+                          ) : highClickNoPay ? (
+                            <span
+                              className="zkb-sales-badge warn"
+                              title="点击较高但暂未成交，建议关注讲解或价格"
+                            >
+                              高点未转
+                            </span>
+                          ) : null}
+                        </div>
+                        {hasFunnel && (
+                          <div className="zkb-sales-funnel zkb-tabular">
+                            曝 {formatCount(p.exposureUcnt)} · 点 {formatCount(p.clickUcnt)}
+                            {ctrPct !== undefined ? ` (${ctrPct.toFixed(1)}%)` : ''}
+                            {cvrPct !== undefined ? ` · 转 ${cvrPct.toFixed(1)}%` : ''}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className={`zkb-btn xs ${p.isExplaining ? 'active' : 'accent'}`}
+                        disabled={Boolean(p.isExplaining)}
+                        onClick={() => onManualExplain(p.linkIndex)}
+                      >
+                        {p.isExplaining ? '讲解中' : '讲解'}
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             ) : (
               <div className="zkb-empty-inline">尚未读取到中控台挂车商品列表</div>

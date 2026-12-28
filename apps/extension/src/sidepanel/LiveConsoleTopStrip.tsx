@@ -19,6 +19,8 @@ export interface LiveConsoleTopStripProps {
   hasPendingUpdate?: boolean;
   onToggleMenuExpanded?: () => void;
   menuExpanded?: boolean;
+  alertCount?: number;
+  alertTitle?: string;
 }
 
 const MODULE_META: Array<{ key: LiveAutoModuleKey; label: string; shortChar: string; title: string }> = [
@@ -137,6 +139,8 @@ export function LiveConsoleTopStrip({
   hasPendingUpdate = false,
   onToggleMenuExpanded,
   menuExpanded = false,
+  alertCount = 0,
+  alertTitle,
 }: LiveConsoleTopStripProps) {
   const sourceStatus = resolveSourceStatus(data);
 
@@ -163,6 +167,17 @@ export function LiveConsoleTopStrip({
               <span>{sourceStatus.label}</span>
             </span>
           </div>
+
+          {alertCount > 0 && (
+            <button
+              type="button"
+              className="zkb-alert-pill"
+              title={alertTitle || `当前有 ${alertCount} 条经营预警，点击查看实时数据`}
+              onClick={() => onSelectTab('data')}
+            >
+              ⚠ {alertCount}
+            </button>
+          )}
 
           {activeModules.length > 0 && (
             <div className="zkb-compact-running" role="group" aria-label="运行中的自动化模块">
@@ -260,13 +275,25 @@ export function LiveConsoleTopStrip({
             <strong className="zkb-mini-kpi-val zkb-tabular">{thirdText}</strong>
           </div>
         </div>
-        <span
-          className={`zkb-source-badge tone-${sourceStatus.tone}`}
-          title={sourceStatus.title}
-        >
-          <span className={`zkb-dot tone-${sourceStatus.tone}`} />
-          <span>{sourceStatus.label}</span>
-        </span>
+        <div className="zkb-mini-kpi-right">
+          {alertCount > 0 && (
+            <button
+              type="button"
+              className="zkb-alert-pill"
+              title={alertTitle || `当前有 ${alertCount} 条经营预警，点击查看实时数据`}
+              onClick={() => onSelectTab('data')}
+            >
+              ⚠ {alertCount}
+            </button>
+          )}
+          <span
+            className={`zkb-source-badge tone-${sourceStatus.tone}`}
+            title={sourceStatus.title}
+          >
+            <span className={`zkb-dot tone-${sourceStatus.tone}`} />
+            <span>{sourceStatus.label}</span>
+          </span>
+        </div>
       </div>
 
       <div className="zkb-pill-row" role="group" aria-label="中控自动化快捷开关">

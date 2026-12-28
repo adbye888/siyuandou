@@ -14,8 +14,11 @@ import {
   computeOperatorKpi,
   createDefaultStateBundle,
   createWarmupFromQuestion,
+  DEFAULT_LIVE_DATA_ALERT_CONFIG,
   duplicateProductForNextLink,
+  evaluateAutoSendReplySafety,
   evaluateCommentFilter,
+  evaluateLiveDataAlerts,
   exportFaqsToCsv,
   exportTopicsToCsv,
   exportTopicsToMarkdown,
@@ -54,6 +57,7 @@ import {
   type AutoCommentGroup,
   type AutoDraftMode,
   type AutoExplainUiSnapshot,
+  type AutoSendGuardMode,
   type BlockMatchMode,
   type BlockRule,
   type BuyerJourneyStep,
@@ -74,6 +78,8 @@ import {
   type LiveAutomationLocalRuntime,
   type LiveConsoleMetricsSnapshot,
   type LiveConsoleProductItem,
+  type LiveDataAlertConfig,
+  type LiveDataAlertItem,
   type LiveDataPanelDefaults,
   type LlmCacheTestResult,
   type LlmDraftResult,
@@ -359,6 +365,10 @@ function SidePanelApp() {
     preferredAnswer: string;
   } | null>(null);
   const [backfillBusy, setBackfillBusy] = useState(false);
+  const [autoSendConfirmOpen, setAutoSendConfirmOpen] = useState(false);
+  const [autoSendConfirmAck, setAutoSendConfirmAck] = useState(false);
+  const [autoSendConfirmGuardMode, setAutoSendConfirmGuardMode] =
+    useState<AutoSendGuardMode>('faq_and_safe');
   const [pinHighIntent, setPinHighIntent] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('jjzl_pin_high_intent') !== '0';
@@ -377,10 +387,11 @@ function SidePanelApp() {
   highIntentSoundRef.current = highIntentSound;
   const lastChimeAtRef = useRef(0);
 
-  const playHighIntentChime = () => {
-    if (!highIntentSoundRef.current) return;
+  const playHighIntentChime = (force = false) => {
+    if (!force && !highIntentSoundRef.current) return;
     const now = Date.now();
-    if (now - lastChimeAtRef.current < 8_000) return;
+    if (!force && now - lastChimeAtRef.current < 8_000) return;
+    if (force && now - lastChimeAtRef.current < 2_500) return;
     lastChimeAtRef.current = now;
     try {
       const AudioCtor =
@@ -1853,6 +1864,60 @@ function SidePanelApp() {
   }, [state.liveAutomationConfig, state.stores, state.activeStoreId]);
 
   const activeDataPanelConfig = activeLiveAutomationConfig.dataPanel;
+  const activeAlertConfig: LiveDataAlertConfig =
+    activeDataPanelConfig.alerts ?? DEFAULT_LIVE_DATA_ALERT_CONFIG;
+
+  const luckyBagRemaining = useMemo<number | undefined>(() => {
+    const bagSnap = liveAutoSnap?.autoLuckyBag;
+    if (!bagSnap || bagSnap.lastPollAt === undefined) return undefined;
+    const groups = bagSnap.templateGroups || [];
+    const selectedKeys =
+      bagSnap.selectedTemplateKeys ??
+      activeLocalRuntime.sessionOverrides.selectedLuckyBagTemplateKeys ??
+      [];
+    if (selectedKeys.length > 0) {
+      const selectedSet = new Set(selectedKeys);
+      return groups
+        .filter((g) => selectedSet.has(g.templateKey))
+        .reduce((sum, g) => sum + (g.remainingCount || 0), 0);
+    }
+    return groups.reduce((sum, g) => sum + (g.remainingCount || 0), 0);
+  }, [liveAutoSnap, activeLocalRuntime.sessionOverrides.selectedLuckyBagTemplateKeys]);
+
+  const liveDataAlerts = useMemo<LiveDataAlertItem[]>(
+    () =>
+      evaluateLiveDataAlerts({
+        data: liveAggregatedData,
+        luckyBagRemaining,
+        config: activeAlertConfig,
+      }),
+    [liveAggregatedData, luckyBagRemaining, activeAlertConfig],
+  );
+
+  const prevAlertIdsRef = useRef<Set<string>>(new Set());
+  const lastAlertSoundAtRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    const nextIds = new Set(liveDataAlerts.map((a) => a.id));
+    const prevIds = prevAlertIdsRef.current;
+    if (activeAlertConfig.soundEnabled && liveDataAlerts.length > 0) {
+      const now = Date.now();
+      let shouldChime = false;
+      for (const alert of liveDataAlerts) {
+        if (!prevIds.has(alert.id)) {
+          const lastAt = lastAlertSoundAtRef.current[alert.id] || 0;
+          if (now - lastAt >= 60_000) {
+            lastAlertSoundAtRef.current[alert.id] = now;
+            shouldChime = true;
+          }
+        }
+      }
+      if (shouldChime) {
+        playHighIntentChime(true);
+      }
+    }
+    prevAlertIdsRef.current = nextIds;
+  }, [liveDataAlerts, activeAlertConfig.soundEnabled]);
 
   useEffect(() => {
     if (!isConsoleMode || page !== 'automation') return;
@@ -2394,6 +2459,26 @@ function SidePanelApp() {
     (state.stores || []).find((s) => s.id === state.activeStoreId)?.name || '默认店铺';
   const canAutoSendReply = canUserAutoSendAiReply(cloudStatus?.user);
   const autoSendReplyOn = canAutoSendReply && Boolean(state.llmConfig.autoSendAiReply);
+
+  const requestToggleAutoSendAiReply = (nextVal: boolean) => {
+    if (!canAutoSendReply) return;
+    if (!nextVal) {
+      void persistState(
+        {
+          ...state,
+          llmConfig: {
+            ...state.llmConfig,
+            autoSendAiReply: false,
+          },
+        },
+        '已关闭自动回复自动发送，恢复仅填入模式',
+      );
+      return;
+    }
+    setAutoSendConfirmAck(false);
+    setAutoSendConfirmGuardMode(state.llmConfig.autoSendGuardMode || 'faq_and_safe');
+    setAutoSendConfirmOpen(true);
+  };
   const updateKey = extensionUpdate?.updateAvailable
     ? `${extensionUpdate.appVersion}:${extensionUpdate.latestBuildId || ''}`
     : '';
@@ -2537,6 +2622,8 @@ function SidePanelApp() {
                 hasPendingUpdate={hasPendingUpdate}
                 menuExpanded={topMenuExpanded}
                 onToggleMenuExpanded={toggleTopMenuExpanded}
+                alertCount={liveDataAlerts.length}
+                alertTitle={liveDataAlerts.map((a) => `${a.title}：${a.detail}`).join('；')}
               />
             )}
             {page === 'workspace' && (
@@ -2863,6 +2950,7 @@ function SidePanelApp() {
             config={activeDataPanelConfig}
             roomId={roomStatus.roomId}
             refreshing={liveDataRefreshing}
+            alerts={liveDataAlerts}
             onUpdateDataPanelConfig={(patch) => void handleUpdateDataPanelConfig(patch)}
             onOpenScreen={(target) => void handleOpenLiveDataScreen(target)}
             onRefreshNow={() => void handleRefreshLiveAggregatedData()}
@@ -3121,23 +3209,7 @@ function SidePanelApp() {
                           ? '已开启中控台自动回复填入并发送（仅对45秒内新评论生效，人工输入或验证码时自动避让）；点击切回仅填入'
                           : '当前默认仅填入不自动发送；管理员已授权，点击可开启中控台自动回复填入并发送'
                       }
-                      onClick={() => {
-                        const nextVal = !autoSendReplyOn;
-                        void persistState(
-                          {
-                            ...state,
-                            llmConfig: {
-                              ...state.llmConfig,
-                              autoSendAiReply: nextVal,
-                            },
-                          },
-                          nextVal
-                            ? state.llmConfig.autoDraftMode === 'off'
-                              ? '已开启自动回复发送，请同时将左侧“自动AI”切换为开启模式'
-                              : '已开启中控台自动回复填入并发送（仅新评论生效，人工输入时自动避让）'
-                            : '已关闭自动回复自动发送，恢复仅填入模式',
-                        );
-                      }}
+                      onClick={() => requestToggleAutoSendAiReply(!autoSendReplyOn)}
                     >
                       {autoSendReplyOn ? '⚡ 自动发:开' : '仅填入'}
                     </button>
@@ -3445,13 +3517,33 @@ function SidePanelApp() {
                     </div>
                   )}
 
-                  {activeAiReply ? (
+                  {activeAiReply ? (() => {
+                    const autoSendSafety =
+                      autoSendReplyOn && !filledReplies[c.id]
+                        ? evaluateAutoSendReplySafety({
+                            commentText: c.text,
+                            replyText: activeAiReply,
+                            faqScore: matches[0]?.score,
+                            guardMode: state.llmConfig.autoSendGuardMode,
+                          })
+                        : null;
+                    return (
                     <>
                       <div className="sp-subbox">
                         <div className="sp-between">
-                          <span className="sp-tag q">
-                            {ctx.length > 0 ? 'AI · 上下文' : 'AI 推荐答复'}
-                          </span>
+                          <div className="sp-row wrap" style={{ gap: 4 }}>
+                            <span className="sp-tag q">
+                              {ctx.length > 0 ? 'AI · 上下文' : 'AI 推荐答复'}
+                            </span>
+                            {autoSendSafety && !autoSendSafety.allowed && (
+                              <span
+                                className="sp-tag amber"
+                                title={autoSendSafety.reason}
+                              >
+                                ⚠️ 转人工确认
+                              </span>
+                            )}
+                          </div>
                           <div className="sp-row">
                             {aiDrafts.length > 1 && (
                               <button
@@ -3551,7 +3643,8 @@ function SidePanelApp() {
                         </>
                       )}
                     </>
-                  ) : matches[0] ? (
+                    );
+                  })() : matches[0] ? (
                     <>
                       <div className="sp-subbox">
                         <div className="sp-between">
@@ -5649,14 +5742,44 @@ function SidePanelApp() {
                     type="checkbox"
                     checked={autoSendReplyOn}
                     disabled={!canAutoSendReply}
-                    onChange={(e) => {
-                      if (!canAutoSendReply) return;
-                      updateLlmDraft({ autoSendAiReply: e.target.checked });
-                    }}
+                    onChange={(e) => requestToggleAutoSendAiReply(e.target.checked)}
                   />
                   自动回复填入并发送
                   <span>{canAutoSendReply ? '(管理员已授权)' : '(仅填入·需管理员后台开启)'}</span>
                 </label>
+                <div
+                  className="sp-autosend-guard-row"
+                  style={{ opacity: canAutoSendReply ? 1 : 0.65 }}
+                >
+                  <span className="sp-muted" style={{ whiteSpace: 'nowrap' }}>
+                    自动发送策略
+                  </span>
+                  <select
+                    className="sp-select"
+                    aria-label="自动发送放行策略"
+                    disabled={!canAutoSendReply}
+                    value={state.llmConfig.autoSendGuardMode || 'faq_and_safe'}
+                    onChange={(e) => {
+                      if (!canAutoSendReply) return;
+                      const nextMode = e.target.value as AutoSendGuardMode;
+                      void persistState(
+                        {
+                          ...state,
+                          llmConfig: {
+                            ...state.llmConfig,
+                            autoSendGuardMode: nextMode,
+                          },
+                        },
+                        nextMode === 'faq_and_safe'
+                          ? '已切换为保守放行（定制/议价/售后转人工）'
+                          : '已切换为全部符合条件自动发送',
+                      );
+                    }}
+                  >
+                    <option value="faq_and_safe">保守放行(推荐·定制/议价/售后转人工)</option>
+                    <option value="all_eligible">全部符合条件自动发送</option>
+                  </select>
+                </div>
                 <div className="sp-row">
                   <span className="sp-muted" style={{ whiteSpace: 'nowrap' }}>
                     队列间隔(ms)
@@ -6287,6 +6410,131 @@ function SidePanelApp() {
             >
               清空
             </button>
+          </div>
+        </div>
+      )}
+
+      {autoSendConfirmOpen && (
+        <div
+          className="sp-autosend-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="sp-autosend-modal-title"
+          onClick={() => {
+            setAutoSendConfirmOpen(false);
+            setAutoSendConfirmAck(false);
+          }}
+        >
+          <div className="sp-autosend-modal" onClick={(e) => e.stopPropagation()}>
+            <div id="sp-autosend-modal-title" className="sp-autosend-modal-title">
+              ⚠️ 确认开启「自动回复自动填入并发送」？
+            </div>
+
+            <div className="sp-autosend-risk-box">
+              <ul>
+                <li>
+                  开启后，AI 对 45 秒内新评论生成的答疑将
+                  <strong>自动填入中控台并直接点击发送</strong>，不再等待人工确认；
+                </li>
+                <li className="critical">
+                  <strong>重要风险提示</strong>：AI
+                  回答完全依赖云端商品参数、FAQ 话术、禁用词与纠错记忆。
+                  <strong>
+                    若数据后台尚未完善，AI 可能会乱回复、报错参数或引发合规风险，请务必确保数据后台已完善好！
+                  </strong>
+                </li>
+                <li>
+                  建议先在「仅填入」模式下观察一段时间 AI
+                  建议质量，确认稳定后再开启；人工打字或遇验证码时系统会自动避让，也可随时一键关闭。
+                </li>
+              </ul>
+            </div>
+
+            <div className="sp-autosend-guard-group" role="radiogroup" aria-label="自动发送放行策略">
+              <span className="sp-autosend-section-label">放行策略选择</span>
+              <label
+                className={`sp-autosend-guard-option ${
+                  autoSendConfirmGuardMode === 'faq_and_safe' ? 'active' : ''
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="sp-autosend-guard-mode"
+                  checked={autoSendConfirmGuardMode === 'faq_and_safe'}
+                  onChange={() => setAutoSendConfirmGuardMode('faq_and_safe')}
+                />
+                <span>
+                  <strong>保守放行（推荐）</strong>
+                  <small>仅常规问询/FAQ 自动发送，定制/议价/售后/不确定回复转人工确认</small>
+                </span>
+              </label>
+              <label
+                className={`sp-autosend-guard-option ${
+                  autoSendConfirmGuardMode === 'all_eligible' ? 'active' : ''
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="sp-autosend-guard-mode"
+                  checked={autoSendConfirmGuardMode === 'all_eligible'}
+                  onChange={() => setAutoSendConfirmGuardMode('all_eligible')}
+                />
+                <span>
+                  <strong>全部符合条件放行</strong>
+                  <small>除禁用词、45 秒超时、人工输入/验证码避让外，其余 AI 回复均自动发送</small>
+                </span>
+              </label>
+            </div>
+
+            <label className="sp-autosend-ack">
+              <input
+                type="checkbox"
+                checked={autoSendConfirmAck}
+                onChange={(e) => setAutoSendConfirmAck(e.target.checked)}
+              />
+              <span>我已确认云端数据后台已完善好，并充分了解开启自动发送的风险</span>
+            </label>
+
+            <div className="sp-autosend-modal-foot">
+              <button
+                type="button"
+                className="sp-btn"
+                onClick={() => {
+                  setAutoSendConfirmOpen(false);
+                  setAutoSendConfirmAck(false);
+                }}
+              >
+                取消（保持仅填入）
+              </button>
+              <button
+                type="button"
+                className="sp-btn sp-autosend-confirm-btn"
+                disabled={!autoSendConfirmAck}
+                onClick={() => {
+                  if (!autoSendConfirmAck) return;
+                  const chosenMode = autoSendConfirmGuardMode;
+                  setAutoSendConfirmOpen(false);
+                  setAutoSendConfirmAck(false);
+                  void persistState(
+                    {
+                      ...state,
+                      llmConfig: {
+                        ...state.llmConfig,
+                        autoSendAiReply: true,
+                        autoSendGuardMode: chosenMode,
+                      },
+                    },
+                    state.llmConfig.autoDraftMode === 'off'
+                      ? '已开启自动回复发送，请同时将“自动AI”切换为开启模式'
+                      : chosenMode === 'faq_and_safe'
+                        ? '已开启中控台自动回复自动发送（保守放行：高风险咨询转人工）'
+                        : '已开启中控台自动回复自动发送（全部符合条件放行，人工输入/验证码自动避让）',
+                  );
+                }}
+              >
+                确认开启自动发送
+              </button>
+            </div>
           </div>
         </div>
       )}
