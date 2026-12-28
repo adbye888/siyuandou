@@ -1,0 +1,548 @@
+import { describe, expect, it } from 'vitest';
+import {
+  applyConfigBundleImport,
+  applyRoomSessionTransition,
+  buildCommentSendOrder,
+  buildLuckyBagTemplateKey,
+  createDefaultLiveAutomationConfig,
+  createDefaultLiveAutomationLocalRuntime,
+  createDefaultStateBundle,
+  createStoreProfile,
+  exportConfigBundle,
+  formatLiveDataMetricValue,
+  groupLuckyBagsByTemplate,
+  LIVE_DATA_METRIC_META,
+  normalizeLiveAutomationConfig,
+  normalizeLiveAutomationLocalRuntime,
+  parseConfigBundle,
+  reconcileLocalRuntimeWithCloudPush,
+  resolveEffectiveCommentGroups,
+  resolveExplainCarouselTargets,
+  selectNextLuckyBagToLaunch,
+  type LiveConsoleProductItem,
+  type LuckyBagActivityRaw,
+} from '../index.js';
+
+function makeProduct(linkIndex: number, productId: string, title = `商品${linkIndex}`): LiveConsoleProductItem {
+  return {
+    linkIndex,
+    linkNo: `${linkIndex}号链接`,
+    productId,
+    title,
+    thumbnailUrl: `https://example.com/${productId}.jpg`,
+    minPriceYuan: 100 + linkIndex,
+    payOrderGmvYuan: 0,
+    payOrderNum: 0,
+    hasPrompt: true,
+    updatedAt: 1000,
+  };
+}
+
+function makeLuckyBag(overrides: Partial<LuckyBagActivityRaw> & { activityId: string }): LuckyBagActivityRaw {
+  return {
+    prizeName: '10元店铺红包',
+    conditionText: '关注主播并发送口令',
+    drawDurationMin: 5,
+    prizeValueYuan: 10,
+    prizeCount: 1,
+    actStatus: 1,
+    ...overrides,
+  };
+}
+
+describe('live automation schema & normalization', () => {
+  it('clamps bounds, enforces 6 secondary metrics, strips empty comment lines, and deduplicates 1-based autoPinIndices', () => {
+    const defaults = createDefaultLiveAutomationConfig();
+    expect(defaults.dataPanel.secondaryMetrics).toHaveLength(6);
+    expect(defaults.autoComment.intervalSec).toBe(60);
+    expect(defaults.autoComment.cycleIntervalSec).toBe(60);
+    expect(defaults.explainCarousel.intervalSec).toBe(10);
+    expect(defaults.explainCarousel.durationSec).toBe(9);
+    expect(defaults.autoLuckyBag.intervalSec).toBe(3);
+    expect(defaults.autoLuckyBag.maxConcurrent).toBe(2);
+    expect(defaults.autoLuckyBag.mode).toBe('multi_loop');
+
+    const normalized = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: ['new_fans', 'gpm'],
+        defaultDetailTab: 'traffic',
+        qianchuanAavid: ' 1737597317264398 ',
+        refreshIntervalSec: 1,
+      },
+      commentGroups: [
+        {
+          id: 'cg_1',
+          name: ' 主推组 ',
+          items: ['  第一条评论  ', '', '   ', '第二条评论'],
+          updatedAt: 1234,
+        },
+      ],
+      autoComment: {
+        persistent: true,
+        intervalSec: 1,
+        cycleIntervalSec: 9999,
+        order: 'random',
+        activeGroupId: 'missing_id',
+        autoPinIndices: [0, -2, 3, 1, 3, 1.5, 2],
+      },
+      explainCarousel: {
+        persistent: false,
+        singleMode: 'periodic',
+        intervalSec: 999,
+        durationSec: 1,
+        autoPromptBoard: true,
+        autoSendSellingPoint: true,
+        autoPinSellingPoint: false,
+        multiEnabled: true,
+        order: 'sequential',
+        loopRestart: true,
+        selectionMode: 'by_index',
+        selectedProductIds: ['p2', ' p2 ', '', 'p1'],
+        selectedIndices: [4, 0, 2, 4, 1],
+        interleaveWithAiExplain: true,
+      },
+      autoLuckyBag: {
+        persistent: false,
+        intervalSec: 500,
+        mode: 'multi_loop',
+        maxConcurrent: 9,
+      },
+    });
+
+    expect(normalized.dataPanel.refreshIntervalSec).toBe(3);
+    expect(normalized.dataPanel.qianchuanAavid).toBe('1737597317264398');
+    expect(normalized.dataPanel.secondaryMetrics).toHaveLength(6);
+    expect(normalized.dataPanel.secondaryMetrics.slice(0, 2)).toEqual(['new_fans', 'gpm']);
+    expect(normalized.dataPanel.secondaryMetrics.slice(2)).toEqual([null, null, null, null]);
+
+    expect(normalized.commentGroups).toHaveLength(1);
+    expect(normalized.commentGroups[0].name).toBe('主推组');
+    expect(normalized.commentGroups[0].items).toEqual(['第一条评论', '第二条评论']);
+    expect(normalized.autoComment.intervalSec).toBe(5);
+    expect(normalized.autoComment.cycleIntervalSec).toBe(1800);
+    expect(normalized.autoComment.activeGroupId).toBe('cg_1');
+    expect(normalized.autoComment.autoPinIndices).toEqual([1, 2, 3]);
+
+    expect(normalized.explainCarousel.intervalSec).toBe(300);
+    expect(normalized.explainCarousel.durationSec).toBe(3);
+    expect(normalized.explainCarousel.selectedProductIds).toEqual(['p2', 'p1']);
+    expect(normalized.explainCarousel.selectedIndices).toEqual([4, 2, 1]);
+
+    expect(normalized.autoLuckyBag.intervalSec).toBe(120);
+    expect(normalized.autoLuckyBag.maxConcurrent).toBe(2);
+
+    const upperClamped = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: ['gmv', 'gpm', 'new_fans', 'pay_users', 'qc_cost', 'qc_roi_1h', 'qc_order_cost'],
+        defaultDetailTab: 'qianchuan',
+        refreshIntervalSec: 99,
+      },
+      autoComment: {
+        persistent: false,
+        intervalSec: 999,
+        cycleIntervalSec: 1,
+        order: 'sequential',
+        activeGroupId: '',
+        autoPinIndices: [],
+      },
+      explainCarousel: {
+        persistent: false,
+        singleMode: 'continuous',
+        intervalSec: 1,
+        durationSec: 999,
+        autoPromptBoard: false,
+        autoSendSellingPoint: false,
+        autoPinSellingPoint: false,
+        multiEnabled: false,
+        order: 'sequential',
+        loopRestart: false,
+        selectionMode: 'by_product',
+        selectedProductIds: [],
+        selectedIndices: [],
+        interleaveWithAiExplain: false,
+      },
+      autoLuckyBag: {
+        persistent: true,
+        intervalSec: 0,
+        mode: 'single_loop',
+        maxConcurrent: 0,
+      },
+    });
+    expect(upperClamped.dataPanel.refreshIntervalSec).toBe(30);
+    expect(upperClamped.dataPanel.secondaryMetrics).toHaveLength(6);
+    expect(upperClamped.autoComment.intervalSec).toBe(600);
+    expect(upperClamped.autoComment.cycleIntervalSec).toBe(5);
+    expect(upperClamped.explainCarousel.intervalSec).toBe(3);
+    expect(upperClamped.explainCarousel.durationSec).toBe(300);
+    expect(upperClamped.explainCarousel.interleaveWithAiExplain).toBe(false);
+    expect(upperClamped.autoLuckyBag.intervalSec).toBe(1);
+    expect(upperClamped.autoLuckyBag.maxConcurrent).toBe(1);
+  });
+
+  it('normalizes local runtime defaults and caps copy logs to 50', () => {
+    const logs = Array.from({ length: 65 }, (_, i) => ({
+      id: `log_${i}`,
+      timestamp: i,
+      prizeName: '红包',
+      requestedCount: 2,
+      succeededCount: 2,
+      failedCount: 0,
+      status: 'done' as const,
+    }));
+    const rt = normalizeLiveAutomationLocalRuntime({
+      defaultConsoleTab: 'data',
+      luckyBagCopyLogs: logs,
+      sessionOverrides: {
+        selectedLuckyBagTemplateKeys: ['k1', 'k1', ' '],
+        commentCursor: -3,
+        carouselCursor: 2.7,
+      },
+    });
+    expect(rt.defaultConsoleTab).toBe('data');
+    expect(rt.luckyBagCopyLogs).toHaveLength(50);
+    expect(rt.sessionOverrides.selectedLuckyBagTemplateKeys).toEqual(['k1']);
+    expect(rt.sessionOverrides.commentCursor).toBe(0);
+    expect(rt.sessionOverrides.carouselCursor).toBe(3);
+  });
+
+  it('formats all LiveDataMetricKey entries cleanly', () => {
+    expect(Object.keys(LIVE_DATA_METRIC_META)).toHaveLength(14);
+    expect(formatLiveDataMetricValue('gmv', 19801)).toBe('¥19,801');
+    expect(formatLiveDataMetricValue('user_pay_amt', 17719.01)).toBe('¥17,719.01');
+    expect(formatLiveDataMetricValue('avg_watch_duration', 139)).toBe('2分19秒');
+    expect(formatLiveDataMetricValue('avg_watch_duration', 45)).toBe('45秒');
+    expect(formatLiveDataMetricValue('new_fans', 1234)).toBe('1,234');
+    expect(formatLiveDataMetricValue('watch_pay_rate', 0.6757)).toBe('0.68%');
+    expect(formatLiveDataMetricValue('qc_roi_1h', 4.567)).toBe('4.57');
+    expect(formatLiveDataMetricValue('gmv', null)).toBe('--');
+    expect(formatLiveDataMetricValue('gmv', Number.NaN)).toBe('--');
+  });
+});
+
+describe('room session transition & cloud push reconciliation', () => {
+  it('applies persistent flags on real room change and no-ops on same room or live-control fallback', () => {
+    const config = normalizeLiveAutomationConfig({
+      autoComment: { persistent: true, intervalSec: 60, cycleIntervalSec: 60, order: 'sequential', activeGroupId: '', autoPinIndices: [] },
+      explainCarousel: { persistent: false, singleMode: 'periodic', intervalSec: 10, durationSec: 9, autoPromptBoard: false, autoSendSellingPoint: false, autoPinSellingPoint: false, multiEnabled: false, order: 'sequential', loopRestart: true, selectionMode: 'by_index', selectedProductIds: [], selectedIndices: [], interleaveWithAiExplain: true },
+      autoLuckyBag: { persistent: false, intervalSec: 3, mode: 'multi_loop', maxConcurrent: 2 },
+    });
+    const runtime = {
+      ...createDefaultLiveAutomationLocalRuntime(),
+      lastRoomId: 'room_1',
+      running: {
+        autoComment: true,
+        explainCarousel: true,
+        autoLuckyBag: true,
+      },
+      sessionOverrides: {
+        selectedLuckyBagTemplateKeys: ['tpl_old'],
+        commentCursor: 4,
+        carouselCursor: 2,
+      },
+    };
+
+    const sameRoom = applyRoomSessionTransition(runtime, config, 'room_1');
+    expect(sameRoom.changed).toBe(false);
+    expect(sameRoom.runtime.running).toEqual({ autoComment: true, explainCarousel: true, autoLuckyBag: true });
+
+    const fallbackRoom = applyRoomSessionTransition(runtime, config, 'live-control');
+    expect(fallbackRoom.changed).toBe(false);
+    expect(fallbackRoom.runtime.lastRoomId).toBe('room_1');
+    expect(fallbackRoom.runtime.running).toEqual({ autoComment: true, explainCarousel: true, autoLuckyBag: true });
+
+    const switched = applyRoomSessionTransition(runtime, config, 'room_2');
+    expect(switched.changed).toBe(true);
+    expect(switched.runtime.lastRoomId).toBe('room_2');
+    expect(switched.runtime.running).toEqual({
+      autoComment: true,
+      explainCarousel: false,
+      autoLuckyBag: false,
+    });
+    expect(switched.runtime.sessionOverrides.selectedLuckyBagTemplateKeys).toEqual([]);
+    expect(switched.runtime.sessionOverrides.commentCursor).toBe(0);
+    expect(switched.runtime.sessionOverrides.carouselCursor).toBe(0);
+  });
+
+  it('clears stale localCommentGroupsOverride on liveAutomation overwrite while preserving switches and tab preferences', () => {
+    const config = normalizeLiveAutomationConfig({
+      commentGroups: [{ id: 'cloud_1', name: '云端组', items: ['云端话术'], updatedAt: 100 }],
+    });
+    const runtime = {
+      ...createDefaultLiveAutomationLocalRuntime(),
+      defaultConsoleTab: 'data' as const,
+      running: { autoComment: true, explainCarousel: false, autoLuckyBag: true },
+      lastRoomId: 'room_1',
+      localCommentGroupsOverride: {
+        baseCloudVersion: 3,
+        groups: [{ id: 'local_1', name: '临时组', items: ['现场临时话术'], updatedAt: 200 }],
+      },
+      sessionOverrides: {
+        selectedLuckyBagTemplateKeys: ['bag_tpl_1'],
+        commentCursor: 1,
+        carouselCursor: 0,
+      },
+    };
+
+    expect(resolveEffectiveCommentGroups(config, runtime)).toEqual({
+      groups: runtime.localCommentGroupsOverride.groups,
+      isLocalOverride: true,
+    });
+
+    const excluded = reconcileLocalRuntimeWithCloudPush(runtime, 5, 'overwrite', false);
+    expect(excluded.clearedLocalGroupsOverride).toBe(false);
+    expect(excluded.runtime.localCommentGroupsOverride).toBeDefined();
+
+    const merged = reconcileLocalRuntimeWithCloudPush(runtime, 5, 'merge', true);
+    expect(merged.clearedLocalGroupsOverride).toBe(false);
+    expect(merged.runtime.localCommentGroupsOverride).toBeDefined();
+
+    const overwritten = reconcileLocalRuntimeWithCloudPush(runtime, 5, 'overwrite', true);
+    expect(overwritten.clearedLocalGroupsOverride).toBe(true);
+    expect(overwritten.runtime.localCommentGroupsOverride).toBeUndefined();
+    expect(overwritten.runtime.running).toEqual({ autoComment: true, explainCarousel: false, autoLuckyBag: true });
+    expect(overwritten.runtime.defaultConsoleTab).toBe('data');
+    expect(overwritten.runtime.sessionOverrides.selectedLuckyBagTemplateKeys).toEqual(['bag_tpl_1']);
+
+    expect(resolveEffectiveCommentGroups(config, overwritten.runtime)).toEqual({
+      groups: config.commentGroups,
+      isLocalOverride: false,
+    });
+  });
+});
+
+describe('comment order & explain carousel target resolvers', () => {
+  it('builds sequential and deterministic Fisher-Yates random send orders without duplicates', () => {
+    expect(buildCommentSendOrder(0, 'sequential')).toEqual([]);
+    expect(buildCommentSendOrder(4, 'sequential')).toEqual([0, 1, 2, 3]);
+    const rand = buildCommentSendOrder(5, 'random', () => 0.25);
+    expect(rand).toHaveLength(5);
+    expect([...rand].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4]);
+    expect(rand).not.toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it('resolves explain carousel targets by_index in exact order (skipping missing) and by_product stably across index shifts', () => {
+    const products = [
+      makeProduct(1, 'pid_a'),
+      makeProduct(2, 'pid_b'),
+      makeProduct(4, 'pid_d'),
+      makeProduct(5, 'pid_e'),
+    ];
+    const baseCfg = createDefaultLiveAutomationConfig().explainCarousel;
+
+    const byIdx = resolveExplainCarouselTargets(
+      { ...baseCfg, selectionMode: 'by_index', selectedIndices: [5, 1, 3, 2, 4, 1] },
+      products,
+    );
+    expect(byIdx.map((p) => p.linkIndex)).toEqual([5, 1, 2, 4]);
+
+    const shiftedProducts = [
+      makeProduct(9, 'pid_d'),
+      makeProduct(12, 'pid_b'),
+    ];
+    const byProd = resolveExplainCarouselTargets(
+      { ...baseCfg, selectionMode: 'by_product', selectedProductIds: ['pid_b', 'pid_missing', 'pid_d'] },
+      shiftedProducts,
+    );
+    expect(byProd.map((p) => p.productId)).toEqual(['pid_b', 'pid_d']);
+    expect(byProd.map((p) => p.linkIndex)).toEqual([12, 9]);
+  });
+});
+
+describe('lucky bag grouping & multi-loop scheduler', () => {
+  it('groups identical 10元店铺红包 pending rows and schedules multi_loop with maxConcurrent=2 and in-flight guard', () => {
+    const pendingA = Array.from({ length: 44 }, (_, i) =>
+      makeLuckyBag({ activityId: `a_${i}`, prizeName: '10元店铺红包' }),
+    );
+    const pendingB = [
+      makeLuckyBag({ activityId: 'b_0', prizeName: '20元无门槛券', prizeValueYuan: 20 }),
+      makeLuckyBag({ activityId: 'b_1', prizeName: '20元无门槛券', prizeValueYuan: 20 }),
+    ];
+    const runningA = makeLuckyBag({
+      activityId: 'r_a',
+      prizeName: '10元店铺红包',
+      actStatus: 2,
+      countdownSec: 18,
+    });
+
+    const keyA = buildLuckyBagTemplateKey(pendingA[0]);
+    const keyB = buildLuckyBagTemplateKey(pendingB[0]);
+    expect(keyA).not.toBe(keyB);
+
+    const groups = groupLuckyBagsByTemplate([...pendingA, ...pendingB], [runningA]);
+    const groupA = groups.find((g) => g.templateKey === keyA);
+    const groupB = groups.find((g) => g.templateKey === keyB);
+    expect(groupA?.remainingCount).toBe(44);
+    expect(groupA?.runningCount).toBe(1);
+    expect(groupA?.nearestCountdownSec).toBe(18);
+    expect(groupB?.remainingCount).toBe(2);
+    expect(groupB?.runningCount).toBe(0);
+
+    // Full concurrency (running + inFlight >= 2) returns null and NOT exhausted
+    const full = selectNextLuckyBagToLaunch({
+      mode: 'multi_loop',
+      maxConcurrent: 2,
+      pending: [...pendingA, ...pendingB],
+      running: [runningA],
+      selectedTemplateKeys: [keyA, keyB],
+      inFlightActivityIds: new Set(['b_0']),
+    });
+    expect(full.activity).toBeNull();
+    expect(full.exhausted).toBe(false);
+
+    // One running (template A), one slot open: prefers template B which is not running
+    const pickB = selectNextLuckyBagToLaunch({
+      mode: 'multi_loop',
+      maxConcurrent: 2,
+      pending: [...pendingA, ...pendingB],
+      running: [runningA],
+      selectedTemplateKeys: [keyA, keyB],
+      inFlightActivityIds: new Set(),
+    });
+    expect(pickB.exhausted).toBe(false);
+    expect(pickB.activity?.activityId).toBe('b_0');
+
+    // Skips in-flight IDs even when another slot is open
+    const skipInFlight = selectNextLuckyBagToLaunch({
+      mode: 'multi_loop',
+      maxConcurrent: 2,
+      pending: pendingB,
+      running: [],
+      selectedTemplateKeys: [keyB],
+      inFlightActivityIds: new Set(['b_0']),
+    });
+    expect(skipInFlight.activity?.activityId).toBe('b_1');
+    expect(skipInFlight.exhausted).toBe(false);
+
+    // Selected templates have 0 pending remaining => exhausted
+    const empty = selectNextLuckyBagToLaunch({
+      mode: 'multi_loop',
+      maxConcurrent: 2,
+      pending: pendingB,
+      running: [],
+      selectedTemplateKeys: [keyA],
+      inFlightActivityIds: new Set(),
+    });
+    expect(empty.activity).toBeNull();
+    expect(empty.exhausted).toBe(true);
+  });
+});
+
+describe('bundle sync round-trip for liveAutomation', () => {
+  it('supports overwrite without mutating faqs/warmups and merges commentGroups by normalized group name', () => {
+    const source = createDefaultStateBundle();
+    source.faqs = [{ id: 'f_src', category: 'c', question: '源问题', keywords: [], answer: '源答复', enabled: true }];
+    source.warmups = [{ id: 'w_src', category: 'c', text: '源暖场', enabled: true }];
+    source.liveAutomationConfig = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'qc_roi_1h',
+        secondaryMetrics: ['gmv', 'new_fans', 'pay_users', 'gpm', 'qc_cost', 'qc_order_cost'],
+        defaultDetailTab: 'qianchuan',
+        qianchuanAavid: '1737597317264398',
+        refreshIntervalSec: 6,
+      },
+      commentGroups: [
+        { id: 'cg_incoming_hot', name: '热卖组 ', items: ['新版热卖话术1', '新版热卖话术2'], updatedAt: 500 },
+        { id: 'cg_incoming_new', name: '上新组', items: ['上新话术'], updatedAt: 500 },
+      ],
+      autoComment: {
+        persistent: true,
+        intervalSec: 45,
+        cycleIntervalSec: 90,
+        order: 'random',
+        activeGroupId: 'cg_incoming_hot',
+        autoPinIndices: [1],
+      },
+      explainCarousel: {
+        persistent: false,
+        singleMode: 'periodic',
+        intervalSec: 12,
+        durationSec: 8,
+        autoPromptBoard: true,
+        autoSendSellingPoint: true,
+        autoPinSellingPoint: true,
+        multiEnabled: true,
+        order: 'sequential',
+        loopRestart: true,
+        selectionMode: 'by_index',
+        selectedProductIds: [],
+        selectedIndices: [1, 2, 4, 5],
+        interleaveWithAiExplain: true,
+      },
+      autoLuckyBag: {
+        persistent: false,
+        intervalSec: 4,
+        mode: 'multi_loop',
+        maxConcurrent: 2,
+      },
+    });
+    source.stores = [
+      createStoreProfile({
+        id: source.activeStoreId,
+        name: '振林家具旗舰店',
+        isDefault: true,
+        cloneFrom: source,
+      }),
+    ];
+
+    const target = createDefaultStateBundle();
+    target.faqs = [{ id: 'f_tgt', category: 'c', question: '目标问题', keywords: [], answer: '目标答复', enabled: true }];
+    target.warmups = [{ id: 'w_tgt', category: 'c', text: '目标暖场', enabled: true }];
+    target.liveAutomationConfig = normalizeLiveAutomationConfig({
+      commentGroups: [
+        { id: 'cg_existing_keep', name: '保留旧组', items: ['旧组话术'], updatedAt: 100 },
+        { id: 'cg_existing_hot', name: '热卖组', items: ['旧版热卖话术'], updatedAt: 100 },
+      ],
+      autoComment: {
+        persistent: false,
+        intervalSec: 60,
+        cycleIntervalSec: 60,
+        order: 'sequential',
+        activeGroupId: 'cg_existing_keep',
+        autoPinIndices: [],
+      },
+    });
+    target.stores = [
+      createStoreProfile({
+        id: source.activeStoreId,
+        name: '振林家具旗舰店',
+        isDefault: true,
+        cloneFrom: target,
+      }),
+    ];
+
+    const exported = exportConfigBundle(source, { sections: ['liveAutomation'] });
+    const parsed = parseConfigBundle(JSON.stringify(exported));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.bundle.sections).toEqual(['liveAutomation']);
+
+    const overwritten = applyConfigBundleImport(target, parsed.bundle, { mode: 'overwrite' });
+    expect(overwritten.nextState.faqs).toEqual(target.faqs);
+    expect(overwritten.nextState.warmups).toEqual(target.warmups);
+    expect(overwritten.nextState.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe('1737597317264398');
+    expect(overwritten.nextState.liveAutomationConfig?.explainCarousel.selectedIndices).toEqual([1, 2, 4, 5]);
+    expect(overwritten.nextState.stores[0].liveAutomationConfig?.dataPanel.qianchuanAavid).toBe('1737597317264398');
+    expect(overwritten.nextState.liveAutomationConfig?.commentGroups.map((g) => g.name)).toEqual([
+      '热卖组',
+      '上新组',
+    ]);
+
+    const merged = applyConfigBundleImport(target, parsed.bundle, { mode: 'merge' });
+    expect(merged.nextState.faqs).toEqual(target.faqs);
+    expect(merged.nextState.warmups).toEqual(target.warmups);
+    const mergedGroups = merged.nextState.liveAutomationConfig?.commentGroups || [];
+    expect(mergedGroups.map((g) => g.name)).toContain('保留旧组');
+    expect(mergedGroups.map((g) => g.name)).toContain('热卖组');
+    expect(mergedGroups.map((g) => g.name)).toContain('上新组');
+    expect(mergedGroups.find((g) => g.name === '热卖组')?.items).toEqual([
+      '新版热卖话术1',
+      '新版热卖话术2',
+    ]);
+    expect(mergedGroups.find((g) => g.name === '保留旧组')?.items).toEqual(['旧组话术']);
+    expect(mergedGroups.find((g) => g.name === '热卖组')?.id).toBe('cg_existing_hot');
+    expect(merged.nextState.liveAutomationConfig?.autoComment.activeGroupId).toBe('cg_existing_hot');
+    expect(merged.nextState.stores[0].liveAutomationConfig?.commentGroups).toHaveLength(3);
+  });
+});

@@ -1,0 +1,749 @@
+import { normalizeText } from './matcher.js';
+import { generateId } from './presets.js';
+import type {
+  AutoCommentGroup,
+  AutoLuckyBagTemplateConfig,
+  ExplainCarouselTemplateConfig,
+  LiveAutomationConfig,
+  LiveAutomationLocalRuntime,
+  LiveConsoleProductItem,
+  LiveDataMetricKey,
+  LuckyBagActivityRaw,
+  LuckyBagTemplateGroup,
+} from './types.js';
+
+export const LIVE_DATA_METRIC_META: Record<
+  LiveDataMetricKey,
+  {
+    label: string;
+    shortLabel: string;
+    format: 'currency' | 'duration' | 'integer' | 'percent' | 'decimal2';
+  }
+> = {
+  gmv: { label: '成交金额', shortLabel: '成交', format: 'currency' },
+  user_pay_amt: { label: '用户支付金额', shortLabel: '支付金额', format: 'currency' },
+  avg_watch_duration: { label: '人均观看时长', shortLabel: '人均停留', format: 'duration' },
+  new_fans: { label: '新增粉丝数', shortLabel: '涨粉', format: 'integer' },
+  pay_users: { label: '成交人数', shortLabel: '成交人数', format: 'integer' },
+  gpm: { label: '千次观看成交金额', shortLabel: 'GPM', format: 'currency' },
+  online_users: { label: '实时在线人数', shortLabel: '在线', format: 'integer' },
+  watch_pay_rate: { label: '观看成交转化率', shortLabel: '观转率', format: 'percent' },
+  click_pay_rate: { label: '商品点击转化率', shortLabel: '点转率', format: 'percent' },
+  exposure_watch_rate: { label: '曝光观看率', shortLabel: '曝光率', format: 'percent' },
+  qc_cost: { label: '千川消耗', shortLabel: '千川消耗', format: 'currency' },
+  qc_roi_1h: { label: '1h净成交ROI', shortLabel: '1h ROI', format: 'decimal2' },
+  qc_pay_amt_1h: { label: '1h净成交金额', shortLabel: '1h净成交', format: 'currency' },
+  qc_order_cost: { label: '成交订单成本', shortLabel: '订单成本', format: 'currency' },
+};
+
+const VALID_METRIC_KEYS = new Set<string>(Object.keys(LIVE_DATA_METRIC_META));
+const PLACEHOLDER_ROOM_IDS = new Set(['live-control', 'live_control', 'unknown', 'default']);
+
+const DEFAULT_SECONDARY_METRICS: Array<LiveDataMetricKey | null> = [
+  'avg_watch_duration',
+  'new_fans',
+  'pay_users',
+  'gpm',
+  'qc_cost',
+  'qc_roi_1h',
+];
+
+export const DEFAULT_LIVE_AUTOMATION_CONFIG: LiveAutomationConfig = {
+  dataPanel: {
+    primaryMetric: 'gmv',
+    secondaryMetrics: [...DEFAULT_SECONDARY_METRICS],
+    defaultDetailTab: 'traffic',
+    refreshIntervalSec: 5,
+  },
+  commentGroups: [],
+  autoComment: {
+    persistent: false,
+    intervalSec: 60,
+    cycleIntervalSec: 60,
+    order: 'sequential',
+    activeGroupId: '',
+    autoPinIndices: [],
+  },
+  explainCarousel: {
+    persistent: false,
+    singleMode: 'periodic',
+    intervalSec: 10,
+    durationSec: 9,
+    autoPromptBoard: false,
+    autoSendSellingPoint: false,
+    autoPinSellingPoint: false,
+    multiEnabled: false,
+    order: 'sequential',
+    loopRestart: true,
+    selectionMode: 'by_index',
+    selectedProductIds: [],
+    selectedIndices: [],
+    interleaveWithAiExplain: true,
+  },
+  autoLuckyBag: {
+    persistent: false,
+    intervalSec: 3,
+    mode: 'multi_loop',
+    maxConcurrent: 2,
+  },
+};
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function isMetricKey(value: unknown): value is LiveDataMetricKey {
+  return typeof value === 'string' && VALID_METRIC_KEYS.has(value);
+}
+
+function sanitizeCommentGroups(raw: unknown): AutoCommentGroup[] {
+  if (!Array.isArray(raw)) return [];
+  const seenIds = new Set<string>();
+  const result: AutoCommentGroup[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const src = entry as Partial<AutoCommentGroup>;
+    const items = Array.isArray(src.items)
+      ? src.items.map((line) => String(line ?? '').trim()).filter((line) => line.length > 0)
+      : [];
+    const name = String(src.name ?? '').trim() || '未命名分组';
+    let id = typeof src.id === 'string' && src.id.trim() ? src.id.trim() : generateId('cg');
+    if (seenIds.has(id)) {
+      id = generateId('cg');
+    }
+    seenIds.add(id);
+    const updatedAt =
+      typeof src.updatedAt === 'number' && Number.isFinite(src.updatedAt) && src.updatedAt >= 0
+        ? src.updatedAt
+        : Date.now();
+    result.push({ id, name, items, updatedAt });
+  }
+  return result;
+}
+
+function sanitizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    const clean = String(item ?? '').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    result.push(clean);
+  }
+  return result;
+}
+
+function sanitizePositiveIntList(raw: unknown, sortAscending: boolean): number[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<number>();
+  const result: number[] = [];
+  for (const item of raw) {
+    const n = Number(item);
+    if (!Number.isInteger(n) || n < 1 || seen.has(n)) continue;
+    seen.add(n);
+    result.push(n);
+  }
+  return sortAscending ? result.sort((a, b) => a - b) : result;
+}
+
+export function createDefaultLiveAutomationConfig(): LiveAutomationConfig {
+  return {
+    dataPanel: {
+      ...DEFAULT_LIVE_AUTOMATION_CONFIG.dataPanel,
+      secondaryMetrics: [...DEFAULT_LIVE_AUTOMATION_CONFIG.dataPanel.secondaryMetrics],
+    },
+    commentGroups: [],
+    autoComment: {
+      ...DEFAULT_LIVE_AUTOMATION_CONFIG.autoComment,
+      autoPinIndices: [],
+    },
+    explainCarousel: {
+      ...DEFAULT_LIVE_AUTOMATION_CONFIG.explainCarousel,
+      selectedProductIds: [],
+      selectedIndices: [],
+    },
+    autoLuckyBag: {
+      ...DEFAULT_LIVE_AUTOMATION_CONFIG.autoLuckyBag,
+    },
+  };
+}
+
+export function normalizeLiveAutomationConfig(
+  raw?: Partial<LiveAutomationConfig> | null,
+): LiveAutomationConfig {
+  const defaults = createDefaultLiveAutomationConfig();
+  if (!raw || typeof raw !== 'object') return defaults;
+
+  const rawData = raw.dataPanel;
+  const secondarySource = Array.isArray(rawData?.secondaryMetrics)
+    ? rawData.secondaryMetrics
+    : defaults.dataPanel.secondaryMetrics;
+  const secondaryMetrics: Array<LiveDataMetricKey | null> = Array.from({ length: 6 }, (_, i) => {
+    const candidate = secondarySource[i];
+    if (candidate === null || candidate === undefined) return null;
+    return isMetricKey(candidate) ? candidate : null;
+  });
+  const qianchuanAavid =
+    typeof rawData?.qianchuanAavid === 'string' && rawData.qianchuanAavid.trim()
+      ? rawData.qianchuanAavid.trim()
+      : undefined;
+
+  const commentGroups = sanitizeCommentGroups(raw.commentGroups);
+  const rawComment = raw.autoComment;
+  const activeGroupId =
+    typeof rawComment?.activeGroupId === 'string' &&
+    commentGroups.some((g) => g.id === rawComment.activeGroupId)
+      ? rawComment.activeGroupId
+      : commentGroups[0]?.id || '';
+
+  const rawExplain = raw.explainCarousel;
+  const rawBag = raw.autoLuckyBag;
+
+  return {
+    dataPanel: {
+      primaryMetric: isMetricKey(rawData?.primaryMetric)
+        ? rawData.primaryMetric
+        : defaults.dataPanel.primaryMetric,
+      secondaryMetrics,
+      defaultDetailTab:
+        rawData?.defaultDetailTab === 'traffic' ||
+        rawData?.defaultDetailTab === 'sales' ||
+        rawData?.defaultDetailTab === 'qianchuan'
+          ? rawData.defaultDetailTab
+          : defaults.dataPanel.defaultDetailTab,
+      ...(qianchuanAavid ? { qianchuanAavid } : {}),
+      refreshIntervalSec: clampInt(
+        rawData?.refreshIntervalSec,
+        3,
+        30,
+        defaults.dataPanel.refreshIntervalSec,
+      ),
+    },
+    commentGroups,
+    autoComment: {
+      persistent: Boolean(rawComment?.persistent),
+      intervalSec: clampInt(rawComment?.intervalSec, 5, 600, defaults.autoComment.intervalSec),
+      cycleIntervalSec: clampInt(
+        rawComment?.cycleIntervalSec,
+        5,
+        1800,
+        defaults.autoComment.cycleIntervalSec,
+      ),
+      order: rawComment?.order === 'random' ? 'random' : 'sequential',
+      activeGroupId,
+      autoPinIndices: sanitizePositiveIntList(rawComment?.autoPinIndices, true),
+    },
+    explainCarousel: {
+      persistent: Boolean(rawExplain?.persistent),
+      singleMode: rawExplain?.singleMode === 'continuous' ? 'continuous' : 'periodic',
+      intervalSec: clampInt(
+        rawExplain?.intervalSec,
+        3,
+        300,
+        defaults.explainCarousel.intervalSec,
+      ),
+      durationSec: clampInt(
+        rawExplain?.durationSec,
+        3,
+        300,
+        defaults.explainCarousel.durationSec,
+      ),
+      autoPromptBoard: Boolean(rawExplain?.autoPromptBoard),
+      autoSendSellingPoint: Boolean(rawExplain?.autoSendSellingPoint),
+      autoPinSellingPoint: Boolean(rawExplain?.autoPinSellingPoint),
+      multiEnabled: Boolean(rawExplain?.multiEnabled),
+      order: rawExplain?.order === 'random' ? 'random' : 'sequential',
+      loopRestart:
+        typeof rawExplain?.loopRestart === 'boolean'
+          ? rawExplain.loopRestart
+          : defaults.explainCarousel.loopRestart,
+      selectionMode: rawExplain?.selectionMode === 'by_product' ? 'by_product' : 'by_index',
+      selectedProductIds: sanitizeStringList(rawExplain?.selectedProductIds),
+      selectedIndices: sanitizePositiveIntList(rawExplain?.selectedIndices, false),
+      interleaveWithAiExplain: rawExplain?.interleaveWithAiExplain !== false,
+    },
+    autoLuckyBag: {
+      persistent: Boolean(rawBag?.persistent),
+      intervalSec: clampInt(rawBag?.intervalSec, 1, 120, defaults.autoLuckyBag.intervalSec),
+      mode:
+        rawBag?.mode === 'single_loop' ||
+        rawBag?.mode === 'multi_loop' ||
+        rawBag?.mode === 'list_loop'
+          ? rawBag.mode
+          : defaults.autoLuckyBag.mode,
+      maxConcurrent: clampInt(rawBag?.maxConcurrent, 1, 2, defaults.autoLuckyBag.maxConcurrent),
+    },
+  };
+}
+
+export function createDefaultLiveAutomationLocalRuntime(): LiveAutomationLocalRuntime {
+  return {
+    defaultConsoleTab: 'workspace',
+    running: {
+      autoComment: false,
+      explainCarousel: false,
+      autoLuckyBag: false,
+    },
+    lastRoomId: '',
+    sessionOverrides: {
+      selectedLuckyBagTemplateKeys: [],
+      commentCursor: 0,
+      carouselCursor: 0,
+    },
+    luckyBagCopyLogs: [],
+  };
+}
+
+export function normalizeLiveAutomationLocalRuntime(
+  raw?: Partial<LiveAutomationLocalRuntime> | null,
+): LiveAutomationLocalRuntime {
+  const defaults = createDefaultLiveAutomationLocalRuntime();
+  if (!raw || typeof raw !== 'object') return defaults;
+
+  const defaultConsoleTab =
+    raw.defaultConsoleTab === 'data' ||
+    raw.defaultConsoleTab === 'automation' ||
+    raw.defaultConsoleTab === 'workspace'
+      ? raw.defaultConsoleTab
+      : defaults.defaultConsoleTab;
+
+  const rawOverride = raw.localCommentGroupsOverride;
+  const localCommentGroupsOverride =
+    rawOverride &&
+    typeof rawOverride === 'object' &&
+    typeof rawOverride.baseCloudVersion === 'number' &&
+    Number.isFinite(rawOverride.baseCloudVersion) &&
+    rawOverride.baseCloudVersion >= 0 &&
+    Array.isArray(rawOverride.groups)
+      ? {
+          baseCloudVersion: Math.floor(rawOverride.baseCloudVersion),
+          groups: sanitizeCommentGroups(rawOverride.groups),
+        }
+      : undefined;
+
+  const rawSession = raw.sessionOverrides;
+  const singleExplainProductId =
+    typeof rawSession?.singleExplainProductId === 'string' &&
+    rawSession.singleExplainProductId.trim()
+      ? rawSession.singleExplainProductId.trim()
+      : undefined;
+  const singleExplainLinkIndex =
+    typeof rawSession?.singleExplainLinkIndex === 'number' &&
+    Number.isInteger(rawSession.singleExplainLinkIndex) &&
+    rawSession.singleExplainLinkIndex >= 1
+      ? rawSession.singleExplainLinkIndex
+      : undefined;
+
+  const luckyBagCopyLogs: LiveAutomationLocalRuntime['luckyBagCopyLogs'] = Array.isArray(
+    raw.luckyBagCopyLogs,
+  )
+    ? raw.luckyBagCopyLogs
+        .filter((entry): entry is LiveAutomationLocalRuntime['luckyBagCopyLogs'][number] =>
+          Boolean(entry && typeof entry === 'object'),
+        )
+        .slice(0, 50)
+        .map((entry) => ({
+          id: typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : generateId('baglog'),
+          timestamp:
+            typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp)
+              ? entry.timestamp
+              : Date.now(),
+          prizeName: String(entry.prizeName ?? '').trim(),
+          requestedCount: clampInt(entry.requestedCount, 0, 1000, 0),
+          succeededCount: clampInt(entry.succeededCount, 0, 1000, 0),
+          failedCount: clampInt(entry.failedCount, 0, 1000, 0),
+          status:
+            entry.status === 'aborted' || entry.status === 'failed' ? entry.status : 'done',
+        }))
+    : [];
+
+  return {
+    defaultConsoleTab,
+    running: {
+      autoComment: Boolean(raw.running?.autoComment),
+      explainCarousel: Boolean(raw.running?.explainCarousel),
+      autoLuckyBag: Boolean(raw.running?.autoLuckyBag),
+    },
+    lastRoomId: typeof raw.lastRoomId === 'string' ? raw.lastRoomId.trim() : '',
+    ...(localCommentGroupsOverride ? { localCommentGroupsOverride } : {}),
+    sessionOverrides: {
+      ...(singleExplainProductId ? { singleExplainProductId } : {}),
+      ...(singleExplainLinkIndex !== undefined ? { singleExplainLinkIndex } : {}),
+      selectedLuckyBagTemplateKeys: sanitizeStringList(rawSession?.selectedLuckyBagTemplateKeys),
+      commentCursor: clampInt(rawSession?.commentCursor, 0, Number.MAX_SAFE_INTEGER, 0),
+      carouselCursor: clampInt(rawSession?.carouselCursor, 0, Number.MAX_SAFE_INTEGER, 0),
+    },
+    luckyBagCopyLogs,
+  };
+}
+
+export function applyRoomSessionTransition(
+  runtime: LiveAutomationLocalRuntime,
+  config: LiveAutomationConfig,
+  nextRoomId: string,
+): { runtime: LiveAutomationLocalRuntime; changed: boolean } {
+  const cleanNext = String(nextRoomId ?? '').trim();
+  if (
+    !cleanNext ||
+    PLACEHOLDER_ROOM_IDS.has(cleanNext.toLowerCase()) ||
+    cleanNext === runtime.lastRoomId
+  ) {
+    return { runtime, changed: false };
+  }
+
+  if (!runtime.lastRoomId) {
+    return {
+      runtime: {
+        ...runtime,
+        lastRoomId: cleanNext,
+      },
+      changed: true,
+    };
+  }
+
+  return {
+    runtime: {
+      ...runtime,
+      lastRoomId: cleanNext,
+      running: {
+        autoComment: config.autoComment.persistent ? runtime.running.autoComment : false,
+        explainCarousel: config.explainCarousel.persistent ? runtime.running.explainCarousel : false,
+        autoLuckyBag: config.autoLuckyBag.persistent ? runtime.running.autoLuckyBag : false,
+      },
+      sessionOverrides: {
+        selectedLuckyBagTemplateKeys: [],
+        commentCursor: 0,
+        carouselCursor: 0,
+      },
+    },
+    changed: true,
+  };
+}
+
+export function reconcileLocalRuntimeWithCloudPush(
+  runtime: LiveAutomationLocalRuntime,
+  incomingCloudVersion: number,
+  pushMode: 'merge' | 'overwrite',
+  includesLiveAutomation: boolean,
+): { runtime: LiveAutomationLocalRuntime; clearedLocalGroupsOverride: boolean } {
+  if (!includesLiveAutomation || pushMode !== 'overwrite' || !runtime.localCommentGroupsOverride) {
+    return { runtime, clearedLocalGroupsOverride: false };
+  }
+  if (runtime.localCommentGroupsOverride.baseCloudVersion < incomingCloudVersion) {
+    const { localCommentGroupsOverride: _removed, ...rest } = runtime;
+    return {
+      runtime: {
+        ...rest,
+        running: { ...runtime.running },
+        sessionOverrides: {
+          ...runtime.sessionOverrides,
+          selectedLuckyBagTemplateKeys: [...runtime.sessionOverrides.selectedLuckyBagTemplateKeys],
+        },
+      },
+      clearedLocalGroupsOverride: true,
+    };
+  }
+  return { runtime, clearedLocalGroupsOverride: false };
+}
+
+export function resolveEffectiveCommentGroups(
+  config: LiveAutomationConfig,
+  runtime: LiveAutomationLocalRuntime,
+): { groups: AutoCommentGroup[]; isLocalOverride: boolean } {
+  if (runtime.localCommentGroupsOverride && Array.isArray(runtime.localCommentGroupsOverride.groups)) {
+    return {
+      groups: runtime.localCommentGroupsOverride.groups,
+      isLocalOverride: true,
+    };
+  }
+  return {
+    groups: config.commentGroups,
+    isLocalOverride: false,
+  };
+}
+
+export function buildCommentSendOrder(
+  itemCount: number,
+  order: 'sequential' | 'random',
+  rng: () => number = Math.random,
+): number[] {
+  const count = Math.max(0, Math.floor(itemCount));
+  if (count === 0) return [];
+  const indices = Array.from({ length: count }, (_, i) => i);
+  if (order !== 'random') return indices;
+  for (let i = indices.length - 1; i > 0; i -= 1) {
+    const sample = Math.min(0.999999999, Math.max(0, rng()));
+    const j = Math.floor(sample * (i + 1));
+    [indices[i], indices[j]] = [indices[j], indices[i]];
+  }
+  return indices;
+}
+
+export function resolveExplainCarouselTargets(
+  config: ExplainCarouselTemplateConfig,
+  products: LiveConsoleProductItem[],
+): LiveConsoleProductItem[] {
+  if (!Array.isArray(products) || products.length === 0) return [];
+
+  if (config.selectionMode === 'by_product') {
+    const byProductId = new Map<string, LiveConsoleProductItem>();
+    for (const product of products) {
+      if (product.productId && !byProductId.has(product.productId)) {
+        byProductId.set(product.productId, product);
+      }
+    }
+    const seen = new Set<string>();
+    const targets: LiveConsoleProductItem[] = [];
+    for (const rawId of config.selectedProductIds || []) {
+      const id = String(rawId ?? '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const matched = byProductId.get(id);
+      if (matched) targets.push(matched);
+    }
+    return targets;
+  }
+
+  const byLinkIndex = new Map<number, LiveConsoleProductItem>();
+  for (const product of products) {
+    if (product.linkIndex > 0 && !byLinkIndex.has(product.linkIndex)) {
+      byLinkIndex.set(product.linkIndex, product);
+    }
+  }
+  const seen = new Set<number>();
+  const targets: LiveConsoleProductItem[] = [];
+  for (const rawIdx of config.selectedIndices || []) {
+    const idx = Number(rawIdx);
+    if (!Number.isInteger(idx) || idx < 1 || seen.has(idx)) continue;
+    seen.add(idx);
+    const matched = byLinkIndex.get(idx);
+    if (matched) targets.push(matched);
+  }
+  return targets;
+}
+
+export function buildLuckyBagTemplateKey(
+  raw: Pick<
+    LuckyBagActivityRaw,
+    'prizeName' | 'conditionText' | 'drawDurationMin' | 'prizeValueYuan' | 'prizeCount'
+  >,
+): string {
+  const prize = normalizeText(String(raw.prizeName ?? ''));
+  const condition = normalizeText(String(raw.conditionText ?? ''));
+  const duration = Number.isFinite(raw.drawDurationMin) ? Math.round(raw.drawDurationMin) : 0;
+  const value = Number.isFinite(raw.prizeValueYuan)
+    ? Number(raw.prizeValueYuan.toFixed(2))
+    : 0;
+  const count = Number.isFinite(raw.prizeCount) ? Math.round(raw.prizeCount) : 0;
+  return `${prize}|${condition}|${duration}|${value}|${count}`;
+}
+
+export function groupLuckyBagsByTemplate(
+  pending: LuckyBagActivityRaw[],
+  running: LuckyBagActivityRaw[],
+): LuckyBagTemplateGroup[] {
+  const map = new Map<string, LuckyBagTemplateGroup>();
+
+  const ensureGroup = (item: LuckyBagActivityRaw): LuckyBagTemplateGroup => {
+    const key = buildLuckyBagTemplateKey(item);
+    let group = map.get(key);
+    if (!group) {
+      group = {
+        templateKey: key,
+        prizeName: item.prizeName,
+        prizeImageUrl: item.prizeImageUrl,
+        conditionText: item.conditionText,
+        drawDurationMin: item.drawDurationMin,
+        drawTimeText: item.drawTimeText,
+        prizeValueYuan: item.prizeValueYuan,
+        prizeCount: item.prizeCount,
+        remainingCount: 0,
+        runningCount: 0,
+        pendingActivityIds: [],
+        runningActivityIds: [],
+        sampleActivityId: item.activityId,
+      };
+      map.set(key, group);
+    } else if (!group.prizeImageUrl && item.prizeImageUrl) {
+      group.prizeImageUrl = item.prizeImageUrl;
+    }
+    return group;
+  };
+
+  for (const item of pending) {
+    const group = ensureGroup(item);
+    group.pendingActivityIds.push(item.activityId);
+    group.remainingCount += 1;
+    if (!group.sampleActivityId) group.sampleActivityId = item.activityId;
+  }
+
+  for (const item of running) {
+    const group = ensureGroup(item);
+    group.runningActivityIds.push(item.activityId);
+    group.runningCount += 1;
+    if (
+      typeof item.countdownSec === 'number' &&
+      Number.isFinite(item.countdownSec) &&
+      (group.nearestCountdownSec === undefined || item.countdownSec < group.nearestCountdownSec)
+    ) {
+      group.nearestCountdownSec = item.countdownSec;
+    }
+  }
+
+  return Array.from(map.values()).sort((a, b) => {
+    if (a.runningCount > 0 !== b.runningCount > 0) {
+      return a.runningCount > 0 ? -1 : 1;
+    }
+    if (b.remainingCount !== a.remainingCount) {
+      return b.remainingCount - a.remainingCount;
+    }
+    return a.prizeName.localeCompare(b.prizeName, 'zh-CN');
+  });
+}
+
+export function selectNextLuckyBagToLaunch(params: {
+  mode: AutoLuckyBagTemplateConfig['mode'];
+  maxConcurrent: number;
+  pending: LuckyBagActivityRaw[];
+  running: LuckyBagActivityRaw[];
+  selectedTemplateKeys: string[];
+  inFlightActivityIds: Set<string>;
+}): { activity: LuckyBagActivityRaw | null; exhausted: boolean; reason: string } {
+  const targetConcurrency =
+    params.mode === 'multi_loop' ? clampInt(params.maxConcurrent, 1, 2, 2) : 1;
+
+  const activeIds = new Set<string>();
+  const activeCountByTemplate = new Map<string, number>();
+  const pendingById = new Map<string, LuckyBagActivityRaw>();
+  for (const item of params.pending) {
+    pendingById.set(item.activityId, item);
+  }
+
+  for (const item of params.running) {
+    activeIds.add(item.activityId);
+    const key = buildLuckyBagTemplateKey(item);
+    activeCountByTemplate.set(key, (activeCountByTemplate.get(key) || 0) + 1);
+  }
+  for (const id of params.inFlightActivityIds) {
+    if (activeIds.has(id)) continue;
+    activeIds.add(id);
+    const pendingMatch = pendingById.get(id);
+    if (pendingMatch) {
+      const key = buildLuckyBagTemplateKey(pendingMatch);
+      activeCountByTemplate.set(key, (activeCountByTemplate.get(key) || 0) + 1);
+    }
+  }
+
+  if (activeIds.size >= targetConcurrency) {
+    return {
+      activity: null,
+      exhausted: false,
+      reason: `当前已有 ${activeIds.size} 个福袋在投或发放中，已达并发上限 ${targetConcurrency}`,
+    };
+  }
+
+  const selectedList = sanitizeStringList(params.selectedTemplateKeys);
+  const selectedSet = new Set(selectedList);
+  if (params.mode !== 'list_loop' && selectedList.length === 0) {
+    return {
+      activity: null,
+      exhausted: true,
+      reason: '未勾选待循环发放的福袋模板',
+    };
+  }
+
+  const matchingPending = params.pending.filter((item) => {
+    if (params.running.some((r) => r.activityId === item.activityId)) return false;
+    if (selectedSet.size > 0 && !selectedSet.has(buildLuckyBagTemplateKey(item))) return false;
+    return true;
+  });
+
+  if (matchingPending.length === 0) {
+    return {
+      activity: null,
+      exhausted: true,
+      reason: '所选模板待开始福袋已用尽',
+    };
+  }
+
+  const available = matchingPending.filter((item) => !params.inFlightActivityIds.has(item.activityId));
+  if (available.length === 0) {
+    return {
+      activity: null,
+      exhausted: false,
+      reason: '剩余候选福袋正在发放中',
+    };
+  }
+
+  if (params.mode === 'multi_loop' && selectedList.length > 1) {
+    const orderByTemplate = new Map<string, number>();
+    selectedList.forEach((key, idx) => orderByTemplate.set(key, idx));
+
+    let chosen = available[0];
+    let chosenKey = buildLuckyBagTemplateKey(chosen);
+    let chosenActive = activeCountByTemplate.get(chosenKey) || 0;
+    let chosenOrder = orderByTemplate.get(chosenKey) ?? Number.MAX_SAFE_INTEGER;
+
+    for (let i = 1; i < available.length; i += 1) {
+      const candidate = available[i];
+      const key = buildLuckyBagTemplateKey(candidate);
+      const active = activeCountByTemplate.get(key) || 0;
+      const order = orderByTemplate.get(key) ?? Number.MAX_SAFE_INTEGER;
+      if (active < chosenActive || (active === chosenActive && order < chosenOrder)) {
+        chosen = candidate;
+        chosenKey = key;
+        chosenActive = active;
+        chosenOrder = order;
+      }
+    }
+
+    return {
+      activity: chosen,
+      exhausted: false,
+      reason: `优先补投模板「${chosen.prizeName}」`,
+    };
+  }
+
+  return {
+    activity: available[0],
+    exhausted: false,
+    reason: `准备发放「${available[0].prizeName}」`,
+  };
+}
+
+export function formatLiveDataMetricValue(
+  key: LiveDataMetricKey,
+  value: number | null | undefined,
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return '--';
+  }
+  const format = LIVE_DATA_METRIC_META[key].format;
+  switch (format) {
+    case 'currency': {
+      const isWhole = Number.isInteger(value);
+      return `¥${value.toLocaleString('zh-CN', {
+        minimumFractionDigits: isWhole ? 0 : 2,
+        maximumFractionDigits: 2,
+      })}`;
+    }
+    case 'duration': {
+      const totalSec = Math.max(0, Math.round(value));
+      if (totalSec < 60) return `${totalSec}秒`;
+      const hours = Math.floor(totalSec / 3600);
+      const minutes = Math.floor((totalSec % 3600) / 60);
+      const seconds = totalSec % 60;
+      if (hours > 0) return `${hours}小时${minutes}分${seconds}秒`;
+      return `${minutes}分${seconds}秒`;
+    }
+    case 'integer':
+      return Math.round(value).toLocaleString('zh-CN');
+    case 'percent':
+      return `${value.toFixed(2)}%`;
+    case 'decimal2':
+      return value.toFixed(2);
+  }
+}

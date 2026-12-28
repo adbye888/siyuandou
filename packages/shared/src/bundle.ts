@@ -1,3 +1,4 @@
+import { normalizeLiveAutomationConfig } from './live-automation.js';
 import { normalizeForbiddenPhrases } from './llm.js';
 import { normalizeText } from './matcher.js';
 import {
@@ -24,6 +25,7 @@ import type {
   FaqItem,
   FilterConfig,
   KnowledgeDocItem,
+  LiveAutomationConfig,
   LlmConfig,
   LlmProfile,
   ProductItem,
@@ -107,6 +109,12 @@ export const CONFIG_BUNDLE_SECTIONS: BundleSectionMeta[] = [
     key: 'streamKeepaliveConfig',
     label: '直播防断流保活配置',
     description: '左下角恢复检测、静音保活脉冲与测算参数',
+    group: '运营配置',
+  },
+  {
+    key: 'liveAutomation',
+    label: '中控自动化',
+    description: '实时数据面板指标、千川 aavid、定时发评话术组、讲解轮播与福袋默认参数',
     group: '运营配置',
   },
   {
@@ -215,6 +223,7 @@ const STORE_SCOPED_SECTIONS = new Set<ConfigBundleSectionKey>([
   'filterConfig',
   'idleWarmupConfig',
   'streamKeepaliveConfig',
+  'liveAutomation',
   'llmPrompts',
 ]);
 
@@ -271,6 +280,11 @@ export function exportConfigBundle(
       case 'streamKeepaliveConfig':
         data.streamKeepaliveConfig = cloneJson(normalized.streamKeepaliveConfig);
         break;
+      case 'liveAutomation':
+        data.liveAutomationConfig = cloneJson(
+          normalizeLiveAutomationConfig(normalized.liveAutomationConfig),
+        );
+        break;
       case 'stores':
         data.stores = cloneJson(normalized.stores);
         data.activeStoreId = normalized.activeStoreId;
@@ -315,6 +329,9 @@ function detectSectionsFromData(data: ConfigBundleData): ConfigBundleSectionKey[
   if (data.llmProviders) found.push('llmProviders');
   if (data.idleWarmupConfig) found.push('idleWarmupConfig');
   if (data.streamKeepaliveConfig) found.push('streamKeepaliveConfig');
+  if (data.liveAutomationConfig && typeof data.liveAutomationConfig === 'object') {
+    found.push('liveAutomation');
+  }
   if (Array.isArray(data.stores)) found.push('stores');
   return found;
 }
@@ -449,6 +466,11 @@ export function parseConfigBundle(
   if (obj.streamKeepaliveConfig && typeof obj.streamKeepaliveConfig === 'object') {
     dataObj.streamKeepaliveConfig =
       obj.streamKeepaliveConfig as AssistantStateBundle['streamKeepaliveConfig'];
+  }
+  if (obj.liveAutomationConfig && typeof obj.liveAutomationConfig === 'object') {
+    dataObj.liveAutomationConfig = normalizeLiveAutomationConfig(
+      obj.liveAutomationConfig as Partial<LiveAutomationConfig>,
+    );
   }
   if (Array.isArray(obj.stores)) {
     dataObj.stores = obj.stores as StoreProfile[];
@@ -743,6 +765,81 @@ function mergeStoreLlmOverride(
   };
 }
 
+function mergeLiveAutomationConfig(
+  existing: LiveAutomationConfig | undefined,
+  incoming: LiveAutomationConfig,
+): { merged: LiveAutomationConfig; addedCount: number; updatedCount: number } {
+  const base = normalizeLiveAutomationConfig(existing);
+  const inc = normalizeLiveAutomationConfig(incoming);
+
+  const mergedGroups = base.commentGroups.map((g) => cloneJson(g));
+  const indexByName = new Map<string, number>();
+  const usedIds = new Set<string>();
+  mergedGroups.forEach((g, idx) => {
+    const nameKey = normalizeText(g.name);
+    if (nameKey && !indexByName.has(nameKey)) indexByName.set(nameKey, idx);
+    usedIds.add(g.id);
+  });
+
+  const idRemap = new Map<string, string>();
+  let addedCount = 0;
+  let updatedCount = 0;
+
+  for (const rawGroup of inc.commentGroups) {
+    const group = cloneJson(rawGroup);
+    const nameKey = normalizeText(group.name);
+    const existingIdx = nameKey ? indexByName.get(nameKey) : undefined;
+    if (existingIdx !== undefined) {
+      const keptId = mergedGroups[existingIdx].id;
+      idRemap.set(group.id, keptId);
+      mergedGroups[existingIdx] = { ...group, id: keptId };
+      updatedCount += 1;
+    } else {
+      let nextId = group.id;
+      if (!nextId || usedIds.has(nextId)) {
+        nextId = generateId('cg');
+      }
+      usedIds.add(nextId);
+      idRemap.set(group.id, nextId);
+      mergedGroups.push({ ...group, id: nextId });
+      if (nameKey) indexByName.set(nameKey, mergedGroups.length - 1);
+      addedCount += 1;
+    }
+  }
+
+  const mappedIncomingActive = idRemap.get(inc.autoComment.activeGroupId);
+  const activeGroupId =
+    mappedIncomingActive && mergedGroups.some((g) => g.id === mappedIncomingActive)
+      ? mappedIncomingActive
+      : mergedGroups.some((g) => g.id === base.autoComment.activeGroupId)
+        ? base.autoComment.activeGroupId
+        : mergedGroups[0]?.id || '';
+
+  const merged = normalizeLiveAutomationConfig({
+    dataPanel: {
+      ...base.dataPanel,
+      ...cloneJson(inc.dataPanel),
+      qianchuanAavid: inc.dataPanel.qianchuanAavid || base.dataPanel.qianchuanAavid,
+    },
+    commentGroups: mergedGroups,
+    autoComment: {
+      ...base.autoComment,
+      ...cloneJson(inc.autoComment),
+      activeGroupId,
+    },
+    explainCarousel: {
+      ...base.explainCarousel,
+      ...cloneJson(inc.explainCarousel),
+    },
+    autoLuckyBag: {
+      ...base.autoLuckyBag,
+      ...cloneJson(inc.autoLuckyBag),
+    },
+  });
+
+  return { merged, addedCount, updatedCount: updatedCount + 1 };
+}
+
 function mergeSingleStore(
   existing: StoreProfile,
   incoming: StoreProfile,
@@ -814,6 +911,11 @@ function mergeSingleStore(
         ),
       }
     : existing.streamKeepaliveConfig;
+  const liveAutomationConfig =
+    has('liveAutomation') && incoming.liveAutomationConfig
+      ? mergeLiveAutomationConfig(existing.liveAutomationConfig, incoming.liveAutomationConfig)
+          .merged
+      : existing.liveAutomationConfig;
   const llmOverride =
     has('llmPrompts') && incoming.llmOverride
       ? mergeStoreLlmOverride(existing.llmOverride, incoming.llmOverride)
@@ -852,6 +954,7 @@ function mergeSingleStore(
       filterConfig,
       idleWarmupConfig,
       streamKeepaliveConfig,
+      ...(liveAutomationConfig !== undefined ? { liveAutomationConfig } : {}),
       llmOverride,
     };
   }
@@ -871,6 +974,7 @@ function mergeSingleStore(
     filterConfig,
     idleWarmupConfig,
     streamKeepaliveConfig,
+    ...(liveAutomationConfig !== undefined ? { liveAutomationConfig } : {}),
     llmOverride,
   };
 }
@@ -909,6 +1013,10 @@ function overwriteStoreScopedFields(
       scopedFilter.has('streamKeepaliveConfig') && incoming.streamKeepaliveConfig
         ? cloneJson(incoming.streamKeepaliveConfig)
         : existing.streamKeepaliveConfig,
+    liveAutomationConfig:
+      scopedFilter.has('liveAutomation') && incoming.liveAutomationConfig
+        ? normalizeLiveAutomationConfig(cloneJson(incoming.liveAutomationConfig))
+        : existing.liveAutomationConfig,
     llmOverride:
       scopedFilter.has('llmPrompts') && incoming.llmOverride
         ? cloneJson(incoming.llmOverride)
@@ -998,6 +1106,33 @@ function buildScopedStorePreview(
     case 'streamKeepaliveConfig': {
       if (!incStore?.streamKeepaliveConfig) return null;
       return { section, label, existingCount: 1, incomingCount: 1, addedCount: 0, updatedCount: 1, mode };
+    }
+    case 'liveAutomation': {
+      const incCfg = incStore?.liveAutomationConfig;
+      if (!incCfg) return null;
+      const prevGroups = prevStore?.liveAutomationConfig?.commentGroups || [];
+      const incGroups = incCfg.commentGroups || [];
+      if (mode === 'overwrite') {
+        return {
+          section,
+          label,
+          existingCount: prevGroups.length,
+          incomingCount: incGroups.length,
+          addedCount: incGroups.length,
+          updatedCount: 1,
+          mode,
+        };
+      }
+      const res = mergeLiveAutomationConfig(prevStore?.liveAutomationConfig, incCfg);
+      return {
+        section,
+        label,
+        existingCount: prevGroups.length,
+        incomingCount: incGroups.length,
+        addedCount: res.addedCount,
+        updatedCount: res.updatedCount,
+        mode,
+      };
     }
     case 'llmPrompts': {
       return { section, label, existingCount: 1, incomingCount: 1, addedCount: 0, updatedCount: 1, mode };
@@ -1441,6 +1576,41 @@ export function applyConfigBundleImport(
         }
         break;
       }
+      case 'liveAutomation': {
+        const inc = bundle.data.liveAutomationConfig;
+        if (inc) {
+          const existingCount = base.liveAutomationConfig?.commentGroups?.length || 0;
+          const incCount = Array.isArray(inc.commentGroups) ? inc.commentGroups.length : 0;
+          if (mode === 'overwrite') {
+            base.liveAutomationConfig = normalizeLiveAutomationConfig(cloneJson(inc));
+            previews.push({
+              section,
+              label,
+              existingCount,
+              incomingCount: incCount,
+              addedCount: incCount,
+              updatedCount: 1,
+              mode,
+            });
+            totalUpdated += 1;
+          } else {
+            const res = mergeLiveAutomationConfig(base.liveAutomationConfig, inc);
+            base.liveAutomationConfig = res.merged;
+            previews.push({
+              section,
+              label,
+              existingCount,
+              incomingCount: incCount,
+              addedCount: res.addedCount,
+              updatedCount: res.updatedCount,
+              mode,
+            });
+            totalAdded += res.addedCount;
+            totalUpdated += res.updatedCount;
+          }
+        }
+        break;
+      }
       case 'stores': {
         const incStores = bundle.data.stores || [];
         const existingCount = base.stores.length;
@@ -1462,6 +1632,16 @@ export function applyConfigBundleImport(
               );
               if (prevMatch?.buyerJourneyScripts !== undefined) {
                 cloned.buyerJourneyScripts = cloneJson(prevMatch.buyerJourneyScripts);
+              }
+            }
+            if (cloned.liveAutomationConfig === undefined) {
+              const prevMatch = prevStores.find(
+                (s) =>
+                  s.id === cloned.id ||
+                  normalizeText(s.name) === normalizeText(cloned.name),
+              );
+              if (prevMatch?.liveAutomationConfig !== undefined) {
+                cloned.liveAutomationConfig = cloneJson(prevMatch.liveAutomationConfig);
               }
             }
             return cloned;
@@ -1552,6 +1732,11 @@ export function applyConfigBundleImport(
           base.idleWarmupConfig = cloneJson(activeStore.idleWarmupConfig);
           base.filterConfig = cloneJson(activeStore.filterConfig);
           base.streamKeepaliveConfig = cloneJson(activeStore.streamKeepaliveConfig);
+          if (activeStore.liveAutomationConfig !== undefined) {
+            base.liveAutomationConfig = cloneJson(
+              normalizeLiveAutomationConfig(activeStore.liveAutomationConfig),
+            );
+          }
           if (activeStore.llmOverride) {
             base.llmConfig = {
               ...base.llmConfig,

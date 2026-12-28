@@ -32,6 +32,10 @@ import type {
   UserFeaturePermissions,
   WarmupTopicItem,
 } from './types.js';
+import {
+  createDefaultLiveAutomationConfig,
+  normalizeLiveAutomationConfig,
+} from './live-automation.js';
 import { sanitizeWarmupAccountNicknames } from './warmup-filter.js';
 
 export const DOUYIN_INSPECT_HOST_RE = /(^|\.)(douyin\.com|jinritemai\.com)$/i;
@@ -801,6 +805,9 @@ export function createStoreProfile(options: {
       ...srcKeepalive,
       promptKeywords: [...(srcKeepalive.promptKeywords || [])],
     },
+    liveAutomationConfig: src?.liveAutomationConfig
+      ? normalizeLiveAutomationConfig(src.liveAutomationConfig)
+      : createDefaultLiveAutomationConfig(),
     llmOverride: {
       ...srcLlmOverride,
       promptVariables: [...(srcLlmOverride.promptVariables || DEFAULT_PROMPT_VARIABLES)],
@@ -843,6 +850,11 @@ export function extractStoreFromState(
       ...state.streamKeepaliveConfig,
       promptKeywords: [...(state.streamKeepaliveConfig.promptKeywords || [])],
     },
+    liveAutomationConfig: state.liveAutomationConfig
+      ? normalizeLiveAutomationConfig(state.liveAutomationConfig)
+      : base.liveAutomationConfig
+        ? normalizeLiveAutomationConfig(base.liveAutomationConfig)
+        : createDefaultLiveAutomationConfig(),
     llmOverride: createStoreLlmOverride(state.llmConfig, state.activeLlmProfileId),
   };
 }
@@ -945,6 +957,7 @@ export function applyStoreToState(
       ...target.streamKeepaliveConfig,
       promptKeywords: [...(target.streamKeepaliveConfig.promptKeywords || [])],
     },
+    liveAutomationConfig: normalizeLiveAutomationConfig(target.liveAutomationConfig),
   };
 }
 
@@ -1524,6 +1537,7 @@ export function createDefaultStateBundle(): AssistantStateBundle {
     selectors: { ...DEFAULT_DOUYIN_SELECTORS },
     streamKeepaliveConfig,
     streamPauseSamples: [],
+    liveAutomationConfig: createDefaultLiveAutomationConfig(),
     stores: [],
     activeStoreId: 'store_default',
     autoSwitchStoreByRoom: true,
@@ -1776,6 +1790,7 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
     streamPauseSamples: Array.isArray(raw.streamPauseSamples)
       ? raw.streamPauseSamples.slice(0, 30)
       : [],
+    liveAutomationConfig: normalizeLiveAutomationConfig(raw.liveAutomationConfig),
     llmProfiles: syncedProfiles,
     activeLlmProfileId: activeProfileId,
     llmConfig: mergedLlmConfig,
@@ -1837,6 +1852,7 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
             defaults.streamKeepaliveConfig.promptKeywords,
           ),
         },
+        liveAutomationConfig: normalizeLiveAutomationConfig(s.liveAutomationConfig),
         llmOverride: {
           ...createStoreLlmOverride(mergedLlmConfig, activeProfileId),
           ...(s.llmOverride ?? {}),
@@ -1882,6 +1898,11 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
   if (!Array.isArray(raw.buyerJourneyScripts) && resolvedActiveStore) {
     baseNormalized.buyerJourneyScripts = sanitizeBuyerJourneyScripts(
       resolvedActiveStore.buyerJourneyScripts,
+    );
+  }
+  if (!raw.liveAutomationConfig && resolvedActiveStore?.liveAutomationConfig) {
+    baseNormalized.liveAutomationConfig = normalizeLiveAutomationConfig(
+      resolvedActiveStore.liveAutomationConfig,
     );
   }
 

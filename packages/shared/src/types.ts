@@ -362,6 +362,7 @@ export interface StoreProfile {
   idleWarmupConfig: IdleWarmupConfig;
   filterConfig: FilterConfig;
   streamKeepaliveConfig: StreamKeepaliveConfig;
+  liveAutomationConfig?: LiveAutomationConfig;
   llmOverride: StoreLlmOverride;
 }
 
@@ -446,6 +447,7 @@ export type ConfigBundleSectionKey =
   | 'llmProviders'
   | 'idleWarmupConfig'
   | 'streamKeepaliveConfig'
+  | 'liveAutomation'
   | 'stores';
 
 export type ConfigBundleImportMode = 'merge' | 'overwrite';
@@ -489,6 +491,7 @@ export interface ConfigBundleData {
   llmProviders?: ConfigBundleLlmProvidersPayload;
   idleWarmupConfig?: IdleWarmupConfig;
   streamKeepaliveConfig?: StreamKeepaliveConfig;
+  liveAutomationConfig?: LiveAutomationConfig;
   stores?: StoreProfile[];
   activeStoreId?: string;
   autoSwitchStoreByRoom?: boolean;
@@ -713,6 +716,8 @@ export interface CloudOnlineOperator {
   configVersion: number;
   appVersion?: string;
   buildId?: string;
+  detectedQianchuanAavid?: string;
+  detectedQianchuanRoomId?: string;
 }
 
 export interface CloudUserOverride {
@@ -1087,6 +1092,8 @@ export type CloudWsClientMessage =
         lastActionText?: string;
         appVersion?: string;
         buildId?: string;
+        detectedQianchuanAavid?: string;
+        detectedQianchuanRoomId?: string;
       };
     }
   | { type: 'CLIENT_EVENT'; payload: OperatorActionEvent }
@@ -1114,6 +1121,7 @@ export interface AssistantStateBundle {
   selectors: SelectorConfig;
   streamKeepaliveConfig: StreamKeepaliveConfig;
   streamPauseSamples: StreamPauseSample[];
+  liveAutomationConfig?: LiveAutomationConfig;
   stores: StoreProfile[];
   activeStoreId: string;
   autoSwitchStoreByRoom: boolean;
@@ -1367,6 +1375,7 @@ export interface LiveConsoleProductItem {
   payUcnt?: number;
   conversionRatePct?: number;
   isExplaining?: boolean;
+  hasPrompt?: boolean;
   sellingPointNote?: string;
   updatedAt: number;
 }
@@ -2326,3 +2335,342 @@ export interface AudioRecordingStateSnapshot {
   stopReason?: string;
   updatedAt: number;
 }
+
+export type LiveDataMetricKey =
+  | 'gmv'
+  | 'user_pay_amt'
+  | 'avg_watch_duration'
+  | 'new_fans'
+  | 'pay_users'
+  | 'gpm'
+  | 'online_users'
+  | 'watch_pay_rate'
+  | 'click_pay_rate'
+  | 'exposure_watch_rate'
+  | 'qc_cost'
+  | 'qc_roi_1h'
+  | 'qc_pay_amt_1h'
+  | 'qc_order_cost';
+
+export interface LiveDataPanelDefaults {
+  primaryMetric: LiveDataMetricKey;
+  secondaryMetrics: Array<LiveDataMetricKey | null>;
+  defaultDetailTab: 'traffic' | 'sales' | 'qianchuan';
+  qianchuanAavid?: string;
+  refreshIntervalSec: number;
+}
+
+export interface AutoCommentGroup {
+  id: string;
+  name: string;
+  items: string[];
+  updatedAt: number;
+}
+
+export interface AutoCommentTemplateConfig {
+  persistent: boolean;
+  intervalSec: number;
+  cycleIntervalSec: number;
+  order: 'sequential' | 'random';
+  activeGroupId: string;
+  autoPinIndices: number[];
+}
+
+export interface ExplainCarouselTemplateConfig {
+  persistent: boolean;
+  singleMode: 'continuous' | 'periodic';
+  intervalSec: number;
+  durationSec: number;
+  autoPromptBoard: boolean;
+  autoSendSellingPoint: boolean;
+  autoPinSellingPoint: boolean;
+  multiEnabled: boolean;
+  order: 'sequential' | 'random';
+  loopRestart: boolean;
+  selectionMode: 'by_product' | 'by_index';
+  selectedProductIds: string[];
+  selectedIndices: number[];
+  interleaveWithAiExplain: boolean;
+}
+
+export interface AutoLuckyBagTemplateConfig {
+  persistent: boolean;
+  intervalSec: number;
+  mode: 'single_loop' | 'multi_loop' | 'list_loop';
+  maxConcurrent: number;
+}
+
+export interface LiveAutomationConfig {
+  dataPanel: LiveDataPanelDefaults;
+  commentGroups: AutoCommentGroup[];
+  autoComment: AutoCommentTemplateConfig;
+  explainCarousel: ExplainCarouselTemplateConfig;
+  autoLuckyBag: AutoLuckyBagTemplateConfig;
+}
+
+export interface LiveAutomationLocalRuntime {
+  defaultConsoleTab: 'data' | 'automation' | 'workspace';
+  running: {
+    autoComment: boolean;
+    explainCarousel: boolean;
+    autoLuckyBag: boolean;
+  };
+  lastRoomId: string;
+  localCommentGroupsOverride?: {
+    baseCloudVersion: number;
+    groups: AutoCommentGroup[];
+  };
+  sessionOverrides: {
+    singleExplainProductId?: string;
+    singleExplainLinkIndex?: number;
+    selectedLuckyBagTemplateKeys: string[];
+    commentCursor: number;
+    carouselCursor: number;
+  };
+  luckyBagCopyLogs: Array<{
+    id: string;
+    timestamp: number;
+    prizeName: string;
+    requestedCount: number;
+    succeededCount: number;
+    failedCount: number;
+    status: 'done' | 'aborted' | 'failed';
+  }>;
+}
+
+export interface LiveDataTrafficChannel {
+  id: string;
+  name: string;
+  color?: string;
+  trafficCount: number;
+  trafficRatioPct: number;
+  gmvYuan: number;
+  gmvRatioPct: number;
+  children?: LiveDataTrafficChannel[];
+}
+
+export interface LiveDataOnlinePoint {
+  ts: number;
+  label: string;
+  onlineUsers: number;
+  newPayAmtYuan?: number;
+}
+
+export interface LiveDataQianchuanFunnel {
+  exposureCount: number;
+  exposureWatchRatePct: number;
+  watchCount: number;
+  productClickRatePct?: number;
+  clickPayRatePct?: number;
+  payOrderCount: number;
+  costYuan?: number;
+  roi1h?: number;
+  payAmt1hYuan?: number;
+  orderCostYuan?: number;
+}
+
+export interface LiveAggregatedScreenData {
+  roomId: string;
+  roomTitle?: string;
+  liveStatus?: string;
+  metrics: Partial<Record<LiveDataMetricKey, number>>;
+  onlineTrend: LiveDataOnlinePoint[];
+  trafficChannels: LiveDataTrafficChannel[];
+  channelSource: 'compass_full' | 'qianchuan_primary' | 'none';
+  qianchuanFunnel?: LiveDataQianchuanFunnel;
+  sources: {
+    liveControlUpdatedAt?: number;
+    compassUpdatedAt?: number;
+    qianchuanUpdatedAt?: number;
+    compassTabOpen: boolean;
+    qianchuanConnected: boolean;
+  };
+  detectedQianchuanAavid?: string;
+  detectedQianchuanRoomId?: string;
+  lastError?: string;
+  updatedAt: number;
+}
+
+export interface LuckyBagActivityRaw {
+  activityId: string;
+  prizeName: string;
+  prizeImageUrl?: string;
+  conditionText: string;
+  drawDurationMin: number;
+  drawTimeText?: string;
+  prizeValueYuan: number;
+  prizeCount: number;
+  actStatus: 1 | 2 | number;
+  countdownSec?: number;
+  startTimeMs?: number;
+  endTimeMs?: number;
+  raw?: Record<string, unknown>;
+}
+
+export interface LuckyBagTemplateGroup {
+  templateKey: string;
+  prizeName: string;
+  prizeImageUrl?: string;
+  conditionText: string;
+  drawDurationMin: number;
+  drawTimeText?: string;
+  prizeValueYuan: number;
+  prizeCount: number;
+  remainingCount: number;
+  runningCount: number;
+  pendingActivityIds: string[];
+  runningActivityIds: string[];
+  sampleActivityId: string;
+  nearestCountdownSec?: number;
+}
+
+export interface LiveAutoLogEntry {
+  id: string;
+  timestamp: number;
+  module: 'autoComment' | 'explainCarousel' | 'autoLuckyBag' | 'system';
+  level: 'info' | 'warn' | 'error';
+  message: string;
+}
+
+export interface AutoCommentRuntimeSnapshot {
+  running: boolean;
+  status:
+    | 'idle'
+    | 'running'
+    | 'waiting'
+    | 'paused_offline'
+    | 'yielded_to_ai'
+    | 'error_paused'
+    | 'exhausted';
+  activeGroupId: string;
+  activeGroupName: string;
+  isLocalOverride: boolean;
+  currentIndex: number;
+  totalItems: number;
+  sentCount: number;
+  consecutiveFailures: number;
+  nextActionAt?: number;
+  lastSentText?: string;
+  lastSentAt?: number;
+  lastDeferredReason?: string;
+  lastError?: string;
+}
+
+export interface ExplainCarouselRuntimeSnapshot {
+  running: boolean;
+  status:
+    | 'idle'
+    | 'running'
+    | 'waiting'
+    | 'paused_offline'
+    | 'yielded_to_ai'
+    | 'error_paused'
+    | 'exhausted';
+  phase: 'idle' | 'holding' | 'waiting' | 'yielded_to_ai' | 'paused_offline' | 'error_paused';
+  currentLinkIndex: number | null;
+  currentProductId?: string;
+  currentTitle?: string;
+  cursorIndex: number;
+  totalTargets: number;
+  cycleCount: number;
+  consecutiveFailures: number;
+  nextActionAt?: number;
+  yieldedToLinkIndex?: number | null;
+  yieldReason?: string;
+  yieldedAt?: number;
+  lastError?: string;
+}
+
+export interface AutoLuckyBagRuntimeSnapshot {
+  running: boolean;
+  status:
+    | 'idle'
+    | 'running'
+    | 'waiting'
+    | 'paused_offline'
+    | 'yielded_to_ai'
+    | 'error_paused'
+    | 'exhausted';
+  mode: AutoLuckyBagTemplateConfig['mode'];
+  maxConcurrent: number;
+  runningActivities: LuckyBagActivityRaw[];
+  templateGroups: LuckyBagTemplateGroup[];
+  selectedTemplateKeys: string[];
+  inFlightActivityIds: string[];
+  launchedCount: number;
+  consecutiveFailures: number;
+  lastPollAt?: number;
+  nextActionAt?: number;
+  batchCopyProgress?: {
+    active: boolean;
+    prizeName: string;
+    done: number;
+    total: number;
+    failed: number;
+  };
+  copyLogs: LiveAutomationLocalRuntime['luckyBagCopyLogs'];
+  lastError?: string;
+}
+
+export interface LiveAutoUiSnapshot {
+  roomId: string;
+  liveStatus?: string;
+  autoComment: AutoCommentRuntimeSnapshot;
+  explainCarousel: ExplainCarouselRuntimeSnapshot;
+  autoLuckyBag: AutoLuckyBagRuntimeSnapshot;
+  logs: LiveAutoLogEntry[];
+  updatedAt: number;
+}
+
+export type LiveAutoCommand =
+  | {
+      type: 'toggle_module';
+      module: 'autoComment' | 'explainCarousel' | 'autoLuckyBag';
+      running: boolean;
+    }
+  | {
+      type: 'update_config';
+      patch: Partial<LiveAutomationConfig>;
+    }
+  | {
+      type: 'update_local_comment_groups';
+      groups: AutoCommentGroup[] | null;
+      baseCloudVersion?: number;
+    }
+  | {
+      type: 'update_session_overrides';
+      patch: Partial<LiveAutomationLocalRuntime['sessionOverrides']>;
+    }
+  | {
+      type: 'refresh_lucky_bags';
+    }
+  | {
+      type: 'start_lucky_bag_now';
+      templateKey?: string;
+      activityId?: string;
+    }
+  | {
+      type: 'batch_copy_lucky_bags';
+      activityId: string;
+      prizeName: string;
+      count: number;
+    }
+  | {
+      type: 'abort_batch_copy_lucky_bags';
+    }
+  | {
+      type: 'batch_delete_lucky_bags';
+      activityIds: string[];
+    }
+  | {
+      type: 'manual_explain';
+      linkIndex: number;
+      productId?: string;
+      title?: string;
+    }
+  | {
+      type: 'restart_carousel';
+    }
+  | {
+      type: 'resume_carousel_now';
+    };

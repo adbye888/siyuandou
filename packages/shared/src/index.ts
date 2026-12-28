@@ -18,3 +18,4 @@ export * from './warmup-filter.js';
 export * from './daily-digest.js';
 export * from './auto-explain.js';
 export * from './explaining-detector.js';
+export * from './live-automation.js';
