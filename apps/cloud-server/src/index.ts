@@ -33,6 +33,7 @@ import {
   normalizeAdminPermissions,
   normalizeBuyerTags,
   normalizeLiveAutomationConfig,
+  normalizeText,
   normalizeWarmupNickname,
   parseConfigBundle,
   type AdminPermissions,
@@ -487,6 +488,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
 
   const pushConfigToConnectedUsers = (options: {
     targetUserIds?: string[];
+    targetStoreId?: string;
     sections?: ConfigBundleSectionKey[];
     mode: ConfigBundleImportMode;
     pushedBy: string;
@@ -496,15 +498,44 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       options.targetUserIds && options.targetUserIds.length > 0
         ? new Set(options.targetUserIds)
         : null;
+    const cleanTargetStoreId =
+      typeof options.targetStoreId === 'string' ? options.targetStoreId.trim() : '';
+    const teamStores = cleanTargetStoreId ? store.getTeamRawState().state.stores : [];
+    const targetStore = cleanTargetStoreId
+      ? teamStores.find((s) => s.id === cleanTargetStoreId)
+      : undefined;
+    const targetStoreNorm = targetStore ? normalizeText(targetStore.name) : '';
     let pushedSockets = 0;
 
     for (const client of operatorClients.values()) {
       if (targetSet && !targetSet.has(client.userId)) continue;
       if (client.socket.readyState !== client.socket.OPEN) continue;
 
+      if (cleanTargetStoreId) {
+        const user = store.findUserById(client.userId);
+        const override = store.getUserOverride(client.userId);
+        const userBoundStoreId = override?.assignedStoreId || user?.boundStoreId;
+        if (userBoundStoreId && userBoundStoreId !== cleanTargetStoreId) {
+          continue;
+        }
+        if (!userBoundStoreId && targetStoreNorm && client.online.storeName) {
+          const onlineStoreNorm = normalizeText(client.online.storeName);
+          if (
+            onlineStoreNorm &&
+            onlineStoreNorm !== targetStoreNorm &&
+            teamStores.some(
+              (s) => s.id !== cleanTargetStoreId && normalizeText(s.name) === onlineStoreNorm,
+            )
+          ) {
+            continue;
+          }
+        }
+      }
+
       const effective = store.buildEffectiveBundleForUser(client.userId, {
         sections: options.sections,
         includeApiKeys: true,
+        ...(cleanTargetStoreId ? { targetStoreId: cleanTargetStoreId } : {}),
       });
 
       const msg: CloudWsServerMessage = {
@@ -832,7 +863,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           user: toPublicUser(user),
           ...(auth.freshToken ? { token: auth.freshToken } : {}),
           configVersion: effective.configVersion,
-          mode: store.getLastPushMode(),
+          mode: store.getLastPushMode() === 'overwrite' ? 'overwrite' : 'merge',
           bundle: effective.bundle,
           forceRoleMode: effective.forceRoleMode,
           assignedStoreId: effective.assignedStoreId,
@@ -2597,12 +2628,14 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           pushSections?: ConfigBundleSectionKey[];
           pushMode?: ConfigBundleImportMode;
           targetUserIds?: string[];
+          targetStoreId?: string;
         }>(req);
         const saved = store.updateTeamRawState(body, auth.claims.displayName);
         let pushedClients = 0;
         if (body.pushImmediately) {
           pushedClients = pushConfigToConnectedUsers({
             targetUserIds: body.targetUserIds,
+            targetStoreId: body.targetStoreId,
             sections: body.pushSections,
             mode: body.pushMode || 'merge',
             pushedBy: auth.claims.displayName,
@@ -2735,12 +2768,14 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         if (!auth) return;
         const body = await readJsonBody<{
           targetUserIds?: string[];
+          targetStoreId?: string;
           sections?: ConfigBundleSectionKey[];
           mode?: ConfigBundleImportMode;
           notice?: string;
         }>(req);
         const pushedClients = pushConfigToConnectedUsers({
           targetUserIds: body.targetUserIds,
+          targetStoreId: body.targetStoreId,
           sections: body.sections,
           mode: body.mode || 'merge',
           pushedBy: auth.claims.displayName,

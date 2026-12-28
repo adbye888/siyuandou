@@ -14,13 +14,16 @@ import {
   formatLiveDataMetricValue,
   groupLuckyBagsByTemplate,
   isPlaceholderRoomId,
+  LIVE_DATA_METRIC_GROUPS,
   LIVE_DATA_METRIC_META,
+  MAX_SECONDARY_METRICS,
   normalizeLiveAutomationConfig,
   normalizeLiveAutomationLocalRuntime,
   parseConfigBundle,
   reconcileLocalRuntimeWithCloudPush,
   resolveEffectiveCommentGroups,
   resolveExplainCarouselTargets,
+  SECONDARY_METRIC_PRESETS,
   selectNextLuckyBagToLaunch,
   type LiveAggregatedScreenData,
   type LiveConsoleProductItem,
@@ -55,7 +58,7 @@ function makeLuckyBag(overrides: Partial<LuckyBagActivityRaw> & { activityId: st
 }
 
 describe('live automation schema & normalization', () => {
-  it('clamps bounds, enforces 6 secondary metrics, strips empty comment lines, and deduplicates 1-based autoPinIndices', () => {
+  it('clamps bounds, supports customizable 0-18 secondary metrics, strips empty comment lines, and deduplicates 1-based autoPinIndices', () => {
     const defaults = createDefaultLiveAutomationConfig();
     expect(defaults.dataPanel.secondaryMetrics).toHaveLength(6);
     expect(defaults.dataPanel.autoRefreshEnabled).toBe(true);
@@ -119,9 +122,7 @@ describe('live automation schema & normalization', () => {
     expect(normalized.dataPanel.autoRefreshEnabled).toBe(true);
     expect(normalized.dataPanel.refreshIntervalSec).toBe(3);
     expect(normalized.dataPanel.qianchuanAavid).toBe('1737597317264398');
-    expect(normalized.dataPanel.secondaryMetrics).toHaveLength(6);
-    expect(normalized.dataPanel.secondaryMetrics.slice(0, 2)).toEqual(['new_fans', 'gpm']);
-    expect(normalized.dataPanel.secondaryMetrics.slice(2)).toEqual([null, null, null, null]);
+    expect(normalized.dataPanel.secondaryMetrics).toEqual(['new_fans', 'gpm']);
 
     expect(normalized.commentGroups).toHaveLength(1);
     expect(normalized.commentGroups[0].name).toBe('主推组');
@@ -190,7 +191,7 @@ describe('live automation schema & normalization', () => {
         },
       }).dataPanel.refreshIntervalSec,
     ).toBe(60);
-    expect(upperClamped.dataPanel.secondaryMetrics).toHaveLength(6);
+    expect(upperClamped.dataPanel.secondaryMetrics).toHaveLength(7);
     expect(upperClamped.autoComment.intervalSec).toBe(600);
     expect(upperClamped.autoComment.cycleIntervalSec).toBe(5);
     expect(upperClamped.explainCarousel.intervalSec).toBe(3);
@@ -226,8 +227,94 @@ describe('live automation schema & normalization', () => {
     expect(rt.sessionOverrides.carouselCursor).toBe(3);
   });
 
+  it('supports 0/9/12/18 secondary metrics, clamps >18, deduplicates keys, and preserves explicit <=6 null slots', () => {
+    expect(MAX_SECONDARY_METRICS).toBe(18);
+    expect(SECONDARY_METRIC_PRESETS.default6).toHaveLength(6);
+    expect(SECONDARY_METRIC_PRESETS.balanced12).toHaveLength(12);
+    expect(SECONDARY_METRIC_PRESETS.full18).toHaveLength(18);
+
+    // Every metric key appears in LIVE_DATA_METRIC_GROUPS exactly once across 4 groups
+    expect(LIVE_DATA_METRIC_GROUPS.map((g) => g.label)).toEqual([
+      '核心成交',
+      '流量转化',
+      '千川投放',
+      '退款与客群',
+    ]);
+    const groupedKeys = LIVE_DATA_METRIC_GROUPS.flatMap((g) => g.keys);
+    expect(groupedKeys).toHaveLength(25);
+    expect(new Set(groupedKeys).size).toBe(25);
+    expect(new Set(groupedKeys)).toEqual(new Set(Object.keys(LIVE_DATA_METRIC_META)));
+
+    // 0 items
+    const zero = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: [],
+        defaultDetailTab: 'traffic',
+        refreshIntervalSec: 30,
+      },
+    });
+    expect(zero.dataPanel.secondaryMetrics).toEqual([]);
+
+    // 9, 12, 18 items
+    const nine = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: [...SECONDARY_METRIC_PRESETS.balanced12.slice(0, 9)],
+        defaultDetailTab: 'traffic',
+        refreshIntervalSec: 30,
+      },
+    });
+    expect(nine.dataPanel.secondaryMetrics).toHaveLength(9);
+
+    const twelve = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: [...SECONDARY_METRIC_PRESETS.balanced12],
+        defaultDetailTab: 'traffic',
+        refreshIntervalSec: 30,
+      },
+    });
+    expect(twelve.dataPanel.secondaryMetrics).toHaveLength(12);
+
+    const eighteen = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: [...SECONDARY_METRIC_PRESETS.full18],
+        defaultDetailTab: 'traffic',
+        refreshIntervalSec: 30,
+      },
+    });
+    expect(eighteen.dataPanel.secondaryMetrics).toHaveLength(18);
+
+    // >18 clamped to 18 and duplicates dropped
+    const allKeys = Object.keys(LIVE_DATA_METRIC_META) as Array<keyof typeof LIVE_DATA_METRIC_META>;
+    const over = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: ['gpm', 'gpm', ...allKeys],
+        defaultDetailTab: 'traffic',
+        refreshIntervalSec: 30,
+      },
+    });
+    expect(over.dataPanel.secondaryMetrics).toHaveLength(18);
+    expect(new Set(over.dataPanel.secondaryMetrics).size).toBe(18);
+    expect(over.dataPanel.secondaryMetrics[0]).toBe('gpm');
+
+    // Backwards-compatible explicit null slots when input length <= 6
+    const withNulls = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: [null, 'gpm', null, 'new_fans', 'gpm'],
+        defaultDetailTab: 'traffic',
+        refreshIntervalSec: 30,
+      },
+    });
+    expect(withNulls.dataPanel.secondaryMetrics).toEqual([null, 'gpm', null, 'new_fans', null]);
+  });
+
   it('formats all LiveDataMetricKey entries cleanly', () => {
-    expect(Object.keys(LIVE_DATA_METRIC_META)).toHaveLength(20);
+    expect(Object.keys(LIVE_DATA_METRIC_META)).toHaveLength(25);
     expect(formatLiveDataMetricValue('gmv', 19801)).toBe('¥19,801');
     expect(formatLiveDataMetricValue('user_pay_amt', 17719.01)).toBe('¥17,719.01');
     expect(formatLiveDataMetricValue('avg_watch_duration', 139)).toBe('2分19秒');
@@ -241,6 +328,11 @@ describe('live automation schema & normalization', () => {
     expect(formatLiveDataMetricValue('avg_order_value', 1688.88)).toBe('¥1,688.88');
     expect(formatLiveDataMetricValue('old_fans_pay_ratio', 32.1)).toBe('32.10%');
     expect(formatLiveDataMetricValue('coupon_pay_amt', 5600)).toBe('¥5,600');
+    expect(formatLiveDataMetricValue('exposure_count', 25000)).toBe('25,000');
+    expect(formatLiveDataMetricValue('watch_count', 2100)).toBe('2,100');
+    expect(formatLiveDataMetricValue('product_click_count', 346)).toBe('346');
+    expect(formatLiveDataMetricValue('watch_click_rate', 16.54)).toBe('16.54%');
+    expect(formatLiveDataMetricValue('pay_orders', 14)).toBe('14');
     expect(formatLiveDataMetricValue('gmv', null)).toBe('--');
     expect(formatLiveDataMetricValue('gmv', Number.NaN)).toBe('--');
   });

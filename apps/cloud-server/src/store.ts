@@ -695,6 +695,8 @@ export class CloudDataStore {
       kpiTargets?: Partial<KpiTargetsConfig>;
       notice?: string;
       pushMode?: ConfigBundleImportMode;
+      pushSections?: ConfigBundleSectionKey[];
+      targetStoreId?: string;
     },
     updatedBy: string,
   ): StoredTeamConfig {
@@ -782,12 +784,23 @@ export class CloudDataStore {
     };
     nextState.kpiTargets = nextKpiTargets;
 
+    const isNarrowPartialPush =
+      Boolean(typeof patch.targetStoreId === 'string' && patch.targetStoreId.trim()) ||
+      (Array.isArray(patch.pushSections) &&
+        patch.pushSections.length > 0 &&
+        !patch.pushSections.includes('stores') &&
+        !ALL_BUNDLE_SECTION_KEYS.every((key) => patch.pushSections!.includes(key)));
+    const nextLastPushMode: ConfigBundleImportMode =
+      patch.pushMode && !isNarrowPartialPush
+        ? patch.pushMode
+        : this.teamConfig.lastPushMode || 'merge';
+
     this.teamConfig = {
       configVersion: this.teamConfig.configVersion + 1,
       updatedAt: Date.now(),
       updatedBy,
       notice: patch.notice !== undefined ? patch.notice : this.teamConfig.notice,
-      lastPushMode: patch.pushMode || 'merge',
+      lastPushMode: nextLastPushMode,
       state: nextState,
       kpiTargets: nextKpiTargets,
     };
@@ -823,12 +836,19 @@ export class CloudDataStore {
       })),
       kpiTargets: nextKpiTargets,
     };
+    const isNarrowPartialImport =
+      applied.summary.appliedSections.length > 0 &&
+      !applied.summary.appliedSections.includes('stores') &&
+      !ALL_BUNDLE_SECTION_KEYS.every((key) => applied.summary.appliedSections.includes(key));
+    const nextLastPushMode: ConfigBundleImportMode = !isNarrowPartialImport
+      ? options.mode || 'merge'
+      : this.teamConfig.lastPushMode || 'merge';
     this.teamConfig = {
       configVersion: this.teamConfig.configVersion + 1,
       updatedAt: Date.now(),
       updatedBy: options.updatedBy,
       notice: options.notice ?? this.teamConfig.notice,
-      lastPushMode: options.mode || 'merge',
+      lastPushMode: nextLastPushMode,
       state: normalizedNextState,
       kpiTargets: nextKpiTargets,
     };
@@ -882,7 +902,11 @@ export class CloudDataStore {
 
   buildEffectiveBundleForUser(
     userId: string,
-    options: { sections?: ConfigBundleSectionKey[]; includeApiKeys?: boolean } = {},
+    options: {
+      sections?: ConfigBundleSectionKey[];
+      includeApiKeys?: boolean;
+      targetStoreId?: string;
+    } = {},
   ): {
     configVersion: number;
     bundle: ConfigBundlePackage;
@@ -895,8 +919,15 @@ export class CloudDataStore {
     let effectiveState = normalizeStateBundle(this.teamConfig.state);
 
     const assignedStoreId = override?.assignedStoreId || user?.boundStoreId;
-    if (assignedStoreId && effectiveState.stores.some((s) => s.id === assignedStoreId)) {
-      effectiveState = applyStoreToState(effectiveState, assignedStoreId);
+    const requestedStoreId =
+      typeof options.targetStoreId === 'string' &&
+      options.targetStoreId.trim() &&
+      effectiveState.stores.some((s) => s.id === options.targetStoreId!.trim())
+        ? options.targetStoreId.trim()
+        : undefined;
+    const effectiveStoreId = requestedStoreId || assignedStoreId;
+    if (effectiveStoreId && effectiveState.stores.some((s) => s.id === effectiveStoreId)) {
+      effectiveState = applyStoreToState(effectiveState, effectiveStoreId);
     }
 
     if (override?.bundlePatch) {

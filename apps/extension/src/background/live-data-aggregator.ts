@@ -573,6 +573,28 @@ function buildDefaultQianchuanStatBody(
   };
 }
 
+const OPTIONAL_COMPASS_EXTENDED_INDEXES = new Set([
+  'real_refund_amt',
+  'real_refund_amt_ratio',
+  'old_fans_pay_ucnt_ratio',
+]);
+
+function isOptionalCompassExtendedCoreUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url, 'https://compass.jinritemai.com');
+    const selected = (parsed.searchParams.get('index_selected') || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return (
+      selected.length > 0 && selected.every((key) => OPTIONAL_COMPASS_EXTENDED_INDEXES.has(key))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function hasApiError(raw: unknown): string | null {
   if (!isRecord(raw)) return null;
   if ('st' in raw) {
@@ -983,14 +1005,16 @@ export class LiveDataAggregator {
       ...state.compassMetrics,
     };
 
-    if (
-      metrics.avg_order_value === undefined &&
-      typeof metrics.pay_users === 'number' &&
-      metrics.pay_users > 0
-    ) {
+    if (metrics.avg_order_value === undefined) {
       const baseAmt = metrics.user_pay_amt ?? metrics.gmv;
-      if (typeof baseAmt === 'number' && Number.isFinite(baseAmt) && baseAmt > 0) {
-        metrics.avg_order_value = round2(baseAmt / metrics.pay_users);
+      const divisor =
+        typeof metrics.pay_users === 'number' && metrics.pay_users > 0
+          ? metrics.pay_users
+          : typeof metrics.pay_orders === 'number' && metrics.pay_orders > 0
+            ? metrics.pay_orders
+            : 0;
+      if (typeof baseAmt === 'number' && Number.isFinite(baseAmt) && baseAmt > 0 && divisor > 0) {
+        metrics.avg_order_value = round2(baseAmt / divisor);
       }
     }
 
@@ -1666,25 +1690,23 @@ export class LiveDataAggregator {
     }
 
     if (normalizedReq === 'funnelModule' || normalizedReq === 'board_roi2_funnel_core') {
-      const exposureCount = Math.round(
-        extractQcNumber(totals, [
-          'live_show_count_for_roi2',
-          'total_show_cnt_for_roi2',
-          'total_live_show_cnt_for_roi2',
-          'live_show_cnt_for_roi2',
-          'exposure_count',
-          'show_cnt',
-        ]) ?? 0,
-      );
-      const watchCount = Math.round(
-        extractQcNumber(totals, [
-          'live_watch_count_for_roi2',
-          'live_watch_cnt_for_roi2',
-          'total_live_watch_cnt_for_roi2',
-          'live_watch_ucount_for_roi2',
-          'watch_count',
-        ]) ?? 0,
-      );
+      const rawExposureCount = extractQcNumber(totals, [
+        'live_show_count_for_roi2',
+        'total_show_cnt_for_roi2',
+        'total_live_show_cnt_for_roi2',
+        'live_show_cnt_for_roi2',
+        'exposure_count',
+        'show_cnt',
+      ]);
+      const exposureCount = Math.max(0, Math.round(rawExposureCount ?? 0));
+      const rawWatchCount = extractQcNumber(totals, [
+        'live_watch_count_for_roi2',
+        'live_watch_cnt_for_roi2',
+        'total_live_watch_cnt_for_roi2',
+        'live_watch_ucount_for_roi2',
+        'watch_count',
+      ]);
+      const watchCount = Math.max(0, Math.round(rawWatchCount ?? 0));
       const rawExposureWatchRate = extractQcNumber(totals, [
         'total_show_to_watch_rate_for_roi2',
         'exposure_watch_rate',
@@ -1713,14 +1735,13 @@ export class LiveDataAggregator {
         'click_to_pay_rate_for_roi2',
         'click_pay_rate',
       ]);
-      const payOrderCount = Math.round(
-        extractQcNumber(totals, [
-          'total_pay_order_count_for_roi2',
-          'total_pay_order_count_realtime_for_roi2',
-          'total_pay_order_cnt_for_roi2',
-          'pay_order_count',
-        ]) ?? 0,
-      );
+      const rawPayOrderCount = extractQcNumber(totals, [
+        'total_pay_order_count_for_roi2',
+        'total_pay_order_count_realtime_for_roi2',
+        'total_pay_order_cnt_for_roi2',
+        'pay_order_count',
+      ]);
+      const payOrderCount = Math.max(0, Math.round(rawPayOrderCount ?? 0));
 
       const funnel: LiveDataQianchuanFunnel = {
         exposureCount,
@@ -1734,6 +1755,13 @@ export class LiveDataAggregator {
         payOrderCount,
       };
       const metrics: Partial<Record<LiveDataMetricKey, number>> = {};
+      if (rawExposureCount !== undefined) metrics.exposure_count = exposureCount;
+      if (rawWatchCount !== undefined) metrics.watch_count = watchCount;
+      if (productClickCount !== undefined) {
+        metrics.product_click_count = Math.max(0, Math.round(productClickCount));
+      }
+      if (productClickRatePct !== undefined) metrics.watch_click_rate = round2(productClickRatePct);
+      if (rawPayOrderCount !== undefined) metrics.pay_orders = payOrderCount;
       if (exposureWatchRatePct > 0) metrics.exposure_watch_rate = exposureWatchRatePct;
       if (clickPayRatePct !== undefined) metrics.click_pay_rate = round2(clickPayRatePct);
       return {
@@ -1802,6 +1830,12 @@ export class LiveDataAggregator {
         ['total_live_pay_ucount_for_roi2', 'live_pay_ucount_for_roi2', 'pay_ucnt', 'pay_ucount'],
         'int',
       ],
+      [
+        'pay_orders',
+        ['total_pay_order_count_realtime_for_roi2', 'total_pay_order_count_for_roi2'],
+        'int',
+      ],
+      ['watch_count', ['live_watch_ucount_for_roi2', 'live_watch_count_for_roi2'], 'int'],
     ];
 
     for (const [metricKey, keys, mode] of assignments) {
@@ -1930,7 +1964,9 @@ export class LiveDataAggregator {
 
     const apiErr = hasApiError(payload.data);
     if (apiErr) {
-      state.lastError = `compass(${payload.kind}): ${apiErr}`;
+      if (!(payload.kind === 'core_data' && isOptionalCompassExtendedCoreUrl(payload.url))) {
+        state.lastError = `compass(${payload.kind}): ${apiErr}`;
+      }
       state.updatedAt = now;
       return this.buildSnapshot(state);
     }

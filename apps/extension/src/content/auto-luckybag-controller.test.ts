@@ -17,6 +17,7 @@ import {
   deleteLuckyBagActivities,
 } from './live-control-luckybag-actions.js';
 import {
+  buildCapturedReplayBody,
   buildCapturedWriteTemplate,
   buildLuckyBagCreatePayloadFromRaw,
   evaluateLuckyBagCreateResponse,
@@ -741,12 +742,35 @@ describe('AutoLuckyBagController', () => {
 
     resolveA({ ok: true, message: 'ok' });
     await Promise.all([p1, p2]);
-    // After bag_a resolves, bag_a is in recentlyAttemptedIds so clicking template picks bag_b (not bag_a)
-    await ctrl2.launchTemplateOnce(t1Key);
+    // After bag_a resolves, bag_a is in recentlyAttemptedIds so clicking template picks bag_b (not bag_a),
+    // even when UI still passes stale explicitActivityId = 'bag_a' for the 2nd concurrent bag!
+    await ctrl2.launchTemplateOnce(t1Key, 'bag_a');
     expect(launches2).toEqual(['bag_a', 'bag_b']);
+
+    // Stale explicitActivityId not in pendingActivities must fall back to available template bag (never send stale ID)
+    const launches3: string[] = [];
+    const ctrl3 = new AutoLuckyBagController({
+      initialConfig: makeConfig(),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({
+        ok: true,
+        pending: [makeBag('bag_fresh', '10元红包')],
+        running: [],
+      }),
+      launchActivity: async (id) => {
+        launches3.push(id);
+        return { ok: true, message: 'ok' };
+      },
+      detectCaptcha: () => null,
+    });
+    await ctrl3.refreshNow();
+    await ctrl3.launchTemplateOnce(t1Key, 'bag_stale_deleted');
+    expect(launches3).toEqual(['bag_fresh']);
 
     controller.destroy();
     ctrl2.destroy();
+    ctrl3.destroy();
   });
 
   it('does not falsely trigger exhaustion auto-stop when updateConfig runs before initial poll resolves', async () => {
@@ -1109,14 +1133,42 @@ describe('live-control-page-bridge lucky-bag validation & write URL safety', () 
 
     const safeTpl = buildCapturedWriteTemplate(
       'POST',
-      '/api/buyin/marketing/draw/start?_bid=mcenter_buyin&from_platform=pc',
+      '/api/buyin/marketing/draw/start?_bid=mcenter_buyin&from_platform=pc&a_bogus=stale1&X-Bogus=stale2&x_bogus=stale3&msToken=tok&verifyFp=vfp&fp=fp1&_signature=sig&s_v_web_id=webid',
       'application/json',
-      { activity_id: '751234567890', scene: 1 },
+      {
+        activity_id: '751234567890',
+        omp_activity_id: 'omp_old',
+        product_id: 'prod_old',
+        scene: 1,
+      },
       { err_no: 0, data: {} },
     );
     expect(safeTpl).not.toBeNull();
     expect(safeTpl?.action).toBe('launch');
     expect(safeTpl?.activityIdField).toBe('activity_id');
+    expect(safeTpl?.url).toBe('/api/buyin/marketing/draw/start?_bid=mcenter_buyin&from_platform=pc');
+
+    // Replay body refreshes omp_activity_id and product_id from target draw metadata
+    const replayedWithMeta = buildCapturedReplayBody(safeTpl!, '759999999999', {
+      ompActivityId: 'omp_new',
+      productId: 'prod_new',
+    });
+    expect(replayedWithMeta).toEqual({
+      activity_id: '759999999999',
+      omp_activity_id: 'omp_new',
+      product_id: 'prod_new',
+      scene: 1,
+    });
+
+    const replayedWithoutProduct = buildCapturedReplayBody(safeTpl!, '759999999998', {
+      ompActivityId: '0',
+      productId: '',
+    });
+    expect(replayedWithoutProduct).toEqual({
+      activity_id: '759999999998',
+      omp_activity_id: '0',
+      scene: 1,
+    });
   });
 
   it('extracts data.draws and normalizes real redpack_prize_info pending & running draw/search fixtures', () => {

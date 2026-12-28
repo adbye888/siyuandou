@@ -10,6 +10,40 @@ export type CompassBridgeKind =
   | 'product'
   | 'traffic_channels';
 
+export const COMPASS_CORE_DATA_INDEXES = [
+  'pay_amt',
+  'watch_pay_ucnt_ratio',
+  'current_cnt',
+  'avg_watch_duration',
+  'follow_anchor_ucnt',
+  'pay_ucnt',
+  'gpm',
+  'watch_cnt_show_ratio',
+  'product_click_pay_ucnt_ratio',
+  'stat_cost',
+  'pay_combo_cnt',
+  'use_coupon_pay_amt',
+] as const;
+
+export const COMPASS_EXTENDED_CORE_DATA_INDEXES = [
+  'real_refund_amt',
+  'real_refund_amt_ratio',
+  'old_fans_pay_ucnt_ratio',
+] as const;
+
+export function buildCompassRefreshUrls(roomId: string): {
+  coreUrl: string;
+  extendedCoreUrl: string;
+  trendUrl: string;
+} {
+  const encodedRoom = encodeURIComponent(roomId);
+  return {
+    coreUrl: `/compass_api/shop/live/live_screen/core_data?room_id=${encodedRoom}&index_selected=${COMPASS_CORE_DATA_INDEXES.join(',')}&version=qc`,
+    extendedCoreUrl: `/compass_api/shop/live/live_screen/core_data?room_id=${encodedRoom}&index_selected=${COMPASS_EXTENDED_CORE_DATA_INDEXES.join(',')}&version=qc`,
+    trendUrl: `/compass_api/content_live/shop/live_screen/blend_trend_v3?date_type=16&room_id=${encodedRoom}&index_selected=online_user_cnt,new_pay_amt&vertical_order=anchor,warn,record,bless,product,ad&version=qc`,
+  };
+}
+
 export function classifyCompassUrl(urlStr: string): CompassBridgeKind | null {
   if (!urlStr) return null;
   let pathname = '';
@@ -180,11 +214,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       refreshing = true;
       lastRefreshAt = now;
       try {
-        const encodedRoom = encodeURIComponent(roomId);
-        const coreUrl = `/compass_api/shop/live/live_screen/core_data?room_id=${encodedRoom}&index_selected=pay_amt,watch_pay_ucnt_ratio,current_cnt,avg_watch_duration,follow_anchor_ucnt,pay_ucnt,gpm,watch_cnt_show_ratio,product_click_pay_ucnt_ratio,stat_cost,real_refund_amt,real_refund_amt_ratio,pay_combo_cnt,old_fans_pay_ucnt_ratio,use_coupon_pay_amt&version=qc`;
-        const trendUrl = `/compass_api/content_live/shop/live_screen/blend_trend_v3?date_type=16&room_id=${encodedRoom}&index_selected=online_user_cnt,new_pay_amt&vertical_order=anchor,warn,record,bless,product,ad&version=qc`;
+        const { coreUrl, extendedCoreUrl, trendUrl } = buildCompassRefreshUrls(roomId);
         await Promise.allSettled([
           window.fetch(coreUrl, { credentials: 'include' }),
+          window.fetch(extendedCoreUrl, { credentials: 'include' }),
           window.fetch(trendUrl, { credentials: 'include' }),
         ]);
       } catch {

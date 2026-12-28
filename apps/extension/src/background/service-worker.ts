@@ -925,9 +925,17 @@ async function getState(): Promise<AssistantStateBundle> {
   return normalized;
 }
 
+function resolveEffectiveCloudUser(
+  st: AssistantStateBundle,
+  auth: ExtCloudAuth,
+): CloudUserPublic | undefined {
+  return st.mode === 'bridge' ? (cachedCloudStatus?.user ?? auth.user) : auth.user;
+}
+
 async function saveState(next: AssistantStateBundle): Promise<AssistantStateBundle> {
   const auth = await getCloudAuth();
-  const sanitized = sanitizeUnauthorizedAutoSend(next, auth.user).state;
+  const effectiveUser = resolveEffectiveCloudUser(next, auth);
+  const sanitized = sanitizeUnauthorizedAutoSend(next, effectiveUser).state;
   const normalized = normalizeStateBundle(sanitized);
   latestAutoDraftSpacingMs = normalized.llmConfig.autoDraftCooldownMs || 1500;
   if (normalized.llmConfig.autoDraftMode === 'off') {
@@ -1374,6 +1382,13 @@ async function syncFromCloud(
       });
       return { ok: true, state: saved };
     }
+    const effectiveUser = resolveEffectiveCloudUser(st, auth);
+    const sanitized = sanitizeUnauthorizedAutoSend(st, effectiveUser);
+    if (sanitized.changed) {
+      const saved = await saveState(sanitized.state);
+      broadcastCloudStatus(await computeExtCloudStatus(saved));
+      return { ok: true, state: saved };
+    }
     return { ok: true, state: st };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : '同步失败' };
@@ -1720,6 +1735,7 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
       };
       if (!resp.ok || !data.ok || !data.user) {
         cloudLastError = data.error || '自动登录校验失败';
+        let nextState = st;
         if (resp.status === 401 || resp.status === 403) {
           await saveCloudAuth({
             token: '',
@@ -1729,14 +1745,22 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
           });
           await chrome.storage.local.remove(STORAGE_KEYS.preconfigApplied);
           preconfigChecked = false;
+          const sanitized = sanitizeUnauthorizedAutoSend(st, undefined);
+          if (sanitized.changed) {
+            nextState = await saveState(sanitized.state);
+          }
         }
-        broadcastCloudStatus(await computeExtCloudStatus(st));
+        broadcastCloudStatus(await computeExtCloudStatus(nextState));
         return;
       }
       if (data.token) auth.token = data.token;
       auth.user = data.user;
       await saveCloudAuth(auth);
       cloudLastError = '';
+      const sanitized = sanitizeUnauthorizedAutoSend(st, data.user);
+      if (sanitized.changed) {
+        await saveState(sanitized.state);
+      }
       if (st.cloudConfig.autoSyncConfig !== false) {
         await syncFromCloud(false);
       }
@@ -2218,9 +2242,10 @@ const autoAiQueue = new AutoAiDraftQueue<AutoAiQueuedWorkItem>({
       }
 
       const auth = await getCloudAuth();
+      const effectiveUser = resolveEffectiveCloudUser(state, auth);
       let allowAutoSend = shouldAutoSendAiReply({
         autoSendAiReply: effectiveLlm.autoSendAiReply,
-        user: auth.user,
+        user: effectiveUser,
         pageMode: targetPageMode,
         isBackfill: item.isBackfill,
         commentTimestamp: item.comment.timestamp,
@@ -2463,6 +2488,13 @@ async function ensureBridgeSocket(stateOverride?: AssistantStateBundle): Promise
           }
         } else if (msg.type === 'CLOUD_STATUS') {
           broadcastCloudStatus(msg.payload);
+          const curState = await getState();
+          if (curState.mode === 'bridge') {
+            const sanitized = sanitizeUnauthorizedAutoSend(curState, msg.payload?.user);
+            if (sanitized.changed) {
+              await saveState(sanitized.state);
+            }
+          }
         } else if (msg.type === 'CLOUD_NOTICE') {
           broadcastCloudNotice(msg.payload);
         }
@@ -4814,7 +4846,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } else if (state.cloudConfig?.enabled && state.cloudConfig.autoLogin) {
         void ensureCloudConnection(state);
       }
-      const cloudStatus = await computeExtCloudStatus(state);
+      const [cloudStatus, liveDataRoomId] = await Promise.all([
+        computeExtCloudStatus(state),
+        resolveActiveLiveDataRoomId(roomStatus.roomId || undefined),
+      ]);
       sendResponse({
         state,
         roomStatus,
@@ -4830,7 +4865,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         autoAiQueueStatus: getAutoAiQueueStatusWithDiag(),
         liveProducts: liveProductsCache?.products || [],
         liveMetrics: liveMetricsCache?.snapshot || null,
-        liveAggregatedData: liveDataAggregator.getSnapshot(roomStatus.roomId || undefined),
+        liveAggregatedData: liveDataAggregator.getSnapshot(liveDataRoomId || undefined),
         explainingDetection: explainingSignalStore.fused,
         autoExplainSnapshot: latestAutoExplainSnapshot,
         audioRecordingState,
@@ -4984,11 +5019,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             pendingEvents: prevAuth.pendingEvents,
             pendingTopics: prevAuth.pendingTopics,
           });
-          const sanitized = sanitizeUnauthorizedAutoSend(st, undefined);
+          if (data.status) broadcastCloudStatus(data.status);
+          const sanitized = sanitizeUnauthorizedAutoSend(st, data.status?.user);
           if (sanitized.changed) {
             await saveState(sanitized.state);
           }
-          if (data.status) broadcastCloudStatus(data.status);
           sendResponse(data);
         } catch (err) {
           sendResponse({ ok: false, error: String(err) });
@@ -5035,8 +5070,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             state?: AssistantStateBundle;
             error?: string;
           };
-          if (data.state) await saveState(data.state);
           if (data.status) broadcastCloudStatus(data.status);
+          if (data.state) await saveState(data.state);
           sendResponse(data);
         } catch (err) {
           sendResponse({ ok: false, error: String(err) });
@@ -5420,7 +5455,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'AUTO_EXPLAIN_COMMAND') {
-      const target = await resolvePreferredLiveTarget();
+      const liveControlTarget = await resolveLiveControlTarget();
+      const target =
+        liveControlTarget.tabId !== null
+          ? liveControlTarget
+          : await resolvePreferredLiveTarget();
       if (target.tabId === null) {
         sendResponse({ ok: false, error: '未找到已连接的直播中控台页签，请先刷新中控台页面' });
         return;
@@ -5798,7 +5837,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       sendResponse({
         ok: true,
-        data: liveDataAggregator.getSnapshot(reqRoomId || targetRoomId || undefined),
+        data: liveDataAggregator.getSnapshot(targetRoomId || undefined),
       });
       return;
     }
@@ -5818,12 +5857,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         aavid?: string;
       };
       const target = req.target === 'qianchuan' ? 'qianchuan' : req.target === 'compass' ? 'compass' : null;
-      const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
-      const cleanRoomId = String(
-        req.roomId || liveControlMeta?.roomId || liveMetricsCache?.roomId || (await getRoomStatus()).roomId || '',
-      ).trim();
-      if (!target || !cleanRoomId) {
-        sendResponse({ ok: false, error: '缺少 target 或 roomId' });
+      if (!target) {
+        sendResponse({ ok: false, error: '缺少 target' });
+        return;
+      }
+      const cleanRoomId = await resolveActiveLiveDataRoomId(req.roomId || undefined);
+      if (!cleanRoomId) {
+        sendResponse({
+          ok: false,
+          error: '尚未识别到真实直播间房号，请等待中控台加载完成或点击刷新',
+        });
         return;
       }
       const state = await getState();

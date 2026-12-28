@@ -64,6 +64,7 @@ const AUTO_AI_SENT_IDS_MAX = 200;
 let currentState: AssistantStateBundle = createDefaultStateBundle();
 const autoSentCommentIds = new Set<string>();
 let lastAutoAiSendAt = 0;
+let autoAiSendInFlight = false;
 
 function rememberAutoSentCommentId(commentId?: string): void {
   if (!commentId) return;
@@ -93,6 +94,8 @@ let bootstrapped = false;
 let spaWatcherStarted = false;
 let warmupKeyListenerBound = false;
 
+type LiveAutoModuleKey = 'autoComment' | 'explainCarousel' | 'autoLuckyBag';
+
 let liveAutoRuntime: LiveAutomationLocalRuntime = createDefaultLiveAutomationLocalRuntime();
 let liveAutoStoreId = 'default';
 let liveAutoStoreLoading = false;
@@ -100,7 +103,10 @@ let liveAutoStoreSwitchSeq = 0;
 let liveAutoLogs: LiveAutoLogEntry[] = [];
 let latestLiveControlProducts: LiveConsoleProductItem[] = [];
 let latestLiveControlStatus: string | undefined;
-let liveAutoPendingResumeChecked = false;
+let liveAutoInitialRoomResolved = false;
+const liveAutoManualToggledModules = new Set<LiveAutoModuleKey>();
+let lastPersistedCommentCursor: number | null = null;
+let lastPersistedCarouselCursor: number | null = null;
 let liveAutoRuntimeWriteChain: Promise<void> = Promise.resolve();
 
 function getActiveStoreId(): string {
@@ -237,7 +243,28 @@ function createExplainCarouselInstance(
     initialCursor: runtime.sessionOverrides.carouselCursor,
     initialLiveStatus: latestLiveControlStatus,
     arbitrator: explainArbitrator ?? undefined,
-    onSnapshot: () => emitLiveAutoSnapshot(),
+    onSnapshot: (snap) => {
+      const nextCursor = Math.max(0, Math.floor(Number(snap.cursorIndex) || 0));
+      if (
+        !liveAutoStoreLoading &&
+        liveAutoStoreId === getActiveStoreId() &&
+        lastPersistedCarouselCursor !== nextCursor
+      ) {
+        lastPersistedCarouselCursor = nextCursor;
+        const targetStoreId = liveAutoStoreId;
+        void persistLiveAutoRuntimePatch(
+          (cur) => ({
+            ...cur,
+            sessionOverrides: {
+              ...cur.sessionOverrides,
+              carouselCursor: nextCursor,
+            },
+          }),
+          targetStoreId,
+        );
+      }
+      emitLiveAutoSnapshot();
+    },
     onLog: (level, message) => pushLiveAutoLog('explainCarousel', level, message),
     onError: (message) => drawer?.showExternalToast(message, true),
     onRunningChange: (running) => {
@@ -275,7 +302,8 @@ function syncControllersFromStateChange(): void {
     liveAutoStoreId = nextStoreId;
     liveAutoStoreLoading = true;
     const switchSeq = ++liveAutoStoreSwitchSeq;
-    liveAutoPendingResumeChecked = false;
+    liveAutoInitialRoomResolved = false;
+    liveAutoManualToggledModules.clear();
 
     autoCommentController?.setRunning(false);
     explainCarouselController?.setRunning(false);
@@ -289,6 +317,8 @@ function syncControllersFromStateChange(): void {
       }
       liveAutoStoreLoading = false;
       liveAutoRuntime = loaded;
+      lastPersistedCommentCursor = loaded.sessionOverrides.commentCursor ?? 0;
+      lastPersistedCarouselCursor = loaded.sessionOverrides.carouselCursor ?? 0;
       const freshCfg = getEffectiveLiveAutomationConfig();
 
       autoCommentController?.setRoomId(loaded.lastRoomId);
@@ -316,8 +346,8 @@ async function handleLiveAutoRoomChange(nextRoomId: string): Promise<void> {
   const targetStoreId = getActiveStoreId();
   const switchSeq = liveAutoStoreSwitchSeq;
   const cfg = getEffectiveLiveAutomationConfig();
-  const wasPendingInitialCheck = !liveAutoPendingResumeChecked;
-  liveAutoPendingResumeChecked = true;
+  const wasPendingInitialCheck = !liveAutoInitialRoomResolved;
+  liveAutoInitialRoomResolved = true;
 
   let transitionChanged = false;
   let previousRoomId = '';
@@ -333,6 +363,11 @@ async function handleLiveAutoRoomChange(nextRoomId: string): Promise<void> {
   }
 
   const hadRealPreviousRoom = isRealRoomId(previousRoomId);
+  if (transitionChanged && hadRealPreviousRoom) {
+    liveAutoManualToggledModules.clear();
+    lastPersistedCommentCursor = updated.sessionOverrides.commentCursor ?? 0;
+    lastPersistedCarouselCursor = updated.sessionOverrides.carouselCursor ?? 0;
+  }
 
   if (wasPendingInitialCheck) {
     if (transitionChanged) {
@@ -344,13 +379,25 @@ async function handleLiveAutoRoomChange(nextRoomId: string): Promise<void> {
         pushLiveAutoLog('system', 'info', '检测到进入新直播间，已按常驻规则同步自动化开关');
       }
     }
-    if (updated.running.autoComment && !autoCommentController?.getSnapshot().running) {
+    if (
+      !liveAutoManualToggledModules.has('autoComment') &&
+      updated.running.autoComment &&
+      !autoCommentController?.getSnapshot().running
+    ) {
       autoCommentController?.setRunning(true);
     }
-    if (updated.running.explainCarousel && !explainCarouselController?.getSnapshot().running) {
+    if (
+      !liveAutoManualToggledModules.has('explainCarousel') &&
+      updated.running.explainCarousel &&
+      !explainCarouselController?.getSnapshot().running
+    ) {
       explainCarouselController?.setRunning(true);
     }
-    if (updated.running.autoLuckyBag && !autoLuckyBagController?.getSnapshot().running) {
+    if (
+      !liveAutoManualToggledModules.has('autoLuckyBag') &&
+      updated.running.autoLuckyBag &&
+      !autoLuckyBagController?.getSnapshot().running
+    ) {
       autoLuckyBagController?.setRunning(true);
     }
     emitLiveAutoSnapshot();
@@ -395,7 +442,7 @@ async function handleLiveAutoCommand(
 
   switch (cmd.type) {
     case 'toggle_module': {
-      liveAutoPendingResumeChecked = true;
+      liveAutoManualToggledModules.add(cmd.module);
       await persistLiveAutoRuntimePatch((cur) => ({
         ...cur,
         running: {
@@ -522,6 +569,7 @@ async function handleLiveAutoCommand(
     }
     case 'restart_carousel': {
       const wasRunning = explainCarouselController.getSnapshot().running;
+      lastPersistedCarouselCursor = 0;
       const updated = await persistLiveAutoRuntimePatch((cur) => ({
         ...cur,
         sessionOverrides: {
@@ -915,6 +963,9 @@ function connectPort(): void {
           if (p.commentId && autoSentCommentIds.has(p.commentId)) {
             return;
           }
+          if (autoAiSendInFlight) {
+            return;
+          }
           if (Date.now() - lastAutoAiSendAt < AUTO_AI_SEND_COOLDOWN_MS) {
             return;
           }
@@ -922,29 +973,34 @@ function connectPort(): void {
             drawer?.showExternalToast('检测到验证码，已跳过自动回复发送', true);
             return;
           }
-          liveControlObserver?.pauseAutoKeepLatestTemporarily(2500);
-          const targetElement =
-            liveControlObserver?.getCommentElement(p.commentId, p.author, p.commentText) || null;
-          const sendRes = await publishLiveControlAiReply(p.text, {
-            replyToComment: true,
-            targetElement,
-            targetAuthor: p.author,
-            deferIfHumanActive: true,
-          });
-          if (sendRes.ok) {
-            lastAutoAiSendAt = Date.now();
-            rememberAutoSentCommentId(p.commentId);
-            drawer?.resetInteractionTimer();
-            if (p.commentId) {
-              await sendRuntimeMessage('MARK_TOPIC_FILLED', {
-                commentId: p.commentId,
-                text: p.text,
-                source: 'ai-auto-send',
-              });
+          autoAiSendInFlight = true;
+          try {
+            liveControlObserver?.pauseAutoKeepLatestTemporarily(2500);
+            const targetElement =
+              liveControlObserver?.getCommentElement(p.commentId, p.author, p.commentText) || null;
+            const sendRes = await publishLiveControlAiReply(p.text, {
+              replyToComment: true,
+              targetElement,
+              targetAuthor: p.author,
+              deferIfHumanActive: true,
+            });
+            if (sendRes.ok) {
+              lastAutoAiSendAt = Date.now();
+              rememberAutoSentCommentId(p.commentId);
+              drawer?.resetInteractionTimer();
+              if (p.commentId) {
+                await sendRuntimeMessage('MARK_TOPIC_FILLED', {
+                  commentId: p.commentId,
+                  text: p.text,
+                  source: 'ai-auto-send',
+                });
+              }
+              drawer?.showExternalToast(`已自动回复「${p.author || '买家'}」`);
+            } else if (!sendRes.deferred) {
+              drawer?.showExternalToast(sendRes.message || '自动回复发送未确认', true);
             }
-            drawer?.showExternalToast(`已自动回复「${p.author || '买家'}」`);
-          } else if (!sendRes.deferred) {
-            drawer?.showExternalToast(sendRes.message || '自动回复发送未确认', true);
+          } finally {
+            autoAiSendInFlight = false;
           }
         } else {
           const res = await performFillInput(p.text, {
@@ -1472,6 +1528,8 @@ async function bootstrap(): Promise<void> {
   if (pageMode === 'live_control') {
     liveAutoStoreId = getActiveStoreId();
     liveAutoRuntime = await readLiveAutoRuntime(liveAutoStoreId);
+    lastPersistedCommentCursor = liveAutoRuntime.sessionOverrides.commentCursor ?? 0;
+    lastPersistedCarouselCursor = liveAutoRuntime.sessionOverrides.carouselCursor ?? 0;
     latestLiveControlProducts = Array.isArray(init?.liveProducts) ? init.liveProducts : [];
     latestLiveControlStatus = init?.liveMetrics?.liveStatus;
 
@@ -1532,7 +1590,28 @@ async function bootstrap(): Promise<void> {
       initialRoomId: liveAutoRuntime.lastRoomId,
       initialLiveStatus: latestLiveControlStatus,
       initialCursor: liveAutoRuntime.sessionOverrides.commentCursor,
-      onSnapshot: () => emitLiveAutoSnapshot(),
+      onSnapshot: (snap) => {
+        const nextCursor = Math.max(0, Math.floor(Number(snap.currentIndex) || 0));
+        if (
+          !liveAutoStoreLoading &&
+          liveAutoStoreId === getActiveStoreId() &&
+          lastPersistedCommentCursor !== nextCursor
+        ) {
+          lastPersistedCommentCursor = nextCursor;
+          const targetStoreId = liveAutoStoreId;
+          void persistLiveAutoRuntimePatch(
+            (cur) => ({
+              ...cur,
+              sessionOverrides: {
+                ...cur.sessionOverrides,
+                commentCursor: nextCursor,
+              },
+            }),
+            targetStoreId,
+          );
+        }
+        emitLiveAutoSnapshot();
+      },
       onLog: (level, message) => pushLiveAutoLog('autoComment', level, message),
       onError: (message) => drawer?.showExternalToast(message, true),
       onRunningChange: (running) => {

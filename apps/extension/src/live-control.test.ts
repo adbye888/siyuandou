@@ -4,6 +4,7 @@ import {
   fitLiveControlReplyText,
   installLiveControlHumanInputTracker,
   isHumanEditingLiveControlComment,
+  isLiveControlCommentBoxBusy,
   isValidLiveControlTextareaMeta,
   LIVE_CONTROL_MAX_CHARS,
   mergeReplyPrefixWithText,
@@ -11,6 +12,7 @@ import {
   publishLiveControlAiReply,
   publishLiveControlComment,
   recordHumanCommentInputActivity,
+  resetCommentBoxLockForTest,
   stripLeadingMentionPrefix,
 } from './content/live-control-filler.js';
 import {
@@ -218,6 +220,7 @@ interface FakeNode {
   dispatchedEvents: Array<{ type: string; key?: string; bubbles?: boolean; isTrusted?: boolean }>;
   click: ReturnType<typeof vi.fn>;
   focus: ReturnType<typeof vi.fn>;
+  blur: ReturnType<typeof vi.fn>;
   setSelectionRange: ReturnType<typeof vi.fn>;
   scrollIntoView: ReturnType<typeof vi.fn>;
   getAttribute: (name: string) => string | null;
@@ -316,6 +319,7 @@ function makeFakeNode(
     dispatchedEvents: [],
     click: vi.fn(() => opts.onClick?.(node)),
     focus: vi.fn(),
+    blur: vi.fn(),
     setSelectionRange: vi.fn(),
     scrollIntoView: vi.fn(),
     getAttribute: (name: string) => {
@@ -487,6 +491,14 @@ function buildLiveControlFixture(opts: {
 
   const root = makeFakeNode('div', { children: [commentList, block] });
   const doc = makeFakeDoc(root, null);
+  ta.focus = vi.fn(() => {
+    doc.setActiveElement(ta);
+  });
+  ta.blur = vi.fn(() => {
+    if ((doc.activeElement as unknown) === ta) {
+      doc.setActiveElement(null);
+    }
+  });
 
   return { doc, root, block, ta, pinCheckbox, pinLabel, publishBtn, replyCloseBtn, commentList, actions };
 }
@@ -878,6 +890,7 @@ describe('publishLiveControlComment & human-collision guard', () => {
 describe('publishLiveControlAiReply', () => {
   afterEach(() => {
     recordHumanCommentInputActivity(0);
+    resetCommentBoxLockForTest();
     vi.restoreAllMocks();
   });
 
@@ -1013,5 +1026,132 @@ describe('publishLiveControlAiReply', () => {
     expect(midRes).toMatchObject({ ok: false, reason: 'send_not_confirmed' });
     expect(fHumanMid.ta.value).toBe('@小李*** 亲，包邮发货的哦~');
     expect(fHumanMid.replyCloseBtn.click).not.toHaveBeenCalled();
+  });
+
+  it('blurs bot-induced textarea focus from Douyin click-to-reply so subsequent sends are not frozen', async () => {
+    const f = buildLiveControlFixture({ clearOnPublish: true });
+    const descEl = makeFakeNode('span', {
+      className: 'description-1',
+      textContent: '有现货吗',
+      onClick: () => {
+        f.block.className = 'inputBlock-abc replyMode-101';
+        f.ta.value = '@买家甲*** ';
+        // Simulate Douyin React click-to-reply handler programmatically focusing the textarea
+        f.doc.setActiveElement(f.ta);
+      },
+    });
+    const buyerRow = makeFakeNode('div', {
+      className: 'commentItem-buyer',
+      children: [descEl],
+    });
+    const origPublishClick = f.publishBtn.click;
+    f.publishBtn.click = vi.fn(() => {
+      origPublishClick();
+      f.block.className = 'inputBlock-abc';
+      // Even if publish click keeps textarea focused, finally must blur it
+      f.doc.setActiveElement(f.ta);
+    });
+
+    const firstRes = await publishLiveControlAiReply('亲，都有现货今天拍明天发哦~', {
+      replyToComment: true,
+      targetElement: buyerRow as unknown as HTMLElement,
+      targetAuthor: '买家甲***',
+      doc: f.doc,
+      now: 100_000,
+      sleep: async () => {},
+    });
+
+    expect(firstRes).toMatchObject({ ok: true, sent: true, targetClicked: true });
+    expect(f.doc.activeElement).toBeNull();
+    expect(isHumanEditingLiveControlComment(f.doc, 100_100)).toEqual({ busy: false });
+
+    // A second automated comment AND a second AI auto-reply must both succeed without deferring
+    const secondComment = await publishLiveControlComment('欢迎新进直播间的宝宝~', {
+      doc: f.doc,
+      now: 100_200,
+      sleep: async () => {},
+    });
+    expect(secondComment).toMatchObject({ ok: true });
+    expect(f.doc.activeElement).toBeNull();
+
+    const secondAi = await publishLiveControlAiReply('亲，看2号链接详细尺寸哦~', {
+      replyToComment: true,
+      targetElement: buyerRow as unknown as HTMLElement,
+      targetAuthor: '买家甲***',
+      doc: f.doc,
+      now: 100_300,
+      sleep: async () => {},
+    });
+    expect(secondAi).toMatchObject({ ok: true, sent: true, targetClicked: true });
+    expect(f.doc.activeElement).toBeNull();
+    expect(isHumanEditingLiveControlComment(f.doc, 100_400)).toEqual({ busy: false });
+  });
+
+  it('prevents overlapping publishLiveControlAiReply and publishLiveControlComment calls via shared comment-box lock', async () => {
+    const f = buildLiveControlFixture({ clearOnPublish: false, clearOnEnter: false });
+    let releaseFirstPoll!: () => void;
+    let firstEnteredPoll = false;
+
+    const firstPromise = publishLiveControlAiReply('亲，这款承重100斤没问题~', {
+      replyToComment: false,
+      doc: f.doc,
+      now: 100_000,
+      clearTimeoutMs: 500,
+      clearPollMs: 10,
+      enterFallbackMs: 400,
+      sleep: async () => {
+        firstEnteredPoll = true;
+        await new Promise<void>((resolve) => {
+          releaseFirstPoll = resolve;
+        });
+        f.ta.value = '';
+      },
+    });
+
+    // Wait one microtask so firstPromise acquires lock and pauses inside sleep
+    await Promise.resolve();
+    expect(firstEnteredPoll).toBe(true);
+    expect(isLiveControlCommentBoxBusy()).toBe(true);
+
+    // Concurrent publishLiveControlComment defers cleanly with bot_send_in_progress
+    const overlappingComment = await publishLiveControlComment('定时公屏评论', {
+      doc: f.doc,
+      now: 100_050,
+      sleep: async () => {},
+    });
+    expect(overlappingComment).toMatchObject({
+      ok: false,
+      deferred: true,
+      reason: 'bot_send_in_progress',
+    });
+
+    // Concurrent publishLiveControlAiReply also defers cleanly with bot_send_in_progress
+    const overlappingAi = await publishLiveControlAiReply('另一条AI回复', {
+      doc: f.doc,
+      now: 100_060,
+      sleep: async () => {},
+    });
+    expect(overlappingAi).toMatchObject({
+      ok: false,
+      deferred: true,
+      reason: 'bot_send_in_progress',
+    });
+
+    // Original text remained untouched while in-flight
+    expect(f.ta.value).toBe('亲，这款承重100斤没问题~');
+
+    releaseFirstPoll();
+    const firstRes = await firstPromise;
+    expect(firstRes).toMatchObject({ ok: true, sent: true });
+    expect(isLiveControlCommentBoxBusy()).toBe(false);
+
+    // After lock is released, subsequent send succeeds cleanly
+    const fAfter = buildLiveControlFixture({ clearOnPublish: true });
+    const afterRes = await publishLiveControlComment('锁释放后发送成功', {
+      doc: fAfter.doc,
+      now: 100_500,
+      sleep: async () => {},
+    });
+    expect(afterRes).toMatchObject({ ok: true });
   });
 });

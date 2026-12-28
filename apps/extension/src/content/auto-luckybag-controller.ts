@@ -802,19 +802,14 @@ export class AutoLuckyBagController {
       activeSet.add(id);
     }
 
-    const cleanExplicitId = String(explicitActivityId || '').trim();
-    if (cleanExplicitId && activeSet.has(cleanExplicitId)) {
-      this.onToast?.('该福袋正在发放或投放中，请勿重复点击', true);
-      return;
-    }
-
     if (activeSet.size >= 2) {
       this.onToast?.('当前已有 2 个福袋在投或发放中，已达平台并发上限', true);
       return;
     }
 
+    const cleanExplicitId = String(explicitActivityId || '').trim();
     let target: LuckyBagActivityRaw | undefined;
-    if (cleanExplicitId) {
+    if (cleanExplicitId && !activeSet.has(cleanExplicitId)) {
       target = this.pendingActivities.find(
         (p) => p.activityId === cleanExplicitId && !activeSet.has(p.activityId),
       );
@@ -826,15 +821,19 @@ export class AutoLuckyBagController {
           !activeSet.has(p.activityId),
       );
     }
-    const activityId = cleanExplicitId || target?.activityId || '';
+
+    const activityId =
+      target?.activityId ||
+      (!templateKey && cleanExplicitId && !activeSet.has(cleanExplicitId) ? cleanExplicitId : '');
     if (!activityId) {
+      const hasBlockedExplicit = Boolean(cleanExplicitId && activeSet.has(cleanExplicitId));
       const hasActiveTemplateBag =
         Boolean(templateKey) &&
         this.pendingActivities.some(
           (p) => buildLuckyBagTemplateKey(p) === templateKey && activeSet.has(p.activityId),
         );
       this.onToast?.(
-        hasActiveTemplateBag
+        hasBlockedExplicit || hasActiveTemplateBag
           ? '该福袋正在发放或投放中，请勿重复点击'
           : '当前模板暂无待开始福袋',
         true,

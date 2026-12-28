@@ -89,6 +89,7 @@ interface KnowledgeLibraryEditorProps {
       successMessage?: string;
       pushModeOverride?: ConfigBundleImportMode;
       pushSectionsOverride?: ConfigBundleSectionKey[];
+      targetStoreId?: string;
       isDeletion?: boolean;
     },
   ) => Promise<boolean>;
@@ -395,6 +396,7 @@ export function KnowledgeLibraryEditor({
       successMessage?: string;
       pushModeOverride?: ConfigBundleImportMode;
       pushSectionsOverride?: ConfigBundleSectionKey[];
+      targetStoreId?: string;
       isDeletion?: boolean;
     } = {},
   ): Promise<boolean> => {

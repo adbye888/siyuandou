@@ -2771,4 +2771,210 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       await app.close();
     }
   });
+
+  it('prevents narrow liveAutomation overwrite from poisoning bootstrap lastPushMode or pushing to other bound stores', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-p0-store-push-'));
+    cleanupDirs.push(tempRoot);
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-p0-store',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const adminLogin = await jsonRequest<{ ok: boolean; token: string }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+        },
+      );
+      const adminToken = adminLogin.token;
+
+      const cfgRes = await jsonRequest<{
+        ok: boolean;
+        state: {
+          activeStoreId: string;
+          stores: Array<{
+            id: string;
+            name: string;
+            liveAutomationConfig?: LiveAutomationConfig;
+            [k: string]: unknown;
+          }>;
+        };
+      }>(`${base}/api/admin/config`, { token: adminToken });
+      const storeA = cfgRes.state.stores[0];
+      const storeB = {
+        ...JSON.parse(JSON.stringify(storeA)),
+        id: 'store_b_isolated',
+        name: '隔离分店B',
+        isDefault: false,
+      };
+
+      // Save both stores without overwrite
+      await jsonRequest(`${base}/api/admin/config`, {
+        method: 'PUT',
+        token: adminToken,
+        body: JSON.stringify({
+          state: {
+            stores: [storeA, storeB],
+            activeStoreId: storeA.id,
+          },
+        }),
+      });
+
+      const opA = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: adminToken,
+          body: JSON.stringify({
+            username: 'op_store_a',
+            password: 'pass1234',
+            displayName: 'A店员工',
+            role: 'operator',
+            boundStoreId: storeA.id,
+          }),
+        },
+      );
+      const opB = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: adminToken,
+          body: JSON.stringify({
+            username: 'op_store_b',
+            password: 'pass1234',
+            displayName: 'B店员工',
+            role: 'operator',
+            boundStoreId: storeB.id,
+          }),
+        },
+      );
+
+      const loginA = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'op_store_a', password: 'pass1234' }),
+      });
+      const loginB = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'op_store_b', password: 'pass1234' }),
+      });
+
+      const wsA = new WebSocket(
+        `${base.replace(/^http/, 'ws')}/ws/cloud?clientType=extension&token=${encodeURIComponent(loginA.token)}`,
+      );
+      const wsB = new WebSocket(
+        `${base.replace(/^http/, 'ws')}/ws/cloud?clientType=extension&token=${encodeURIComponent(loginB.token)}`,
+      );
+      await Promise.all([
+        new Promise<void>((res, rej) => {
+          wsA.once('open', () => res());
+          wsA.once('error', rej);
+        }),
+        new Promise<void>((res, rej) => {
+          wsB.once('open', () => res());
+          wsB.once('error', rej);
+        }),
+      ]);
+
+      const receivedA: Array<{ type: string; payload?: unknown }> = [];
+      const receivedB: Array<{
+        type: string;
+        payload?: {
+          mode?: string;
+          bundle?: ConfigBundlePackage;
+        };
+      }> = [];
+      wsA.on('message', (raw) => receivedA.push(JSON.parse(String(raw))));
+      wsB.on('message', (raw) => receivedB.push(JSON.parse(String(raw))));
+
+      const updatedStoreB = {
+        ...storeB,
+        liveAutomationConfig: {
+          ...storeB.liveAutomationConfig,
+          dataPanel: {
+            ...(storeB.liveAutomationConfig?.dataPanel || {}),
+            primaryMetric: 'gmv',
+            secondaryMetrics: ['pay_orders', 'exposure_count', 'watch_count'],
+            defaultDetailTab: 'qianchuan',
+            qianchuanAavid: '8888777766665555',
+            refreshIntervalSec: 15,
+          },
+        },
+      };
+
+      const pushRes = await jsonRequest<{ ok: boolean; pushedClients: number }>(
+        `${base}/api/admin/config`,
+        {
+          method: 'PUT',
+          token: adminToken,
+          body: JSON.stringify({
+            state: {
+              stores: [storeA, updatedStoreB],
+              activeStoreId: storeA.id,
+            },
+            pushImmediately: true,
+            pushSections: ['liveAutomation'],
+            pushMode: 'overwrite',
+            targetStoreId: storeB.id,
+            notice: '仅更新隔离分店B的中控自动化',
+          }),
+        },
+      );
+      expect(pushRes.ok).toBe(true);
+      expect(pushRes.pushedClients).toBe(1);
+
+      await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+
+      // Op A (bound to Store A) must NOT receive Store B's push
+      expect(receivedA.filter((m) => m.type === 'REMOTE_CONFIG_PUSH')).toHaveLength(0);
+      // Op B (bound to Store B) receives Store B's scoped liveAutomation overwrite
+      const pushesB = receivedB.filter((m) => m.type === 'REMOTE_CONFIG_PUSH');
+      expect(pushesB).toHaveLength(1);
+      expect(pushesB[0].payload?.mode).toBe('overwrite');
+      expect(pushesB[0].payload?.bundle?.sections).toEqual(['liveAutomation']);
+      expect(pushesB[0].payload?.bundle?.data.activeStoreId).toBe(storeB.id);
+      expect(pushesB[0].payload?.bundle?.sourceStoreName).toBe('隔离分店B');
+      expect(
+        pushesB[0].payload?.bundle?.data.liveAutomationConfig?.dataPanel.qianchuanAavid,
+      ).toBe('8888777766665555');
+
+      // Offline client bootstrap must NOT be poisoned with mode='overwrite'
+      const bootstrapA = await jsonRequest<{ ok: boolean; mode: string }>(
+        `${base}/api/client/bootstrap`,
+        { token: loginA.token },
+      );
+      expect(bootstrapA.ok).toBe(true);
+      expect(bootstrapA.mode).toBe('merge');
+
+      // Explicit full-bundle overwrite (no narrow pushSections) DOES set bootstrap mode='overwrite'
+      await jsonRequest(`${base}/api/admin/config`, {
+        method: 'PUT',
+        token: adminToken,
+        body: JSON.stringify({
+          state: { stores: [storeA, updatedStoreB], activeStoreId: storeA.id },
+          pushMode: 'overwrite',
+        }),
+      });
+      const bootstrapAfterFull = await jsonRequest<{ ok: boolean; mode: string }>(
+        `${base}/api/client/bootstrap`,
+        { token: loginA.token },
+      );
+      expect(bootstrapAfterFull.ok).toBe(true);
+      expect(bootstrapAfterFull.mode).toBe('overwrite');
+
+      wsA.close();
+      wsB.close();
+      expect(opA.ok && opB.ok).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
 });

@@ -2367,7 +2367,12 @@ export type LiveDataMetricKey =
   | 'pay_items'
   | 'avg_order_value'
   | 'old_fans_pay_ratio'
-  | 'coupon_pay_amt';
+  | 'coupon_pay_amt'
+  | 'exposure_count'
+  | 'watch_count'
+  | 'product_click_count'
+  | 'watch_click_rate'
+  | 'pay_orders';
 
 export interface LiveDataAlertConfig {
   enabled: boolean;

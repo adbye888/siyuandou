@@ -324,6 +324,7 @@ export function RemoteControlView({
       successMessage?: string;
       pushModeOverride?: ConfigBundleImportMode;
       pushSectionsOverride?: ConfigBundleSectionKey[];
+      targetStoreId?: string;
       isDeletion?: boolean;
     } = {},
   ): Promise<boolean> => {
@@ -351,6 +352,7 @@ export function RemoteControlView({
           pushSections: effectivePushSections,
           pushMode: effectivePushMode,
           targetUserIds: targetUserIds.length ? targetUserIds : undefined,
+          targetStoreId: options.targetStoreId,
         });
         if (res.ok) {
           setConfigVersion(res.configVersion);

@@ -1504,4 +1504,85 @@ describe('ExplainCarouselController & ExplainArbitrator', () => {
 
     ctrl.destroy();
   });
+
+  it('12. toggling multiEnabled or singleMode via updateConfig while running does not deadlock and rotates immediately', async () => {
+    const events: string[] = [];
+    const startExplain = vi.fn(async (linkIndex: number): Promise<ExplainActionResult> => {
+      events.push(`${Date.now()}:start:${linkIndex}`);
+      return { ok: true, verified: true, message: `start ${linkIndex}` };
+    });
+    const cancelExplain = vi.fn(async (linkIndex?: number): Promise<ExplainActionResult> => {
+      events.push(`${Date.now()}:cancel:${linkIndex}`);
+      return { ok: true, verified: true, message: `cancel ${linkIndex}` };
+    });
+
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'continuous',
+        durationSec: 10,
+        intervalSec: 5,
+        selectionMode: 'by_index',
+        selectedIndices: [1, 2],
+      }),
+      initialLiveStatus: '直播中',
+      startExplain,
+      cancelExplain,
+      detectCaptcha: () => null,
+    });
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: true }),
+      makeLiveProduct(2, { isExplaining: false }),
+    ]);
+
+    // Start in single continuous mode -> schedules 15s patrol timer
+    ctrl.setRunning(true);
+    await flushMicrotasks();
+    expect(ctrl.getSnapshot().status).toBe('running');
+    expect(events).toEqual([]);
+
+    // Switch to multi-product rotation while running -> must NOT deadlock when old patrol timer expires
+    ctrl.updateConfig(
+      makeCarouselConfig({
+        multiEnabled: true,
+        singleMode: 'continuous',
+        durationSec: 10,
+        intervalSec: 5,
+        selectionMode: 'by_index',
+        selectedIndices: [1, 2],
+      }),
+    );
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:1']);
+
+    // Advance 10s -> advances to product 2
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:1', '1010000:start:2']);
+
+    // Switch from continuous to periodic while running -> cancels old timer and runs periodic hold+cancel
+    ctrl.updateConfig(
+      makeCarouselConfig({
+        multiEnabled: true,
+        singleMode: 'periodic',
+        durationSec: 8,
+        intervalSec: 4,
+        selectionMode: 'by_index',
+        selectedIndices: [1, 2],
+      }),
+    );
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:1', '1010000:start:2', '1010000:start:2']);
+
+    await vi.advanceTimersByTimeAsync(8_000);
+    await flushMicrotasks();
+    expect(events).toEqual([
+      '1000000:start:1',
+      '1010000:start:2',
+      '1010000:start:2',
+      '1018000:cancel:2',
+    ]);
+
+    ctrl.destroy();
+  });
 });

@@ -932,6 +932,7 @@ export class ExplainCarouselController {
     if (this.destroyed) return;
     const prevOrder = this.config.order;
     const prevMulti = this.config.multiEnabled;
+    const prevSingleMode = this.config.singleMode;
     const prevMode = this.config.selectionMode;
     const prevSig = this.targetSignature;
     const prevInterleave = this.config.interleaveWithAiExplain;
@@ -968,6 +969,32 @@ export class ExplainCarouselController {
         this.startFromCurrentCursor();
         return;
       }
+    }
+
+    if (
+      !isOfflineStatus(this.liveStatus) &&
+      !this.isYieldedActive() &&
+      this.status !== 'error_paused' &&
+      (prevMulti !== this.config.multiEnabled || prevSingleMode !== this.config.singleMode)
+    ) {
+      this.epoch += 1;
+      this.clearAllTimers();
+      this.selfCancelling = false;
+      if (!this.config.multiEnabled) {
+        if (prevMulti) {
+          this.lockedLinkIndex = null;
+          this.lockedProductId = undefined;
+          this.lockedTitle = undefined;
+        }
+        this.lockSingleProduct(this.resolveSingleTarget());
+      }
+      if (this.inFlight) {
+        this.pendingResume = true;
+        this.emitSnapshot();
+      } else {
+        this.startFromCurrentCursor();
+      }
+      return;
     }
 
     if (wasExhausted && !isOfflineStatus(this.liveStatus) && !this.isYieldedActive()) {

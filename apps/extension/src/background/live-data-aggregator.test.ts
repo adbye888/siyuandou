@@ -17,7 +17,12 @@ import {
   preserveLocalAutomationOnCloudConfig,
   resolveCloudLiveAutomationTargetStoreIds,
 } from './live-data-aggregator.js';
-import { classifyCompassUrl } from '../content/compass-page-bridge.js';
+import {
+  buildCompassRefreshUrls,
+  classifyCompassUrl,
+  COMPASS_CORE_DATA_INDEXES,
+  COMPASS_EXTENDED_CORE_DATA_INDEXES,
+} from '../content/compass-page-bridge.js';
 
 const ROOM_ID = '7724153917747055387';
 const AAVID = '1737597317264398';
@@ -1960,5 +1965,122 @@ describe('LiveDataAggregator', () => {
       old_fans_pay_ratio: 40,
       coupon_pay_amt: 8900,
     });
+  });
+
+  it('populates the 5 new Qianchuan funnel/metricCard metrics and falls back avg_order_value to pay_orders', () => {
+    const afterFunnel = aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'funnelModule',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              live_show_count_for_roi2: { Value: 32000 },
+              live_watch_count_for_roi2: { Value: 2400 },
+              live_product_click_count_for_roi2: { Value: 360 },
+              total_watch_to_product_click_rate_for_roi2: { Value: 15.0 },
+              total_pay_order_count_for_roi2: { Value: 16 },
+            },
+          },
+        },
+      },
+    });
+    expect(afterFunnel.metrics).toMatchObject({
+      exposure_count: 32000,
+      watch_count: 2400,
+      product_click_count: 360,
+      watch_click_rate: 15,
+      pay_orders: 16,
+    });
+
+    // When pay_users is unavailable, avg_order_value derives from gmv / pay_orders
+    const afterGmv = aggregator.ingestLiveControl(
+      ROOM_ID,
+      {
+        timestamp: 2000,
+        granularity: 'cumulative',
+        cumulativeGmvYuan: 24000,
+        onlineUserCount: 30,
+        watchPayRatePct: 0.5,
+        uvValueYuan: 1.5,
+        newFansCount: 10,
+        avgWatchDurationSec: 90,
+      },
+      [],
+    );
+    expect(afterGmv.metrics.pay_users).toBeUndefined();
+    expect(afterGmv.metrics.avg_order_value).toBe(1500);
+
+    // commonMetricCard also maps pay_orders and watch_count
+    const cardParsed = aggregator.parseQianchuanStatQuery('commonMetricCard', {
+      status_code: 0,
+      data: {
+        StatsData: {
+          Totals: {
+            total_pay_order_count_realtime_for_roi2: { Value: 22 },
+            live_watch_ucount_for_roi2: { Value: 3100 },
+          },
+        },
+      },
+    });
+    expect(cardParsed.metrics).toMatchObject({
+      pay_orders: 22,
+      watch_count: 3100,
+    });
+  });
+
+  it('splits Compass extended core_data from verified primary core_data and ignores optional extended errors', () => {
+    expect(COMPASS_CORE_DATA_INDEXES).toContain('pay_ucnt');
+    expect(COMPASS_CORE_DATA_INDEXES).not.toContain('real_refund_amt');
+    expect(COMPASS_CORE_DATA_INDEXES).not.toContain('real_refund_amt_ratio');
+    expect(COMPASS_CORE_DATA_INDEXES).not.toContain('old_fans_pay_ucnt_ratio');
+    expect([...COMPASS_EXTENDED_CORE_DATA_INDEXES]).toEqual([
+      'real_refund_amt',
+      'real_refund_amt_ratio',
+      'old_fans_pay_ucnt_ratio',
+    ]);
+
+    const urls = buildCompassRefreshUrls(ROOM_ID);
+    expect(urls.coreUrl).toContain('pay_ucnt');
+    expect(urls.coreUrl).not.toContain('real_refund_amt');
+    expect(urls.extendedCoreUrl).toContain('real_refund_amt,real_refund_amt_ratio,old_fans_pay_ucnt_ratio');
+
+    // Primary core_data succeeds with exact pay_ucnt
+    const primarySnap = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'core_data',
+        url: urls.coreUrl,
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            pay_amt: 1980000,
+            core_data: [{ index_name: 'pay_ucnt', value: { unit: 'count', value: 18 } }],
+          },
+        },
+      },
+      55,
+    );
+    expect(primarySnap.metrics.pay_users).toBe(18);
+    expect(primarySnap.sources.payUsersSource).toBe('compass');
+    expect(primarySnap.lastError).toBeUndefined();
+
+    // Optional extended core_data returns an API error -> must NOT wipe pay_users or set lastError
+    const afterExtendedErr = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'core_data',
+        url: urls.extendedCoreUrl,
+        roomId: ROOM_ID,
+        data: { st: 10001, msg: 'invalid index_selected' },
+      },
+      55,
+    );
+    expect(afterExtendedErr.metrics.pay_users).toBe(18);
+    expect(afterExtendedErr.sources.payUsersSource).toBe('compass');
+    expect(afterExtendedErr.lastError).toBeUndefined();
   });
 });

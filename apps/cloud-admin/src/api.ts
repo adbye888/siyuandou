@@ -213,6 +213,7 @@ export const cloudAdminApi = {
     pushSections?: ConfigBundleSectionKey[];
     pushMode?: ConfigBundleImportMode;
     targetUserIds?: string[];
+    targetStoreId?: string;
   }) =>
     apiFetch<{
       ok: boolean;

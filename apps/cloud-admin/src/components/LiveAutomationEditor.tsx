@@ -3,8 +3,11 @@ import {
   createDefaultLiveAutomationConfig,
   DEFAULT_LIVE_DATA_ALERT_CONFIG,
   generateId,
+  LIVE_DATA_METRIC_GROUPS,
   LIVE_DATA_METRIC_META,
+  MAX_SECONDARY_METRICS,
   normalizeLiveAutomationConfig,
+  SECONDARY_METRIC_PRESETS,
   type AssistantStateBundle,
   type AutoCommentGroup,
   type CloudOnlineOperator,
@@ -44,15 +47,26 @@ export interface LiveAutomationEditorProps {
       successMessage?: string;
       pushModeOverride?: ConfigBundleImportMode;
       pushSectionsOverride?: ConfigBundleSectionKey[];
+      targetStoreId?: string;
       isDeletion?: boolean;
     },
   ) => Promise<boolean>;
   onNotify: (msg: string, err?: boolean) => void;
 }
 
-const METRIC_KEYS = Object.keys(LIVE_DATA_METRIC_META) as LiveDataMetricKey[];
 const INDEX_GRID_NUMBERS = Array.from({ length: 66 }, (_, i) => i + 1);
 const MAX_COMMENT_CHARS = 50;
+
+function isSameMetricList(
+  a: readonly LiveDataMetricKey[],
+  b: readonly LiveDataMetricKey[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 function safeClampInt(rawValue: string, min: number, max: number, fallback: number): number {
   const trimmed = rawValue.trim();
@@ -296,6 +310,7 @@ export function LiveAutomationEditor({
           pushImmediately: true,
           pushSectionsOverride: ['liveAutomation'],
           pushModeOverride: 'overwrite',
+          targetStoreId: state.activeStoreId,
           successMessage: `已保存「${activeStoreName}」中控自动化配置并立即下发`,
         });
       } else {
@@ -587,18 +602,70 @@ export function LiveAutomationEditor({
     );
   };
 
-  const handleChangeSecondaryMetric = (slotIndex: number, rawKey: string) => {
+  const selectedSecondaryMetrics = useMemo<LiveDataMetricKey[]>(() => {
+    const seen = new Set<LiveDataMetricKey>();
+    const result: LiveDataMetricKey[] = [];
+    for (const raw of config.dataPanel.secondaryMetrics || []) {
+      if (!raw || !(raw in LIVE_DATA_METRIC_META) || seen.has(raw)) continue;
+      seen.add(raw);
+      result.push(raw);
+      if (result.length >= MAX_SECONDARY_METRICS) break;
+    }
+    return result;
+  }, [config.dataPanel.secondaryMetrics]);
+
+  const handleToggleSecondaryMetric = (key: LiveDataMetricKey) => {
     updateConfig((prev) => {
-      const nextSlots = Array.from({ length: 6 }, (_, i) => prev.dataPanel.secondaryMetrics[i] ?? null);
-      nextSlots[slotIndex] = rawKey ? (rawKey as LiveDataMetricKey) : null;
+      const current: LiveDataMetricKey[] = [];
+      const seen = new Set<LiveDataMetricKey>();
+      for (const raw of prev.dataPanel.secondaryMetrics || []) {
+        if (!raw || !(raw in LIVE_DATA_METRIC_META) || seen.has(raw)) continue;
+        seen.add(raw);
+        current.push(raw);
+        if (current.length >= MAX_SECONDARY_METRICS) break;
+      }
+      const exists = current.includes(key);
+      if (exists) {
+        return {
+          ...prev,
+          dataPanel: {
+            ...prev.dataPanel,
+            secondaryMetrics: current.filter((k) => k !== key),
+          },
+        };
+      }
+      if (current.length >= MAX_SECONDARY_METRICS) return prev;
       return {
         ...prev,
         dataPanel: {
           ...prev.dataPanel,
-          secondaryMetrics: nextSlots,
+          secondaryMetrics: [...current, key],
         },
       };
     });
+  };
+
+  const handleMoveSecondaryMetricLeft = (idx: number) => {
+    if (idx <= 0 || idx >= selectedSecondaryMetrics.length) return;
+    const next = [...selectedSecondaryMetrics];
+    [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+    updateConfig((prev) => ({
+      ...prev,
+      dataPanel: {
+        ...prev.dataPanel,
+        secondaryMetrics: next,
+      },
+    }));
+  };
+
+  const handleApplySecondaryPreset = (keys: readonly LiveDataMetricKey[]) => {
+    updateConfig((prev) => ({
+      ...prev,
+      dataPanel: {
+        ...prev.dataPanel,
+        secondaryMetrics: [...keys],
+      },
+    }));
   };
 
   const totalCommentItems = config.commentGroups.reduce(
@@ -1595,10 +1662,14 @@ export function LiveAutomationEditor({
                     }))
                   }
                 >
-                  {METRIC_KEYS.map((key) => (
-                    <option key={key} value={key}>
-                      {LIVE_DATA_METRIC_META[key].label}
-                    </option>
+                  {LIVE_DATA_METRIC_GROUPS.map((group) => (
+                    <optgroup key={group.id} label={group.label}>
+                      {group.keys.map((key) => (
+                        <option key={key} value={key}>
+                          {LIVE_DATA_METRIC_META[key].label}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
                 </select>
               </label>
@@ -1659,26 +1730,182 @@ export function LiveAutomationEditor({
             </label>
 
             <div style={{ marginTop: 12 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>
-                2×3 副指标槽位预设（6 个位置可自由组合或留空）
+              <div
+                className="between"
+                style={{ flexWrap: 'wrap', gap: 8, marginBottom: 8 }}
+              >
+                <div className="row" style={{ gap: 8 }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    副指标自由组合（最多 {MAX_SECONDARY_METRICS} 项）
+                  </span>
+                  <span className="tag ok">
+                    已选 {selectedSecondaryMetrics.length} / {MAX_SECONDARY_METRICS} 项
+                  </span>
+                </div>
+                <div className="row wrap" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`chip ${
+                      isSameMetricList(selectedSecondaryMetrics, SECONDARY_METRIC_PRESETS.default6)
+                        ? 'active'
+                        : ''
+                    }`}
+                    onClick={() => handleApplySecondaryPreset(SECONDARY_METRIC_PRESETS.default6)}
+                  >
+                    默认6项
+                  </button>
+                  <button
+                    type="button"
+                    className={`chip ${
+                      isSameMetricList(
+                        selectedSecondaryMetrics,
+                        SECONDARY_METRIC_PRESETS.balanced12,
+                      )
+                        ? 'active'
+                        : ''
+                    }`}
+                    onClick={() => handleApplySecondaryPreset(SECONDARY_METRIC_PRESETS.balanced12)}
+                  >
+                    精选12项
+                  </button>
+                  <button
+                    type="button"
+                    className={`chip ${
+                      isSameMetricList(selectedSecondaryMetrics, SECONDARY_METRIC_PRESETS.full18)
+                        ? 'active'
+                        : ''
+                    }`}
+                    onClick={() => handleApplySecondaryPreset(SECONDARY_METRIC_PRESETS.full18)}
+                  >
+                    全量18项
+                  </button>
+                  <button
+                    type="button"
+                    className={`chip ${selectedSecondaryMetrics.length === 0 ? 'active' : ''}`}
+                    onClick={() => handleApplySecondaryPreset([])}
+                  >
+                    清空
+                  </button>
+                </div>
               </div>
-              <div className="grid-3">
-                {Array.from({ length: 6 }, (_, idx) => (
-                  <label key={idx} className="la-field">
-                    <span>副指标槽 #{idx + 1}</span>
-                    <select
-                      className="select"
-                      value={config.dataPanel.secondaryMetrics[idx] ?? ''}
-                      onChange={(e) => handleChangeSecondaryMetric(idx, e.target.value)}
-                    >
-                      <option value="">（留空）</option>
-                      {METRIC_KEYS.map((key) => (
-                        <option key={key} value={key}>
-                          {LIVE_DATA_METRIC_META[key].label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+
+              {selectedSecondaryMetrics.length > 0 ? (
+                <div
+                  className="chip-row"
+                  style={{
+                    marginBottom: 10,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    background: 'var(--surface-subtle)',
+                  }}
+                >
+                  {selectedSecondaryMetrics.map((key, idx) => {
+                    const meta = LIVE_DATA_METRIC_META[key];
+                    return (
+                      <span
+                        key={`selected-${key}`}
+                        className="chip active"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          cursor: 'default',
+                        }}
+                        title={
+                          idx < 6
+                            ? `第 ${idx + 1} 项：${meta.label}（折叠状态下常驻前 6 项）`
+                            : `第 ${idx + 1} 项：${meta.label}`
+                        }
+                      >
+                        <span>
+                          {idx + 1}. {meta.shortLabel}
+                        </span>
+                        {idx > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleMoveSecondaryMetricLeft(idx)}
+                            title="前移一位"
+                            aria-label={`前移 ${meta.label}`}
+                            style={{
+                              border: 'none',
+                              background: 'transparent',
+                              color: 'inherit',
+                              cursor: 'pointer',
+                              padding: '0 2px',
+                              fontSize: 12,
+                              lineHeight: 1,
+                            }}
+                          >
+                            ‹
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSecondaryMetric(key)}
+                          title="移除"
+                          aria-label={`移除 ${meta.label}`}
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            color: 'inherit',
+                            cursor: 'pointer',
+                            padding: '0 2px',
+                            fontSize: 12,
+                            lineHeight: 1,
+                          }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+                  当前未选择副指标，可点击下方分类标签或上方预设快速配置（前 6 项在侧边栏折叠时常驻展示）。
+                </div>
+              )}
+
+              <div className="col" style={{ gap: 8 }}>
+                {LIVE_DATA_METRIC_GROUPS.map((group) => (
+                  <div key={group.id} className="col" style={{ gap: 4 }}>
+                    <span className="muted" style={{ fontSize: 11.5, fontWeight: 600 }}>
+                      {group.label}
+                    </span>
+                    <div className="chip-row">
+                      {group.keys.map((key) => {
+                        const meta = LIVE_DATA_METRIC_META[key];
+                        const orderIdx = selectedSecondaryMetrics.indexOf(key);
+                        const isSelected = orderIdx >= 0;
+                        const isMaxReached =
+                          !isSelected &&
+                          selectedSecondaryMetrics.length >= MAX_SECONDARY_METRICS;
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            disabled={isMaxReached}
+                            className={`chip ${isSelected ? 'active' : ''}`}
+                            style={
+                              isMaxReached
+                                ? { opacity: 0.45, cursor: 'not-allowed' }
+                                : undefined
+                            }
+                            title={
+                              isMaxReached
+                                ? `最多选择 ${MAX_SECONDARY_METRICS} 项副指标`
+                                : meta.label
+                            }
+                            onClick={() => handleToggleSecondaryMetric(key)}
+                          >
+                            {isSelected ? `${orderIdx + 1}. ` : ''}
+                            {meta.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 ))}
               </div>
             </div>

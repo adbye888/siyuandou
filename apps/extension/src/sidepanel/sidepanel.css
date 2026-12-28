@@ -1807,11 +1807,198 @@ body {
   gap: 6px;
 }
 
-/* 2x3 Secondary Metric Grid */
+.zkb-metric-sec-head {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.zkb-metric-sec-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: #c4b5fd;
+}
+
+.zkb-metric-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.zkb-metric-preset-btn {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.28);
+  background: rgba(24, 26, 44, 0.85);
+  color: #cbd5e1;
+  font-size: 10px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.zkb-metric-preset-btn:hover {
+  border-color: rgba(196, 181, 253, 0.6);
+  color: #fff;
+}
+
+.zkb-metric-preset-btn.active {
+  border-color: rgba(167, 139, 250, 0.85);
+  background: rgba(124, 58, 237, 0.35);
+  color: #ede9fe;
+  font-weight: 600;
+}
+
+.zkb-metric-selected-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  background: rgba(22, 24, 42, 0.85);
+  border: 1px solid rgba(167, 139, 250, 0.16);
+  max-height: 92px;
+  overflow-y: auto;
+}
+
+.zkb-metric-selected-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px 2px 3px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.34);
+  background: rgba(124, 58, 237, 0.22);
+  color: #e9d5ff;
+  font-size: 10px;
+  line-height: 1.2;
+  max-width: 100%;
+}
+
+.zkb-metric-selected-chip.pinned {
+  border-color: rgba(196, 181, 253, 0.55);
+  background: rgba(124, 58, 237, 0.32);
+}
+
+.zkb-metric-selected-text {
+  white-space: nowrap;
+}
+
+.zkb-metric-selected-move,
+.zkb-metric-selected-rm {
+  border: none;
+  background: transparent;
+  color: #c4b5fd;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.zkb-metric-selected-move:hover,
+.zkb-metric-selected-rm:hover {
+  color: #fff;
+}
+
+.zkb-metric-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.zkb-metric-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.zkb-metric-group-title {
+  font-size: 10px;
+  font-weight: 600;
+  color: #94a3b8;
+  letter-spacing: 0.02em;
+}
+
+.zkb-metric-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.zkb-metric-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(23, 25, 43, 0.9);
+  color: #cbd5e1;
+  font-size: 10.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  max-width: 100%;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.zkb-metric-chip:hover:not(:disabled) {
+  border-color: rgba(167, 139, 250, 0.55);
+  color: #f8fafc;
+}
+
+.zkb-metric-chip.selected {
+  border-color: rgba(167, 139, 250, 0.85);
+  background: rgba(124, 58, 237, 0.32);
+  color: #f5f3ff;
+  font-weight: 600;
+}
+
+.zkb-metric-chip:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.zkb-metric-order-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: rgba(167, 139, 250, 0.9);
+  color: #111220;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.zkb-metric-live-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #34d399;
+  flex-shrink: 0;
+}
+
+/* Customizable 0–18 Secondary Metric Grid */
+.zkb-sec-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
 .zkb-sec-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+}
+
+.zkb-sec-grid.dense {
+  gap: 5px;
 }
 
 .zkb-sec-tile {
@@ -1826,6 +2013,12 @@ body {
   min-width: 0;
   text-align: left;
   color: inherit;
+}
+
+.zkb-sec-grid.dense .zkb-sec-tile {
+  padding: 5px 6px;
+  gap: 2px;
+  border-radius: 8px;
 }
 
 .zkb-sec-tile:hover {
@@ -1860,10 +2053,52 @@ body {
   width: 100%;
 }
 
+.zkb-sec-grid.dense .zkb-sec-val {
+  font-size: 12px;
+}
+
 .zkb-sec-tile.empty .zkb-sec-val {
   font-size: 11px;
   color: #a78bfa;
   font-weight: 600;
+}
+
+.zkb-sec-empty-hint {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px dashed rgba(167, 139, 250, 0.35);
+  background: rgba(24, 26, 44, 0.55);
+  color: #c4b5fd;
+  font-size: 11px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.zkb-sec-empty-hint:hover {
+  border-color: rgba(196, 181, 253, 0.65);
+  background: rgba(124, 58, 237, 0.16);
+}
+
+.zkb-sec-toggle-bar {
+  width: 100%;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(167, 139, 250, 0.22);
+  background: rgba(24, 26, 44, 0.72);
+  color: #c4b5fd;
+  font-size: 10.5px;
+  font-weight: 500;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.zkb-sec-toggle-bar:hover {
+  border-color: rgba(196, 181, 253, 0.52);
+  background: rgba(124, 58, 237, 0.2);
+  color: #ede9fe;
 }
 
 /* Sparkline Card */

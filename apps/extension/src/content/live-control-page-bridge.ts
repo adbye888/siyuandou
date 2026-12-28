@@ -452,6 +452,35 @@ export function urlContainsCapturedActivityId(
   }
 }
 
+const VOLATILE_SIGNATURE_QUERY_PARAMS = new Set([
+  'a_bogus',
+  'x-bogus',
+  'x_bogus',
+  'mstoken',
+  'verifyfp',
+  'fp',
+  '_signature',
+  's_v_web_id',
+]);
+
+export function stripVolatileSignatureQueryParams(
+  urlStr: string,
+  baseOrigin = 'https://fxg.jinritemai.com',
+): string {
+  try {
+    const isAbsolute = /^https?:\/\//i.test(urlStr);
+    const parsed = new URL(urlStr, baseOrigin);
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (VOLATILE_SIGNATURE_QUERY_PARAMS.has(key.toLowerCase())) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    return isAbsolute ? parsed.toString() : `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return urlStr;
+  }
+}
+
 export function buildCapturedWriteTemplate(
   method: string,
   urlStr: string,
@@ -474,16 +503,38 @@ export function buildCapturedWriteTemplate(
   }
   const clonedBody = cloneJsonValueSafe(parsedBody);
   if (!clonedBody) return null;
+  const cleanUrl = stripVolatileSignatureQueryParams(urlStr, baseOrigin);
 
   return {
     action,
-    url: urlStr,
+    url: cleanUrl,
     contentType: contentType || 'application/json',
     bodyTemplate: clonedBody,
     activityIdField: detected.field,
     isArrayField: detected.isArray,
     capturedAt: Date.now(),
   };
+}
+
+export function buildCapturedReplayBody(
+  template: CapturedWriteTemplate,
+  activityId: string,
+  meta: { ompActivityId: string; productId: string },
+): Record<string, unknown> | null {
+  const nextBody = cloneJsonValueSafe(template.bodyTemplate);
+  if (!nextBody) return null;
+  nextBody[template.activityIdField] = template.isArrayField ? [activityId] : activityId;
+  if ('omp_activity_id' in nextBody) {
+    nextBody.omp_activity_id = meta.ompActivityId || '0';
+  }
+  if ('product_id' in nextBody) {
+    if (meta.productId) {
+      nextBody.product_id = meta.productId;
+    } else {
+      delete nextBody.product_id;
+    }
+  }
+  return nextBody;
 }
 
 export function evaluateLuckyBagExecResponse(
@@ -1128,30 +1179,28 @@ export function buildLuckyBagCreatePayloadFromRaw(
 
     const template = capturedWriteTemplates.get(action);
     if (template) {
-      const nextBody = cloneJsonSafe(template.bodyTemplate);
+      const nextBody = buildCapturedReplayBody(template, activityId, getCachedDrawMeta(activityId));
       if (nextBody) {
-        nextBody[template.activityIdField] = template.isArrayField ? [activityId] : activityId;
         const posted = await postDrawEndpoint(
           template.url,
           nextBody,
           template.contentType || 'application/json',
         );
-        if (posted.networkError) {
-          return {
-            ok: false,
-            fallbackRequired: action === 'launch',
-            message: posted.networkError,
-          };
+        if (!posted.networkError) {
+          const evaluated = evaluateLuckyBagExecResponse(posted.ok, posted.status, posted.json);
+          if (evaluated.ok) {
+            if (action === 'delete') {
+              rawDrawCache.delete(activityId);
+              drawDetailCache.delete(activityId);
+            }
+            return action === 'launch'
+              ? evaluated
+              : { ok: evaluated.ok, fallbackRequired: false, message: evaluated.message };
+          }
         }
-        const evaluated = evaluateLuckyBagExecResponse(posted.ok, posted.status, posted.json);
-        if (evaluated.ok && action === 'delete') {
-          rawDrawCache.delete(activityId);
-          drawDetailCache.delete(activityId);
-        }
-        return action === 'launch'
-          ? evaluated
-          : { ok: evaluated.ok, fallbackRequired: false, message: evaluated.message };
       }
+      // Captured template replay failed (HTTP/network/non-zero code): evict and fall through to built-in endpoint.
+      capturedWriteTemplates.delete(action);
     }
 
     if (action === 'copy') {

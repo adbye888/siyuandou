@@ -1,7 +1,10 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_LIVE_DATA_ALERT_CONFIG,
+  LIVE_DATA_METRIC_GROUPS,
   LIVE_DATA_METRIC_META,
+  MAX_SECONDARY_METRICS,
+  SECONDARY_METRIC_PRESETS,
   formatLiveDataMetricValue,
   type LiveAggregatedScreenData,
   type LiveConsoleProductItem,
@@ -29,16 +32,56 @@ export interface LiveDataPanelProps {
 
 type DetailTabKey = LiveDataPanelDefaults['defaultDetailTab'];
 
-const ALL_METRIC_KEYS = Object.keys(LIVE_DATA_METRIC_META) as LiveDataMetricKey[];
+const METRICS_EXPANDED_STORAGE_KEY = 'jjzl_sp_metrics_expanded_v1';
 
-const DEFAULT_SECONDARY_SLOTS: Array<LiveDataMetricKey | null> = [
-  'avg_watch_duration',
-  'new_fans',
-  'pay_users',
-  'gpm',
-  'qc_cost',
-  'qc_roi_1h',
-];
+interface AlertDraftState {
+  minRoi1h: string;
+  minOnlineUsers: string;
+  minLuckyBagRemaining: string;
+  maxQcCostYuan: string;
+}
+
+function buildCommittedAlertConfig(
+  draft: AlertDraftState,
+  base: LiveDataAlertConfig,
+  patch?: Partial<LiveDataAlertConfig>,
+): LiveDataAlertConfig {
+  const parseNonNeg = (raw: string, fallback: number, decimals = 0) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n < 0) return fallback;
+    return decimals > 0 ? Number(n.toFixed(decimals)) : Math.round(n);
+  };
+  return {
+    ...base,
+    minRoi1h: Math.min(100, parseNonNeg(draft.minRoi1h, base.minRoi1h, 2)),
+    minOnlineUsers: Math.min(
+      100000,
+      parseNonNeg(draft.minOnlineUsers, base.minOnlineUsers, 0),
+    ),
+    minLuckyBagRemaining: Math.min(
+      500,
+      parseNonNeg(draft.minLuckyBagRemaining, base.minLuckyBagRemaining, 0),
+    ),
+    maxQcCostYuan: Math.min(
+      1000000,
+      parseNonNeg(draft.maxQcCostYuan, base.maxQcCostYuan, 2),
+    ),
+    ...(patch || {}),
+  };
+}
+
+function isSameMetricList(
+  a: readonly LiveDataMetricKey[],
+  b: readonly LiveDataMetricKey[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 const FALLBACK_CHANNEL_COLORS = [
   '#8b5cf6',
@@ -640,6 +683,16 @@ export function LiveDataPanel({
 }: LiveDataPanelProps) {
   const [selectorOpen, setSelectorOpen] = useState(false);
   const [alertEditorOpen, setAlertEditorOpen] = useState(false);
+  const [metricsExpanded, setMetricsExpanded] = useState<boolean>(() => {
+    try {
+      const raw = window.localStorage.getItem(METRICS_EXPANDED_STORAGE_KEY);
+      if (raw === '0' || raw === 'false') return false;
+      if (raw === '1' || raw === 'true') return true;
+    } catch {
+      // ignore storage errors
+    }
+    return true;
+  });
   const [chartMode, setChartMode] = useState<TrendChartMode>('online');
   const [channelSortBy, setChannelSortBy] = useState<'traffic' | 'gmv'>('traffic');
   const [detailTab, setDetailTab] = useState<DetailTabKey>(config.defaultDetailTab || 'traffic');
@@ -656,7 +709,7 @@ export function LiveDataPanel({
     [config.alerts],
   );
 
-  const [alertDraft, setAlertDraft] = useState({
+  const [alertDraft, setAlertDraft] = useState<AlertDraftState>({
     minRoi1h: String(alertConfig.minRoi1h),
     minOnlineUsers: String(alertConfig.minOnlineUsers),
     minLuckyBagRemaining: String(alertConfig.minLuckyBagRemaining),
@@ -680,36 +733,14 @@ export function LiveDataPanel({
 
   const commitAlertPatch = (patch: Partial<LiveDataAlertConfig>) => {
     onUpdateDataPanelConfig({
-      alerts: {
-        ...alertConfig,
-        ...patch,
-      },
+      alerts: buildCommittedAlertConfig(alertDraft, alertConfig, patch),
     });
   };
 
   const commitAlertDraftNumbers = () => {
-    const parseNonNeg = (raw: string, fallback: number, decimals = 0) => {
-      const n = Number(raw);
-      if (!Number.isFinite(n) || n < 0) return fallback;
-      return decimals > 0 ? Number(n.toFixed(decimals)) : Math.round(n);
-    };
-    const next: LiveDataAlertConfig = {
-      ...alertConfig,
-      minRoi1h: Math.min(100, parseNonNeg(alertDraft.minRoi1h, alertConfig.minRoi1h, 2)),
-      minOnlineUsers: Math.min(
-        100000,
-        parseNonNeg(alertDraft.minOnlineUsers, alertConfig.minOnlineUsers, 0),
-      ),
-      minLuckyBagRemaining: Math.min(
-        500,
-        parseNonNeg(alertDraft.minLuckyBagRemaining, alertConfig.minLuckyBagRemaining, 0),
-      ),
-      maxQcCostYuan: Math.min(
-        1000000,
-        parseNonNeg(alertDraft.maxQcCostYuan, alertConfig.maxQcCostYuan, 2),
-      ),
-    };
-    onUpdateDataPanelConfig({ alerts: next });
+    onUpdateDataPanelConfig({
+      alerts: buildCommittedAlertConfig(alertDraft, alertConfig),
+    });
   };
 
   const hasActiveAlertRule =
@@ -795,14 +826,35 @@ export function LiveDataPanel({
     }
     setProductDelta5m(nextDeltas);
   }, [products, effectiveRoomId]);
-  const secondarySlots = useMemo<Array<LiveDataMetricKey | null>>(
-    () =>
-      Array.from({ length: 6 }, (_, idx) => {
-        const raw = config.secondaryMetrics?.[idx];
-        return raw && raw in LIVE_DATA_METRIC_META ? raw : null;
-      }),
-    [config.secondaryMetrics],
-  );
+  const selectedSecondaryMetrics = useMemo<LiveDataMetricKey[]>(() => {
+    const seen = new Set<LiveDataMetricKey>();
+    const result: LiveDataMetricKey[] = [];
+    for (const raw of config.secondaryMetrics || []) {
+      if (!raw || !(raw in LIVE_DATA_METRIC_META) || seen.has(raw)) continue;
+      seen.add(raw);
+      result.push(raw);
+      if (result.length >= MAX_SECONDARY_METRICS) break;
+    }
+    return result;
+  }, [config.secondaryMetrics]);
+
+  const canCollapseMetrics = selectedSecondaryMetrics.length > 6;
+  const visibleSecondaryMetrics =
+    canCollapseMetrics && !metricsExpanded
+      ? selectedSecondaryMetrics.slice(0, 6)
+      : selectedSecondaryMetrics;
+
+  const handleToggleMetricsExpanded = () => {
+    setMetricsExpanded((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(METRICS_EXPANDED_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   const primaryKey: LiveDataMetricKey =
     config.primaryMetric in LIVE_DATA_METRIC_META ? config.primaryMetric : 'gmv';
@@ -825,10 +877,28 @@ export function LiveDataPanel({
     setDetailTab(next);
   };
 
-  const handleSecondarySlotChange = (slotIdx: number, rawValue: string) => {
-    const nextSlots = [...secondarySlots];
-    nextSlots[slotIdx] = rawValue ? (rawValue as LiveDataMetricKey) : null;
-    onUpdateDataPanelConfig({ secondaryMetrics: nextSlots });
+  const handleToggleSecondaryMetric = (key: LiveDataMetricKey) => {
+    const existsIdx = selectedSecondaryMetrics.indexOf(key);
+    if (existsIdx >= 0) {
+      const next = selectedSecondaryMetrics.filter((k) => k !== key);
+      onUpdateDataPanelConfig({ secondaryMetrics: next });
+      return;
+    }
+    if (selectedSecondaryMetrics.length >= MAX_SECONDARY_METRICS) return;
+    onUpdateDataPanelConfig({
+      secondaryMetrics: [...selectedSecondaryMetrics, key],
+    });
+  };
+
+  const handleMoveSecondaryMetricLeft = (idx: number) => {
+    if (idx <= 0 || idx >= selectedSecondaryMetrics.length) return;
+    const next = [...selectedSecondaryMetrics];
+    [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+    onUpdateDataPanelConfig({ secondaryMetrics: next });
+  };
+
+  const handleApplySecondaryPreset = (keys: readonly LiveDataMetricKey[]) => {
+    onUpdateDataPanelConfig({ secondaryMetrics: [...keys] });
   };
 
   const toggleChannelExpand = (channelKey: string, defaultExpanded: boolean) => {
@@ -1086,31 +1156,151 @@ export function LiveDataPanel({
                   })
                 }
               >
-                {ALL_METRIC_KEYS.map((key) => (
-                  <option key={key} value={key}>
-                    {LIVE_DATA_METRIC_META[key].label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="zkb-metric-selector-grid">
-              {secondarySlots.map((slotKey, idx) => (
-                <div key={idx} className="zkb-metric-slot-editor">
-                  <label htmlFor={`zkb-sec-metric-${idx}`}>副指标 {idx + 1}</label>
-                  <select
-                    id={`zkb-sec-metric-${idx}`}
-                    className="zkb-select"
-                    value={slotKey || ''}
-                    onChange={(e) => handleSecondarySlotChange(idx, e.target.value)}
-                  >
-                    <option value="">（留空）</option>
-                    {ALL_METRIC_KEYS.map((key) => (
+                {LIVE_DATA_METRIC_GROUPS.map((group) => (
+                  <optgroup key={group.id} label={group.label}>
+                    {group.keys.map((key) => (
                       <option key={key} value={key}>
                         {LIVE_DATA_METRIC_META[key].label}
                       </option>
                     ))}
-                  </select>
+                  </optgroup>
+                ))}
+              </select>
+            </div>
+
+            <div className="zkb-metric-sec-head">
+              <span className="zkb-metric-sec-count zkb-tabular">
+                副指标（已选 {selectedSecondaryMetrics.length} / {MAX_SECONDARY_METRICS} 项）
+              </span>
+              <div className="zkb-metric-presets">
+                <button
+                  type="button"
+                  className={`zkb-metric-preset-btn ${
+                    isSameMetricList(selectedSecondaryMetrics, SECONDARY_METRIC_PRESETS.default6)
+                      ? 'active'
+                      : ''
+                  }`}
+                  onClick={() => handleApplySecondaryPreset(SECONDARY_METRIC_PRESETS.default6)}
+                >
+                  默认6项
+                </button>
+                <button
+                  type="button"
+                  className={`zkb-metric-preset-btn ${
+                    isSameMetricList(selectedSecondaryMetrics, SECONDARY_METRIC_PRESETS.balanced12)
+                      ? 'active'
+                      : ''
+                  }`}
+                  onClick={() => handleApplySecondaryPreset(SECONDARY_METRIC_PRESETS.balanced12)}
+                >
+                  精选12项
+                </button>
+                <button
+                  type="button"
+                  className={`zkb-metric-preset-btn ${
+                    isSameMetricList(selectedSecondaryMetrics, SECONDARY_METRIC_PRESETS.full18)
+                      ? 'active'
+                      : ''
+                  }`}
+                  onClick={() => handleApplySecondaryPreset(SECONDARY_METRIC_PRESETS.full18)}
+                >
+                  全量18项
+                </button>
+                <button
+                  type="button"
+                  className={`zkb-metric-preset-btn ${
+                    selectedSecondaryMetrics.length === 0 ? 'active' : ''
+                  }`}
+                  onClick={() => handleApplySecondaryPreset([])}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+
+            {selectedSecondaryMetrics.length > 0 && (
+              <div className="zkb-metric-selected-strip" aria-label="已选副指标顺序">
+                {selectedSecondaryMetrics.map((key, idx) => {
+                  const meta = LIVE_DATA_METRIC_META[key];
+                  return (
+                    <span
+                      key={`sel-${key}`}
+                      className={`zkb-metric-selected-chip ${idx < 6 ? 'pinned' : ''}`}
+                      title={
+                        idx < 6
+                          ? `第 ${idx + 1} 项：${meta.label}（折叠时常驻前 6 项）`
+                          : `第 ${idx + 1} 项：${meta.label}`
+                      }
+                    >
+                      <span className="zkb-metric-order-badge zkb-tabular">{idx + 1}</span>
+                      <span className="zkb-metric-selected-text">{meta.shortLabel}</span>
+                      {idx > 0 && (
+                        <button
+                          type="button"
+                          className="zkb-metric-selected-move"
+                          aria-label={`前移 ${meta.label}`}
+                          title="前移一位"
+                          onClick={() => handleMoveSecondaryMetricLeft(idx)}
+                        >
+                          ‹
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="zkb-metric-selected-rm"
+                        aria-label={`移除 ${meta.label}`}
+                        title="移除"
+                        onClick={() => handleToggleSecondaryMetric(key)}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="zkb-metric-groups">
+              {LIVE_DATA_METRIC_GROUPS.map((group) => (
+                <div key={group.id} className="zkb-metric-group">
+                  <div className="zkb-metric-group-title">{group.label}</div>
+                  <div className="zkb-metric-chip-grid">
+                    {group.keys.map((key) => {
+                      const meta = LIVE_DATA_METRIC_META[key];
+                      const orderIdx = selectedSecondaryMetrics.indexOf(key);
+                      const isSelected = orderIdx >= 0;
+                      const isMaxReached =
+                        !isSelected && selectedSecondaryMetrics.length >= MAX_SECONDARY_METRICS;
+                      const hasLiveValue = data?.metrics[key] !== undefined;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          disabled={isMaxReached}
+                          className={`zkb-metric-chip ${isSelected ? 'selected' : ''}`}
+                          title={
+                            isMaxReached
+                              ? `最多选择 ${MAX_SECONDARY_METRICS} 项副指标`
+                              : `${meta.label}${hasLiveValue ? '（已有实时数据）' : ''}`
+                          }
+                          onClick={() => handleToggleSecondaryMetric(key)}
+                        >
+                          {isSelected && (
+                            <span className="zkb-metric-order-badge zkb-tabular">
+                              {orderIdx + 1}
+                            </span>
+                          )}
+                          <span className="zkb-ellipsis">{meta.shortLabel}</span>
+                          {hasLiveValue && (
+                            <span
+                              className="zkb-metric-live-dot"
+                              aria-hidden="true"
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               ))}
             </div>
@@ -1122,11 +1312,11 @@ export function LiveDataPanel({
                 onClick={() =>
                   onUpdateDataPanelConfig({
                     primaryMetric: 'gmv',
-                    secondaryMetrics: [...DEFAULT_SECONDARY_SLOTS],
+                    secondaryMetrics: [...SECONDARY_METRIC_PRESETS.default6],
                   })
                 }
               >
-                恢复默认指标
+                恢复默认
               </button>
               <button
                 type="button"
@@ -1297,43 +1487,55 @@ export function LiveDataPanel({
         </div>
       )}
 
-      {/* 2x3 Secondary Metric Grid */}
-      <div className="zkb-sec-grid">
-        {secondarySlots.map((slotKey, idx) => {
-          if (!slotKey) {
-            return (
-              <button
-                key={`empty-${idx}`}
-                type="button"
-                className="zkb-sec-tile empty"
-                onClick={() => setSelectorOpen(true)}
-                title="点击配置副指标"
-              >
-                <span className="zkb-sec-label">副指标 {idx + 1}</span>
-                <strong className="zkb-sec-val">+ 设置</strong>
-              </button>
-            );
-          }
-          const meta = LIVE_DATA_METRIC_META[slotKey];
-          const valText = formatLiveDataMetricValue(slotKey, data?.metrics[slotKey]);
-          return (
-            <div key={`${slotKey}-${idx}`} className="zkb-sec-tile" title={meta.label}>
-              <span className="zkb-sec-label">
-                <span className="zkb-ellipsis">{meta.shortLabel}</span>
-                {slotKey === 'pay_users' && isPayUsersEstimated && (
-                  <span
-                    className="zkb-est-tag"
-                    title="由千川观看人数×观转率反算，挂罗盘大屏可获取实值"
-                  >
-                    估
+      {/* Customizable 0–18 Secondary Metric Grid */}
+      {selectedSecondaryMetrics.length === 0 ? (
+        <button
+          type="button"
+          className="zkb-sec-empty-hint"
+          onClick={() => setSelectorOpen(true)}
+        >
+          未选择副指标，点右上角「选择指标」自定义最多 {MAX_SECONDARY_METRICS} 项
+        </button>
+      ) : (
+        <div className="zkb-sec-section">
+          <div
+            className={`zkb-sec-grid ${visibleSecondaryMetrics.length > 6 ? 'dense' : ''}`}
+          >
+            {visibleSecondaryMetrics.map((slotKey) => {
+              const meta = LIVE_DATA_METRIC_META[slotKey];
+              const valText = formatLiveDataMetricValue(slotKey, data?.metrics[slotKey]);
+              return (
+                <div key={slotKey} className="zkb-sec-tile" title={meta.label}>
+                  <span className="zkb-sec-label">
+                    <span className="zkb-ellipsis">{meta.shortLabel}</span>
+                    {slotKey === 'pay_users' && isPayUsersEstimated && (
+                      <span
+                        className="zkb-est-tag"
+                        title="由千川观看人数×观转率反算，挂罗盘大屏可获取实值"
+                      >
+                        估
+                      </span>
+                    )}
                   </span>
-                )}
-              </span>
-              <strong className="zkb-sec-val zkb-tabular">{valText}</strong>
-            </div>
-          );
-        })}
-      </div>
+                  <strong className="zkb-sec-val zkb-tabular">{valText}</strong>
+                </div>
+              );
+            })}
+          </div>
+          {canCollapseMetrics && (
+            <button
+              type="button"
+              className="zkb-sec-toggle-bar"
+              aria-expanded={metricsExpanded}
+              onClick={handleToggleMetricsExpanded}
+            >
+              {metricsExpanded
+                ? `收起（当前显示全部 ${selectedSecondaryMetrics.length} 项）▴`
+                : `展开其余 ${selectedSecondaryMetrics.length - 6} 项（共 ${selectedSecondaryMetrics.length} 项）▾`}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Trend Chart (Online Users / 5m Qianchuan ROI & PayAmt) */}
       {chartMode === 'online' ? (
@@ -1381,7 +1583,9 @@ export function LiveDataPanel({
               <div className="zkb-connect-banner">
                 <span>
                   {channelSource === 'qianchuan_primary'
-                    ? '当前为千川一级渠道降级视图，挂罗盘大屏可看二级细分'
+                    ? data?.sources.compassTabOpen
+                      ? '已连罗盘 · 当前展示千川一级渠道，在罗盘页切到「流量」模块后自动升级二级细分'
+                      : '当前为千川一级渠道降级视图，挂罗盘大屏可看二级细分'
                     : '尚未连接罗盘大屏或千川渠道数据'}
                 </span>
                 <button
@@ -1389,7 +1593,9 @@ export function LiveDataPanel({
                   className="zkb-btn xs accent"
                   onClick={() => onOpenScreen('compass')}
                 >
-                  挂罗盘大屏
+                  {channelSource === 'qianchuan_primary' && data?.sources.compassTabOpen
+                    ? '查看罗盘页'
+                    : '挂罗盘大屏'}
                 </button>
               </div>
             )}

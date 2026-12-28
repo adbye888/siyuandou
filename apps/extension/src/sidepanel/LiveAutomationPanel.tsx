@@ -728,6 +728,16 @@ export function LiveAutomationPanel({
     () => new Set(snap?.autoLuckyBag.inFlightActivityIds ?? []),
     [snap?.autoLuckyBag.inFlightActivityIds],
   );
+  const effectiveActiveBagCount = useMemo(() => {
+    const ids = new Set<string>();
+    for (const act of runningActivities) {
+      if (act.activityId) ids.add(act.activityId);
+    }
+    for (const id of inFlightBagIds) {
+      if (id) ids.add(id);
+    }
+    return ids.size;
+  }, [runningActivities, inFlightBagIds]);
   const bagSnapshotBaseTs = snap?.autoLuckyBag.lastPollAt || snap?.updatedAt || nowMs;
   const bagElapsedSec = Math.max(0, Math.floor((nowMs - bagSnapshotBaseTs) / 1000));
 
@@ -2190,9 +2200,17 @@ export function LiveAutomationPanel({
                   <div className="zkb-bag-list">
                     {templateGroups.map((group) => {
                       const checked = selectedBagSet.has(group.templateKey);
-                      const isInFlight = group.pendingActivityIds.some((id) =>
+                      const nextAvailableId = group.pendingActivityIds.find(
+                        (id) => !inFlightBagIds.has(id),
+                      );
+                      const groupHasInFlight = group.pendingActivityIds.some((id) =>
                         inFlightBagIds.has(id),
                       );
+                      const allPendingInFlight =
+                        group.pendingActivityIds.length > 0 && !nextAvailableId;
+                      const showLaunchingState =
+                        allPendingInFlight ||
+                        (groupHasInFlight && effectiveActiveBagCount >= 2);
                       const nearestCountdown =
                         group.nearestCountdownSec !== undefined
                           ? Math.max(0, Math.round(group.nearestCountdownSec) - bagElapsedSec)
@@ -2291,19 +2309,18 @@ export function LiveAutomationPanel({
                               className="zkb-btn xs primary"
                               disabled={
                                 group.remainingCount === 0 ||
-                                isInFlight ||
-                                runningActivities.length >= 2
+                                allPendingInFlight ||
+                                effectiveActiveBagCount >= 2
                               }
                               onClick={() =>
                                 void onDispatchCmd({
                                   type: 'start_lucky_bag_now',
                                   templateKey: group.templateKey,
-                                  activityId:
-                                    group.pendingActivityIds[0] || group.sampleActivityId,
+                                  ...(nextAvailableId ? { activityId: nextAvailableId } : {}),
                                 })
                               }
                             >
-                              {isInFlight ? '发放中...' : '开始发放'}
+                              {showLaunchingState ? '发放中...' : '开始发放'}
                             </button>
                           </div>
                         </div>

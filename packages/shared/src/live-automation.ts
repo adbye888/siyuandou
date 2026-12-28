@@ -15,6 +15,8 @@ import type {
   LuckyBagTemplateGroup,
 } from './types.js';
 
+export const MAX_SECONDARY_METRICS = 18;
+
 export const LIVE_DATA_METRIC_META: Record<
   LiveDataMetricKey,
   {
@@ -43,6 +45,107 @@ export const LIVE_DATA_METRIC_META: Record<
   avg_order_value: { label: '客单价', shortLabel: '客单价', format: 'currency' },
   old_fans_pay_ratio: { label: '老粉成交占比', shortLabel: '老粉占比', format: 'percent' },
   coupon_pay_amt: { label: '消费券引导成交', shortLabel: '消费券', format: 'currency' },
+  exposure_count: { label: '直播间曝光次数', shortLabel: '曝光次数', format: 'integer' },
+  watch_count: { label: '累计观看人次', shortLabel: '观看人次', format: 'integer' },
+  product_click_count: { label: '商品点击次数', shortLabel: '商品点击', format: 'integer' },
+  watch_click_rate: { label: '观看商品点击率', shortLabel: '看点率', format: 'percent' },
+  pay_orders: { label: '成交订单数', shortLabel: '成交单数', format: 'integer' },
+};
+
+export interface LiveDataMetricGroup {
+  id: 'core_sales' | 'traffic_conversion' | 'qianchuan' | 'refund_audience';
+  label: string;
+  keys: LiveDataMetricKey[];
+}
+
+export const LIVE_DATA_METRIC_GROUPS: readonly LiveDataMetricGroup[] = [
+  {
+    id: 'core_sales',
+    label: '核心成交',
+    keys: [
+      'gmv',
+      'user_pay_amt',
+      'pay_users',
+      'pay_orders',
+      'pay_items',
+      'avg_order_value',
+      'gpm',
+      'coupon_pay_amt',
+    ],
+  },
+  {
+    id: 'traffic_conversion',
+    label: '流量转化',
+    keys: [
+      'online_users',
+      'exposure_count',
+      'exposure_watch_rate',
+      'watch_count',
+      'avg_watch_duration',
+      'product_click_count',
+      'watch_click_rate',
+      'click_pay_rate',
+      'watch_pay_rate',
+    ],
+  },
+  {
+    id: 'qianchuan',
+    label: '千川投放',
+    keys: ['qc_cost', 'qc_roi_1h', 'qc_pay_amt_1h', 'qc_order_cost'],
+  },
+  {
+    id: 'refund_audience',
+    label: '退款与客群',
+    keys: ['new_fans', 'old_fans_pay_ratio', 'refund_amt', 'refund_rate'],
+  },
+];
+
+export const SECONDARY_METRIC_PRESETS: Record<
+  'default6' | 'balanced12' | 'full18',
+  readonly LiveDataMetricKey[]
+> = {
+  default6: [
+    'avg_watch_duration',
+    'new_fans',
+    'pay_users',
+    'gpm',
+    'qc_cost',
+    'qc_roi_1h',
+  ],
+  balanced12: [
+    'avg_watch_duration',
+    'new_fans',
+    'pay_users',
+    'gpm',
+    'qc_cost',
+    'qc_roi_1h',
+    'online_users',
+    'watch_pay_rate',
+    'click_pay_rate',
+    'exposure_watch_rate',
+    'qc_pay_amt_1h',
+    'avg_order_value',
+  ],
+  full18: [
+    'avg_watch_duration',
+    'new_fans',
+    'pay_users',
+    'pay_orders',
+    'gpm',
+    'online_users',
+    'exposure_count',
+    'exposure_watch_rate',
+    'watch_count',
+    'product_click_count',
+    'watch_click_rate',
+    'click_pay_rate',
+    'watch_pay_rate',
+    'qc_cost',
+    'qc_roi_1h',
+    'qc_pay_amt_1h',
+    'qc_order_cost',
+    'avg_order_value',
+  ],
 };
 
 const VALID_METRIC_KEYS = new Set<string>(Object.keys(LIVE_DATA_METRIC_META));
@@ -213,14 +316,32 @@ export function normalizeLiveAutomationConfig(
   if (!raw || typeof raw !== 'object') return defaults;
 
   const rawData = raw.dataPanel;
-  const secondarySource = Array.isArray(rawData?.secondaryMetrics)
-    ? rawData.secondaryMetrics
-    : defaults.dataPanel.secondaryMetrics;
-  const secondaryMetrics: Array<LiveDataMetricKey | null> = Array.from({ length: 6 }, (_, i) => {
-    const candidate = secondarySource[i];
-    if (candidate === null || candidate === undefined) return null;
-    return isMetricKey(candidate) ? candidate : null;
-  });
+  let secondaryMetrics: Array<LiveDataMetricKey | null>;
+  if (!Array.isArray(rawData?.secondaryMetrics)) {
+    secondaryMetrics = [...defaults.dataPanel.secondaryMetrics];
+  } else {
+    const rawList = rawData.secondaryMetrics;
+    const preserveNullSlots = rawList.length <= 6 && rawList.some((entry) => entry === null);
+    const seen = new Set<LiveDataMetricKey>();
+    secondaryMetrics = [];
+    for (const candidate of rawList) {
+      if (secondaryMetrics.length >= MAX_SECONDARY_METRICS) break;
+      if (candidate === null) {
+        if (preserveNullSlots) secondaryMetrics.push(null);
+        continue;
+      }
+      if (isMetricKey(candidate)) {
+        if (seen.has(candidate)) {
+          if (preserveNullSlots) secondaryMetrics.push(null);
+          continue;
+        }
+        seen.add(candidate);
+        secondaryMetrics.push(candidate);
+      } else if (preserveNullSlots) {
+        secondaryMetrics.push(null);
+      }
+    }
+  }
   const qianchuanAavid =
     typeof rawData?.qianchuanAavid === 'string' && rawData.qianchuanAavid.trim()
       ? rawData.qianchuanAavid.trim()
