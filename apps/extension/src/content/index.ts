@@ -358,6 +358,9 @@ async function handleLiveAutoRoomChange(nextRoomId: string): Promise<void> {
 async function handleLiveAutoCommand(
   cmd: LiveAutoCommand,
 ): Promise<{ ok: boolean; snapshot?: LiveAutoUiSnapshot; error?: string }> {
+  if (liveAutoStoreLoading) {
+    return { ok: false, error: '正在切换店铺运行态，请稍候重试' };
+  }
   if (
     activePageMode !== 'live_control' ||
     !autoCommentController ||

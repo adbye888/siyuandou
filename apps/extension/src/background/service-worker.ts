@@ -116,6 +116,7 @@ import {
   LiveDataAggregator,
   buildLiveDataScreenUrl,
   preserveLocalAutomationOnCloudConfig,
+  resolveCloudLiveAutomationTargetStoreIds,
   type CompassBridgePayload,
   type QianchuanBridgePayload,
 } from './live-data-aggregator.js';
@@ -179,9 +180,8 @@ async function refreshLiveDataTier2ForRoom(
       liveDataAggregator.getDetectedQianchuanInfo().aavid ||
       '',
   ).trim();
-  const prevActiveRoomId = liveDataAggregator.getActiveRoomId();
   const updated = await liveDataAggregator.refreshDirectTier2(roomId, aavid || undefined);
-  if (updated && shouldBroadcastRoomSnapshot(prevActiveRoomId, updated.roomId)) {
+  if (updated && shouldBroadcastRoomSnapshot(liveDataAggregator.getActiveRoomId(), updated.roomId)) {
     broadcastLiveAggregatedData(updated);
   }
   return updated;
@@ -290,8 +290,25 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const removedSnap = liveAutoSnapshotByTab.get(tabId);
+  if (removedSnap !== undefined) {
+    liveAutoSnapshotByTab.delete(tabId);
+    const nextLiveControl = [...liveTabMeta.entries()].find(
+      ([id, meta]) => id !== tabId && meta.pageMode === 'live_control',
+    );
+    if (!nextLiveControl) {
+      if (latestLiveAutoSnapshot === removedSnap || activeLiveTabId === tabId) {
+        latestLiveAutoSnapshot = null;
+        broadcastToUi({ type: 'LIVE_AUTO_SNAPSHOT', payload: null });
+      }
+    } else if (latestLiveAutoSnapshot === removedSnap || activeLiveTabId === tabId) {
+      const fallbackSnap = liveAutoSnapshotByTab.get(nextLiveControl[0]) ?? null;
+      latestLiveAutoSnapshot = fallbackSnap;
+      broadcastToUi({ type: 'LIVE_AUTO_SNAPSHOT', payload: fallbackSnap });
+    }
+  }
   const updated = liveDataAggregator.handleTabClosed(tabId);
-  if (updated) {
+  if (updated && shouldBroadcastRoomSnapshot(liveDataAggregator.getActiveRoomId(), updated.roomId)) {
     broadcastLiveAggregatedData(updated);
   }
 });
@@ -854,7 +871,6 @@ async function applyRemoteCloudConfig(payload: {
 }): Promise<AssistantStateBundle> {
   let cur = await getState();
   const includesStores = (payload.bundle.sections || []).includes('stores');
-  const includesLiveAutomation = (payload.bundle.sections || []).includes('liveAutomation');
   if (
     !includesStores &&
     payload.assignedStoreId &&
@@ -868,6 +884,12 @@ async function applyRemoteCloudConfig(payload: {
     preserveLocalApiKeys: true,
   });
   let next = res.nextState;
+  const liveAutomationSyncScope = resolveCloudLiveAutomationTargetStoreIds({
+    prevState: cur,
+    nextState: next,
+    bundle: payload.bundle,
+    appliedSections: res.summary.appliedSections,
+  });
   if (
     includesStores &&
     payload.assignedStoreId &&
@@ -903,7 +925,8 @@ async function applyRemoteCloudConfig(payload: {
         existingRuntimeMap,
         payload.configVersion,
         payload.mode || 'overwrite',
-        includesLiveAutomation,
+        liveAutomationSyncScope.includesLiveAutomation,
+        liveAutomationSyncScope.targetStoreIds,
       );
       if (reconciled.clearedStoreIds.length > 0) {
         clearedLocalCommentGroupsOverride = true;

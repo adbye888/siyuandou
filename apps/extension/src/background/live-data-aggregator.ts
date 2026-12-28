@@ -1,7 +1,11 @@
 import {
   normalizeLiveAutomationLocalRuntime,
+  normalizeText,
   reconcileLocalRuntimeWithCloudPush,
+  type AssistantStateBundle,
   type ConfigBundleImportMode,
+  type ConfigBundlePackage,
+  type ConfigBundleSectionKey,
   type LiveAggregatedScreenData,
   type LiveAutomationLocalRuntime,
   type LiveConsoleMetricsSnapshot,
@@ -348,11 +352,78 @@ export function buildLiveDataScreenUrl(
   return `https://qianchuan.jinritemai.com/board-next?live_room_id=${cleanRoomId}${aavidQuery}&ad_origin=1&fromScene=luopan`;
 }
 
+export function resolveCloudLiveAutomationTargetStoreIds(params: {
+  prevState: Pick<AssistantStateBundle, 'activeStoreId' | 'stores'>;
+  nextState: Pick<AssistantStateBundle, 'activeStoreId' | 'stores'>;
+  bundle: ConfigBundlePackage;
+  appliedSections: readonly ConfigBundleSectionKey[];
+}): {
+  includesLiveAutomation: boolean;
+  targetStoreIds: Set<string>;
+} {
+  const targetStoreIds = new Set<string>();
+  const applied = new Set(params.appliedSections);
+  const hasStores = applied.has('stores') && Array.isArray(params.bundle.data?.stores);
+  const hasLiveAutomation = applied.has('liveAutomation');
+
+  if (hasStores) {
+    const hasOtherScopedSections = params.appliedSections.some(
+      (sec) => sec !== 'stores' && sec !== 'llmProviders',
+    );
+    if (hasOtherScopedSections && !hasLiveAutomation) {
+      return { includesLiveAutomation: false, targetStoreIds };
+    }
+
+    for (const incStore of params.bundle.data.stores || []) {
+      if (incStore.liveAutomationConfig === undefined) continue;
+      const incNameNorm = normalizeText(incStore.name);
+      if (incStore.id) targetStoreIds.add(incStore.id);
+      const matchedPrev = params.prevState.stores.find(
+        (s) => s.id === incStore.id || (incNameNorm && normalizeText(s.name) === incNameNorm),
+      );
+      if (matchedPrev?.id) targetStoreIds.add(matchedPrev.id);
+      const matchedNext = params.nextState.stores.find(
+        (s) => s.id === incStore.id || (incNameNorm && normalizeText(s.name) === incNameNorm),
+      );
+      if (matchedNext?.id) targetStoreIds.add(matchedNext.id);
+    }
+
+    return {
+      includesLiveAutomation: targetStoreIds.size > 0,
+      targetStoreIds,
+    };
+  }
+
+  if (!hasLiveAutomation || !params.bundle.data?.liveAutomationConfig) {
+    return { includesLiveAutomation: false, targetStoreIds };
+  }
+
+  const sourceNameNorm = params.bundle.sourceStoreName
+    ? normalizeText(params.bundle.sourceStoreName)
+    : '';
+  const matchedStore =
+    (params.bundle.data.activeStoreId &&
+      params.prevState.stores.find((s) => s.id === params.bundle.data.activeStoreId)) ||
+    (sourceNameNorm
+      ? params.prevState.stores.find((s) => normalizeText(s.name) === sourceNameNorm)
+      : undefined);
+  const targetId = matchedStore?.id || params.prevState.activeStoreId;
+  if (targetId) {
+    targetStoreIds.add(targetId);
+  }
+
+  return {
+    includesLiveAutomation: targetStoreIds.size > 0,
+    targetStoreIds,
+  };
+}
+
 export function preserveLocalAutomationOnCloudConfig(
   runtimeMap: Record<string, Partial<LiveAutomationLocalRuntime> | undefined> | undefined | null,
   incomingCloudVersion: number,
   pushMode: ConfigBundleImportMode,
   includesLiveAutomation: boolean,
+  targetStoreIds?: ReadonlySet<string>,
 ): {
   nextRuntimeMap: Record<string, LiveAutomationLocalRuntime>;
   clearedStoreIds: string[];
@@ -365,6 +436,10 @@ export function preserveLocalAutomationOnCloudConfig(
 
   for (const [storeId, rawRuntime] of Object.entries(runtimeMap)) {
     const normalized = normalizeLiveAutomationLocalRuntime(rawRuntime);
+    if (targetStoreIds && !targetStoreIds.has(storeId)) {
+      nextRuntimeMap[storeId] = normalized;
+      continue;
+    }
     const reconciled = reconcileLocalRuntimeWithCloudPush(
       normalized,
       incomingCloudVersion,
@@ -1436,7 +1511,8 @@ export class LiveDataAggregator {
   }
 
   handleTabClosed(tabId: number): LiveAggregatedScreenData | null {
-    let updated: LiveAggregatedScreenData | null = null;
+    let activeUpdated: LiveAggregatedScreenData | null = null;
+    const hasSpecificActiveRoom = Boolean(this.activeRoomId && this.activeRoomId !== 'default');
     for (const state of this.rooms.values()) {
       let changed = false;
       if (state.compassTabId === tabId) {
@@ -1456,10 +1532,12 @@ export class LiveDataAggregator {
       }
       if (changed) {
         state.updatedAt = Date.now();
-        updated = this.buildSnapshot(state);
+        if (!hasSpecificActiveRoom || state.roomId === this.activeRoomId) {
+          activeUpdated = this.buildSnapshot(state);
+        }
       }
     }
-    return updated;
+    return activeUpdated;
   }
 
   getSnapshot(roomId?: string): LiveAggregatedScreenData | null {

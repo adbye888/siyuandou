@@ -338,9 +338,6 @@ export function LiveDataPanel({
 
   const handleSelectDetailTab = (next: DetailTabKey) => {
     setDetailTab(next);
-    if (next !== config.defaultDetailTab) {
-      onUpdateDataPanelConfig({ defaultDetailTab: next });
-    }
   };
 
   const handleSecondarySlotChange = (slotIdx: number, rawValue: string) => {

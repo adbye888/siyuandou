@@ -784,7 +784,7 @@ export async function publishLiveControlComment(
       }
 
       const totalElapsed = Math.max(elapsed, Date.now() - startMs);
-      if (!clickedPublish) {
+      if (!clickedPublish && !enterDispatched) {
         const retryBtn = findEnabledPublishButton();
         if (retryBtn) {
           retryBtn.click();
@@ -796,7 +796,7 @@ export async function publishLiveControlComment(
           }
           continue;
         }
-        if (!enterDispatched && totalElapsed >= enterFallbackMs) {
+        if (totalElapsed >= enterFallbackMs) {
           dispatchEnterKey(findLiveControlTextarea(doc) || ta);
           enterDispatched = true;
           if (isCleared()) {
@@ -804,7 +804,7 @@ export async function publishLiveControlComment(
             break;
           }
         }
-      } else if (!enterDispatched && totalElapsed - clickedPublishAtElapsed >= enterFallbackMs) {
+      } else if (clickedPublish && !enterDispatched && totalElapsed - clickedPublishAtElapsed >= enterFallbackMs) {
         dispatchEnterKey(findLiveControlTextarea(doc) || ta);
         enterDispatched = true;
         if (isCleared()) {

@@ -730,6 +730,36 @@ describe('publishLiveControlComment & human-collision guard', () => {
     expect(f.actions).toEqual(['publish:click']);
   });
 
+  it('does not click retryBtn once Enter fallback has already been dispatched while awaiting async clear', async () => {
+    const f = buildLiveControlFixture({
+      publishDisabled: true,
+      clearOnPublish: false,
+      clearOnEnter: false,
+    });
+    let tick = 0;
+    const res = await publishLiveControlComment('避免回车后重复点击发布', {
+      doc: f.doc,
+      now: 10_000,
+      sleep: async () => {
+        tick += 1;
+        if (tick === 3) {
+          // Enter was dispatched on tick 2; publishBtn becomes enabled before async API clears textarea
+          f.publishBtn.className = 'inputSuffix-d44d4b';
+        }
+        if (tick === 4) {
+          // Async Enter submit response finally clears textarea
+          f.ta.value = '';
+        }
+      },
+      clearTimeoutMs: 100,
+      clearPollMs: 10,
+      enterFallbackMs: 20,
+    });
+    expect(res).toMatchObject({ ok: true });
+    expect(f.publishBtn.click).not.toHaveBeenCalled();
+    expect(f.actions).toEqual(['enter']);
+  });
+
   it('falls back to pinLatestOwnCommentInDom when 发布后置顶 checkbox is absent, ignoring buyer messages and 取消置顶 buttons', async () => {
     const buyerPinBtn = makeFakeNode('button', { textContent: '置顶' });
     const buyerRow = makeFakeNode('div', {

@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type {
-  LiveAutomationLocalRuntime,
-  LiveConsoleMetricsSnapshot,
-  LiveConsoleProductItem,
+import {
+  createDefaultLiveAutomationConfig,
+  type ConfigBundlePackage,
+  type LiveAutomationLocalRuntime,
+  type LiveConsoleMetricsSnapshot,
+  type LiveConsoleProductItem,
+  type StoreProfile,
 } from '@douyin-assistant/shared';
 import {
   LIVE_DATA_DNR_RULE_COMPASS_ID,
@@ -11,6 +14,7 @@ import {
   LiveDataAggregator,
   buildLiveDataScreenUrl,
   preserveLocalAutomationOnCloudConfig,
+  resolveCloudLiveAutomationTargetStoreIds,
 } from './live-data-aggregator.js';
 import { classifyCompassUrl } from '../content/compass-page-bridge.js';
 
@@ -817,5 +821,190 @@ describe('LiveDataAggregator', () => {
     );
     expect(afterLateDom.channelSource).toBe('compass_full');
     expect(afterLateDom.trafficChannels[0].name).toBe('直播推荐');
+  });
+
+  it('scopes preserveLocalAutomationOnCloudConfig to targetStoreIds so sibling stores keep localCommentGroupsOverride', () => {
+    const runtimeMap: Record<string, LiveAutomationLocalRuntime> = {
+      'store-a': {
+        defaultConsoleTab: 'automation',
+        running: { autoComment: true, explainCarousel: false, autoLuckyBag: false },
+        lastRoomId: ROOM_ID,
+        localCommentGroupsOverride: {
+          baseCloudVersion: 2,
+          groups: [{ id: 'g_a', name: '店铺A本地组', items: ['A话术'], updatedAt: 100 }],
+        },
+        sessionOverrides: {
+          selectedLuckyBagTemplateKeys: [],
+          commentCursor: 0,
+          carouselCursor: 0,
+        },
+        luckyBagCopyLogs: [],
+      },
+      'store-b': {
+        defaultConsoleTab: 'data',
+        running: { autoComment: false, explainCarousel: true, autoLuckyBag: false },
+        lastRoomId: ROOM_ID,
+        localCommentGroupsOverride: {
+          baseCloudVersion: 2,
+          groups: [{ id: 'g_b', name: '店铺B本地组', items: ['B话术'], updatedAt: 200 }],
+        },
+        sessionOverrides: {
+          selectedLuckyBagTemplateKeys: [],
+          commentCursor: 1,
+          carouselCursor: 2,
+        },
+        luckyBagCopyLogs: [],
+      },
+    };
+
+    const { nextRuntimeMap, clearedStoreIds } = preserveLocalAutomationOnCloudConfig(
+      runtimeMap,
+      5,
+      'overwrite',
+      true,
+      new Set(['store-a']),
+    );
+
+    expect(clearedStoreIds).toEqual(['store-a']);
+    expect(nextRuntimeMap['store-a'].localCommentGroupsOverride).toBeUndefined();
+    expect(nextRuntimeMap['store-b'].localCommentGroupsOverride).toEqual({
+      baseCloudVersion: 2,
+      groups: [{ id: 'g_b', name: '店铺B本地组', items: ['B话术'], updatedAt: 200 }],
+    });
+
+    const mkStore = (id: string, name: string, withAuto: boolean): StoreProfile =>
+      ({
+        id,
+        name,
+        ...(withAuto ? { liveAutomationConfig: createDefaultLiveAutomationConfig() } : {}),
+      }) as StoreProfile;
+
+    const prevState = {
+      activeStoreId: 'store-b',
+      stores: [mkStore('store-a', '店铺A', true), mkStore('store-b', '店铺B', true)],
+    };
+
+    // Single-store 'liveAutomation' overwrite targets only store-a
+    const singleBundle: ConfigBundlePackage = {
+      bundleFormat: 'jjzl-douyin-assistant-bundle',
+      bundleVersion: 1,
+      appVersion: '1.0.0',
+      exportedAt: 1000,
+      sourceStoreName: '店铺A',
+      includeApiKeys: false,
+      sections: ['liveAutomation'],
+      data: {
+        activeStoreId: 'store-a',
+        liveAutomationConfig: createDefaultLiveAutomationConfig(),
+      },
+    };
+    const singleScope = resolveCloudLiveAutomationTargetStoreIds({
+      prevState,
+      nextState: prevState,
+      bundle: singleBundle,
+      appliedSections: ['liveAutomation'],
+    });
+    expect(singleScope.includesLiveAutomation).toBe(true);
+    expect([...singleScope.targetStoreIds]).toEqual(['store-a']);
+
+    // Multi-store 'stores' overwrite detects stores carrying liveAutomationConfig
+    const storesBundle: ConfigBundlePackage = {
+      bundleFormat: 'jjzl-douyin-assistant-bundle',
+      bundleVersion: 1,
+      appVersion: '1.0.0',
+      exportedAt: 1000,
+      includeApiKeys: false,
+      sections: ['stores'],
+      data: {
+        stores: [mkStore('store-a', '店铺A', true), mkStore('store-b', '店铺B', false)],
+      },
+    };
+    const storesScope = resolveCloudLiveAutomationTargetStoreIds({
+      prevState,
+      nextState: prevState,
+      bundle: storesBundle,
+      appliedSections: ['stores'],
+    });
+    expect(storesScope.includesLiveAutomation).toBe(true);
+    expect([...storesScope.targetStoreIds]).toEqual(['store-a']);
+
+    // Partial 'stores' + 'faqs' overwrite leaves liveAutomationConfig untouched
+    const partialNoAutoScope = resolveCloudLiveAutomationTargetStoreIds({
+      prevState,
+      nextState: prevState,
+      bundle: { ...storesBundle, sections: ['stores', 'faqs'] },
+      appliedSections: ['stores', 'faqs'],
+    });
+    expect(partialNoAutoScope.includesLiveAutomation).toBe(false);
+    expect(partialNoAutoScope.targetStoreIds.size).toBe(0);
+  });
+
+  it('handleTabClosed on an inactive room tab clears old tab state without returning an inactive snapshot over the active room', () => {
+    const oldRoom = '7724153917747055387';
+    const activeRoom = '8824153917747055999';
+
+    aggregator.ingestLiveControl(
+      oldRoom,
+      {
+        timestamp: 1000,
+        granularity: 'cumulative',
+        cumulativeGmvYuan: 5000,
+        onlineUserCount: 18,
+        watchPayRatePct: 0.4,
+        uvValueYuan: 1.1,
+        newFansCount: 5,
+        avgWatchDurationSec: 60,
+      },
+      [],
+    );
+    aggregator.ingestCompassPayload(
+      oldRoom,
+      {
+        kind: 'core_data',
+        roomId: oldRoom,
+        data: { st: 0, data: { pay_amt_all: 600000 } },
+      },
+      101,
+    );
+    expect(aggregator.getSnapshot(oldRoom)?.sources.compassTabOpen).toBe(true);
+
+    // Switch active room to activeRoom and open its own compass tab
+    aggregator.ingestLiveControl(
+      activeRoom,
+      {
+        timestamp: 2000,
+        granularity: 'cumulative',
+        cumulativeGmvYuan: 9800,
+        onlineUserCount: 42,
+        watchPayRatePct: 0.7,
+        uvValueYuan: 2.3,
+        newFansCount: 19,
+        avgWatchDurationSec: 95,
+      },
+      [],
+    );
+    aggregator.ingestCompassPayload(
+      activeRoom,
+      {
+        kind: 'core_data',
+        roomId: activeRoom,
+        data: { st: 0, data: { pay_amt_all: 1200000 } },
+      },
+      202,
+    );
+    expect(aggregator.getActiveRoomId()).toBe(activeRoom);
+
+    // Closing the old room's tab must clear oldRoom's connection state but NOT return oldRoom over activeRoom
+    const closedOldResult = aggregator.handleTabClosed(101);
+    expect(closedOldResult).toBeNull();
+    expect(aggregator.getSnapshot(oldRoom)?.sources.compassTabOpen).toBe(false);
+    expect(aggregator.getSnapshot()?.roomId).toBe(activeRoom);
+    expect(aggregator.getSnapshot()?.sources.compassTabOpen).toBe(true);
+
+    // Closing the active room's tab returns the active room's updated snapshot
+    const closedActiveResult = aggregator.handleTabClosed(202);
+    expect(closedActiveResult).not.toBeNull();
+    expect(closedActiveResult?.roomId).toBe(activeRoom);
+    expect(closedActiveResult?.sources.compassTabOpen).toBe(false);
   });
 });

@@ -236,6 +236,9 @@ function SidePanelApp() {
   const autoSendFlagRef = useRef(false);
   const journeyIntervalRef = useRef(15);
   const stateRef = useRef(state);
+  const configSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const configSaveSeqRef = useRef(0);
+  const configSaveInFlightRef = useRef(0);
   journeyStatusesRef.current = journeyStatuses;
   editingStepIdxRef.current = editingStepIdx;
 
@@ -677,7 +680,9 @@ function SidePanelApp() {
       port = chrome.runtime.connect({ name: 'sidepanel' });
       port.onMessage.addListener((msg: { type: string; payload?: unknown }) => {
         if (msg.type === 'STATE_CHANGED') {
+          if (configSaveInFlightRef.current > 0) return;
           const next = msg.payload as AssistantStateBundle;
+          stateRef.current = next;
           setState(next);
           setWarmupList(
             pickWarmupSuggestions(
@@ -867,9 +872,14 @@ function SidePanelApp() {
   }, [explainingLinkNo, followExplainingLink]);
 
   const persistState = async (next: AssistantStateBundle, showMsg?: string) => {
+    const seq = ++configSaveSeqRef.current;
+    stateRef.current = next;
     setState(next);
     const resp = await sendMessage<{ ok?: boolean; state?: AssistantStateBundle }>('SAVE_STATE', next);
-    if (resp?.state) setState(resp.state);
+    if (resp?.state && seq === configSaveSeqRef.current) {
+      stateRef.current = resp.state;
+      setState(resp.state);
+    }
     if (showMsg) notify(showMsg);
   };
 
@@ -1133,7 +1143,9 @@ function SidePanelApp() {
   };
 
   useEffect(() => {
-    stateRef.current = state;
+    if (configSaveInFlightRef.current === 0) {
+      stateRef.current = state;
+    }
   }, [state]);
   useEffect(() => {
     journeyStepsRef.current = journeySteps;
@@ -1961,7 +1973,8 @@ function SidePanelApp() {
     await handleDispatchLiveAutoCmd({ type: 'toggle_module', module: mod, running: next });
   };
 
-  const handleSaveLiveAutomationConfigPatch = async (patch: Partial<LiveAutomationConfig>) => {
+  const handleSaveLiveAutomationConfigPatch = (patch: Partial<LiveAutomationConfig>): Promise<void> => {
+    const seq = ++configSaveSeqRef.current;
     const latest = stateRef.current;
     const activeStore = (latest.stores || []).find((s) => s.id === latest.activeStoreId);
     const currentCfg = normalizeLiveAutomationConfig(
@@ -1993,7 +2006,27 @@ function SidePanelApp() {
       stores: nextStores,
     };
     stateRef.current = nextState;
-    await persistState(nextState);
+    setState(nextState);
+    configSaveInFlightRef.current += 1;
+
+    const run = configSaveChainRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          const resp = await sendMessage<{ ok?: boolean; state?: AssistantStateBundle }>(
+            'SAVE_STATE',
+            nextState,
+          );
+          if (resp?.state && seq === configSaveSeqRef.current) {
+            stateRef.current = resp.state;
+            setState(resp.state);
+          }
+        } finally {
+          configSaveInFlightRef.current = Math.max(0, configSaveInFlightRef.current - 1);
+        }
+      });
+    configSaveChainRef.current = run;
+    return run;
   };
 
   const handleSaveLocalCommentGroups = async (groups: AutoCommentGroup[] | null) => {
