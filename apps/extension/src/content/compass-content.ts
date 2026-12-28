@@ -9,17 +9,32 @@
 
   const BRIDGE_SOURCE = 'jjzl-compass-bridge';
   const DOM_SCRAPE_INTERVAL_MS = 10_000;
+  const SUMMARY_ROW_RE = /^(?:合计|总计|汇总|总和|全部)$|合计|总计/;
+
+  let hasApiChannels = false;
+  let lastRoomId = '';
 
   function getRoomIdFromLocation(): string {
     const params = new URLSearchParams(location.search);
     return (params.get('live_room_id') || params.get('room_id') || '').trim();
   }
 
-  function safeSendToSw(payload: Record<string, unknown>): void {
+  function syncRoomReset(roomId: string): void {
+    if (roomId && roomId !== lastRoomId) {
+      lastRoomId = roomId;
+      hasApiChannels = false;
+    }
+  }
+
+  function safeSendToSw(
+    payload: Record<string, unknown>,
+    onResponse?: (resp: { ok?: boolean; acceptedApiChannels?: boolean } | undefined) => void,
+  ): void {
     try {
       if (!chrome?.runtime?.id) return;
-      chrome.runtime.sendMessage({ type: 'COMPASS_SCREEN_DATA', payload }, () => {
+      chrome.runtime.sendMessage({ type: 'COMPASS_SCREEN_DATA', payload }, (resp) => {
         void chrome.runtime.lastError;
+        onResponse?.(resp as { ok?: boolean; acceptedApiChannels?: boolean } | undefined);
       });
     } catch {
       // Extension context may be invalidated during reload
@@ -34,10 +49,21 @@
       typeof msg.payload.roomId === 'string' && msg.payload.roomId.trim()
         ? msg.payload.roomId.trim()
         : getRoomIdFromLocation();
-    safeSendToSw({
-      ...msg.payload,
-      ...(roomId ? { roomId } : {}),
-    });
+    syncRoomReset(roomId);
+    const isApiTraffic = msg.payload.kind === 'traffic_channels' && msg.payload.source !== 'dom';
+    safeSendToSw(
+      {
+        ...msg.payload,
+        ...(roomId ? { roomId } : {}),
+      },
+      isApiTraffic
+        ? (resp) => {
+            if (resp?.ok && resp.acceptedApiChannels) {
+              hasApiChannels = true;
+            }
+          }
+        : undefined,
+    );
   });
 
   function scrapeTrafficChannelsFromDom(): Array<{
@@ -72,7 +98,8 @@
           if (!percents || percents.length < 1) continue;
           const nameMatch = text.match(/^([\u4e00-\u9fa5A-Za-z0-9_-]{2,12})/);
           if (!nameMatch) continue;
-          const name = nameMatch[1];
+          const name = nameMatch[1].trim();
+          if (!name || SUMMARY_ROW_RE.test(name)) continue;
           const trafficRatioPct = Number.parseFloat(percents[0]) || 0;
           const gmvRatioPct = percents[1] ? Number.parseFloat(percents[1]) || 0 : 0;
           if (!extracted.some((item) => item.name === name)) {
@@ -95,23 +122,17 @@
     return [];
   }
 
-  let hasApiChannels = false;
-  window.addEventListener('message', (event: MessageEvent) => {
-    if (event.source !== window) return;
-    const msg = event.data as { source?: string; payload?: { kind?: string; data?: unknown } } | null;
-    if (msg?.source === BRIDGE_SOURCE && msg.payload?.kind === 'traffic_channels' && msg.payload.data) {
-      hasApiChannels = true;
-    }
-  });
-
   window.setInterval(() => {
+    const roomId = getRoomIdFromLocation();
+    syncRoomReset(roomId);
     if (hasApiChannels || !document.body) return;
     const channels = scrapeTrafficChannelsFromDom();
     if (channels.length >= 2) {
       safeSendToSw({
         kind: 'traffic_channels',
+        source: 'dom',
         url: location.href,
-        roomId: getRoomIdFromLocation() || undefined,
+        roomId: roomId || undefined,
         data: { channels },
         capturedAt: Date.now(),
       });

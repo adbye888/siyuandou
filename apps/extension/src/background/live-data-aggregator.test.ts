@@ -7,10 +7,12 @@ import type {
 import {
   LIVE_DATA_DNR_RULE_COMPASS_ID,
   LIVE_DATA_DNR_RULE_QIANCHUAN_ID,
+  QC_STAT_TEMPLATES_STORAGE_KEY,
   LiveDataAggregator,
   buildLiveDataScreenUrl,
   preserveLocalAutomationOnCloudConfig,
 } from './live-data-aggregator.js';
+import { classifyCompassUrl } from '../content/compass-page-bridge.js';
 
 const ROOM_ID = '7724153917747055387';
 const AAVID = '1737597317264398';
@@ -474,5 +476,346 @@ describe('LiveDataAggregator', () => {
     expect(buildLiveDataScreenUrl('qianchuan', ROOM_ID, AAVID)).toBe(
       `https://qianchuan.jinritemai.com/board-next?live_room_id=${ROOM_ID}&aavid=${AAVID}&ad_origin=1&fromScene=luopan`,
     );
+  });
+
+  it('scopes DNR rules 2001/2002 strictly to background extension fetches', async () => {
+    const updateSessionRules = vi.fn(async () => undefined);
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      tabs: { TAB_ID_NONE: -1 },
+      declarativeNetRequest: {
+        RuleActionType: { MODIFY_HEADERS: 'modifyHeaders' },
+        HeaderOperation: { SET: 'set', REMOVE: 'remove' },
+        ResourceType: { XMLHTTPREQUEST: 'xmlhttprequest', OTHER: 'other' },
+        updateSessionRules,
+      },
+    };
+
+    try {
+      await aggregator.syncLiveDataDnrRules();
+      expect(updateSessionRules).toHaveBeenCalledTimes(1);
+      const callArg = (updateSessionRules.mock.calls[0] as unknown[])[0] as {
+        removeRuleIds: number[];
+        addRules: Array<{
+          id: number;
+          condition: { tabIds?: number[]; excludedInitiatorDomains?: string[] };
+        }>;
+      };
+      expect(callArg.removeRuleIds).toEqual([2001, 2002]);
+      expect(callArg.addRules).toHaveLength(2);
+      for (const rule of callArg.addRules) {
+        expect(rule.condition.tabIds).toEqual([-1]);
+        expect(rule.condition.excludedInitiatorDomains).toEqual([
+          'compass.jinritemai.com',
+          'qianchuan.jinritemai.com',
+        ]);
+      }
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
+  });
+
+  it('matches Compass URLs on pathname only and rejects unrelated/query-string endpoints', () => {
+    expect(
+      classifyCompassUrl(
+        `https://compass.jinritemai.com/compass_api/shop/live/live_screen/other_panel?room_id=${ROOM_ID}&source=dd`,
+      ),
+    ).toBeNull();
+    expect(
+      classifyCompassUrl(
+        `https://compass.jinritemai.com/compass_api/shop/live/live_screen/flow_video?room_id=${ROOM_ID}`,
+      ),
+    ).toBeNull();
+    expect(
+      classifyCompassUrl(
+        `https://compass.jinritemai.com/compass_api/shop/live/live_screen/flow_factors_detail?room_id=${ROOM_ID}`,
+      ),
+    ).toBeNull();
+    expect(
+      classifyCompassUrl(
+        `https://compass.jinritemai.com/compass_api/shop/live/live_screen/flow_diagnosis_v2?room_id=${ROOM_ID}`,
+      ),
+    ).toBeNull();
+    expect(
+      classifyCompassUrl(
+        `https://compass.jinritemai.com/compass_api/shop/live/live_screen/core_data?room_id=${ROOM_ID}&source=dd`,
+      ),
+    ).toBe('core_data');
+    expect(
+      classifyCompassUrl(
+        `https://compass.jinritemai.com/compass_api/shop/live/live_screen/traffic_structure?room_id=${ROOM_ID}`,
+      ),
+    ).toBe('traffic_channels');
+
+    // Generic `list`/`items` or rows lacking real channel metric fields must not parse
+    expect(
+      aggregator.parseCompassTrafficChannels({
+        st: 0,
+        data: { list: [{ name: '商品A', value: 999 }] },
+      }),
+    ).toEqual([]);
+    expect(
+      aggregator.parseCompassTrafficChannels({
+        st: 0,
+        data: { channels: [{ name: '无关节点', id: 'x' }] },
+      }),
+    ).toEqual([]);
+  });
+
+  it('prevents background tabs from hijacking activeRoomId or detectedQianchuanRoomId', () => {
+    const activeRoom = '7724153917747055387';
+    const bgRoom = '9999999999999999999';
+
+    aggregator.ingestLiveControl(
+      activeRoom,
+      {
+        timestamp: 1000,
+        granularity: 'cumulative',
+        cumulativeGmvYuan: 5000,
+        onlineUserCount: 20,
+        watchPayRatePct: 0.5,
+        uvValueYuan: 1.2,
+        newFansCount: 10,
+        avgWatchDurationSec: 60,
+      },
+      [],
+    );
+    expect(aggregator.getActiveRoomId()).toBe(activeRoom);
+
+    aggregator.ingestCompassPayload(
+      bgRoom,
+      {
+        kind: 'core_data',
+        roomId: bgRoom,
+        data: { st: 0, data: { pay_amt_all: 999900 } },
+      },
+      88,
+    );
+    expect(aggregator.getActiveRoomId()).toBe(activeRoom);
+    expect(aggregator.getSnapshot()?.roomId).toBe(activeRoom);
+    expect(aggregator.getSnapshot()?.metrics.gmv).toBe(5000);
+
+    // Fallback/non-tab Qianchuan ingest must not overwrite detectedQianchuanRoomId
+    aggregator.ingestQianchuanPayload(bgRoom, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      data: { code: 0, data: { StatsData: { Totals: { stat_cost_for_overall_roi2: { Value: 100 } } } } },
+    });
+    expect(aggregator.getActiveRoomId()).toBe(activeRoom);
+    expect(aggregator.getDetectedQianchuanInfo().roomId).toBeUndefined();
+
+    // Actual Qianchuan tab with explicit payload.roomId DOES update detectedQianchuanRoomId
+    aggregator.ingestQianchuanPayload(
+      activeRoom,
+      {
+        reqFrom: 'meta',
+        aavid: AAVID,
+        roomId: activeRoom,
+        data: null,
+      },
+      99,
+    );
+    expect(aggregator.getDetectedQianchuanInfo()).toEqual({ aavid: AAVID, roomId: activeRoom });
+  });
+
+  it('hydrates and preserves existing Qianchuan templates on cold start and rejects empty/error templates', async () => {
+    const store = new Map<string, unknown>([
+      [
+        QC_STAT_TEMPLATES_STORAGE_KEY,
+        {
+          funnelModule: {
+            body: { DataSetKey: 'board_roi2_funnel_core' },
+            capturedRoomId: ROOM_ID,
+            capturedAavid: AAVID,
+            capturedAt: 1000,
+          },
+        },
+      ],
+    ]);
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: store.get(key) })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(obj)) store.set(k, v);
+          }),
+        },
+      },
+    };
+
+    try {
+      const fresh = new LiveDataAggregator();
+      // Cold-start ingest arrives before explicit hydrateTemplates() finishes
+      fresh.ingestQianchuanPayload(
+        ROOM_ID,
+        {
+          reqFrom: 'commonMetricCard',
+          aavid: AAVID,
+          roomId: ROOM_ID,
+          requestBody: { DataSetKey: 'board_roi2_overview_conf_next' },
+          data: {
+            code: 0,
+            data: { StatsData: { Totals: { stat_cost_for_overall_roi2: { Value: 500 } } } },
+          },
+        },
+        12,
+      );
+      // Empty body & API error response must NOT be saved or overwrite good templates
+      fresh.ingestQianchuanPayload(
+        ROOM_ID,
+        {
+          reqFrom: 'commonMetricCard',
+          aavid: AAVID,
+          roomId: ROOM_ID,
+          requestBody: {},
+          data: { code: 0, data: {} },
+        },
+        12,
+      );
+      fresh.ingestQianchuanPayload(
+        ROOM_ID,
+        {
+          reqFrom: 'commonMetricCard',
+          aavid: AAVID,
+          roomId: ROOM_ID,
+          requestBody: { DataSetKey: 'bad_template' },
+          data: { code: '10001010A', message: '风险' },
+        },
+        12,
+      );
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const saved = store.get(QC_STAT_TEMPLATES_STORAGE_KEY) as Record<
+        string,
+        { body: Record<string, unknown> }
+      >;
+      expect(saved.funnelModule?.body.DataSetKey).toBe('board_roi2_funnel_core');
+      expect(saved.commonMetricCard?.body.DataSetKey).toBe('board_roi2_overview_conf_next');
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
+  });
+
+  it('deduplicates overlapping refreshDirectTier2 calls with an in-flight guard and passes AbortSignal', async () => {
+    let seenSignal: AbortSignal | undefined;
+    let resolveFetch!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resolveFetch = resolve;
+    });
+    const slowFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenSignal = init?.signal ?? undefined;
+      await gate;
+      return new Response(JSON.stringify({ st: 0, data: { live_status: 2 } }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const p1 = aggregator.refreshDirectTier2(ROOM_ID, undefined, slowFetch, 5000);
+    const p2 = aggregator.refreshDirectTier2(ROOM_ID, undefined, slowFetch, 5000);
+    expect(p1).toBe(p2);
+
+    resolveFetch();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1?.liveStatus).toBe('直播中');
+    expect(r2?.liveStatus).toBe('直播中');
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+    // Only 1 batch of 2 requests (live_base_info + blend_trend_v3) was issued
+    expect(slowFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps richer Qianchuan primary channels instead of letting flat DOM-scraped Compass channels claim compass_full', () => {
+    aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'sourceChannel',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: {
+        code: 0,
+        data: {
+          StatsData: {
+            Rows: [
+              {
+                Dimensions: {
+                  combined_first_compass_entrance_code: { Value: '1', ValueStr: '直播推荐' },
+                },
+                Metrics: {
+                  total_live_watch_cnt_for_roi2: { Value: 700 },
+                  total_live_pay_amt_for_roi2: { Value: 12000 },
+                },
+              },
+              {
+                Dimensions: {
+                  combined_first_compass_entrance_code: { Value: '3', ValueStr: '搜索' },
+                },
+                Metrics: {
+                  total_live_watch_cnt_for_roi2: { Value: 300 },
+                  total_live_pay_amt_for_roi2: { Value: 8000 },
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    const afterDom = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'traffic_channels',
+        source: 'dom',
+        roomId: ROOM_ID,
+        data: {
+          channels: [
+            { id: '直播推荐', name: '直播推荐', trafficRatioPct: 75, gmvRatioPct: 0, trafficCount: 0, gmvYuan: 0 },
+            { id: '搜索', name: '搜索', trafficRatioPct: 25, gmvRatioPct: 0, trafficCount: 0, gmvYuan: 0 },
+          ],
+        },
+      },
+      25,
+    );
+
+    expect(afterDom.channelSource).toBe('qianchuan_primary');
+    expect(afterDom.trafficChannels[0].gmvYuan).toBe(12000);
+    expect(aggregator.hasApiCompassChannels(ROOM_ID)).toBe(false);
+
+    // Real API 2-level Compass channels DO upgrade to compass_full and reject subsequent DOM overwrite
+    const afterApi = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'traffic_channels',
+        source: 'api',
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            channels: [
+              {
+                id: 'live_rec',
+                name: '直播推荐',
+                watch_cnt: 800,
+                pay_amt: 1500000,
+                children: [{ id: 'feed', name: '推荐feed', watch_cnt: 800, pay_amt: 1500000 }],
+              },
+            ],
+          },
+        },
+      },
+      25,
+    );
+    expect(afterApi.channelSource).toBe('compass_full');
+    expect(aggregator.hasApiCompassChannels(ROOM_ID)).toBe(true);
+
+    const afterLateDom = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'traffic_channels',
+        source: 'dom',
+        roomId: ROOM_ID,
+        data: {
+          channels: [{ id: 'x', name: '旧DOM', trafficRatioPct: 100, gmvRatioPct: 0, trafficCount: 0, gmvYuan: 0 }],
+        },
+      },
+      25,
+    );
+    expect(afterLateDom.channelSource).toBe('compass_full');
+    expect(afterLateDom.trafficChannels[0].name).toBe('直播推荐');
   });
 });

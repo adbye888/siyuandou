@@ -138,12 +138,19 @@ const SESSION_CACHE_TTL_MS = 12 * 3600_000;
 const DNR_RULE_ID = 9001;
 const liveDataAggregator = new LiveDataAggregator();
 let liveDataTier2PollTimer: ReturnType<typeof setInterval> | null = null;
+let liveDataTier2TickRunning = false;
 
 function broadcastLiveAggregatedData(data: LiveAggregatedScreenData): void {
   broadcastToUi({
     type: 'LIVE_AGGREGATED_DATA_UPDATE',
     payload: data,
   });
+}
+
+function shouldBroadcastRoomSnapshot(prevActiveRoomId: string, roomId: string): boolean {
+  if (!roomId) return false;
+  if (!prevActiveRoomId || prevActiveRoomId === 'default') return true;
+  return roomId === prevActiveRoomId;
 }
 
 function hasConnectedLiveControlTab(): boolean {
@@ -171,8 +178,9 @@ async function refreshLiveDataTier2ForRoom(
       liveDataAggregator.getDetectedQianchuanInfo().aavid ||
       '',
   ).trim();
+  const prevActiveRoomId = liveDataAggregator.getActiveRoomId();
   const updated = await liveDataAggregator.refreshDirectTier2(roomId, aavid || undefined);
-  if (updated) {
+  if (updated && shouldBroadcastRoomSnapshot(prevActiveRoomId, updated.roomId)) {
     broadcastLiveAggregatedData(updated);
   }
   return updated;
@@ -189,7 +197,11 @@ function syncLiveDataTier2Polling(): void {
           }
           return;
         }
-        void refreshLiveDataTier2ForRoom();
+        if (liveDataTier2TickRunning) return;
+        liveDataTier2TickRunning = true;
+        void refreshLiveDataTier2ForRoom().finally(() => {
+          liveDataTier2TickRunning = false;
+        });
       }, 10_000);
     }
   } else if (liveDataTier2PollTimer) {
@@ -5259,8 +5271,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'COMPASS_SCREEN_DATA') {
       const compassPayload = (payload || {}) as CompassBridgePayload;
+      const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
       const fallbackRoomId =
         compassPayload.roomId ||
+        liveControlMeta?.roomId ||
         liveMetricsCache?.roomId ||
         (await getRoomStatus()).roomId ||
         '';
@@ -5268,29 +5282,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, error: 'missing roomId' });
         return;
       }
+      const prevActiveRoomId = liveDataAggregator.getActiveRoomId();
       const data = liveDataAggregator.ingestCompassPayload(
         fallbackRoomId,
         compassPayload,
         sender.tab?.id,
       );
-      broadcastLiveAggregatedData(data);
-      sendResponse({ ok: true, data });
+      if (shouldBroadcastRoomSnapshot(prevActiveRoomId, data.roomId)) {
+        broadcastLiveAggregatedData(data);
+      }
+      const acceptedApiChannels =
+        compassPayload.kind === 'traffic_channels' &&
+        compassPayload.source !== 'dom' &&
+        liveDataAggregator.hasApiCompassChannels(data.roomId);
+      sendResponse({ ok: true, data, acceptedApiChannels });
       return;
     }
 
     if (type === 'QIANCHUAN_SCREEN_DATA') {
+      await liveDataAggregator.hydrateTemplates();
       const qcPayload = (payload || {}) as QianchuanBridgePayload;
+      const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
       const fallbackRoomId =
         qcPayload.roomId ||
+        liveControlMeta?.roomId ||
         liveMetricsCache?.roomId ||
         (await getRoomStatus()).roomId ||
         '';
+      const prevActiveRoomId = liveDataAggregator.getActiveRoomId();
       const data = liveDataAggregator.ingestQianchuanPayload(
         fallbackRoomId,
         qcPayload,
         sender.tab?.id,
       );
-      broadcastLiveAggregatedData(data);
+      if (shouldBroadcastRoomSnapshot(prevActiveRoomId, data.roomId)) {
+        broadcastLiveAggregatedData(data);
+      }
       sendResponse({ ok: true, data });
       return;
     }
