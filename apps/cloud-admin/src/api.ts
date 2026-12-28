@@ -175,7 +175,7 @@ export const cloudAdminApi = {
       adminPermissions?: Partial<AdminPermissions>;
       featurePermissions?: Partial<UserFeaturePermissions>;
       enabled?: boolean;
-      boundStoreId?: string;
+      boundStoreId?: string | null;
       notes?: string;
       password?: string;
     },
@@ -261,8 +261,8 @@ export const cloudAdminApi = {
   saveUserOverride: (
     userId: string,
     payload: {
-      forceRoleMode?: CloudUserOverride['forceRoleMode'];
-      assignedStoreId?: string;
+      forceRoleMode?: CloudUserOverride['forceRoleMode'] | '' | null;
+      assignedStoreId?: string | null;
       bundlePatch?: ConfigBundlePackage | null;
       clear?: boolean;
       pushImmediately?: boolean;

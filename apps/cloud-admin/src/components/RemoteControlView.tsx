@@ -344,14 +344,16 @@ export function RemoteControlView({
 
     const runSave = async (): Promise<boolean> => {
       try {
+        const isDispatchSection = section === 'remote_dispatch';
         const res = await cloudAdminApi.saveTeamConfig({
           state: nextState,
           kpiTargets,
-          notice: noticeText.trim() || undefined,
+          notice: isDispatchSection ? noticeText.trim() || undefined : undefined,
           pushImmediately: pushNow,
           pushSections: effectivePushSections,
           pushMode: effectivePushMode,
-          targetUserIds: targetUserIds.length ? targetUserIds : undefined,
+          targetUserIds:
+            isDispatchSection && targetUserIds.length ? targetUserIds : undefined,
           targetStoreId: options.targetStoreId,
         });
         if (res.ok) {
@@ -442,7 +444,7 @@ export function RemoteControlView({
         (s) => s.label,
       );
       const targetNames =
-        targetUserIds.length > 0
+        section === 'remote_dispatch' && targetUserIds.length > 0
           ? users
               .filter((u) => targetUserIds.includes(u.id))
               .map((u) => u.displayName)
@@ -482,7 +484,6 @@ export function RemoteControlView({
     if (overrideSysPrompt.trim() || overrideWarmupPrompt.trim()) {
       sections.push('llmPrompts');
       bundleData.llmPrompts = {
-        ...llm,
         ...(overrideSysPrompt.trim() ? { systemPrompt: overrideSysPrompt.trim() } : {}),
         ...(overrideWarmupPrompt.trim()
           ? { warmupSystemPrompt: overrideWarmupPrompt.trim() }
@@ -490,10 +491,11 @@ export function RemoteControlView({
       };
     }
 
+    const hasOverrideApiKey = Boolean(overrideApiKey.trim());
     if (
       overrideBaseUrl.trim() ||
       overrideModel.trim() ||
-      overrideApiKey.trim() ||
+      hasOverrideApiKey ||
       overrideThinking !== 'inherit'
     ) {
       sections.push('llmProviders');
@@ -503,25 +505,28 @@ export function RemoteControlView({
               ...p,
               ...(overrideBaseUrl.trim() ? { baseUrl: overrideBaseUrl.trim() } : {}),
               ...(overrideModel.trim() ? { model: overrideModel.trim() } : {}),
-              ...(overrideApiKey.trim() ? { apiKey: overrideApiKey.trim() } : {}),
+              ...(hasOverrideApiKey ? { apiKey: overrideApiKey.trim() } : {}),
               ...(overrideThinking !== 'inherit' ? { thinkingEnabled: overrideThinking } : {}),
             }
           : p,
       );
       bundleData.llmProviders = {
-        ...extractProvidersPayload({ ...state, llmProfiles: patchedProfiles }, true),
+        ...extractProvidersPayload(
+          { ...state, llmProfiles: patchedProfiles },
+          hasOverrideApiKey,
+        ),
         llmConfig: {
           ...(overrideBaseUrl.trim() ? { baseUrl: overrideBaseUrl.trim() } : {}),
           ...(overrideModel.trim() ? { model: overrideModel.trim() } : {}),
-          ...(overrideApiKey.trim() ? { apiKey: overrideApiKey.trim() } : {}),
+          ...(hasOverrideApiKey ? { apiKey: overrideApiKey.trim() } : {}),
           ...(overrideThinking !== 'inherit' ? { thinkingEnabled: overrideThinking } : {}),
         },
       };
     }
 
     const res = await cloudAdminApi.saveUserOverride(selectedUserId, {
-      forceRoleMode: overrideRole || undefined,
-      assignedStoreId: overrideStoreId || undefined,
+      forceRoleMode: overrideRole || null,
+      assignedStoreId: overrideStoreId || null,
       bundlePatch:
         sections.length > 0
           ? {
@@ -529,7 +534,7 @@ export function RemoteControlView({
               bundleVersion: 1,
               appVersion: APP_SEMVER,
               exportedAt: Date.now(),
-              includeApiKeys: true,
+              includeApiKeys: hasOverrideApiKey,
               sections,
               data: bundleData,
             }

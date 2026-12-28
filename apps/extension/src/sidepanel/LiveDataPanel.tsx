@@ -6,6 +6,7 @@ import {
   MAX_SECONDARY_METRICS,
   SECONDARY_METRIC_PRESETS,
   formatLiveDataMetricValue,
+  isPlaceholderRoomId,
   type LiveAggregatedScreenData,
   type LiveConsoleProductItem,
   type LiveDataAlertConfig,
@@ -24,6 +25,10 @@ export interface LiveDataPanelProps {
   roomId: string;
   refreshing?: boolean;
   alerts?: LiveDataAlertItem[];
+  productHistoryRef?: React.MutableRefObject<
+    Map<string, Array<{ ts: number; orders: number; gmv: number }>>
+  >;
+  productHistoryRoomRef?: React.MutableRefObject<string>;
   onUpdateDataPanelConfig: (patch: Partial<LiveDataPanelDefaults>) => void;
   onOpenScreen: (target: 'compass' | 'qianchuan') => void;
   onRefreshNow: () => void;
@@ -676,6 +681,8 @@ export function LiveDataPanel({
   roomId,
   refreshing = false,
   alerts = [],
+  productHistoryRef: productHistoryRefProp,
+  productHistoryRoomRef: productHistoryRoomRefProp,
   onUpdateDataPanelConfig,
   onOpenScreen,
   onRefreshNow,
@@ -738,8 +745,15 @@ export function LiveDataPanel({
   };
 
   const commitAlertDraftNumbers = () => {
+    const nextAlerts = buildCommittedAlertConfig(alertDraft, alertConfig);
+    setAlertDraft({
+      minRoi1h: String(nextAlerts.minRoi1h),
+      minOnlineUsers: String(nextAlerts.minOnlineUsers),
+      minLuckyBagRemaining: String(nextAlerts.minLuckyBagRemaining),
+      maxQcCostYuan: String(nextAlerts.maxQcCostYuan),
+    });
     onUpdateDataPanelConfig({
-      alerts: buildCommittedAlertConfig(alertDraft, alertConfig),
+      alerts: nextAlerts,
     });
   };
 
@@ -750,10 +764,12 @@ export function LiveDataPanel({
       alertConfig.minLuckyBagRemaining > 0 ||
       alertConfig.maxQcCostYuan > 0);
 
-  const productHistoryRef = useRef<
+  const fallbackProductHistoryRef = useRef<
     Map<string, Array<{ ts: number; orders: number; gmv: number }>>
   >(new Map());
-  const productHistoryRoomRef = useRef<string>('');
+  const fallbackProductHistoryRoomRef = useRef<string>('');
+  const productHistoryRef = productHistoryRefProp ?? fallbackProductHistoryRef;
+  const productHistoryRoomRef = productHistoryRoomRefProp ?? fallbackProductHistoryRoomRef;
   const [productDelta5m, setProductDelta5m] = useState<Record<string, number>>({});
 
   useEffect(() => {
@@ -783,19 +799,26 @@ export function LiveDataPanel({
     setDetailTab(config.defaultDetailTab || 'traffic');
   }, [config.defaultDetailTab]);
 
-  const effectiveRoomId = roomId || data?.roomId || '';
+  const effectiveRoomId =
+    (!isPlaceholderRoomId(roomId) ? roomId : '') ||
+    (!isPlaceholderRoomId(data?.roomId) ? data?.roomId || '' : '') ||
+    roomId ||
+    data?.roomId ||
+    '';
   const isPayUsersEstimated = data?.sources.payUsersSource === 'qianchuan_est';
+  const deltaTickBucket = Math.floor(nowMs / 5000);
 
   useEffect(() => {
+    const validRoomId = !isPlaceholderRoomId(effectiveRoomId) ? effectiveRoomId : '';
     if (
-      effectiveRoomId &&
+      validRoomId &&
       productHistoryRoomRef.current &&
-      productHistoryRoomRef.current !== effectiveRoomId
+      productHistoryRoomRef.current !== validRoomId
     ) {
       productHistoryRef.current.clear();
     }
-    if (effectiveRoomId) {
-      productHistoryRoomRef.current = effectiveRoomId;
+    if (validRoomId) {
+      productHistoryRoomRef.current = validRoomId;
     }
 
     const now = Date.now();
@@ -805,27 +828,33 @@ export function LiveDataPanel({
     for (const p of products) {
       const key = p.productId || p.linkNo || String(p.linkIndex);
       const prevSamples = productHistoryRef.current.get(key) || [];
-      const pruned = prevSamples.filter((s) => s.ts >= cutoff);
+      let latestBeforeOrAtCutoff: { ts: number; orders: number; gmv: number } | undefined;
+      const inWindow: Array<{ ts: number; orders: number; gmv: number }> = [];
+      for (const s of prevSamples) {
+        if (s.ts <= cutoff) {
+          if (!latestBeforeOrAtCutoff || s.ts >= latestBeforeOrAtCutoff.ts) {
+            latestBeforeOrAtCutoff = s;
+          }
+        } else {
+          inWindow.push(s);
+        }
+      }
+      const pruned = latestBeforeOrAtCutoff ? [latestBeforeOrAtCutoff, ...inWindow] : inWindow;
       const last = pruned[pruned.length - 1];
-      if (
-        !last ||
-        last.orders !== p.payOrderNum ||
-        last.gmv !== p.payOrderGmvYuan ||
-        now - last.ts >= 15_000
-      ) {
+      if (!last || last.orders !== p.payOrderNum || last.gmv !== p.payOrderGmvYuan) {
         pruned.push({ ts: now, orders: p.payOrderNum, gmv: p.payOrderGmvYuan });
       }
       productHistoryRef.current.set(key, pruned);
-      const earliest = pruned[0];
-      if (earliest) {
-        const delta = p.payOrderNum - earliest.orders;
+      const baseline = pruned[0];
+      if (baseline) {
+        const delta = p.payOrderNum - baseline.orders;
         if (delta > 0) {
           nextDeltas[key] = delta;
         }
       }
     }
     setProductDelta5m(nextDeltas);
-  }, [products, effectiveRoomId]);
+  }, [products, effectiveRoomId, deltaTickBucket, productHistoryRef, productHistoryRoomRef]);
   const selectedSecondaryMetrics = useMemo<LiveDataMetricKey[]>(() => {
     const seen = new Set<LiveDataMetricKey>();
     const result: LiveDataMetricKey[] = [];

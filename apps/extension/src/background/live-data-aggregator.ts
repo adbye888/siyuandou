@@ -20,6 +20,7 @@ import {
 
 export const QC_STAT_TEMPLATES_STORAGE_KEY = 'jjzl_qc_stat_templates_v1';
 export const QC_META_STORAGE_KEY = 'jjzl_qc_meta_v1';
+export const LIVE_DATA_ROOMS_SESSION_STORAGE_KEY = 'jjzl_live_data_rooms_session_v1';
 export const LIVE_AUTOMATION_RUNTIME_STORAGE_KEY = 'jjzl_live_automation_runtime_v1';
 export const LIVE_DATA_DNR_RULE_COMPASS_ID = 2001;
 export const LIVE_DATA_DNR_RULE_QIANCHUAN_ID = 2002;
@@ -27,6 +28,9 @@ export const LIVE_DATA_DNR_RULE_QIANCHUAN_ID = 2002;
 const MAX_TREND_POINTS = 240;
 const MAX_QC_TREND_POINTS = 120;
 const MAX_CACHED_ANCHOR_ROOMS = 50;
+const MAX_PERSISTED_SESSION_ROOMS = 10;
+const SESSION_SNAPSHOT_TTL_MS = 12 * 3600_000;
+const SESSION_PERSIST_DEBOUNCE_MS = 250;
 const QC_DIRECT_REQ_FROMS = [
   'commonMetricCard',
   'sourceChannel',
@@ -108,6 +112,7 @@ interface RoomAggregateState {
   liveStatus?: string;
   liveStartTime?: string;
   liveControlMetrics: Partial<Record<LiveDataMetricKey, number>>;
+  qianchuanFunnelMetrics: Partial<Record<LiveDataMetricKey, number>>;
   qianchuanMetrics: Partial<Record<LiveDataMetricKey, number>>;
   compassMetrics: Partial<Record<LiveDataMetricKey, number>>;
   qcPayUsersExact?: boolean;
@@ -124,6 +129,13 @@ interface RoomAggregateState {
   updatedAt: number;
 }
 
+interface PersistedSessionSnapshotsPayload {
+  activeRoomId: string;
+  detectedQianchuanAavid?: string;
+  rooms: Array<Omit<RoomAggregateState, 'compassTabId' | 'qianchuanTabId'>>;
+  savedAt: number;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
@@ -137,7 +149,7 @@ function toFiniteNumber(raw: unknown): number | undefined {
     return Number.isFinite(raw) ? raw : undefined;
   }
   if (typeof raw === 'string') {
-    const cleaned = raw.trim().replace(/[,¥￥%\s]/g, '');
+    const cleaned = raw.trim().replace(/[,¥￥元%\s]/g, '');
     if (!cleaned) return undefined;
     const n = Number(cleaned);
     return Number.isFinite(n) ? n : undefined;
@@ -145,16 +157,27 @@ function toFiniteNumber(raw: unknown): number | undefined {
   return undefined;
 }
 
+function inferUnitFromRawString(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('%')) return '%';
+  if (/[¥￥元]/.test(trimmed)) return '元';
+  return '';
+}
+
 function parseCompassTypedValue(raw: unknown): { num: number; unit: string } | null {
   if (isRecord(raw) && 'value' in raw) {
+    const inferredUnit = inferUnitFromRawString(raw.value);
     const num = toFiniteNumber(raw.value);
     if (num === undefined) return null;
-    const unit = typeof raw.unit === 'string' ? raw.unit.trim().toLowerCase() : '';
-    return { num, unit };
+    const explicitUnit = typeof raw.unit === 'string' ? raw.unit.trim().toLowerCase() : '';
+    return { num, unit: inferredUnit || explicitUnit };
   }
+  const inferredUnit = inferUnitFromRawString(raw);
   const num = toFiniteNumber(raw);
   if (num === undefined) return null;
-  return { num, unit: '' };
+  return { num, unit: inferredUnit };
 }
 
 function convertCompassValue(metricKey: LiveDataMetricKey, raw: unknown): number | undefined {
@@ -171,7 +194,7 @@ function convertCompassValue(metricKey: LiveDataMetricKey, raw: unknown): number
   if (unit === 'time' || unit === 'second' || unit === 'seconds') {
     return Math.round(num);
   }
-  if (unit === 'yuan' || unit === 'percent' || unit === 'pct') {
+  if (unit === 'yuan' || unit === '元' || unit === 'percent' || unit === 'pct' || unit === '%') {
     return round2(num);
   }
 
@@ -229,7 +252,7 @@ function normalizeTimestampMs(raw: unknown, fallbackMs: number): number {
 function normalizeRatioValue(raw: unknown): number | undefined {
   const parsed = parseCompassTypedValue(raw);
   if (!parsed) return undefined;
-  if (parsed.unit === 'percent' || parsed.unit === 'pct') {
+  if (parsed.unit === 'percent' || parsed.unit === 'pct' || parsed.unit === '%') {
     return round2(Math.max(0, parsed.num));
   }
   if (parsed.num > 0 && parsed.num <= 1) {
@@ -373,7 +396,10 @@ function normalizeLiveStartTime(raw: unknown): string | undefined {
   return undefined;
 }
 
-function parseQc5MinTimestamp(rawDim: unknown): { ts: number; label: string } | null {
+export function parseQc5MinTimestamp(
+  rawDim: unknown,
+  now: Date = new Date(),
+): { ts: number; label: string } | null {
   const candidates: unknown[] = [];
   if (isRecord(rawDim)) {
     candidates.push(rawDim.Value, rawDim.value, rawDim.ValueStr, rawDim.value_str, rawDim.label);
@@ -429,8 +455,10 @@ function parseQc5MinTimestamp(rawDim: unknown): { ts: number; label: string } | 
 
   if (explicitLabel) {
     const [hh, mi] = explicitLabel.split(':').map(Number);
-    const now = new Date();
-    const ts = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mi, 0).getTime();
+    let ts = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mi, 0).getTime();
+    if (ts > now.getTime() + 10 * 60_000) {
+      ts -= 86_400_000;
+    }
     return { ts, label: explicitLabel };
   }
 
@@ -909,8 +937,12 @@ export class LiveDataAggregator {
   private activeRoomId = '';
   private detectedQianchuanAavid?: string;
   private detectedQianchuanRoomId?: string;
+  private detectedQianchuanTabId?: number;
   private templatesHydrated = false;
   private hydratePromise: Promise<void> | null = null;
+  private sessionHydrated = false;
+  private sessionHydratePromise: Promise<void> | null = null;
+  private sessionPersistTimer: ReturnType<typeof setTimeout> | null = null;
 
   private getOrCreateRoom(roomId: string, makeActive = false): RoomAggregateState {
     const clean = String(roomId ?? '').trim();
@@ -919,6 +951,7 @@ export class LiveDataAggregator {
       state = {
         roomId: clean,
         liveControlMetrics: {},
+        qianchuanFunnelMetrics: {},
         qianchuanMetrics: {},
         compassMetrics: {},
         onlineTrend: [],
@@ -997,10 +1030,11 @@ export class LiveDataAggregator {
   }
 
   private buildSnapshot(state: RoomAggregateState): LiveAggregatedScreenData {
-    // Priority: Tier 3 Compass > Tier 2 Qianchuan > Tier 1 Live Control.
+    // Priority: Tier 3 Compass > Tier 2 Qianchuan commonMetricCard > Tier 2 Qianchuan funnelModule > Tier 1 Live Control.
     // Qianchuan-specific keys (qc_*) are only emitted by Qianchuan parser so they remain preserved.
     const metrics: Partial<Record<LiveDataMetricKey, number>> = {
       ...state.liveControlMetrics,
+      ...state.qianchuanFunnelMetrics,
       ...state.qianchuanMetrics,
       ...state.compassMetrics,
     };
@@ -1133,6 +1167,171 @@ export class LiveDataAggregator {
     })();
 
     return this.hydratePromise;
+  }
+
+  async hydrateSessionSnapshots(): Promise<void> {
+    if (this.sessionHydrated) return;
+    if (this.sessionHydratePromise) return this.sessionHydratePromise;
+
+    this.sessionHydratePromise = (async () => {
+      try {
+        if (typeof chrome !== 'undefined' && chrome.storage?.session?.get) {
+          const raw = await chrome.storage.session.get(LIVE_DATA_ROOMS_SESSION_STORAGE_KEY);
+          const saved = raw?.[LIVE_DATA_ROOMS_SESSION_STORAGE_KEY] as
+            | Partial<PersistedSessionSnapshotsPayload>
+            | undefined;
+          if (
+            saved &&
+            typeof saved === 'object' &&
+            Array.isArray(saved.rooms) &&
+            Date.now() - (toFiniteNumber(saved.savedAt) ?? 0) < SESSION_SNAPSHOT_TTL_MS
+          ) {
+            for (const room of saved.rooms) {
+              if (!isRecord(room) || typeof room.roomId !== 'string' || !room.roomId.trim()) {
+                continue;
+              }
+              const cleanId = room.roomId.trim();
+              if (this.rooms.has(cleanId)) continue;
+              const rawSources: Record<string, unknown> = isRecord(room.sources)
+                ? room.sources
+                : {};
+              this.rooms.set(cleanId, {
+                roomId: cleanId,
+                ...(typeof room.roomTitle === 'string' && room.roomTitle
+                  ? { roomTitle: room.roomTitle }
+                  : {}),
+                ...(typeof room.liveStatus === 'string' && room.liveStatus
+                  ? { liveStatus: room.liveStatus }
+                  : {}),
+                ...(typeof room.liveStartTime === 'string' && room.liveStartTime
+                  ? { liveStartTime: room.liveStartTime }
+                  : {}),
+                liveControlMetrics: isRecord(room.liveControlMetrics)
+                  ? (room.liveControlMetrics as Partial<Record<LiveDataMetricKey, number>>)
+                  : {},
+                qianchuanFunnelMetrics: isRecord(room.qianchuanFunnelMetrics)
+                  ? (room.qianchuanFunnelMetrics as Partial<Record<LiveDataMetricKey, number>>)
+                  : {},
+                qianchuanMetrics: isRecord(room.qianchuanMetrics)
+                  ? (room.qianchuanMetrics as Partial<Record<LiveDataMetricKey, number>>)
+                  : {},
+                compassMetrics: isRecord(room.compassMetrics)
+                  ? (room.compassMetrics as Partial<Record<LiveDataMetricKey, number>>)
+                  : {},
+                ...(typeof room.qcPayUsersExact === 'boolean'
+                  ? { qcPayUsersExact: room.qcPayUsersExact }
+                  : {}),
+                onlineTrend: Array.isArray(room.onlineTrend)
+                  ? (room.onlineTrend as LiveDataOnlinePoint[])
+                  : [],
+                qianchuanTrend: Array.isArray(room.qianchuanTrend)
+                  ? (room.qianchuanTrend as LiveDataQianchuanTrendPoint[])
+                  : [],
+                compassChannels: Array.isArray(room.compassChannels)
+                  ? (room.compassChannels as LiveDataTrafficChannel[])
+                  : [],
+                compassChannelsSource:
+                  room.compassChannelsSource === 'api' || room.compassChannelsSource === 'dom'
+                    ? room.compassChannelsSource
+                    : 'none',
+                qianchuanChannels: Array.isArray(room.qianchuanChannels)
+                  ? (room.qianchuanChannels as LiveDataTrafficChannel[])
+                  : [],
+                ...(isRecord(room.qianchuanFunnel)
+                  ? { qianchuanFunnel: room.qianchuanFunnel as unknown as LiveDataQianchuanFunnel }
+                  : {}),
+                sources: {
+                  ...(typeof rawSources.liveControlUpdatedAt === 'number'
+                    ? { liveControlUpdatedAt: rawSources.liveControlUpdatedAt }
+                    : {}),
+                  ...(typeof rawSources.compassUpdatedAt === 'number'
+                    ? { compassUpdatedAt: rawSources.compassUpdatedAt }
+                    : {}),
+                  ...(typeof rawSources.qianchuanUpdatedAt === 'number'
+                    ? { qianchuanUpdatedAt: rawSources.qianchuanUpdatedAt }
+                    : {}),
+                  compassTabOpen: false,
+                  qianchuanConnected: Boolean(
+                    rawSources.qianchuanConnected &&
+                      typeof rawSources.qianchuanUpdatedAt === 'number' &&
+                      Date.now() - rawSources.qianchuanUpdatedAt < 120_000,
+                  ),
+                },
+                compassTabId: undefined,
+                qianchuanTabId: undefined,
+                ...(typeof room.lastError === 'string' && room.lastError
+                  ? { lastError: room.lastError }
+                  : {}),
+                updatedAt: toFiniteNumber(room.updatedAt) ?? Date.now(),
+              });
+            }
+            if (
+              typeof saved.activeRoomId === 'string' &&
+              saved.activeRoomId.trim() &&
+              (!this.activeRoomId || isPlaceholderRoomId(this.activeRoomId))
+            ) {
+              this.activeRoomId = saved.activeRoomId.trim();
+            }
+            if (
+              !this.detectedQianchuanAavid &&
+              typeof saved.detectedQianchuanAavid === 'string' &&
+              saved.detectedQianchuanAavid.trim()
+            ) {
+              this.detectedQianchuanAavid = saved.detectedQianchuanAavid.trim();
+            }
+          }
+        }
+      } catch {
+        // Ignore session storage failures during startup
+      } finally {
+        this.sessionHydrated = true;
+        this.sessionHydratePromise = null;
+      }
+    })();
+
+    return this.sessionHydratePromise;
+  }
+
+  private scheduleSessionPersist(): void {
+    if (typeof chrome === 'undefined' || !chrome.storage?.session?.set) return;
+    if (this.sessionPersistTimer) {
+      clearTimeout(this.sessionPersistTimer);
+    }
+    this.sessionPersistTimer = setTimeout(() => {
+      this.sessionPersistTimer = null;
+      void this.flushSessionPersistence();
+    }, SESSION_PERSIST_DEBOUNCE_MS);
+  }
+
+  async flushSessionPersistence(): Promise<void> {
+    if (this.sessionPersistTimer) {
+      clearTimeout(this.sessionPersistTimer);
+      this.sessionPersistTimer = null;
+    }
+    if (typeof chrome === 'undefined' || !chrome.storage?.session?.set) return;
+    try {
+      const sortedRooms = [...this.rooms.values()]
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, MAX_PERSISTED_SESSION_ROOMS)
+        .map(({ compassTabId: _cTab, qianchuanTabId: _qTab, ...rest }) => ({
+          ...rest,
+          sources: {
+            ...rest.sources,
+            compassTabOpen: false,
+          },
+        }));
+      const payload: PersistedSessionSnapshotsPayload = {
+        activeRoomId: this.activeRoomId,
+        ...(this.detectedQianchuanAavid
+          ? { detectedQianchuanAavid: this.detectedQianchuanAavid }
+          : {}),
+        rooms: sortedRooms,
+        savedAt: Date.now(),
+      };
+      await chrome.storage.session.set({ [LIVE_DATA_ROOMS_SESSION_STORAGE_KEY]: payload });
+    } catch {
+      // Ignore session storage write failures
+    }
   }
 
   private async persistTemplates(): Promise<void> {
@@ -1323,7 +1522,7 @@ export class LiveDataAggregator {
           const newPayParsed = parseCompassTypedValue(newPayRaw);
           const newPayAmtYuan =
             newPayParsed !== null
-              ? newPayParsed.unit === 'yuan'
+              ? newPayParsed.unit === 'yuan' || newPayParsed.unit === '元'
                 ? round2(newPayParsed.num)
                 : round2(newPayParsed.num / 100)
               : undefined;
@@ -1353,7 +1552,7 @@ export class LiveDataAggregator {
           const payParsed = parseCompassTypedValue(payArr[i]);
           const newPayAmtYuan =
             payParsed !== null
-              ? payParsed.unit === 'yuan'
+              ? payParsed.unit === 'yuan' || payParsed.unit === '元'
                 ? round2(payParsed.num)
                 : round2(payParsed.num / 100)
               : undefined;
@@ -1381,7 +1580,7 @@ export class LiveDataAggregator {
         const payParsed = parseCompassTypedValue(payArr[i]);
         const newPayAmtYuan =
           payParsed !== null
-            ? payParsed.unit === 'yuan'
+            ? payParsed.unit === 'yuan' || payParsed.unit === '元'
               ? round2(payParsed.num)
               : round2(payParsed.num / 100)
             : undefined;
@@ -1442,7 +1641,7 @@ export class LiveDataAggregator {
         const gmvParsed = parseCompassTypedValue(gmvRaw);
         if (gmvParsed) {
           gmvYuan =
-            gmvParsed.unit === 'yuan'
+            gmvParsed.unit === 'yuan' || gmvParsed.unit === '元'
               ? round2(Math.max(0, gmvParsed.num))
               : round2(Math.max(0, gmvParsed.num / 100));
         }
@@ -1770,7 +1969,13 @@ export class LiveDataAggregator {
       };
     }
 
-    // Default / commonMetricCard (`board_roi2_overview_conf_next`)
+    // Explicit allowlist for overview metric card to prevent unrelated statQuery tables
+    // (plan/product/creative) from overwriting whole-room metrics.
+    if (normalizedReq !== 'commonMetricCard' && normalizedReq !== 'board_roi2_overview_conf_next') {
+      return {};
+    }
+
+    // commonMetricCard (`board_roi2_overview_conf_next`)
     const metrics: Partial<Record<LiveDataMetricKey, number>> = {};
     const assignments: Array<[LiveDataMetricKey, string[], 'round2' | 'int']> = [
       ['qc_cost', ['stat_cost_for_overall_roi2', 'stat_cost'], 'round2'],
@@ -1945,6 +2150,7 @@ export class LiveDataAggregator {
 
     state.sources.liveControlUpdatedAt = now;
     state.updatedAt = now;
+    this.scheduleSessionPersist();
     return this.buildSnapshot(state);
   }
 
@@ -1955,9 +2161,18 @@ export class LiveDataAggregator {
   ): LiveAggregatedScreenData {
     const effectiveRoomId = String(payload.roomId || roomId || this.activeRoomId).trim();
     const state = this.getOrCreateRoom(effectiveRoomId, false);
+    if (payload.kind === 'product') {
+      return this.buildSnapshot(state);
+    }
     const now = payload.capturedAt ?? Date.now();
 
     if (typeof tabId === 'number') {
+      for (const other of this.rooms.values()) {
+        if (other.roomId !== state.roomId && other.compassTabId === tabId) {
+          other.compassTabId = undefined;
+          other.sources.compassTabOpen = false;
+        }
+      }
       state.compassTabId = tabId;
       state.sources.compassTabOpen = true;
     }
@@ -1968,6 +2183,7 @@ export class LiveDataAggregator {
         state.lastError = `compass(${payload.kind}): ${apiErr}`;
       }
       state.updatedAt = now;
+      this.scheduleSessionPersist();
       return this.buildSnapshot(state);
     }
 
@@ -2013,6 +2229,7 @@ export class LiveDataAggregator {
     }
 
     state.updatedAt = now;
+    this.scheduleSessionPersist();
     return this.buildSnapshot(state);
   }
 
@@ -2028,12 +2245,24 @@ export class LiveDataAggregator {
     // Only record detected Qianchuan room when reported directly by an open Qianchuan tab
     if (typeof tabId === 'number' && explicitPayloadRoomId) {
       this.detectedQianchuanRoomId = explicitPayloadRoomId;
+      this.detectedQianchuanTabId = tabId;
     }
 
     const state = this.getOrCreateRoom(cleanRoomId || this.activeRoomId || 'default', false);
     const now = payload.capturedAt ?? Date.now();
 
     if (typeof tabId === 'number') {
+      for (const other of this.rooms.values()) {
+        if (other.roomId !== state.roomId && other.qianchuanTabId === tabId) {
+          other.qianchuanTabId = undefined;
+          const recentDirect =
+            typeof other.sources.qianchuanUpdatedAt === 'number' &&
+            now - other.sources.qianchuanUpdatedAt < 120_000;
+          if (!recentDirect) {
+            other.sources.qianchuanConnected = false;
+          }
+        }
+      }
       state.qianchuanTabId = tabId;
       state.sources.qianchuanConnected = true;
     }
@@ -2043,9 +2272,12 @@ export class LiveDataAggregator {
         ? hasApiError(payload.data)
         : null;
 
+    const isStorableTemplateReq =
+      (QC_DIRECT_REQ_FROMS as readonly string[]).includes(payload.reqFrom) ||
+      payload.reqFrom === 'init';
+
     if (
-      payload.reqFrom &&
-      payload.reqFrom !== 'meta' &&
+      isStorableTemplateReq &&
       !apiErr &&
       payload.data !== null &&
       payload.data !== undefined &&
@@ -2056,27 +2288,41 @@ export class LiveDataAggregator {
       if (bodyAnchorId && cleanRoomId) {
         this.cacheAnchorId(cleanRoomId, bodyAnchorId);
       }
-      this.qcTemplates[payload.reqFrom] = {
-        body: payload.requestBody,
-        capturedRoomId: cleanRoomId || undefined,
-        capturedAavid: cleanAavid || undefined,
-        capturedAt: now,
-      };
-      void this.persistTemplates();
+      const nextRoomId = cleanRoomId || undefined;
+      const nextAavid = cleanAavid || undefined;
+      const prevTpl = this.qcTemplates[payload.reqFrom];
+      const unchanged =
+        Boolean(prevTpl) &&
+        prevTpl.capturedRoomId === nextRoomId &&
+        prevTpl.capturedAavid === nextAavid &&
+        JSON.stringify(prevTpl.body) === JSON.stringify(payload.requestBody);
+      if (!unchanged) {
+        this.qcTemplates[payload.reqFrom] = {
+          body: payload.requestBody,
+          capturedRoomId: nextRoomId,
+          capturedAavid: nextAavid,
+          capturedAt: now,
+        };
+        void this.persistTemplates();
+      }
     }
 
     if (payload.reqFrom === 'meta' || payload.data === null || payload.data === undefined) {
       state.updatedAt = now;
+      this.scheduleSessionPersist();
       return this.buildSnapshot(state);
     }
 
     if (apiErr) {
       state.lastError = `qianchuan(${payload.reqFrom}): ${apiErr}`;
       state.updatedAt = now;
+      this.scheduleSessionPersist();
       return this.buildSnapshot(state);
     }
 
     const parsed = this.parseQianchuanStatQuery(payload.reqFrom, payload.data);
+    const isFunnelReq =
+      payload.reqFrom === 'funnelModule' || payload.reqFrom === 'board_roi2_funnel_core';
     let updatedAny = false;
     if (parsed.anchorId && cleanRoomId) {
       this.cacheAnchorId(cleanRoomId, parsed.anchorId);
@@ -2090,9 +2336,13 @@ export class LiveDataAggregator {
       state.roomTitle = parsed.roomTitle;
     }
     if (parsed.metrics && Object.keys(parsed.metrics).length > 0) {
-      state.qianchuanMetrics = { ...state.qianchuanMetrics, ...parsed.metrics };
-      if (parsed.metrics.pay_users !== undefined && parsed.payUsersExact !== undefined) {
-        state.qcPayUsersExact = parsed.payUsersExact;
+      if (isFunnelReq) {
+        state.qianchuanFunnelMetrics = { ...state.qianchuanFunnelMetrics, ...parsed.metrics };
+      } else {
+        state.qianchuanMetrics = { ...state.qianchuanMetrics, ...parsed.metrics };
+        if (parsed.metrics.pay_users !== undefined && parsed.payUsersExact !== undefined) {
+          state.qcPayUsersExact = parsed.payUsersExact;
+        }
       }
       updatedAny = true;
     }
@@ -2137,6 +2387,7 @@ export class LiveDataAggregator {
       state.lastError = undefined;
     }
     state.updatedAt = now;
+    this.scheduleSessionPersist();
     return this.buildSnapshot(state);
   }
 
@@ -2160,45 +2411,45 @@ export class LiveDataAggregator {
       const hadExisting = this.rooms.has(cleanRoomId);
       const errors: string[] = [];
       let anySucceeded = false;
+      let anyQianchuanSucceeded = false;
 
       const tasks: Array<Promise<void>> = [];
 
       // 1. Compass live_base_info (no signature required)
-      tasks.push(
-        (async () => {
-          const url = `https://compass.jinritemai.com/compass_api/shop/live/live_screen/live_base_info?room_id=${encodeURIComponent(cleanRoomId)}`;
-          const timeout = createTimeoutAbort(timeoutMs);
-          try {
-            const resp = await fetcher(url, {
-              credentials: 'include',
-              cache: 'no-store',
-              signal: timeout.signal,
-            });
-            if (!resp.ok) {
-              errors.push(`live_base_info HTTP ${resp.status}`);
-              return;
-            }
-            const json = (await resp.json()) as unknown;
-            const apiErr = hasApiError(json);
-            if (apiErr) {
-              errors.push(`live_base_info ${apiErr}`);
-              return;
-            }
-            this.ingestCompassPayload(cleanRoomId, {
-              kind: 'live_base_info',
-              source: 'api',
-              url,
-              roomId: cleanRoomId,
-              data: json,
-            });
-            anySucceeded = true;
-          } catch (err) {
-            errors.push(`live_base_info ${err instanceof Error ? err.message : String(err)}`);
-          } finally {
-            timeout.cleanup();
+      const liveBaseInfoPromise = (async () => {
+        const url = `https://compass.jinritemai.com/compass_api/shop/live/live_screen/live_base_info?room_id=${encodeURIComponent(cleanRoomId)}`;
+        const timeout = createTimeoutAbort(timeoutMs);
+        try {
+          const resp = await fetcher(url, {
+            credentials: 'include',
+            cache: 'no-store',
+            signal: timeout.signal,
+          });
+          if (!resp.ok) {
+            errors.push(`live_base_info HTTP ${resp.status}`);
+            return;
           }
-        })(),
-      );
+          const json = (await resp.json()) as unknown;
+          const apiErr = hasApiError(json);
+          if (apiErr) {
+            errors.push(`live_base_info ${apiErr}`);
+            return;
+          }
+          this.ingestCompassPayload(cleanRoomId, {
+            kind: 'live_base_info',
+            source: 'api',
+            url,
+            roomId: cleanRoomId,
+            data: json,
+          });
+          anySucceeded = true;
+        } catch (err) {
+          errors.push(`live_base_info ${err instanceof Error ? err.message : String(err)}`);
+        } finally {
+          timeout.cleanup();
+        }
+      })();
+      tasks.push(liveBaseInfoPromise);
 
       // 2. Compass blend_trend_v3 (no signature required)
       tasks.push(
@@ -2267,6 +2518,7 @@ export class LiveDataAggregator {
                     });
                     anchorId = this.getCachedAnchorId(cleanRoomId);
                     anySucceeded = true;
+                    anyQianchuanSucceeded = true;
                   }
                 }
               } catch {
@@ -2278,6 +2530,9 @@ export class LiveDataAggregator {
 
             await Promise.all(
               QC_DIRECT_REQ_FROMS.map(async (reqFrom) => {
+                if (reqFrom === 'totalTrend' && !this.rooms.get(cleanRoomId)?.liveStartTime) {
+                  await liveBaseInfoPromise;
+                }
                 const tpl = this.qcTemplates[reqFrom];
                 const url = `https://qianchuan.jinritemai.com/ad/api/data/v1/common/statQuery?reqFrom=${encodeURIComponent(reqFrom)}&aavid=${encodeURIComponent(effectiveAavid)}&gfversion=1.0.0.435`;
                 const liveStartTime = this.rooms.get(cleanRoomId)?.liveStartTime;
@@ -2292,21 +2547,27 @@ export class LiveDataAggregator {
                     anchorId,
                     extractAnchorIdFromBody(tpl.body),
                   ) as Record<string, unknown>;
-                  if (reqFrom === 'totalTrend') {
+                  const hasStartTime = typeof body.StartTime === 'string';
+                  const hasEndTime = typeof body.EndTime === 'string';
+                  if (reqFrom === 'totalTrend' || hasStartTime || hasEndTime) {
                     const now = new Date();
                     const isDifferentRoom = Boolean(
                       tpl.capturedRoomId && tpl.capturedRoomId !== cleanRoomId,
                     );
-                    if (liveStartTime) {
-                      body = { ...body, StartTime: liveStartTime };
-                    } else if (
-                      isDifferentRoom ||
-                      typeof body.StartTime !== 'string' ||
-                      !body.StartTime.trim()
-                    ) {
-                      body = { ...body, StartTime: `${formatLocalYmd(now)} 00:00:00` };
+                    if (reqFrom === 'totalTrend' || hasStartTime) {
+                      if (liveStartTime) {
+                        body = { ...body, StartTime: liveStartTime };
+                      } else if (
+                        isDifferentRoom ||
+                        typeof body.StartTime !== 'string' ||
+                        !body.StartTime.trim()
+                      ) {
+                        body = { ...body, StartTime: `${formatLocalYmd(now)} 00:00:00` };
+                      }
                     }
-                    body = { ...body, EndTime: formatLocalDateTime(now) };
+                    if (reqFrom === 'totalTrend' || hasEndTime) {
+                      body = { ...body, EndTime: formatLocalDateTime(now) };
+                    }
                   }
                 } else {
                   body = buildDefaultQianchuanStatBody(
@@ -2345,6 +2606,7 @@ export class LiveDataAggregator {
                     data: json,
                   });
                   anySucceeded = true;
+                  anyQianchuanSucceeded = true;
                 } catch (err) {
                   errors.push(`${reqFrom} ${err instanceof Error ? err.message : String(err)}`);
                 } finally {
@@ -2363,6 +2625,14 @@ export class LiveDataAggregator {
       }
 
       const state = this.getOrCreateRoom(cleanRoomId, false);
+      if (
+        !anyQianchuanSucceeded &&
+        state.qianchuanTabId === undefined &&
+        (!state.sources.qianchuanUpdatedAt ||
+          Date.now() - state.sources.qianchuanUpdatedAt > 120_000)
+      ) {
+        state.sources.qianchuanConnected = false;
+      }
       if (errors.length > 0) {
         state.lastError = errors.join('; ');
       } else if (anySucceeded) {
@@ -2371,6 +2641,7 @@ export class LiveDataAggregator {
       if (anySucceeded) {
         state.updatedAt = Date.now();
       }
+      this.scheduleSessionPersist();
       return this.buildSnapshot(state);
     })();
 
@@ -2381,18 +2652,63 @@ export class LiveDataAggregator {
     return tracked;
   }
 
-  handleTabClosed(tabId: number): LiveAggregatedScreenData | null {
+  handleTabUpdated(tabId: number, url?: string): LiveAggregatedScreenData | null {
+    let isCompassScreen = false;
+    let isQianchuanBoard = false;
+    let urlRoomId = '';
+    if (url) {
+      try {
+        const parsed = new URL(url);
+        isCompassScreen =
+          parsed.hostname === 'compass.jinritemai.com' &&
+          parsed.pathname.startsWith('/screen/live/');
+        isQianchuanBoard =
+          parsed.hostname === 'qianchuan.jinritemai.com' &&
+          parsed.pathname.startsWith('/board-next');
+        urlRoomId = (
+          parsed.searchParams.get('live_room_id') ||
+          parsed.searchParams.get('room_id') ||
+          ''
+        ).trim();
+      } catch {
+        // Malformed URL treated as navigated away
+      }
+    }
+
     let activeUpdated: LiveAggregatedScreenData | null = null;
-    const hasSpecificActiveRoom = Boolean(this.activeRoomId && this.activeRoomId !== 'default');
+    let anyChanged = false;
+    const hasSpecificActiveRoom = Boolean(
+      this.activeRoomId && !isPlaceholderRoomId(this.activeRoomId),
+    );
+
+    if (
+      this.detectedQianchuanTabId === tabId &&
+      (!isQianchuanBoard || (urlRoomId && urlRoomId !== this.detectedQianchuanRoomId))
+    ) {
+      this.detectedQianchuanRoomId = undefined;
+      this.detectedQianchuanTabId = undefined;
+      anyChanged = true;
+    }
+
     for (const state of this.rooms.values()) {
       let changed = false;
-      if (state.compassTabId === tabId) {
+      if (
+        state.compassTabId === tabId &&
+        (!isCompassScreen || (urlRoomId && urlRoomId !== state.roomId))
+      ) {
         state.compassTabId = undefined;
         state.sources.compassTabOpen = false;
         changed = true;
       }
-      if (state.qianchuanTabId === tabId) {
+      if (
+        state.qianchuanTabId === tabId &&
+        (!isQianchuanBoard || (urlRoomId && urlRoomId !== state.roomId))
+      ) {
         state.qianchuanTabId = undefined;
+        if (this.detectedQianchuanRoomId === state.roomId) {
+          this.detectedQianchuanRoomId = undefined;
+          this.detectedQianchuanTabId = undefined;
+        }
         const recentDirect =
           typeof state.sources.qianchuanUpdatedAt === 'number' &&
           Date.now() - state.sources.qianchuanUpdatedAt < 120_000;
@@ -2402,11 +2718,62 @@ export class LiveDataAggregator {
         changed = true;
       }
       if (changed) {
+        anyChanged = true;
         state.updatedAt = Date.now();
         if (!hasSpecificActiveRoom || state.roomId === this.activeRoomId) {
           activeUpdated = this.buildSnapshot(state);
         }
       }
+    }
+
+    if (anyChanged) {
+      this.scheduleSessionPersist();
+    }
+    return activeUpdated;
+  }
+
+  handleTabClosed(tabId: number): LiveAggregatedScreenData | null {
+    let activeUpdated: LiveAggregatedScreenData | null = null;
+    let anyChanged = false;
+    const hasSpecificActiveRoom = Boolean(
+      this.activeRoomId && !isPlaceholderRoomId(this.activeRoomId),
+    );
+    if (this.detectedQianchuanTabId === tabId) {
+      this.detectedQianchuanRoomId = undefined;
+      this.detectedQianchuanTabId = undefined;
+      anyChanged = true;
+    }
+    for (const state of this.rooms.values()) {
+      let changed = false;
+      if (state.compassTabId === tabId) {
+        state.compassTabId = undefined;
+        state.sources.compassTabOpen = false;
+        changed = true;
+      }
+      if (state.qianchuanTabId === tabId) {
+        state.qianchuanTabId = undefined;
+        if (this.detectedQianchuanRoomId === state.roomId) {
+          this.detectedQianchuanRoomId = undefined;
+          this.detectedQianchuanTabId = undefined;
+        }
+        const recentDirect =
+          typeof state.sources.qianchuanUpdatedAt === 'number' &&
+          Date.now() - state.sources.qianchuanUpdatedAt < 120_000;
+        if (!recentDirect) {
+          state.sources.qianchuanConnected = false;
+        }
+        changed = true;
+      }
+      if (changed) {
+        anyChanged = true;
+        state.updatedAt = Date.now();
+        if (!hasSpecificActiveRoom || state.roomId === this.activeRoomId) {
+          activeUpdated = this.buildSnapshot(state);
+        }
+      }
+    }
+    if (anyChanged) {
+      this.scheduleSessionPersist();
     }
     return activeUpdated;
   }

@@ -89,6 +89,7 @@ let autoLuckyBagController: AutoLuckyBagController | null = null;
 let disposeHumanInputTracker: (() => void) | null = null;
 let keepalive: DouyinStreamKeepalive | null = null;
 let heartbeatTimer: number | null = null;
+let reconnectTimer: number | null = null;
 let invalidated = false;
 let bootstrapped = false;
 let spaWatcherStarted = false;
@@ -131,6 +132,7 @@ function getCurrentLiveControlRoomId(): string {
 }
 
 async function readLiveAutoRuntime(storeId: string): Promise<LiveAutomationLocalRuntime> {
+  await liveAutoRuntimeWriteChain.catch(() => undefined);
   try {
     const res = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_STORAGE_KEY);
     const rawMap = res?.[LIVE_AUTOMATION_RUNTIME_STORAGE_KEY];
@@ -309,6 +311,7 @@ function syncControllersFromStateChange(): void {
     explainCarouselController?.setRunning(false);
     autoLuckyBagController?.setCopyLogs([]);
     autoLuckyBagController?.abortBatchCopy();
+    autoLuckyBagController?.abortBatchDelete();
     autoLuckyBagController?.setRunning(false);
 
     void readLiveAutoRuntime(nextStoreId).then((loaded) => {
@@ -439,6 +442,9 @@ async function handleLiveAutoCommand(
   }
 
   const cfg = getEffectiveLiveAutomationConfig();
+  const startSwitchSeq = liveAutoStoreSwitchSeq;
+  const isStaleStoreContext = (): boolean =>
+    invalidated || liveAutoStoreLoading || startSwitchSeq !== liveAutoStoreSwitchSeq;
 
   switch (cmd.type) {
     case 'toggle_module': {
@@ -450,6 +456,9 @@ async function handleLiveAutoCommand(
           [cmd.module]: Boolean(cmd.running),
         },
       }));
+      if (isStaleStoreContext()) {
+        return { ok: false, error: '店铺已切换，自动化开关操作已取消' };
+      }
       if (cmd.module === 'autoComment') {
         autoCommentController.setRunning(Boolean(cmd.running));
       } else if (cmd.module === 'explainCarousel') {
@@ -488,6 +497,9 @@ async function handleLiveAutoCommand(
       };
       syncControllersFromStateChange();
       await sendRuntimeMessage('SAVE_STATE', currentState);
+      if (isStaleStoreContext()) {
+        return { ok: false, error: '店铺已切换，配置同步已中止' };
+      }
       break;
     }
     case 'update_local_comment_groups': {
@@ -505,6 +517,9 @@ async function handleLiveAutoCommand(
           },
         };
       });
+      if (isStaleStoreContext()) {
+        return { ok: false, error: '店铺已切换，发评话术组更新已取消' };
+      }
       const resolved = resolveEffectiveCommentGroups(cfg, updated);
       autoCommentController.updateConfig(cfg.autoComment, resolved.groups, {
         isLocalOverride: resolved.isLocalOverride,
@@ -524,6 +539,9 @@ async function handleLiveAutoCommand(
           ...cmd.patch,
         },
       }));
+      if (isStaleStoreContext()) {
+        return { ok: false, error: '店铺已切换，会话配置更新已取消' };
+      }
       if ('selectedLuckyBagTemplateKeys' in cmd.patch) {
         autoLuckyBagController.updateConfig(
           cfg.autoLuckyBag,
@@ -540,10 +558,16 @@ async function handleLiveAutoCommand(
     }
     case 'refresh_lucky_bags': {
       await autoLuckyBagController.refreshNow();
+      if (isStaleStoreContext()) {
+        return { ok: false, error: '店铺已切换，福袋刷新已取消' };
+      }
       break;
     }
     case 'start_lucky_bag_now': {
       await autoLuckyBagController.launchTemplateOnce(cmd.templateKey || '', cmd.activityId);
+      if (isStaleStoreContext()) {
+        return { ok: false, error: '店铺已切换，福袋发放回调已忽略' };
+      }
       break;
     }
     case 'batch_copy_lucky_bags': {
@@ -555,7 +579,7 @@ async function handleLiveAutoCommand(
       break;
     }
     case 'batch_delete_lucky_bags': {
-      await autoLuckyBagController.batchDelete(cmd.activityIds);
+      void autoLuckyBagController.batchDelete(cmd.activityIds);
       break;
     }
     case 'manual_explain': {
@@ -564,6 +588,9 @@ async function handleLiveAutoCommand(
       } else {
         const res = await clickLiveControlExplainButton(cmd.linkIndex, cmd.productId, cmd.title);
         drawer?.showExternalToast(res.message, !res.ok);
+      }
+      if (isStaleStoreContext()) {
+        return { ok: false, error: '店铺已切换，手动讲解回调已忽略' };
       }
       break;
     }
@@ -577,6 +604,9 @@ async function handleLiveAutoCommand(
           carouselCursor: 0,
         },
       }));
+      if (isStaleStoreContext()) {
+        return { ok: false, error: '店铺已切换，重启轮播已取消' };
+      }
       explainCarouselController.destroy();
       explainCarouselController = createExplainCarouselInstance(cfg, updated);
       if (wasRunning) {
@@ -717,6 +747,10 @@ function handleExtensionInvalidated(): void {
     window.clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+  if (reconnectTimer !== null) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   disposeHumanInputTracker?.();
   disposeHumanInputTracker = null;
   autoCommentController?.destroy();
@@ -846,22 +880,237 @@ function getCurrentRoomMetaPayload() {
   };
 }
 
+function schedulePortReconnect(delayMs = 1500): void {
+  if (invalidated || reconnectTimer !== null) return;
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = null;
+    connectPort();
+  }, delayMs);
+}
+
 function connectPort(): void {
   if (invalidated || !chrome.runtime?.id) {
     handleExtensionInvalidated();
     return;
   }
+  if (reconnectTimer !== null) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
 
+  let nextPort: chrome.runtime.Port;
   try {
-    port = chrome.runtime.connect({ name: 'douyin-live-tab' });
+    nextPort = chrome.runtime.connect({ name: 'douyin-live-tab' });
   } catch (err) {
     if (String(err).includes('Extension context invalidated')) {
       handleExtensionInvalidated();
       return;
     }
-    window.setTimeout(connectPort, 2000);
+    schedulePortReconnect(2000);
     return;
   }
+  port = nextPort;
+
+  nextPort.onDisconnect.addListener(() => {
+    if (port === nextPort) {
+      port = null;
+    }
+    if (heartbeatTimer !== null) {
+      window.clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (!chrome.runtime?.id) {
+      handleExtensionInvalidated();
+      return;
+    }
+    schedulePortReconnect(1500);
+  });
+
+  nextPort.onMessage.addListener(async (msg: { type: string; payload?: unknown }) => {
+    try {
+      if (msg.type === 'STATE_CHANGED') {
+        currentState = msg.payload as AssistantStateBundle;
+        drawer?.setState(currentState);
+        douyinObserver?.updateSelectors(currentState.selectors);
+        keepalive?.updateConfig(currentState.streamKeepaliveConfig);
+        syncControllersFromStateChange();
+      } else if (msg.type === 'LIVE_AUTO_CMD') {
+        await handleLiveAutoCommand(msg.payload as LiveAutoCommand);
+      } else if (msg.type === 'STREAM_KEEPALIVE_CMD') {
+        const cmd = msg.payload as { action?: 'pulse_now' | 'recover_now' };
+        if (cmd?.action === 'pulse_now') {
+          void keepalive?.triggerPulseNow();
+        } else if (cmd?.action === 'recover_now') {
+          void keepalive?.triggerRecoverNow();
+        }
+      } else if (msg.type === 'AUDIO_RECORDING_KEEPALIVE_GUARD') {
+        const active = Boolean((msg.payload as { active?: boolean } | undefined)?.active);
+        keepalive?.setRecordingPauseSuppress(active);
+      } else if (msg.type === 'BRIDGE_STATUS') {
+        const p = msg.payload as { connected: boolean };
+        drawer?.setBridgeConnected(p.connected);
+      } else if (msg.type === 'CLOUD_STATUS') {
+        drawer?.setCloudStatus(msg.payload as CloudClientStatus);
+      } else if (msg.type === 'EXTENSION_UPDATE_AVAILABLE') {
+        drawer?.showUpdateAvailable(msg.payload as ExtensionUpdateInfo);
+      } else if (msg.type === 'CLOUD_NOTICE') {
+        const n = msg.payload as Parameters<AssistantDrawer['showRemoteNotice']>[0];
+        drawer?.showRemoteNotice(n);
+      } else if (msg.type === 'TOPIC_UPDATED') {
+        drawer?.applyTopicUpdate(msg.payload as TopicRecord);
+      } else if (msg.type === 'LIVE_PRODUCTS_UPDATED') {
+        drawer?.setLiveProducts(
+          Array.isArray(msg.payload) ? (msg.payload as LiveConsoleProductItem[]) : [],
+        );
+      } else if (msg.type === 'LIVE_METRICS_UPDATED') {
+        if (msg.payload) {
+          drawer?.setLiveMetrics(msg.payload as LiveConsoleMetricsSnapshot);
+        }
+      } else if (msg.type === 'EXPLAINING_PRODUCT_UPDATED') {
+        const extDrawer = drawer as
+          | (AssistantDrawer & { setExplainingDetection?: (det: unknown) => void })
+          | null;
+        extDrawer?.setExplainingDetection?.(msg.payload ?? null);
+      } else if (msg.type === 'AUTO_AI_QUEUE_STATUS') {
+        drawer?.setAutoAiQueueStatus(msg.payload as AutoAiQueueStatus);
+      } else if (msg.type === 'AUTO_AI_PREFILL') {
+        const p = msg.payload as {
+          commentId?: string;
+          text?: string;
+          author?: string;
+          commentText?: string;
+          autoSend?: boolean;
+        };
+        if (p?.text) {
+          if (p.autoSend && activePageMode === 'live_control') {
+            if (p.commentId && autoSentCommentIds.has(p.commentId)) {
+              return;
+            }
+            if (autoAiSendInFlight) {
+              return;
+            }
+            if (Date.now() - lastAutoAiSendAt < AUTO_AI_SEND_COOLDOWN_MS) {
+              return;
+            }
+            if (detectLiveControlCaptcha()) {
+              drawer?.showExternalToast('检测到验证码，已跳过自动回复发送', true);
+              return;
+            }
+            autoAiSendInFlight = true;
+            try {
+              liveControlObserver?.pauseAutoKeepLatestTemporarily(2500);
+              const targetElement =
+                liveControlObserver?.getCommentElement(p.commentId, p.author, p.commentText) ||
+                null;
+              const sendRes = await publishLiveControlAiReply(p.text, {
+                replyToComment: true,
+                targetElement,
+                targetAuthor: p.author,
+                deferIfHumanActive: true,
+              });
+              if (sendRes.ok) {
+                lastAutoAiSendAt = Date.now();
+                rememberAutoSentCommentId(p.commentId);
+                drawer?.resetInteractionTimer();
+                if (p.commentId) {
+                  await sendRuntimeMessage('MARK_TOPIC_FILLED', {
+                    commentId: p.commentId,
+                    text: p.text,
+                    source: 'ai-auto-send',
+                  });
+                }
+                drawer?.showExternalToast(`已自动回复「${p.author || '买家'}」`);
+              } else if (!sendRes.deferred) {
+                drawer?.showExternalToast(sendRes.message || '自动回复发送未确认', true);
+              }
+            } finally {
+              autoAiSendInFlight = false;
+            }
+          } else {
+            const res = await performFillInput(p.text, {
+              onlyIfEmpty: true,
+              commentId: p.commentId,
+              replyToComment: activePageMode === 'live_control',
+              commentAuthor: p.author,
+              commentText: p.commentText,
+            });
+            if (res.ok && p.commentId) {
+              await sendRuntimeMessage('MARK_TOPIC_FILLED', {
+                commentId: p.commentId,
+                text: p.text,
+                source: 'ai-auto',
+              });
+            }
+          }
+        }
+      } else if (msg.type === 'INTERACTION_RESET') {
+        drawer?.resetInteractionTimer();
+      } else if (msg.type === 'DOUYIN_FILL_INPUT') {
+        const req = msg.payload as {
+          requestId: string;
+          text: string;
+          onlyIfEmpty?: boolean;
+          commentId?: string;
+          source?: string;
+          replyToComment?: boolean;
+          commentAuthor?: string;
+          commentText?: string;
+        };
+        const result = await performFillInput(req.text, {
+          onlyIfEmpty: req.onlyIfEmpty,
+          commentId: req.commentId,
+          replyToComment: req.replyToComment,
+          commentAuthor: req.commentAuthor,
+          commentText: req.commentText,
+        });
+        if (result.ok) {
+          drawer?.resetInteractionTimer();
+        }
+        try {
+          port?.postMessage({
+            type: 'DOUYIN_FILL_RESULT',
+            payload: {
+              requestId: req.requestId,
+              result,
+              text: req.text,
+              commentId: req.commentId,
+              source: req.source,
+            },
+          });
+        } catch {
+          // ignore if disconnected
+        }
+      } else if (msg.type === 'DOUYIN_SELECT_COMMENT') {
+        const req = msg.payload as {
+          requestId: string;
+          commentId?: string;
+          commentAuthor?: string;
+          commentText?: string;
+        };
+        const selRes = await performSelectComment({
+          id: req.commentId,
+          author: req.commentAuthor,
+          text: req.commentText,
+        });
+        try {
+          port?.postMessage({
+            type: 'DOUYIN_SELECT_RESULT',
+            payload: { requestId: req.requestId, ...selRes },
+          });
+        } catch {
+          // ignore if disconnected
+        }
+      } else if (msg.type === 'DOUYIN_REFRESH_CONSOLE_DATA') {
+        await liveControlObserver?.refreshSnapshotNow();
+      } else if (msg.type === 'DOUYIN_SET_AUTO_KEEP_LATEST') {
+        const enabled = Boolean((msg.payload as { enabled?: boolean })?.enabled);
+        liveControlObserver?.setAutoKeepLatest(enabled);
+        drawer?.setAutoKeepLatest(enabled);
+      }
+    } catch (err) {
+      console.warn('[douyin-assistant] port message handler error:', err);
+    }
+  });
 
   if (heartbeatTimer !== null) {
     window.clearInterval(heartbeatTimer);
@@ -878,217 +1127,51 @@ function connectPort(): void {
     }
   }, 20_000);
 
-  port.postMessage({ type: 'ROOM_META', payload: getCurrentRoomMetaPayload() });
-  if (liveControlObserver) {
-    const products = liveControlObserver.getLatestProducts();
-    if (products.length > 0) {
-      const meta = liveControlObserver.getRoomMeta();
-      port.postMessage({
-        type: 'LIVE_PRODUCTS_SYNC',
-        payload: { roomId: meta.roomId, roomTitle: meta.roomTitle, products },
-      });
+  try {
+    nextPort.postMessage({ type: 'ROOM_META', payload: getCurrentRoomMetaPayload() });
+    if (liveControlObserver) {
+      const products = liveControlObserver.getLatestProducts();
+      if (products.length > 0) {
+        const meta = liveControlObserver.getRoomMeta();
+        nextPort.postMessage({
+          type: 'LIVE_PRODUCTS_SYNC',
+          payload: { roomId: meta.roomId, roomTitle: meta.roomTitle, products },
+        });
+      }
     }
-  }
-  if (douyinEcomObserver) {
-    const latestEcom = douyinEcomObserver.getLatestSnapshot();
-    if (latestEcom) {
-      const meta = douyinObserver?.getRoomMeta() ?? getCurrentRoomMetaPayload();
-      port.postMessage({
-        type: 'DOUYIN_ECOM_SNAPSHOT',
-        payload: { roomId: meta.roomId, roomTitle: meta.roomTitle, ...latestEcom },
-      });
+    if (douyinEcomObserver) {
+      const latestEcom = douyinEcomObserver.getLatestSnapshot();
+      if (latestEcom) {
+        const meta = douyinObserver?.getRoomMeta() ?? getCurrentRoomMetaPayload();
+        nextPort.postMessage({
+          type: 'DOUYIN_ECOM_SNAPSHOT',
+          payload: { roomId: meta.roomId, roomTitle: meta.roomTitle, ...latestEcom },
+        });
+      }
     }
-  }
-  const initialLiveAutoSnap = buildLiveAutoUiSnapshot();
-  if (initialLiveAutoSnap) {
-    port.postMessage({ type: 'LIVE_AUTO_SNAPSHOT', payload: initialLiveAutoSnap });
-  }
-
-  port.onMessage.addListener(async (msg: { type: string; payload?: unknown }) => {
-    if (msg.type === 'STATE_CHANGED') {
-      currentState = msg.payload as AssistantStateBundle;
-      drawer?.setState(currentState);
-      douyinObserver?.updateSelectors(currentState.selectors);
-      keepalive?.updateConfig(currentState.streamKeepaliveConfig);
-      syncControllersFromStateChange();
-    } else if (msg.type === 'LIVE_AUTO_CMD') {
-      await handleLiveAutoCommand(msg.payload as LiveAutoCommand);
-    } else if (msg.type === 'STREAM_KEEPALIVE_CMD') {
-      const cmd = msg.payload as { action?: 'pulse_now' | 'recover_now' };
-      if (cmd?.action === 'pulse_now') {
-        void keepalive?.triggerPulseNow();
-      } else if (cmd?.action === 'recover_now') {
-        void keepalive?.triggerRecoverNow();
-      }
-    } else if (msg.type === 'AUDIO_RECORDING_KEEPALIVE_GUARD') {
-      const active = Boolean((msg.payload as { active?: boolean } | undefined)?.active);
-      keepalive?.setRecordingPauseSuppress(active);
-    } else if (msg.type === 'BRIDGE_STATUS') {
-      const p = msg.payload as { connected: boolean };
-      drawer?.setBridgeConnected(p.connected);
-    } else if (msg.type === 'CLOUD_STATUS') {
-      drawer?.setCloudStatus(msg.payload as CloudClientStatus);
-    } else if (msg.type === 'EXTENSION_UPDATE_AVAILABLE') {
-      drawer?.showUpdateAvailable(msg.payload as ExtensionUpdateInfo);
-    } else if (msg.type === 'CLOUD_NOTICE') {
-      const n = msg.payload as Parameters<AssistantDrawer['showRemoteNotice']>[0];
-      drawer?.showRemoteNotice(n);
-    } else if (msg.type === 'TOPIC_UPDATED') {
-      drawer?.applyTopicUpdate(msg.payload as TopicRecord);
-    } else if (msg.type === 'LIVE_PRODUCTS_UPDATED') {
-      drawer?.setLiveProducts(
-        Array.isArray(msg.payload) ? (msg.payload as LiveConsoleProductItem[]) : [],
-      );
-    } else if (msg.type === 'LIVE_METRICS_UPDATED') {
-      if (msg.payload) {
-        drawer?.setLiveMetrics(msg.payload as LiveConsoleMetricsSnapshot);
-      }
-    } else if (msg.type === 'EXPLAINING_PRODUCT_UPDATED') {
-      const extDrawer = drawer as
-        | (AssistantDrawer & { setExplainingDetection?: (det: unknown) => void })
-        | null;
-      extDrawer?.setExplainingDetection?.(msg.payload ?? null);
-    } else if (msg.type === 'AUTO_AI_QUEUE_STATUS') {
-      drawer?.setAutoAiQueueStatus(msg.payload as AutoAiQueueStatus);
-    } else if (msg.type === 'AUTO_AI_PREFILL') {
-      const p = msg.payload as {
-        commentId?: string;
-        text?: string;
-        author?: string;
-        commentText?: string;
-        autoSend?: boolean;
-      };
-      if (p?.text) {
-        if (p.autoSend && activePageMode === 'live_control') {
-          if (p.commentId && autoSentCommentIds.has(p.commentId)) {
-            return;
-          }
-          if (autoAiSendInFlight) {
-            return;
-          }
-          if (Date.now() - lastAutoAiSendAt < AUTO_AI_SEND_COOLDOWN_MS) {
-            return;
-          }
-          if (detectLiveControlCaptcha()) {
-            drawer?.showExternalToast('检测到验证码，已跳过自动回复发送', true);
-            return;
-          }
-          autoAiSendInFlight = true;
-          try {
-            liveControlObserver?.pauseAutoKeepLatestTemporarily(2500);
-            const targetElement =
-              liveControlObserver?.getCommentElement(p.commentId, p.author, p.commentText) || null;
-            const sendRes = await publishLiveControlAiReply(p.text, {
-              replyToComment: true,
-              targetElement,
-              targetAuthor: p.author,
-              deferIfHumanActive: true,
-            });
-            if (sendRes.ok) {
-              lastAutoAiSendAt = Date.now();
-              rememberAutoSentCommentId(p.commentId);
-              drawer?.resetInteractionTimer();
-              if (p.commentId) {
-                await sendRuntimeMessage('MARK_TOPIC_FILLED', {
-                  commentId: p.commentId,
-                  text: p.text,
-                  source: 'ai-auto-send',
-                });
-              }
-              drawer?.showExternalToast(`已自动回复「${p.author || '买家'}」`);
-            } else if (!sendRes.deferred) {
-              drawer?.showExternalToast(sendRes.message || '自动回复发送未确认', true);
-            }
-          } finally {
-            autoAiSendInFlight = false;
-          }
-        } else {
-          const res = await performFillInput(p.text, {
-            onlyIfEmpty: true,
-            commentId: p.commentId,
-            replyToComment: activePageMode === 'live_control',
-            commentAuthor: p.author,
-            commentText: p.commentText,
-          });
-          if (res.ok && p.commentId) {
-            await sendRuntimeMessage('MARK_TOPIC_FILLED', {
-              commentId: p.commentId,
-              text: p.text,
-              source: 'ai-auto',
-            });
-          }
-        }
-      }
-    } else if (msg.type === 'INTERACTION_RESET') {
-      drawer?.resetInteractionTimer();
-    } else if (msg.type === 'DOUYIN_FILL_INPUT') {
-      const req = msg.payload as {
-        requestId: string;
-        text: string;
-        onlyIfEmpty?: boolean;
-        commentId?: string;
-        source?: string;
-        replyToComment?: boolean;
-        commentAuthor?: string;
-        commentText?: string;
-      };
-      const result = await performFillInput(req.text, {
-        onlyIfEmpty: req.onlyIfEmpty,
-        commentId: req.commentId,
-        replyToComment: req.replyToComment,
-        commentAuthor: req.commentAuthor,
-        commentText: req.commentText,
-      });
-      if (result.ok) {
-        drawer?.resetInteractionTimer();
-      }
-      port?.postMessage({
-        type: 'DOUYIN_FILL_RESULT',
-        payload: {
-          requestId: req.requestId,
-          result,
-          text: req.text,
-          commentId: req.commentId,
-          source: req.source,
-        },
-      });
-    } else if (msg.type === 'DOUYIN_SELECT_COMMENT') {
-      const req = msg.payload as {
-        requestId: string;
-        commentId?: string;
-        commentAuthor?: string;
-        commentText?: string;
-      };
-      const selRes = await performSelectComment({
-        id: req.commentId,
-        author: req.commentAuthor,
-        text: req.commentText,
-      });
-      port?.postMessage({
-        type: 'DOUYIN_SELECT_RESULT',
-        payload: { requestId: req.requestId, ...selRes },
-      });
-    } else if (msg.type === 'DOUYIN_REFRESH_CONSOLE_DATA') {
-      await liveControlObserver?.refreshSnapshotNow();
-    } else if (msg.type === 'DOUYIN_SET_AUTO_KEEP_LATEST') {
-      const enabled = Boolean((msg.payload as { enabled?: boolean })?.enabled);
-      liveControlObserver?.setAutoKeepLatest(enabled);
-      drawer?.setAutoKeepLatest(enabled);
+    const initialLiveAutoSnap = buildLiveAutoUiSnapshot();
+    if (initialLiveAutoSnap) {
+      nextPort.postMessage({ type: 'LIVE_AUTO_SNAPSHOT', payload: initialLiveAutoSnap });
     }
-  });
-
-  port.onDisconnect.addListener(() => {
-    port = null;
+  } catch (err) {
+    if (String(err).includes('Extension context invalidated') || !chrome.runtime?.id) {
+      handleExtensionInvalidated();
+      return;
+    }
+    if (port === nextPort) {
+      port = null;
+    }
     if (heartbeatTimer !== null) {
       window.clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
-    if (!chrome.runtime?.id) {
-      handleExtensionInvalidated();
-      return;
+    try {
+      nextPort.disconnect();
+    } catch {
+      // ignore
     }
-    window.setTimeout(connectPort, 1500);
-  });
+    schedulePortReconnect(1500);
+  }
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -1146,35 +1229,57 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.type === 'DOUYIN_SELECT_COMMENT') {
     (async () => {
-      const req = (msg.payload || {}) as {
-        commentId?: string;
-        commentAuthor?: string;
-        commentText?: string;
-      };
-      const res = await performSelectComment({
-        id: req.commentId,
-        author: req.commentAuthor,
-        text: req.commentText,
-      });
-      sendResponse(res);
+      try {
+        const req = (msg.payload || {}) as {
+          commentId?: string;
+          commentAuthor?: string;
+          commentText?: string;
+        };
+        const res = await performSelectComment({
+          id: req.commentId,
+          author: req.commentAuthor,
+          text: req.commentText,
+        });
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     })();
     return true;
   }
   if (msg?.type === 'DOUYIN_REFRESH_CONSOLE_DATA') {
     (async () => {
-      await liveControlObserver?.refreshSnapshotNow();
-      sendResponse({ ok: true });
+      try {
+        await liveControlObserver?.refreshSnapshotNow();
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     })();
     return true;
   }
   if (msg?.type === 'DOUYIN_SCAN_YELLOW_CART') {
     (async () => {
-      if (!douyinEcomObserver) {
-        sendResponse({ ok: false, count: 0, error: '当前页面不是 live.douyin.com 直播间' });
-        return;
+      try {
+        if (!douyinEcomObserver) {
+          sendResponse({ ok: false, count: 0, error: '当前页面不是 live.douyin.com 直播间' });
+          return;
+        }
+        const res = await douyinEcomObserver.scanYellowCartNow();
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          count: 0,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
-      const res = await douyinEcomObserver.scanYellowCartNow();
-      sendResponse(res);
     })();
     return true;
   }
@@ -1187,56 +1292,67 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.type === 'AUTO_EXPLAIN_COMMAND') {
     (async () => {
-      if (!autoExplainController) {
-        sendResponse({ ok: false, error: '当前页面不是直播中控台' });
-        return;
-      }
-      const cmd = (msg.payload || {}) as Record<string, unknown>;
-      const action = String(cmd.action || '');
-      if (action === 'update_config' && cmd.patch && typeof cmd.patch === 'object') {
-        await autoExplainController.updateConfig(cmd.patch as Record<string, unknown>);
-      } else if (action === 'cancel_task') {
-        autoExplainController.cancelTask();
-      } else if (action === 'trigger_now') {
-        await autoExplainController.triggerTaskNow();
-      } else if (action === 'return_now') {
-        await autoExplainController.returnToDefaultNow();
-      } else if (action === 'extend') {
-        autoExplainController.extendTask(Number(cmd.seconds) || 30);
-      } else if (action === 'set_default_main') {
-        const num = Number(cmd.linkIndex);
-        await autoExplainController.setDefaultMainLink(num > 0 ? num : null);
-      } else if (action === 'confirm_proposal') {
-        await autoExplainController.confirmProposal(
-          String(cmd.proposalId || ''),
-          Number(cmd.linkIndex) || 0,
-          cmd.alsoExplain !== false,
-        );
-      } else if (action === 'dismiss_proposal') {
-        autoExplainController.dismissProposal(String(cmd.proposalId || ''));
-      } else if (action === 'capture_ref') {
-        await autoExplainController.captureRefForProduct(Number(cmd.linkIndex) || 0, 'manual', false);
-      } else if (action === 'verify_now') {
-        await autoExplainController.triggerManualVerify();
-      } else if (action === 'manual_explain') {
-        await autoExplainController.manualExplain(Number(cmd.linkIndex) || 0);
-      } else if (action === 'clear_refs') {
-        await autoExplainController.clearStoreRefs();
-      } else if (action === 'delete_ref') {
-        await autoExplainController.deleteRef(String(cmd.refId || ''));
-      } else if (action === 'set_visual_note') {
-        await autoExplainController.setVisualNote(
-          Number(cmd.linkIndex) || 0,
-          String(cmd.note || ''),
-        );
-      }
-      const snapshot = autoExplainController.getSnapshot();
       try {
-        port?.postMessage({ type: 'AUTO_EXPLAIN_SNAPSHOT', payload: snapshot });
-      } catch {
-        // ignore
+        if (!autoExplainController) {
+          sendResponse({ ok: false, error: '当前页面不是直播中控台' });
+          return;
+        }
+        const cmd = (msg.payload || {}) as Record<string, unknown>;
+        const action = String(cmd.action || '');
+        if (action === 'update_config' && cmd.patch && typeof cmd.patch === 'object') {
+          await autoExplainController.updateConfig(cmd.patch as Record<string, unknown>);
+        } else if (action === 'cancel_task') {
+          autoExplainController.cancelTask();
+        } else if (action === 'trigger_now') {
+          await autoExplainController.triggerTaskNow();
+        } else if (action === 'return_now') {
+          await autoExplainController.returnToDefaultNow();
+        } else if (action === 'extend') {
+          autoExplainController.extendTask(Number(cmd.seconds) || 30);
+        } else if (action === 'set_default_main') {
+          const num = Number(cmd.linkIndex);
+          await autoExplainController.setDefaultMainLink(num > 0 ? num : null);
+        } else if (action === 'confirm_proposal') {
+          await autoExplainController.confirmProposal(
+            String(cmd.proposalId || ''),
+            Number(cmd.linkIndex) || 0,
+            cmd.alsoExplain !== false,
+          );
+        } else if (action === 'dismiss_proposal') {
+          autoExplainController.dismissProposal(String(cmd.proposalId || ''));
+        } else if (action === 'capture_ref') {
+          await autoExplainController.captureRefForProduct(
+            Number(cmd.linkIndex) || 0,
+            'manual',
+            false,
+          );
+        } else if (action === 'verify_now') {
+          await autoExplainController.triggerManualVerify();
+        } else if (action === 'manual_explain') {
+          await autoExplainController.manualExplain(Number(cmd.linkIndex) || 0);
+        } else if (action === 'clear_refs') {
+          await autoExplainController.clearStoreRefs();
+        } else if (action === 'delete_ref') {
+          await autoExplainController.deleteRef(String(cmd.refId || ''));
+        } else if (action === 'set_visual_note') {
+          await autoExplainController.setVisualNote(
+            Number(cmd.linkIndex) || 0,
+            String(cmd.note || ''),
+          );
+        }
+        const snapshot = autoExplainController.getSnapshot();
+        try {
+          port?.postMessage({ type: 'AUTO_EXPLAIN_SNAPSHOT', payload: snapshot });
+        } catch {
+          // ignore
+        }
+        sendResponse({ ok: true, snapshot });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
-      sendResponse({ ok: true, snapshot });
     })();
     return true;
   }
@@ -1251,8 +1367,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg?.type === 'LIVE_AUTO_CMD') {
     (async () => {
-      const res = await handleLiveAutoCommand(msg.payload as LiveAutoCommand);
-      sendResponse(res);
+      try {
+        const res = await handleLiveAutoCommand(msg.payload as LiveAutoCommand);
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     })();
     return true;
   }
@@ -1694,10 +1817,12 @@ async function bootstrap(): Promise<void> {
         }
       },
       onMetricsSnapshot: (snapshot, meta) => {
-        latestLiveControlStatus = snapshot.liveStatus;
-        autoCommentController?.setLiveStatus(snapshot.liveStatus);
-        explainCarouselController?.setLiveStatus(snapshot.liveStatus);
-        autoLuckyBagController?.setLiveStatus(snapshot.liveStatus);
+        if (snapshot.liveStatus && snapshot.liveStatus.trim()) {
+          latestLiveControlStatus = snapshot.liveStatus;
+          autoCommentController?.setLiveStatus(snapshot.liveStatus);
+          explainCarouselController?.setLiveStatus(snapshot.liveStatus);
+          autoLuckyBagController?.setLiveStatus(snapshot.liveStatus);
+        }
         drawer?.setLiveMetrics(snapshot);
         try {
           port?.postMessage({

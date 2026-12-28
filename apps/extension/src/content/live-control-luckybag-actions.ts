@@ -14,6 +14,7 @@ export interface LuckyBagSnapshotBridgeResult {
   ok: boolean;
   pending: LuckyBagActivityRaw[];
   running: LuckyBagActivityRaw[];
+  truncated?: boolean;
   error?: string;
 }
 
@@ -369,10 +370,6 @@ export async function copyLuckyBagActivity(
       { ok: false, fallbackRequired: false, message: '复制福袋接口响应超时' },
     );
 
-    if (signal?.aborted) {
-      return { succeeded, failed, aborted: true };
-    }
-
     if (bridgeRes.ok) {
       succeeded += 1;
     } else {
@@ -380,6 +377,10 @@ export async function copyLuckyBagActivity(
     }
 
     onProgress?.({ done: i + 1, total, failed });
+
+    if (signal?.aborted) {
+      return { succeeded, failed, aborted: true };
+    }
 
     if (i < total - 1) {
       const slept = await sleepAbortable(getThrottleDelayMs(options), signal);

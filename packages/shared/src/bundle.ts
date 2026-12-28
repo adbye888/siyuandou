@@ -1,4 +1,7 @@
-import { normalizeLiveAutomationConfig } from './live-automation.js';
+import {
+  DEFAULT_LIVE_DATA_ALERT_CONFIG,
+  normalizeLiveAutomationConfig,
+} from './live-automation.js';
 import { normalizeForbiddenPhrases } from './llm.js';
 import { normalizeText } from './matcher.js';
 import {
@@ -780,6 +783,17 @@ function mergeLiveAutomationConfig(
   existing: LiveAutomationConfig | undefined,
   incoming: LiveAutomationConfig,
 ): { merged: LiveAutomationConfig; addedCount: number; updatedCount: number } {
+  const rawDataPanel = incoming?.dataPanel as
+    | Partial<LiveAutomationConfig['dataPanel']>
+    | undefined;
+  const hasIncomingAlerts = Boolean(rawDataPanel && rawDataPanel.alerts !== undefined);
+  const hasIncomingAutoRefresh = Boolean(
+    rawDataPanel && typeof rawDataPanel.autoRefreshEnabled === 'boolean',
+  );
+  const hasIncomingSecondaryMetrics = Boolean(
+    rawDataPanel && Array.isArray(rawDataPanel.secondaryMetrics),
+  );
+
   const base = normalizeLiveAutomationConfig(existing);
   const inc = normalizeLiveAutomationConfig(incoming);
 
@@ -830,6 +844,18 @@ function mergeLiveAutomationConfig(
     dataPanel: {
       ...base.dataPanel,
       ...cloneJson(inc.dataPanel),
+      secondaryMetrics: hasIncomingSecondaryMetrics
+        ? cloneJson(inc.dataPanel.secondaryMetrics)
+        : cloneJson(base.dataPanel.secondaryMetrics),
+      autoRefreshEnabled: hasIncomingAutoRefresh
+        ? inc.dataPanel.autoRefreshEnabled
+        : base.dataPanel.autoRefreshEnabled,
+      alerts: hasIncomingAlerts
+        ? {
+            ...(base.dataPanel.alerts ?? DEFAULT_LIVE_DATA_ALERT_CONFIG),
+            ...cloneJson(rawDataPanel!.alerts),
+          }
+        : cloneJson(base.dataPanel.alerts),
       qianchuanAavid: inc.dataPanel.qianchuanAavid || base.dataPanel.qianchuanAavid,
     },
     commentGroups: mergedGroups,
@@ -1030,7 +1056,18 @@ function overwriteStoreScopedFields(
         : existing.liveAutomationConfig,
     llmOverride:
       scopedFilter.has('llmPrompts') && incoming.llmOverride
-        ? cloneJson(incoming.llmOverride)
+        ? {
+            ...cloneJson(incoming.llmOverride),
+            autoSendAiReply:
+              typeof incoming.llmOverride.autoSendAiReply === 'boolean'
+                ? incoming.llmOverride.autoSendAiReply
+                : Boolean(existing.llmOverride?.autoSendAiReply),
+            autoSendGuardMode:
+              incoming.llmOverride.autoSendGuardMode === 'faq_and_safe' ||
+              incoming.llmOverride.autoSendGuardMode === 'all_eligible'
+                ? incoming.llmOverride.autoSendGuardMode
+                : normalizeAutoSendGuardMode(existing.llmOverride?.autoSendGuardMode),
+          }
         : existing.llmOverride,
   };
 }
@@ -1643,24 +1680,30 @@ export function applyConfigBundleImport(
           const prevStores = base.stores;
           base.stores = incStores.map((incStore) => {
             const cloned = cloneJson(incStore);
-            if (cloned.buyerJourneyScripts === undefined) {
-              const prevMatch = prevStores.find(
-                (s) =>
-                  s.id === cloned.id ||
-                  normalizeText(s.name) === normalizeText(cloned.name),
-              );
-              if (prevMatch?.buyerJourneyScripts !== undefined) {
-                cloned.buyerJourneyScripts = cloneJson(prevMatch.buyerJourneyScripts);
-              }
+            const prevMatch = prevStores.find(
+              (s) =>
+                s.id === cloned.id ||
+                normalizeText(s.name) === normalizeText(cloned.name),
+            );
+            if (cloned.buyerJourneyScripts === undefined && prevMatch?.buyerJourneyScripts !== undefined) {
+              cloned.buyerJourneyScripts = cloneJson(prevMatch.buyerJourneyScripts);
             }
-            if (cloned.liveAutomationConfig === undefined) {
-              const prevMatch = prevStores.find(
-                (s) =>
-                  s.id === cloned.id ||
-                  normalizeText(s.name) === normalizeText(cloned.name),
-              );
-              if (prevMatch?.liveAutomationConfig !== undefined) {
-                cloned.liveAutomationConfig = cloneJson(prevMatch.liveAutomationConfig);
+            if (cloned.liveAutomationConfig === undefined && prevMatch?.liveAutomationConfig !== undefined) {
+              cloned.liveAutomationConfig = cloneJson(prevMatch.liveAutomationConfig);
+            }
+            if (cloned.llmOverride && prevMatch?.llmOverride) {
+              if (typeof cloned.llmOverride.autoSendAiReply !== 'boolean') {
+                cloned.llmOverride.autoSendAiReply = Boolean(
+                  prevMatch.llmOverride.autoSendAiReply,
+                );
+              }
+              if (
+                cloned.llmOverride.autoSendGuardMode !== 'faq_and_safe' &&
+                cloned.llmOverride.autoSendGuardMode !== 'all_eligible'
+              ) {
+                cloned.llmOverride.autoSendGuardMode = normalizeAutoSendGuardMode(
+                  prevMatch.llmOverride.autoSendGuardMode,
+                );
               }
             }
             return cloned;
@@ -1792,10 +1835,15 @@ export function applyConfigBundleImport(
               autoDraftMode: activeStore.llmOverride.autoDraftMode,
               autoDraftUnmatched: activeStore.llmOverride.autoDraftUnmatched,
               autoPrefillAiReply: activeStore.llmOverride.autoPrefillAiReply,
-              autoSendAiReply: Boolean(activeStore.llmOverride.autoSendAiReply),
-              autoSendGuardMode: normalizeAutoSendGuardMode(
-                activeStore.llmOverride.autoSendGuardMode,
-              ),
+              autoSendAiReply:
+                typeof activeStore.llmOverride.autoSendAiReply === 'boolean'
+                  ? activeStore.llmOverride.autoSendAiReply
+                  : Boolean(base.llmConfig.autoSendAiReply),
+              autoSendGuardMode:
+                activeStore.llmOverride.autoSendGuardMode === 'faq_and_safe' ||
+                activeStore.llmOverride.autoSendGuardMode === 'all_eligible'
+                  ? activeStore.llmOverride.autoSendGuardMode
+                  : normalizeAutoSendGuardMode(base.llmConfig.autoSendGuardMode),
               contextWindowSize: activeStore.llmOverride.contextWindowSize,
               autoDraftCooldownMs: activeStore.llmOverride.autoDraftCooldownMs,
             };

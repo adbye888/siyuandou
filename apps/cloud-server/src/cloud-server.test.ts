@@ -2977,4 +2977,219 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       await app.close();
     }
   });
+
+  it('enforces sub-admin privilege guards, disconnects disabled/deleted user WebSockets, clears bindings with null, and strips autoSend fields from cloud bundles', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-security-sync-test-'));
+    cleanupDirs.push(tempRoot);
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-444555',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const superLogin = await jsonRequest<{ ok: boolean; token: string }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+        },
+      );
+      expect(superLogin.ok).toBe(true);
+      const superToken = superLogin.token;
+
+      const adminA = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: superToken,
+          body: JSON.stringify({
+            username: 'sub_admin_a',
+            password: 'pass1234',
+            displayName: '子管A',
+            role: 'admin',
+          }),
+        },
+      );
+      const adminB = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: superToken,
+          body: JSON.stringify({
+            username: 'sub_admin_b',
+            password: 'pass1234',
+            displayName: '子管B',
+            role: 'admin',
+          }),
+        },
+      );
+      const opUser = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: superToken,
+          body: JSON.stringify({
+            username: 'op_sec_1',
+            password: 'pass1234',
+            displayName: '运营1',
+            role: 'operator',
+          }),
+        },
+      );
+      expect(adminA.ok && adminB.ok && opUser.ok).toBe(true);
+
+      const loginSubA = await jsonRequest<{ ok: boolean; token: string }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'sub_admin_a', password: 'pass1234' }),
+        },
+      );
+      const loginSubB = await jsonRequest<{ ok: boolean; token: string }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'sub_admin_b', password: 'pass1234' }),
+        },
+      );
+      const loginOp = await jsonRequest<{ ok: boolean; token: string }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'op_sec_1', password: 'pass1234' }),
+        },
+      );
+
+      // 1. Sub-admin blocked (403) from creating extension package for another admin
+      const pkgForAdminResp = await fetch(`${base}/api/admin/extension-packages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${loginSubA.token}`,
+        },
+        body: JSON.stringify({ userId: adminB.user.id }),
+      });
+      expect(pkgForAdminResp.status).toBe(403);
+      const pkgForAdminData = (await pkgForAdminResp.json()) as { ok: boolean; error?: string };
+      expect(pkgForAdminData.error).toBe('仅超级管理员可为管理员账号生成预配置扩展包');
+
+      // 2. Sub-admin blocked (403) from overriding another admin
+      const overrideAdminResp = await fetch(
+        `${base}/api/admin/users/${encodeURIComponent(adminB.user.id)}/override`,
+        {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${loginSubA.token}`,
+          },
+          body: JSON.stringify({ forceRoleMode: 'warmup' }),
+        },
+      );
+      expect(overrideAdminResp.status).toBe(403);
+
+      // 3. Clearing boundStoreId / forceRoleMode / assignedStoreId with null
+      const cfg = await jsonRequest<{
+        ok: boolean;
+        state: { stores: Array<{ id: string }>; llmConfig: { apiKey: string } };
+      }>(`${base}/api/admin/config`, { token: superToken });
+      const firstStoreId = cfg.state.stores[0].id;
+
+      await jsonRequest(`${base}/api/admin/users/${encodeURIComponent(opUser.user.id)}`, {
+        method: 'PUT',
+        token: superToken,
+        body: JSON.stringify({ boundStoreId: firstStoreId }),
+      });
+      const clearedUser = await jsonRequest<{
+        ok: boolean;
+        user: { boundStoreId?: string };
+      }>(`${base}/api/admin/users/${encodeURIComponent(opUser.user.id)}`, {
+        method: 'PUT',
+        token: superToken,
+        body: JSON.stringify({ boundStoreId: null }),
+      });
+      expect(clearedUser.ok).toBe(true);
+      expect(clearedUser.user.boundStoreId).toBeUndefined();
+
+      await jsonRequest(`${base}/api/admin/users/${encodeURIComponent(opUser.user.id)}/override`, {
+        method: 'PUT',
+        token: superToken,
+        body: JSON.stringify({
+          forceRoleMode: 'admin',
+          assignedStoreId: firstStoreId,
+          pushImmediately: false,
+        }),
+      });
+      const clearedOverride = await jsonRequest<{
+        ok: boolean;
+        override: { forceRoleMode?: string; assignedStoreId?: string };
+      }>(`${base}/api/admin/users/${encodeURIComponent(opUser.user.id)}/override`, {
+        method: 'PUT',
+        token: superToken,
+        body: JSON.stringify({
+          forceRoleMode: null,
+          assignedStoreId: null,
+          pushImmediately: false,
+        }),
+      });
+      expect(clearedOverride.ok).toBe(true);
+      expect(clearedOverride.override.forceRoleMode).toBeUndefined();
+      expect(clearedOverride.override.assignedStoreId).toBeUndefined();
+
+      // 4. Cloud bootstrap omits autoSendAiReply / autoSendGuardMode from llmPrompts & stores[].llmOverride
+      const boot = await jsonRequest<{
+        ok: boolean;
+        bundle: ConfigBundlePackage;
+      }>(`${base}/api/client/bootstrap`, { token: loginOp.token });
+      expect(boot.ok).toBe(true);
+      expect(boot.bundle.data.llmPrompts?.autoSendAiReply).toBeUndefined();
+      expect(boot.bundle.data.llmPrompts?.autoSendGuardMode).toBeUndefined();
+      for (const s of boot.bundle.data.stores || []) {
+        expect(s.llmOverride?.autoSendAiReply).toBeUndefined();
+        expect(s.llmOverride?.autoSendGuardMode).toBeUndefined();
+      }
+
+      // 5. Disabling an operator disconnects their active WS immediately with 4003
+      const opWs = new WebSocket(
+        `${base.replace(/^http/, 'ws')}/ws/cloud?clientType=extension&token=${encodeURIComponent(loginOp.token)}`,
+      );
+      await new Promise<void>((res, rej) => {
+        opWs.once('open', () => res());
+        opWs.once('error', rej);
+      });
+      const opClosed = new Promise<number>((res) => {
+        opWs.once('close', (code) => res(code));
+      });
+      await jsonRequest(`${base}/api/admin/users/${encodeURIComponent(opUser.user.id)}`, {
+        method: 'PUT',
+        token: superToken,
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(await opClosed).toBe(4003);
+
+      // 6. Deleting an admin disconnects their active /ws/admin WS immediately with 4003
+      const adminWs = new WebSocket(
+        `${base.replace(/^http/, 'ws')}/ws/admin?token=${encodeURIComponent(loginSubB.token)}`,
+      );
+      await new Promise<void>((res, rej) => {
+        adminWs.once('open', () => res());
+        adminWs.once('error', rej);
+      });
+      const adminClosed = new Promise<number>((res) => {
+        adminWs.once('close', (code) => res(code));
+      });
+      await jsonRequest(`${base}/api/admin/users/${encodeURIComponent(adminB.user.id)}`, {
+        method: 'DELETE',
+        token: superToken,
+      });
+      expect(await adminClosed).toBe(4003);
+    } finally {
+      await app.close();
+    }
+  });
 });

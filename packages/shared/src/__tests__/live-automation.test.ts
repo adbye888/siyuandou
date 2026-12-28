@@ -902,4 +902,186 @@ describe('bundle sync round-trip for liveAutomation', () => {
     expect(merged.nextState.liveAutomationConfig?.autoComment.activeGroupId).toBe('cg_existing_hot');
     expect(merged.nextState.stores[0].liveAutomationConfig?.commentGroups).toHaveLength(3);
   });
+
+  it('preserves local autoSendAiReply and autoSendGuardMode when incoming cloud bundle omits them across merge, partial overwrite, and full overwrite', () => {
+    const local = createDefaultStateBundle();
+    local.llmConfig.autoSendAiReply = true;
+    local.llmConfig.autoSendGuardMode = 'all_eligible';
+    local.stores = [
+      createStoreProfile({
+        id: local.activeStoreId,
+        name: '振林家具旗舰店',
+        isDefault: true,
+        cloneFrom: local,
+      }),
+    ];
+
+    const cloudSource = createDefaultStateBundle();
+    cloudSource.llmConfig.systemPrompt = '云端新版提示词';
+    cloudSource.stores = [
+      createStoreProfile({
+        id: local.activeStoreId,
+        name: '振林家具旗舰店',
+        isDefault: true,
+        cloneFrom: cloudSource,
+      }),
+    ];
+
+    const cloudBundle = exportConfigBundle(cloudSource, {
+      sections: ['llmPrompts', 'stores'],
+      includeApiKeys: false,
+    });
+    // Simulate cloud server stripping operator-local auto-send fields
+    delete cloudBundle.data.llmPrompts?.autoSendAiReply;
+    delete cloudBundle.data.llmPrompts?.autoSendGuardMode;
+    for (const s of cloudBundle.data.stores || []) {
+      delete s.llmOverride.autoSendAiReply;
+      delete s.llmOverride.autoSendGuardMode;
+    }
+
+    const merged = applyConfigBundleImport(local, cloudBundle, { mode: 'merge' }).nextState;
+    expect(merged.llmConfig.systemPrompt).toBe('云端新版提示词');
+    expect(merged.llmConfig.autoSendAiReply).toBe(true);
+    expect(merged.llmConfig.autoSendGuardMode).toBe('all_eligible');
+    expect(merged.stores[0].llmOverride.autoSendAiReply).toBe(true);
+    expect(merged.stores[0].llmOverride.autoSendGuardMode).toBe('all_eligible');
+
+    const partialOverwrite = applyConfigBundleImport(local, cloudBundle, {
+      mode: 'overwrite',
+      selectedSections: ['llmPrompts', 'stores'],
+    }).nextState;
+    expect(partialOverwrite.llmConfig.autoSendAiReply).toBe(true);
+    expect(partialOverwrite.llmConfig.autoSendGuardMode).toBe('all_eligible');
+    expect(partialOverwrite.stores[0].llmOverride.autoSendAiReply).toBe(true);
+    expect(partialOverwrite.stores[0].llmOverride.autoSendGuardMode).toBe('all_eligible');
+
+    const fullBundle = exportConfigBundle(cloudSource, { includeApiKeys: false });
+    delete fullBundle.data.llmPrompts?.autoSendAiReply;
+    delete fullBundle.data.llmPrompts?.autoSendGuardMode;
+    for (const s of fullBundle.data.stores || []) {
+      delete s.llmOverride.autoSendAiReply;
+      delete s.llmOverride.autoSendGuardMode;
+    }
+    const fullOverwrite = applyConfigBundleImport(local, fullBundle, { mode: 'overwrite' }).nextState;
+    expect(fullOverwrite.llmConfig.autoSendAiReply).toBe(true);
+    expect(fullOverwrite.llmConfig.autoSendGuardMode).toBe('all_eligible');
+    expect(fullOverwrite.stores[0].llmOverride.autoSendAiReply).toBe(true);
+    expect(fullOverwrite.stores[0].llmOverride.autoSendGuardMode).toBe('all_eligible');
+
+    // Explicit local JSON bundle export keeps full roundtrip when fields are explicitly provided
+    const explicitBundle = exportConfigBundle(cloudSource, { sections: ['llmPrompts'] });
+    expect(explicitBundle.data.llmPrompts?.autoSendAiReply).toBe(false);
+    const explicitApplied = applyConfigBundleImport(local, explicitBundle, {
+      mode: 'overwrite',
+    }).nextState;
+    expect(explicitApplied.llmConfig.autoSendAiReply).toBe(false);
+    expect(explicitApplied.llmConfig.autoSendGuardMode).toBe('faq_and_safe');
+  });
+
+  it('preserves local alerts, autoRefreshEnabled, and 18 secondaryMetrics when merging a partial liveAutomation bundle', () => {
+    const local = createDefaultStateBundle();
+    local.liveAutomationConfig = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: [...SECONDARY_METRIC_PRESETS.full18],
+        defaultDetailTab: 'sales',
+        autoRefreshEnabled: false,
+        refreshIntervalSec: 45,
+        alerts: {
+          enabled: true,
+          soundEnabled: true,
+          minRoi1h: 7.5,
+          minOnlineUsers: 50,
+          minLuckyBagRemaining: 8,
+          maxQcCostYuan: 5000,
+        },
+      },
+    });
+    local.stores = [
+      createStoreProfile({
+        id: local.activeStoreId,
+        name: '振林家具旗舰店',
+        isDefault: true,
+        cloneFrom: local,
+      }),
+    ];
+
+    const partialBundle = {
+      bundleFormat: 'jjzl-douyin-assistant-bundle' as const,
+      bundleVersion: 1 as const,
+      appVersion: '2.0.0',
+      exportedAt: Date.now(),
+      includeApiKeys: false,
+      sections: ['liveAutomation' as const],
+      data: {
+        activeStoreId: local.activeStoreId,
+        liveAutomationConfig: {
+          dataPanel: {
+            primaryMetric: 'gmv',
+            defaultDetailTab: 'traffic',
+            qianchuanAavid: '1888999900001111',
+            refreshIntervalSec: 30,
+          },
+          commentGroups: [{ id: 'cg_new', name: '新组', items: ['测试话术'], updatedAt: 1 }],
+          autoComment: local.liveAutomationConfig.autoComment,
+          explainCarousel: local.liveAutomationConfig.explainCarousel,
+          autoLuckyBag: local.liveAutomationConfig.autoLuckyBag,
+        } as unknown as NonNullable<typeof local.liveAutomationConfig>,
+      },
+    };
+
+    const merged = applyConfigBundleImport(local, partialBundle, { mode: 'merge' }).nextState;
+    expect(merged.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe('1888999900001111');
+    expect(merged.liveAutomationConfig?.dataPanel.autoRefreshEnabled).toBe(false);
+    expect(merged.liveAutomationConfig?.dataPanel.secondaryMetrics).toEqual([
+      ...SECONDARY_METRIC_PRESETS.full18,
+    ]);
+    expect(merged.liveAutomationConfig?.dataPanel.alerts).toEqual({
+      enabled: true,
+      soundEnabled: true,
+      minRoi1h: 7.5,
+      minOnlineUsers: 50,
+      minLuckyBagRemaining: 8,
+      maxQcCostYuan: 5000,
+    });
+  });
+
+  it('suppresses low_lucky_bag and low_roi alerts when liveStatus is off-air (已下播/未开播/已结束)', () => {
+    const cfg = {
+      enabled: true,
+      soundEnabled: false,
+      minRoi1h: 6,
+      minOnlineUsers: 30,
+      minLuckyBagRemaining: 5,
+      maxQcCostYuan: 0,
+    };
+    for (const status of ['已下播', '未开播', '已结束']) {
+      const data: LiveAggregatedScreenData = {
+        roomId: 'room_off',
+        liveStatus: status,
+        metrics: { qc_roi_1h: 2.0, qc_cost: 1200, online_users: 0 },
+        onlineTrend: [],
+        trafficChannels: [],
+        channelSource: 'none',
+        sources: { compassTabOpen: false, qianchuanConnected: true },
+        updatedAt: 1000,
+      };
+      const alerts = evaluateLiveDataAlerts({ data, luckyBagRemaining: 0, config: cfg });
+      expect(alerts).toEqual([]);
+    }
+  });
+
+  it('ignores deleted ghost template keys in list_loop mode so visible pending bags still launch', () => {
+    const bagA = makeLuckyBag({ activityId: 'bag_a1', prizeName: '10元店铺红包' });
+    const res = selectNextLuckyBagToLaunch({
+      mode: 'list_loop',
+      maxConcurrent: 1,
+      pending: [bagA],
+      running: [],
+      selectedTemplateKeys: ['deleted_ghost_template|missing|5|99|1'],
+      inFlightActivityIds: new Set(),
+    });
+    expect(res.exhausted).toBe(false);
+    expect(res.activity?.activityId).toBe('bag_a1');
+  });
 });

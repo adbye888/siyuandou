@@ -27,6 +27,7 @@
     "storage",
     "sidePanel",
     "tabs",
+    "alarms",
     "declarativeNetRequest",
     "tabCapture",
     "activeTab",

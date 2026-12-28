@@ -818,7 +818,19 @@ export function selectNextLuckyBagToLaunch(params: {
     };
   }
 
-  const selectedList = sanitizeStringList(params.selectedTemplateKeys);
+  const validTemplateKeys = new Set<string>();
+  for (const item of params.pending) {
+    validTemplateKeys.add(buildLuckyBagTemplateKey(item));
+  }
+  for (const item of params.running) {
+    validTemplateKeys.add(buildLuckyBagTemplateKey(item));
+  }
+
+  const rawSelectedList = sanitizeStringList(params.selectedTemplateKeys);
+  const selectedList =
+    params.mode === 'list_loop'
+      ? rawSelectedList.filter((key) => validTemplateKeys.has(key))
+      : rawSelectedList;
   const selectedSet = new Set(selectedList);
   if (params.mode !== 'list_loop' && selectedList.length === 0) {
     return {
@@ -931,9 +943,13 @@ export function evaluateLiveDataAlerts(params: {
 
   const alerts: LiveDataAlertItem[] = [];
   const metrics = params.data?.metrics;
+  const liveStatus = String(params.data?.liveStatus ?? '').trim();
+  const isOffAir =
+    liveStatus === '已下播' || liveStatus === '未开播' || liveStatus === '已结束';
 
   if (
     config.minRoi1h > 0 &&
+    !isOffAir &&
     metrics &&
     typeof metrics.qc_roi_1h === 'number' &&
     Number.isFinite(metrics.qc_roi_1h) &&
@@ -950,8 +966,6 @@ export function evaluateLiveDataAlerts(params: {
     });
   }
 
-  const liveStatus = String(params.data?.liveStatus ?? '').trim();
-  const isOffAir = liveStatus === '已下播' || liveStatus === '未开播';
   if (
     config.minOnlineUsers > 0 &&
     !isOffAir &&
@@ -972,6 +986,7 @@ export function evaluateLiveDataAlerts(params: {
 
   if (
     config.minLuckyBagRemaining > 0 &&
+    !isOffAir &&
     typeof params.luckyBagRemaining === 'number' &&
     Number.isFinite(params.luckyBagRemaining) &&
     params.luckyBagRemaining >= 0 &&

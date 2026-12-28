@@ -439,7 +439,7 @@ export function UsersView({
                                   : {}),
                                 featurePermissions: editing.featurePermissions,
                                 enabled: editing.enabled,
-                                boundStoreId: editing.boundStoreId || undefined,
+                                boundStoreId: editing.boundStoreId || null,
                                 notes: editing.notes,
                                 ...(editing.newPassword.trim()
                                   ? { password: editing.newPassword.trim() }

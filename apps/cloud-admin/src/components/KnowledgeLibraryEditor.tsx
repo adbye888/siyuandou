@@ -722,8 +722,8 @@ export function KnowledgeLibraryEditor({
             'warmups',
             'scripts',
             'llmPrompts',
-            'stores',
           ],
+          targetStoreId: state.activeStoreId,
           successMessage: `已将「${preset.label}」套用到当前店铺「${activeStoreName}」`,
         });
       },
@@ -750,7 +750,8 @@ export function KnowledgeLibraryEditor({
         void commitState(nextState, {
           pushImmediately: true,
           pushModeOverride: 'overwrite',
-          pushSectionsOverride: ['warmups', 'stores'],
+          pushSectionsOverride: ['warmups'],
+          targetStoreId: state.activeStoreId,
           successMessage: `已为「${activeStoreName}」套用真实买家简短暖场库（共 ${nextState.warmups.length} 条）`,
         });
       },
@@ -1030,8 +1031,9 @@ export function KnowledgeLibraryEditor({
       { ...state, buyerJourneyScripts: journeys },
       {
         pushImmediately: true,
-        pushSectionsOverride: ['warmups', 'stores'],
+        pushSectionsOverride: ['warmups'],
         pushModeOverride: 'overwrite',
+        targetStoreId: state.activeStoreId,
         successMessage: '已保存并一键同步连贯剧本库给在线员工',
       },
     );
@@ -1047,8 +1049,9 @@ export function KnowledgeLibraryEditor({
       { ...state, buyerJourneyScripts: cleaned },
       {
         pushImmediately: true,
-        pushSectionsOverride: ['warmups', 'stores'],
+        pushSectionsOverride: ['warmups'],
         pushModeOverride: 'overwrite',
+        targetStoreId: state.activeStoreId,
         successMessage: `已清洗 ${contaminatedJourneyCount} 套跨品类剧本并一键同步下发给在线员工`,
       },
     );
@@ -1105,8 +1108,9 @@ export function KnowledgeLibraryEditor({
         pushImmediately,
         ...(pushImmediately
           ? {
-              pushSectionsOverride: ['warmups', 'stores'] as ConfigBundleSectionKey[],
+              pushSectionsOverride: ['warmups'] as ConfigBundleSectionKey[],
               pushModeOverride: 'overwrite' as ConfigBundleImportMode,
+              targetStoreId: state.activeStoreId,
             }
           : {}),
         successMessage: pushImmediately
@@ -1181,8 +1185,9 @@ export function KnowledgeLibraryEditor({
         pushImmediately,
         ...(pushImmediately
           ? {
-              pushSectionsOverride: ['warmups', 'stores'] as ConfigBundleSectionKey[],
+              pushSectionsOverride: ['warmups'] as ConfigBundleSectionKey[],
               pushModeOverride: 'overwrite' as ConfigBundleImportMode,
+              targetStoreId: state.activeStoreId,
             }
           : {}),
         successMessage: pushImmediately

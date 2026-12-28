@@ -590,7 +590,7 @@ export class CloudDataStore {
       adminPermissions?: Partial<AdminPermissions>;
       featurePermissions?: Partial<UserFeaturePermissions>;
       enabled?: boolean;
-      boundStoreId?: string;
+      boundStoreId?: string | null;
       notes?: string;
       password?: string;
       mustChangePassword?: boolean;
@@ -626,7 +626,14 @@ export class CloudDataStore {
       adminPermissions: nextAdminPerms,
       featurePermissions: nextFeaturePerms,
       ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-      ...(patch.boundStoreId !== undefined ? { boundStoreId: patch.boundStoreId } : {}),
+      ...(patch.boundStoreId !== undefined
+        ? {
+            boundStoreId:
+              patch.boundStoreId === null || !patch.boundStoreId.trim()
+                ? undefined
+                : patch.boundStoreId.trim(),
+          }
+        : {}),
       ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
       ...(patch.mustChangePassword !== undefined ? { mustChangePassword: patch.mustChangePassword } : {}),
       ...(patch.password && patch.password.trim().length >= 4
@@ -867,8 +874,8 @@ export class CloudDataStore {
   saveUserOverride(
     userId: string,
     patch: {
-      forceRoleMode?: CloudUserOverride['forceRoleMode'];
-      assignedStoreId?: string;
+      forceRoleMode?: CloudUserOverride['forceRoleMode'] | '' | null;
+      assignedStoreId?: string | null;
       bundlePatch?: ConfigBundlePackage | null;
       clear?: boolean;
     },
@@ -880,14 +887,25 @@ export class CloudDataStore {
       return null;
     }
     const prev = this.overrides.get(userId);
+    const nextForceRoleMode =
+      patch.forceRoleMode !== undefined
+        ? patch.forceRoleMode === null || patch.forceRoleMode === ''
+          ? undefined
+          : patch.forceRoleMode
+        : prev?.forceRoleMode;
+    const nextAssignedStoreId =
+      patch.assignedStoreId !== undefined
+        ? patch.assignedStoreId === null || !patch.assignedStoreId.trim()
+          ? undefined
+          : patch.assignedStoreId.trim()
+        : prev?.assignedStoreId;
     const next: CloudUserOverride = {
       userId,
       updatedAt: Date.now(),
       updatedBy,
       overrideVersion: (prev?.overrideVersion || 0) + 1,
-      forceRoleMode: patch.forceRoleMode !== undefined ? patch.forceRoleMode : prev?.forceRoleMode,
-      assignedStoreId:
-        patch.assignedStoreId !== undefined ? patch.assignedStoreId : prev?.assignedStoreId,
+      forceRoleMode: nextForceRoleMode,
+      assignedStoreId: nextAssignedStoreId,
       bundlePatch:
         patch.bundlePatch === null
           ? undefined
@@ -931,9 +949,15 @@ export class CloudDataStore {
     }
 
     if (override?.bundlePatch) {
+      const patchProv = override.bundlePatch.data?.llmProviders;
+      const hasExplicitApiKey = Boolean(
+        override.bundlePatch.includeApiKeys === true ||
+          (patchProv?.llmConfig?.apiKey || '').trim() ||
+          (patchProv?.llmProfiles || []).some((p) => Boolean((p.apiKey || '').trim())),
+      );
       effectiveState = applyConfigBundleImport(effectiveState, override.bundlePatch, {
         mode: 'merge',
-        preserveLocalApiKeys: false,
+        preserveLocalApiKeys: !hasExplicitApiKey,
       }).nextState;
     }
 
@@ -952,6 +976,19 @@ export class CloudDataStore {
       includeApiKeys: options.includeApiKeys !== false,
       exportedBy: override?.updatedBy || this.teamConfig.updatedBy,
     });
+
+    if (bundle.data.llmPrompts) {
+      delete bundle.data.llmPrompts.autoSendAiReply;
+      delete bundle.data.llmPrompts.autoSendGuardMode;
+    }
+    if (Array.isArray(bundle.data.stores)) {
+      for (const s of bundle.data.stores) {
+        if (s.llmOverride) {
+          delete s.llmOverride.autoSendAiReply;
+          delete s.llmOverride.autoSendGuardMode;
+        }
+      }
+    }
 
     const combinedVersion =
       this.teamConfig.configVersion * 10_000 + (override?.overrideVersion || 0);
@@ -996,11 +1033,15 @@ export class CloudDataStore {
       expiresAt?: number;
     },
     createdBy: string,
+    createdByUserId?: string,
   ): { ok: true; package: CloudExtensionPackage; activationKey: string } | { ok: false; error: string } {
     const user = this.findUserById(input.userId);
     if (!user) return { ok: false, error: '目标员工账号不存在' };
     if (user.id === SUPER_ADMIN_ID) {
       return { ok: false, error: '超级管理员账号不能生成预登录插件包' };
+    }
+    if (user.role === 'admin' && createdByUserId !== SUPER_ADMIN_ID) {
+      return { ok: false, error: '仅超级管理员可为管理员账号生成预配置扩展包' };
     }
     if (!user.enabled) return { ok: false, error: '目标员工账号已停用，无法生成插件包' };
 

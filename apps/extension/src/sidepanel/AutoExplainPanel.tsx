@@ -64,6 +64,20 @@ export function AutoExplainPanel({
     return () => window.removeEventListener('keydown', onKey);
   }, [zoomed, snap?.proposal, sceneOpen]);
 
+  useEffect(() => {
+    if (!zoomedRef) return;
+    const refs = snap?.refsPreview;
+    if (!refs || !refs.some((r) => r.id === zoomedRef.id)) {
+      setZoomedRef(null);
+      return;
+    }
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setZoomedRef(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [zoomedRef, snap?.refsPreview]);
+
   if (!snap) {
     return (
       <div className="sp-ae-slot">
@@ -90,7 +104,9 @@ export function AutoExplainPanel({
   const statusText = snap.verifyingVision
     ? 'AI核对画面中...'
     : snap.task?.phase === 'countdown'
-      ? `⏳ ${Math.max(0, Math.ceil((snap.task.executeAt - nowTick) / 1000))}s 后切 ${snap.task.targetLinkIndex}号`
+      ? cfg.actionMode === 'manual_only'
+        ? `💡 求讲 ${snap.task.targetLinkIndex}号`
+        : `⏳ ${Math.max(0, Math.ceil((snap.task.executeAt - nowTick) / 1000))}s 后切 ${snap.task.targetLinkIndex}号`
       : snap.task?.phase === 'holding'
         ? `🎯 ${snap.task.targetLinkIndex}号 · 剩 ${Math.max(0, Math.ceil(((snap.task.expiresAt || nowTick) - nowTick) / 1000))}s`
         : cfg.enabled

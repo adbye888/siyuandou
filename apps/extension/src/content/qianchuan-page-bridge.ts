@@ -11,7 +11,15 @@
   const TARGET_PATH = '/ad/api/data/v1/common/statQuery';
 
   function parseJsonSafe(raw: unknown): unknown {
-    if (typeof raw !== 'string') return raw && typeof raw === 'object' ? raw : undefined;
+    if (typeof raw !== 'string') {
+      if (raw && typeof raw === 'object') {
+        const proto = Object.getPrototypeOf(raw);
+        if (proto === Object.prototype || proto === null) {
+          return raw;
+        }
+      }
+      return undefined;
+    }
     const trimmed = raw.trim();
     if (!trimmed) return undefined;
     try {
@@ -21,23 +29,31 @@
     }
   }
 
-  function extractQueryInfo(urlStr: string): { reqFrom: string; aavid: string; roomId: string } {
+  function extractQueryInfo(urlStr: string): {
+    reqFrom: string;
+    aavid: string;
+    targetUrlRoomId: string;
+    pageUrlRoomId: string;
+  } {
     try {
       const target = new URL(urlStr, location.origin);
       const pageParams = new URLSearchParams(location.search);
       return {
         reqFrom: (target.searchParams.get('reqFrom') || '').trim(),
         aavid: (target.searchParams.get('aavid') || pageParams.get('aavid') || '').trim(),
-        roomId: (
+        targetUrlRoomId: (
           target.searchParams.get('live_room_id') ||
           target.searchParams.get('room_id') ||
+          ''
+        ).trim(),
+        pageUrlRoomId: (
           pageParams.get('live_room_id') ||
           pageParams.get('room_id') ||
           ''
         ).trim(),
       };
     } catch {
-      return { reqFrom: '', aavid: '', roomId: '' };
+      return { reqFrom: '', aavid: '', targetUrlRoomId: '', pageUrlRoomId: '' };
     }
   }
 
@@ -54,10 +70,13 @@
         if (
           typeof c.Field === 'string' &&
           /room_id/i.test(c.Field) &&
-          Array.isArray(c.Values) &&
-          c.Values[0] !== undefined
+          Array.isArray(c.Values)
         ) {
-          return String(c.Values[0]).trim();
+          if (c.Values.length !== 1) return '';
+          if (c.Values[0] !== undefined && c.Values[0] !== null) {
+            return String(c.Values[0]).trim();
+          }
+          return '';
         }
       }
     }
@@ -67,7 +86,7 @@
   function emitPayload(urlStr: string, requestBody: unknown, data: unknown): void {
     const info = extractQueryInfo(urlStr);
     const bodyRoomId = extractRoomIdFromBody(requestBody);
-    const roomId = info.roomId || bodyRoomId;
+    const roomId = info.targetUrlRoomId || bodyRoomId || info.pageUrlRoomId;
     const reqFrom = info.reqFrom || (requestBody && typeof requestBody === 'object' ? String((requestBody as Record<string, unknown>).DataSetKey || '') : '');
     if (!reqFrom) return;
     try {

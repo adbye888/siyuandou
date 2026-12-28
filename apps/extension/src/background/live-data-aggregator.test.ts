@@ -10,10 +10,12 @@ import {
 import {
   LIVE_DATA_DNR_RULE_COMPASS_ID,
   LIVE_DATA_DNR_RULE_QIANCHUAN_ID,
+  LIVE_DATA_ROOMS_SESSION_STORAGE_KEY,
   QC_META_STORAGE_KEY,
   QC_STAT_TEMPLATES_STORAGE_KEY,
   LiveDataAggregator,
   buildLiveDataScreenUrl,
+  parseQc5MinTimestamp,
   preserveLocalAutomationOnCloudConfig,
   resolveCloudLiveAutomationTargetStoreIds,
 } from './live-data-aggregator.js';
@@ -2082,5 +2084,391 @@ describe('LiveDataAggregator', () => {
     expect(afterExtendedErr.metrics.pay_users).toBe(18);
     expect(afterExtendedErr.sources.payUsersSource).toBe('compass');
     expect(afterExtendedErr.lastError).toBeUndefined();
+  });
+
+  it('ignores unknown Qianchuan statQuery reqFrom and skips redundant template storage writes', async () => {
+    const store = new Map<string, unknown>();
+    const setMock = vi.fn(async (obj: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(obj)) store.set(k, v);
+    });
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: store.get(key) })),
+          set: setMock,
+        },
+      },
+    };
+
+    try {
+      const agg = new LiveDataAggregator();
+      // Valid commonMetricCard sets whole-room metrics
+      const cardBody = { DataSetKey: 'board_roi2_overview_conf_next', Metrics: ['stat_cost_for_overall_roi2'] };
+      const snap1 = agg.ingestQianchuanPayload(ROOM_ID, {
+        reqFrom: 'commonMetricCard',
+        aavid: AAVID,
+        roomId: ROOM_ID,
+        requestBody: cardBody,
+        data: {
+          code: 0,
+          data: {
+            StatsData: {
+              Totals: {
+                stat_cost_for_overall_roi2: { Value: 3200.5 },
+                total_pay_order_gmv_realtime_for_roi2: { Value: 28000 },
+                total_pay_order_count_realtime_for_roi2: { Value: 24 },
+                live_watch_ucount_for_roi2: { Value: 4100 },
+              },
+            },
+          },
+        },
+      });
+      expect(snap1.metrics.qc_cost).toBe(3200.5);
+      expect(snap1.metrics.gmv).toBe(28000);
+
+      await new Promise((r) => setTimeout(r, 20));
+      const templateWritesAfterFirst = setMock.mock.calls.filter(
+        ([arg]) => QC_STAT_TEMPLATES_STORAGE_KEY in (arg as Record<string, unknown>),
+      ).length;
+      expect(templateWritesAfterFirst).toBe(1);
+
+      // Identical commonMetricCard template must NOT trigger another storage write
+      agg.ingestQianchuanPayload(ROOM_ID, {
+        reqFrom: 'commonMetricCard',
+        aavid: AAVID,
+        roomId: ROOM_ID,
+        requestBody: { ...cardBody },
+        data: {
+          code: 0,
+          data: {
+            StatsData: {
+              Totals: {
+                stat_cost_for_overall_roi2: { Value: 3250.5 },
+              },
+            },
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const templateWritesAfterDuplicate = setMock.mock.calls.filter(
+        ([arg]) => QC_STAT_TEMPLATES_STORAGE_KEY in (arg as Record<string, unknown>),
+      ).length;
+      expect(templateWritesAfterDuplicate).toBe(1);
+
+      // Unrelated statQuery reqFrom (plan/product/creative table) must be ignored completely
+      expect(
+        agg.parseQianchuanStatQuery('planTableList', {
+          code: 0,
+          data: {
+            StatsData: {
+              Totals: {
+                stat_cost_for_overall_roi2: { Value: 99 },
+                total_pay_order_gmv_realtime_for_roi2: { Value: 100 },
+                total_pay_order_count_realtime_for_roi2: { Value: 1 },
+                live_watch_ucount_for_roi2: { Value: 10 },
+              },
+            },
+          },
+        }),
+      ).toEqual({});
+
+      const afterUnknown = agg.ingestQianchuanPayload(ROOM_ID, {
+        reqFrom: 'productListTable',
+        aavid: AAVID,
+        roomId: ROOM_ID,
+        requestBody: { DataSetKey: 'board_roi2_product_list' },
+        data: {
+          code: 0,
+          data: {
+            StatsData: {
+              Totals: {
+                stat_cost_for_overall_roi2: { Value: 12 },
+                total_pay_order_gmv_realtime_for_roi2: { Value: 50 },
+                live_watch_ucount_for_roi2: { Value: 5 },
+              },
+            },
+          },
+        },
+      });
+      expect(afterUnknown.metrics.qc_cost).toBe(3250.5);
+      expect(afterUnknown.metrics.gmv).toBe(28000);
+      expect(afterUnknown.metrics.watch_count).toBe(4100);
+
+      await new Promise((r) => setTimeout(r, 20));
+      const savedTemplates = store.get(QC_STAT_TEMPLATES_STORAGE_KEY) as Record<string, unknown>;
+      expect(savedTemplates.productListTable).toBeUndefined();
+      expect(savedTemplates.commonMetricCard).toBeDefined();
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
+  });
+
+  it('handles overnight midnight rollover in parseQc5MinTimestamp for HH:MM-only labels', () => {
+    const afterMidnight = new Date(2026, 11, 29, 0, 15, 0); // 2026-12-29 00:15:00 local
+    const beforeMidnight = parseQc5MinTimestamp({ Value: '23:50' }, afterMidnight);
+    const earlyMorning = parseQc5MinTimestamp({ Value: '00:10' }, afterMidnight);
+    const slightlyAhead = parseQc5MinTimestamp({ Value: '00:20' }, afterMidnight);
+
+    expect(beforeMidnight).not.toBeNull();
+    expect(earlyMorning).not.toBeNull();
+    expect(slightlyAhead).not.toBeNull();
+    expect(beforeMidnight!.label).toBe('23:50');
+    expect(earlyMorning!.label).toBe('00:10');
+    // 23:50 must be rolled back to Dec 28, strictly earlier than Dec 29 00:10
+    expect(beforeMidnight!.ts).toBeLessThan(earlyMorning!.ts);
+    expect(new Date(beforeMidnight!.ts).getDate()).toBe(28);
+    expect(new Date(earlyMorning!.ts).getDate()).toBe(29);
+    // 00:20 is within +10m tolerance, stays on Dec 29
+    expect(new Date(slightlyAhead!.ts).getDate()).toBe(29);
+  });
+
+  it('gives commonMetricCard deterministic priority over funnelModule with zero UV/PV oscillation', () => {
+    const cardPayload = {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              live_watch_ucount_for_roi2: { Value: 1800 },
+              total_pay_order_count_realtime_for_roi2: { Value: 25 },
+              total_show_to_watch_rate_for_roi2: { Value: 9.2 },
+              total_product_click_to_pay_rate_realtime_for_roi2: { Value: 4.5 },
+            },
+          },
+        },
+      },
+    };
+    const funnelPayload = {
+      reqFrom: 'funnelModule',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              live_show_count_for_roi2: { Value: 30000 },
+              live_watch_count_for_roi2: { Value: 2650 }, // PV differs from UV 1800
+              live_product_click_count_for_roi2: { Value: 420 },
+              total_watch_to_product_click_rate_for_roi2: { Value: 15.8 },
+              total_show_to_watch_rate_for_roi2: { Value: 8.83 },
+              total_product_click_to_pay_rate_realtime_for_roi2: { Value: 3.9 },
+              total_pay_order_count_for_roi2: { Value: 23 },
+            },
+          },
+        },
+      },
+    };
+
+    // Order A: commonMetricCard first, then funnelModule -> commonMetricCard MUST win overlapping keys
+    const afterCard = aggregator.ingestQianchuanPayload(ROOM_ID, cardPayload);
+    expect(afterCard.metrics.watch_count).toBe(1800);
+    const afterFunnel = aggregator.ingestQianchuanPayload(ROOM_ID, funnelPayload);
+    expect(afterFunnel.metrics).toMatchObject({
+      watch_count: 1800,
+      pay_orders: 25,
+      exposure_watch_rate: 9.2,
+      click_pay_rate: 4.5,
+      // Non-overlapping funnel metrics are still preserved
+      exposure_count: 30000,
+      product_click_count: 420,
+      watch_click_rate: 15.8,
+    });
+    expect(afterFunnel.qianchuanFunnel?.watchCount).toBe(2650);
+
+    // Order B: funnelModule first, then commonMetricCard -> identical final metrics
+    const agg2 = new LiveDataAggregator();
+    agg2.ingestQianchuanPayload(ROOM_ID, funnelPayload);
+    const finalB = agg2.ingestQianchuanPayload(ROOM_ID, cardPayload);
+    expect(finalB.metrics).toEqual(afterFunnel.metrics);
+  });
+
+  it('cleans up tab ownership across rooms on handleTabUpdated and handleTabClosed', () => {
+    const roomA = '7724153917747055387';
+    const roomB = '7724153917747059999';
+
+    // Tab 10 opens Compass for roomA, Tab 20 opens Qianchuan for roomA
+    aggregator.ingestLiveControl(roomA, null, [], '直播间A');
+    aggregator.ingestCompassPayload(
+      roomA,
+      { kind: 'core_data', roomId: roomA, data: { st: 0, data: { pay_amt_all: 100000 } } },
+      10,
+    );
+    aggregator.ingestQianchuanPayload(
+      roomA,
+      { reqFrom: 'meta', aavid: AAVID, roomId: roomA, data: null },
+      20,
+    );
+    expect(aggregator.getSnapshot(roomA)?.sources.compassTabOpen).toBe(true);
+    expect(aggregator.getSnapshot(roomA)?.sources.qianchuanConnected).toBe(true);
+    expect(aggregator.getDetectedQianchuanInfo().roomId).toBe(roomA);
+
+    // Same Compass tab 10 reports roomB -> roomA compass ownership is cleared
+    aggregator.ingestCompassPayload(
+      roomB,
+      { kind: 'core_data', roomId: roomB, data: { st: 0, data: { pay_amt_all: 200000 } } },
+      10,
+    );
+    expect(aggregator.getSnapshot(roomA)?.sources.compassTabOpen).toBe(false);
+    expect(aggregator.getSnapshot(roomB)?.sources.compassTabOpen).toBe(true);
+
+    // Tab 10 navigates away from Compass live screen -> roomB compassTabOpen cleared
+    aggregator.handleTabUpdated(10, 'https://compass.jinritemai.com/home');
+    expect(aggregator.getSnapshot(roomB)?.sources.compassTabOpen).toBe(false);
+
+    // Tab 20 navigates to a different room on Qianchuan -> roomA qianchuanConnected & detectedQianchuanRoomId cleared
+    const updatedAfterQcNav = aggregator.handleTabUpdated(
+      20,
+      `https://qianchuan.jinritemai.com/board-next?live_room_id=${roomB}&aavid=${AAVID}`,
+    );
+    expect(updatedAfterQcNav?.roomId).toBe(roomA);
+    expect(updatedAfterQcNav?.sources.qianchuanConnected).toBe(false);
+    expect(aggregator.getDetectedQianchuanInfo().roomId).toBeUndefined();
+
+    // Closing owning Qianchuan tab also clears detectedQianchuanRoomId
+    aggregator.ingestQianchuanPayload(
+      roomA,
+      { reqFrom: 'meta', aavid: AAVID, roomId: roomA, data: null },
+      21,
+    );
+    expect(aggregator.getDetectedQianchuanInfo().roomId).toBe(roomA);
+    const updatedAfterClose = aggregator.handleTabClosed(21);
+    expect(updatedAfterClose?.sources.qianchuanConnected).toBe(false);
+    expect(aggregator.getDetectedQianchuanInfo().roomId).toBeUndefined();
+  });
+
+  it('parses Compass string units (%, ¥, 元) accurately and ignores product payloads', () => {
+    const parsed = aggregator.parseCompassCoreData({
+      st: 0,
+      data: {
+        core_data: [
+          { index_name: 'watch_pay_ucnt_ratio', value: '0.65%' },
+          { index_name: 'click_pay_ucnt_ratio', value: { unit: '%', value: 3.45 } },
+          { index_name: 'pay_amt', value: '¥128.50' },
+          { index_name: 'pay_amt_all', value: '256.80元' },
+          { index_name: 'gpm', value: { unit: '元', value: 412.3 } },
+          { index_name: 'real_refund_amt', value: '￥88.50' },
+        ],
+      },
+    });
+    expect(parsed).toMatchObject({
+      watch_pay_rate: 0.65,
+      click_pay_rate: 3.45,
+      user_pay_amt: 128.5,
+      gmv: 256.8,
+      gpm: 412.3,
+      refund_amt: 88.5,
+    });
+
+    expect(
+      classifyCompassUrl(
+        `https://compass.jinritemai.com/compass_api/shop/live/live_screen/product?room_id=${ROOM_ID}`,
+      ),
+    ).toBeNull();
+
+    aggregator.ingestCompassPayload(
+      ROOM_ID,
+      { kind: 'core_data', roomId: ROOM_ID, data: { st: 0, data: { pay_amt_all: 150000 } } },
+      15,
+    );
+    const afterProductErr = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      { kind: 'product', roomId: ROOM_ID, data: { st: 99999, msg: 'ignored error' } },
+      15,
+    );
+    expect(afterProductErr.metrics.gmv).toBe(1500);
+    expect(afterProductErr.lastError).toBeUndefined();
+  });
+
+  it('persists and hydrates room snapshots across MV3 session restarts without stale tab IDs', async () => {
+    const sessionStore = new Map<string, unknown>();
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        session: {
+          get: vi.fn(async (key: string) => ({ [key]: sessionStore.get(key) })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(obj)) sessionStore.set(k, v);
+          }),
+        },
+      },
+    };
+
+    try {
+      const agg1 = new LiveDataAggregator();
+      agg1.ingestLiveControl(
+        ROOM_ID,
+        {
+          timestamp: 1000,
+          granularity: 'cumulative',
+          liveStatus: '直播中',
+          cumulativeGmvYuan: 12000,
+          onlineUserCount: 44,
+          watchPayRatePct: 0.85,
+          uvValueYuan: 2.2,
+          newFansCount: 30,
+          avgWatchDurationSec: 110,
+        },
+        [],
+        '测试直播间',
+      );
+      agg1.ingestCompassPayload(
+        ROOM_ID,
+        {
+          kind: 'core_data',
+          roomId: ROOM_ID,
+          data: { st: 0, data: { pay_amt_all: 1980100 } },
+        },
+        77,
+      );
+      agg1.ingestQianchuanPayload(
+        ROOM_ID,
+        {
+          reqFrom: 'commonMetricCard',
+          aavid: AAVID,
+          roomId: ROOM_ID,
+          data: {
+            code: 0,
+            data: {
+              StatsData: {
+                Totals: {
+                  stat_cost_for_overall_roi2: { Value: 2100 },
+                  total_prepay_and_pay_settle_realtime_overall_roi2_1h: { Value: 7.2 },
+                },
+              },
+            },
+          },
+        },
+        88,
+      );
+
+      await agg1.flushSessionPersistence();
+      expect(sessionStore.has(LIVE_DATA_ROOMS_SESSION_STORAGE_KEY)).toBe(true);
+
+      // Simulate MV3 SW cold start with a brand-new LiveDataAggregator instance
+      const agg2 = new LiveDataAggregator();
+      await agg2.hydrateSessionSnapshots();
+
+      expect(agg2.getActiveRoomId()).toBe(ROOM_ID);
+      const restored = agg2.getSnapshot();
+      expect(restored).not.toBeNull();
+      expect(restored?.roomId).toBe(ROOM_ID);
+      expect(restored?.roomTitle).toBe('测试直播间');
+      expect(restored?.metrics.gmv).toBe(19801);
+      expect(restored?.metrics.qc_cost).toBe(2100);
+      expect(restored?.metrics.qc_roi_1h).toBe(7.2);
+      expect(restored?.detectedQianchuanAavid).toBe(AAVID);
+      // Stale tab IDs must NOT be carried over across SW restart
+      expect(agg2.getConnectedCompassTabId(ROOM_ID)).toBeUndefined();
+      expect(agg2.isTabConnectedForRoom('compass', ROOM_ID, 77)).toBe(false);
+      expect(agg2.isTabConnectedForRoom('qianchuan', ROOM_ID, 88)).toBe(false);
+      expect(restored?.sources.compassTabOpen).toBe(false);
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
   });
 });

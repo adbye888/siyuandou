@@ -56,7 +56,6 @@ export function classifyCompassUrl(urlStr: string): CompassBridgeKind | null {
   if (pathname.includes('/live_screen/core_data')) return 'core_data';
   if (pathname.includes('/live_screen/blend_trend_v3')) return 'blend_trend_v3';
   if (pathname.includes('/live_screen/live_base_info')) return 'live_base_info';
-  if (pathname.includes('/live_screen/product')) return 'product';
   if (!pathname.includes('/compass_api/')) return null;
   if (/(flow_video|flow_factors|flow_support|flow_diagnosis)/i.test(pathname)) return null;
   if (/(flow|channel|source|traffic|entrance|composition|structure)/i.test(pathname)) {
@@ -213,16 +212,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!roomId) return;
       refreshing = true;
       lastRefreshAt = now;
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
       try {
         const { coreUrl, extendedCoreUrl, trendUrl } = buildCompassRefreshUrls(roomId);
         await Promise.allSettled([
-          window.fetch(coreUrl, { credentials: 'include' }),
-          window.fetch(extendedCoreUrl, { credentials: 'include' }),
-          window.fetch(trendUrl, { credentials: 'include' }),
+          window.fetch(coreUrl, { credentials: 'include', signal: controller.signal }),
+          window.fetch(extendedCoreUrl, { credentials: 'include', signal: controller.signal }),
+          window.fetch(trendUrl, { credentials: 'include', signal: controller.signal }),
         ]);
       } catch {
         // Errors stay silent; passive listener handles valid responses
       } finally {
+        window.clearTimeout(timeoutId);
         refreshing = false;
       }
     }

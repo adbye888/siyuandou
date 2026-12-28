@@ -20,31 +20,53 @@
     };
   }
 
-  function safeSendToSw(payload: Record<string, unknown>): void {
+  function safeSendToSw(payload: Record<string, unknown>, onError?: () => void): void {
     try {
-      if (!chrome?.runtime?.id) return;
+      if (!chrome?.runtime?.id) {
+        onError?.();
+        return;
+      }
       chrome.runtime.sendMessage({ type: 'QIANCHUAN_SCREEN_DATA', payload }, () => {
-        void chrome.runtime.lastError;
+        if (chrome.runtime.lastError) {
+          onError?.();
+        }
       });
     } catch {
       // Extension context may be invalidated during reload
+      onError?.();
     }
   }
 
+  let metaTimer: number | null = null;
+
   function reportMetaIfChanged(): void {
+    if (!chrome?.runtime?.id) {
+      if (metaTimer !== null) {
+        window.clearInterval(metaTimer);
+        metaTimer = null;
+      }
+      return;
+    }
     const { aavid, roomId } = getParamsFromLocation();
     if (!aavid && !roomId) return;
     const key = `${aavid || ''}|${roomId || ''}`;
     if (key === lastMetaKey) return;
     lastMetaKey = key;
-    safeSendToSw({
-      reqFrom: 'meta',
-      url: location.href,
-      ...(aavid ? { aavid } : {}),
-      ...(roomId ? { roomId } : {}),
-      data: null,
-      capturedAt: Date.now(),
-    });
+    safeSendToSw(
+      {
+        reqFrom: 'meta',
+        url: location.href,
+        ...(aavid ? { aavid } : {}),
+        ...(roomId ? { roomId } : {}),
+        data: null,
+        capturedAt: Date.now(),
+      },
+      () => {
+        if (lastMetaKey === key) {
+          lastMetaKey = '';
+        }
+      },
+    );
   }
 
   window.addEventListener('message', (event: MessageEvent) => {
@@ -69,5 +91,5 @@
 
   reportMetaIfChanged();
   window.addEventListener('popstate', reportMetaIfChanged);
-  window.setInterval(reportMetaIfChanged, 5_000);
+  metaTimer = window.setInterval(reportMetaIfChanged, 5_000);
 })();

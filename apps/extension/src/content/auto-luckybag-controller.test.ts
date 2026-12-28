@@ -1610,4 +1610,170 @@ describe('live-control-luckybag-actions honest copy/delete & post-mutation settl
 
     controller.destroy();
   });
+
+  it('recovers via pendingPoll when epoch changes during pollInFlight (setRunning toggle or offline->online)', async () => {
+    vi.useFakeTimers();
+    const t1Key = '10元红包|评论666|5|10|1';
+    const resolvers: Array<(snap: LuckyBagSnapshotResult) => void> = [];
+    let fetchCalls = 0;
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: () => {
+        fetchCalls += 1;
+        return new Promise<LuckyBagSnapshotResult>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+      launchActivity: async () => ({ ok: true, message: 'ok' }),
+      detectCaptcha: () => null,
+    });
+
+    // Poll #1 starts and hangs in-flight
+    controller.setRunning(true);
+    await flushMicrotasks();
+    expect(fetchCalls).toBe(1);
+
+    // Toggle off & back on while Poll #1 is still in-flight -> sets pendingPoll
+    controller.setRunning(false);
+    controller.setRunning(true);
+    await flushMicrotasks();
+    expect(fetchCalls).toBe(1);
+
+    // Poll #1 finally settles (stale epoch!) -> pendingPoll MUST immediately trigger Poll #2
+    resolvers[0]({ ok: true, pending: [makeBag('bag_1', '10元红包')], running: [] });
+    await flushMicrotasks();
+    expect(fetchCalls).toBe(2);
+
+    // Poll #2 resolves -> schedules slot wait timer cleanly
+    resolvers[1]({ ok: true, pending: [makeBag('bag_1', '10元红包')], running: [] });
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('waiting');
+    expect(controller.getSnapshot().nextActionAt).toBeDefined();
+
+    controller.destroy();
+  });
+
+  it('trips 3-failure circuit breaker when post-launch verification repeatedly fails to confirm bag in running list', async () => {
+    vi.useFakeTimers();
+    const t1Key = '10元红包|评论666|5|10|1';
+    const pending: LuckyBagActivityRaw[] = [
+      makeBag('bag_1', '10元红包'),
+      makeBag('bag_2', '10元红包'),
+      makeBag('bag_3', '10元红包'),
+    ];
+    const runningChanges: Array<{ running: boolean; reason: string }> = [];
+    const launches: string[] = [];
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'single_loop', maxConcurrent: 1, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({
+        ok: true,
+        pending: pending.map((p) => ({ ...p })),
+        // Server never moves launched bag into running!
+        running: [],
+      }),
+      launchActivity: async (id) => {
+        launches.push(id);
+        return { ok: true, verified: false, message: 'launched' };
+      },
+      detectCaptcha: () => null,
+      onRunningChange: (running, reason) => runningChanges.push({ running, reason }),
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+
+    // Attempt 1: 3s slot wait -> launch bag_1 -> 1.5s verify fails to confirm -> consecutiveFailures=1
+    await vi.advanceTimersByTimeAsync(3000);
+    await flushMicrotasks();
+    expect(launches).toEqual(['bag_1']);
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().consecutiveFailures).toBe(1);
+    expect(controller.getSnapshot().running).toBe(true);
+
+    // Attempt 2: bag_1 is still in recentlyAttemptedIds (TTL 30s) -> after 30s or immediate? Wait:
+    // In single_loop with maxConcurrent=1, recentlyAttemptedIds counts toward activeIds (size=1 >= 1),
+    // so once 30s TTL expires, bag_1 becomes eligible again (or bag_2). Advance 30s + poll + 3s + 1.5s.
+    await vi.advanceTimersByTimeAsync(35_000);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(3000);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().consecutiveFailures).toBe(2);
+    expect(controller.getSnapshot().running).toBe(true);
+
+    // Attempt 3: trips 3-failure breaker
+    await vi.advanceTimersByTimeAsync(35_000);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(3000);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+
+    expect(controller.getSnapshot().consecutiveFailures).toBe(3);
+    expect(controller.getSnapshot().running).toBe(false);
+    expect(controller.getSnapshot().status).toBe('error_paused');
+    expect(runningChanges).toEqual([{ running: false, reason: 'circuit_breaker' }]);
+
+    controller.destroy();
+  });
+
+  it('keeps 已下播 / 已结束 offline, ignores undefined liveStatus, and skips exhaustion auto-stop when snapshot is truncated', async () => {
+    vi.useFakeTimers();
+    const t1Key = '10元红包|评论666|5|10|1';
+    const logs: Array<{ level: string; message: string }> = [];
+    const runningChanges: Array<{ running: boolean; reason: string }> = [];
+    const fetchSnapshot = vi.fn(async (): Promise<LuckyBagSnapshotResult> => ({
+      ok: true,
+      pending: [],
+      running: [],
+      truncated: true,
+    }));
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'multi_loop', maxConcurrent: 2, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '已下播',
+      fetchSnapshot,
+      launchActivity: async () => ({ ok: true, message: 'ok' }),
+      detectCaptcha: () => null,
+      onLog: (level, message) => logs.push({ level, message }),
+      onRunningChange: (running, reason) => runningChanges.push({ running, reason }),
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('paused_offline');
+    expect(fetchSnapshot).not.toHaveBeenCalled();
+
+    // Undefined / blank liveStatus must NOT wake paused_offline
+    controller.setLiveStatus(undefined);
+    controller.setLiveStatus('  ');
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('paused_offline');
+    expect(fetchSnapshot).not.toHaveBeenCalled();
+
+    // Wake up on 直播中 -> receives truncated empty snapshot -> must NOT auto-stop as exhausted!
+    controller.setLiveStatus('直播中');
+    await flushMicrotasks();
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().running).toBe(true);
+    expect(controller.getSnapshot().status).toBe('running');
+    expect(runningChanges).toEqual([]);
+    expect(logs.some((l) => l.level === 'warn' && l.message.includes('已截断'))).toBe(true);
+
+    // Going to 已结束 pauses offline again
+    controller.setLiveStatus('已结束');
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('paused_offline');
+
+    controller.destroy();
+  });
 });

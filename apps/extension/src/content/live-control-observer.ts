@@ -328,11 +328,15 @@ export function parseLiveControlBoardMetricsText(
   const fansMatch = clean.match(/新增粉丝数[^\d]{0,12}([\d.,]+\s*万?)/);
   const durationMatch = clean.match(/人均看播时长[^\d]{0,12}([^\s]+(?:\s*\d+\s*秒)?)/);
   const updateTimeMatch = clean.match(/(\d{1,2}:\d{2})\s*更新/);
-  const liveStatus = clean.includes('直播中')
-    ? '直播中'
-    : clean.includes('未开播')
-      ? '未开播'
-      : undefined;
+  const liveStatus = clean.includes('未开播')
+    ? '未开播'
+    : clean.includes('已下播')
+      ? '已下播'
+      : clean.includes('已结束')
+        ? '已结束'
+        : /直播中(?!控)/.test(clean)
+          ? '直播中'
+          : undefined;
 
   if (!gmvMatch && !onlineMatch && !watchPayMatch && !uvMatch) {
     return null;
@@ -380,8 +384,10 @@ export class LiveControlObserver {
   private trackedScrollContainers = new WeakSet<Element>();
   private pollTimer: number | null = null;
   private keepLatestTimer: number | null = null;
-  private productTimer: number | null = null;
-  private metricsTimer: number | null = null;
+  private captureTimer: number | null = null;
+  private initialCaptureTimer: number | null = null;
+  private captureInFlight = false;
+  private granularityClickHandler: ((ev: Event) => void) | null = null;
   private seenElements = new WeakSet<Element>();
   private recentDedup = new Map<string, number>();
   private commentElements = new Map<
@@ -425,16 +431,13 @@ export class LiveControlObserver {
     }, 1500);
 
     // Ensure "累计" is automatically selected shortly after page loads
-    window.setTimeout(() => {
+    this.initialCaptureTimer = window.setTimeout(() => {
+      this.initialCaptureTimer = null;
       void this.ensureCumulativeSelected().then(() => this.captureAllOnce(true));
     }, 1800);
 
-    this.productTimer = window.setInterval(() => {
-      void this.captureProductsAndCheckOrders();
-    }, 20_000);
-
-    this.metricsTimer = window.setInterval(() => {
-      void this.captureBoardMetrics(false);
+    this.captureTimer = window.setInterval(() => {
+      void this.captureAllOnce(false);
     }, 20_000);
 
     this.keepLatestTimer = window.setInterval(() => {
@@ -444,17 +447,21 @@ export class LiveControlObserver {
 
   stop(): void {
     this.detachObserver();
+    if (this.granularityClickHandler) {
+      document.removeEventListener('click', this.granularityClickHandler, true);
+      this.granularityClickHandler = null;
+    }
+    if (this.initialCaptureTimer !== null) {
+      window.clearTimeout(this.initialCaptureTimer);
+      this.initialCaptureTimer = null;
+    }
     if (this.pollTimer !== null) {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
-    if (this.productTimer !== null) {
-      window.clearInterval(this.productTimer);
-      this.productTimer = null;
-    }
-    if (this.metricsTimer !== null) {
-      window.clearInterval(this.metricsTimer);
-      this.metricsTimer = null;
+    if (this.captureTimer !== null) {
+      window.clearInterval(this.captureTimer);
+      this.captureTimer = null;
     }
     if (this.keepLatestTimer !== null) {
       window.clearInterval(this.keepLatestTimer);
@@ -593,18 +600,21 @@ export class LiveControlObserver {
     const rows = [...document.querySelectorAll<HTMLElement>('.rpa_lc__live-goods__goods-item')];
     if (rows.length === 0) return false;
 
-    const targetIdxStr = linkIndex > 0 ? String(linkIndex) : '';
     const normTitle = title ? normalizeText(title).slice(0, 12) : '';
 
     const matchedRow =
       rows.find((row) => {
-        const idxInput = row.querySelector<HTMLInputElement>('[class*="indexWrapper-"] input');
-        const idxVal = (idxInput?.value || row.querySelector('[class*="indexWrapper-"]')?.textContent || '').replace(
-          /[^\d]/g,
-          '',
-        );
-        if (targetIdxStr && idxVal === targetIdxStr) return true;
         if (productId && (row.textContent || '').includes(productId)) return true;
+        const idxInput = row.querySelector<HTMLInputElement>('[class*="indexWrapper-"] input');
+        const idxDigits = (
+          idxInput?.value ||
+          row.querySelector('[class*="indexWrapper-"]')?.textContent ||
+          ''
+        ).replace(/[^\d]/g, '');
+        const rowIdx = idxDigits ? Number(idxDigits) : 0;
+        if (linkIndex > 0 && rowIdx > 0) {
+          return rowIdx === linkIndex;
+        }
         if (normTitle && normTitle.length >= 4) {
           const rowTitle = normalizeText(row.querySelector('[class*="title-"]')?.textContent || '');
           if (rowTitle.includes(normTitle)) return true;
@@ -679,23 +689,23 @@ export class LiveControlObserver {
   }
 
   private attachGranularityClickTracker(): void {
-    document.addEventListener(
-      'click',
-      (ev) => {
-        if (!ev.isTrusted) return;
-        const target = ev.target instanceof Element ? ev.target : null;
-        if (!target) return;
-        const item = target.closest('[class*="multiSwitch-"] [class*="optionItem-"]');
-        if (!item) return;
-        const label = (item.textContent || '').trim();
-        if (label === '每1分钟' || label === '每5分钟') {
-          this.userPausedCumulativeUntil = Date.now() + 2 * 60_000;
-        } else if (label === '累计') {
-          this.userPausedCumulativeUntil = 0;
-        }
-      },
-      true,
-    );
+    if (this.granularityClickHandler) {
+      document.removeEventListener('click', this.granularityClickHandler, true);
+    }
+    this.granularityClickHandler = (ev: Event) => {
+      if (!ev.isTrusted) return;
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (!target) return;
+      const item = target.closest('[class*="multiSwitch-"] [class*="optionItem-"]');
+      if (!item) return;
+      const label = (item.textContent || '').trim();
+      if (label === '每1分钟' || label === '每5分钟') {
+        this.userPausedCumulativeUntil = Date.now() + 2 * 60_000;
+      } else if (label === '累计') {
+        this.userPausedCumulativeUntil = 0;
+      }
+    };
+    document.addEventListener('click', this.granularityClickHandler, true);
   }
 
   private async ensureCumulativeSelected(): Promise<boolean> {
@@ -898,11 +908,19 @@ export class LiveControlObserver {
   }
 
   private async captureAllOnce(forceMetrics: boolean): Promise<void> {
-    await this.captureProductsAndCheckOrders();
-    await this.captureBoardMetrics(forceMetrics);
+    if (this.captureInFlight) return;
+    this.captureInFlight = true;
+    try {
+      const capturedOnSpike = await this.captureProductsAndCheckOrders();
+      if (!capturedOnSpike || forceMetrics) {
+        await this.captureBoardMetrics(forceMetrics);
+      }
+    } finally {
+      this.captureInFlight = false;
+    }
   }
 
-  private async captureProductsAndCheckOrders(): Promise<LiveConsoleProductItem[]> {
+  private async captureProductsAndCheckOrders(): Promise<boolean> {
     const now = Date.now();
     const bridgeRes = await this.requestMainWorldProductsSnapshot();
     if (bridgeRes.curRoomId && bridgeRes.curRoomId !== this.bridgeCurRoomId) {
@@ -926,7 +944,7 @@ export class LiveControlObserver {
       products = this.scrapeDomProductsFallback(now);
     }
 
-    if (products.length === 0) return [];
+    if (products.length === 0) return false;
 
     products.sort((a, b) => a.linkIndex - b.linkIndex);
     const sig = products
@@ -948,9 +966,10 @@ export class LiveControlObserver {
     // Immediate order-spike snapshot when any link gains orders or GMV!
     if (deltas.deltaOrders > 0 || deltas.deltaGmvYuan > 0) {
       await this.captureBoardMetrics(true, deltas);
+      return true;
     }
 
-    return products;
+    return false;
   }
 
   private async captureBoardMetrics(

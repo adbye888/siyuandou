@@ -37,6 +37,7 @@ export interface LuckyBagSnapshotResult {
   ok: boolean;
   pending: LuckyBagActivityRaw[];
   running: LuckyBagActivityRaw[];
+  truncated?: boolean;
   error?: string;
 }
 
@@ -77,7 +78,8 @@ export interface AutoLuckyBagControllerDeps {
 }
 
 function isOfflineStatus(liveStatus?: string): boolean {
-  return String(liveStatus || '').trim().includes('未开播');
+  const s = String(liveStatus || '').trim();
+  return s.includes('未开播') || s.includes('已下播') || s.includes('已结束');
 }
 
 function normalizeEffectiveConfig(config: AutoLuckyBagTemplateConfig): AutoLuckyBagTemplateConfig {
@@ -148,11 +150,15 @@ export class AutoLuckyBagController {
   private settleResolvers = new Set<() => void>();
   private verifyingActivityIds = new Set<string>();
   private pollInFlight = false;
+  private pendingPoll = false;
   private launchInFlight = false;
+  private lastSnapshotTruncated = false;
   private epoch = 0;
   private copyLogsEpoch = 0;
   private batchCopyAbortController: AbortController | null = null;
   private batchCopyActive = false;
+  private batchDeleteAbortController: AbortController | null = null;
+  private batchDeleteActive = false;
   private destroyed = false;
 
   private readonly fetchSnapshotFn: NonNullable<AutoLuckyBagControllerDeps['fetchSnapshot']>;
@@ -298,10 +304,15 @@ export class AutoLuckyBagController {
     return combined;
   }
 
-  private applySnapshotData(pending: LuckyBagActivityRaw[], running: LuckyBagActivityRaw[]): void {
+  private applySnapshotData(
+    pending: LuckyBagActivityRaw[],
+    running: LuckyBagActivityRaw[],
+    truncated = false,
+  ): void {
     this.pendingActivities = pending.map((item) => ({ ...item }));
     this.runningActivities = running.map((item) => ({ ...item }));
     this.templateGroups = groupLuckyBagsByTemplate(this.pendingActivities, this.runningActivities);
+    this.lastSnapshotTruncated = Boolean(truncated);
     this.lastPollAt = this.now();
   }
 
@@ -337,6 +348,7 @@ export class AutoLuckyBagController {
 
   private tripCircuitBreaker(message: string, reason: string): void {
     this.epoch += 1;
+    this.pendingPoll = false;
     this.clearAllTimers();
     this.running = false;
     this.status = 'error_paused';
@@ -349,6 +361,7 @@ export class AutoLuckyBagController {
 
   private stopExhausted(): void {
     this.epoch += 1;
+    this.pendingPoll = false;
     this.clearAllTimers();
     this.running = false;
     this.status = 'exhausted';
@@ -356,6 +369,19 @@ export class AutoLuckyBagController {
     this.onToast?.(LUCKY_BAG_EXHAUSTED_MESSAGE, false);
     this.onRunningChange?.(false, 'exhausted');
     this.emitSnapshot();
+  }
+
+  private resumePendingPollIfNeeded(): void {
+    if (
+      !this.destroyed &&
+      this.pendingPoll &&
+      this.running &&
+      !isOfflineStatus(this.liveStatus) &&
+      this.pollTimerHandle === null
+    ) {
+      this.pendingPoll = false;
+      void this.pollAndEvaluate();
+    }
   }
 
   private evaluateAndSchedule(): void {
@@ -380,6 +406,17 @@ export class AutoLuckyBagController {
     });
 
     if (decision.exhausted) {
+      if (this.lastSnapshotTruncated) {
+        this.clearSlotWaitTimer();
+        this.status = 'running';
+        this.log(
+          'warn',
+          '待开始福袋列表超过单次拉取上限（已截断），为避免误判已跳过用尽自动关停，请及时清理多余待开始福袋',
+        );
+        this.scheduleNextPoll();
+        this.emitSnapshot();
+        return;
+      }
       this.stopExhausted();
       return;
     }
@@ -422,9 +459,13 @@ export class AutoLuckyBagController {
       );
       return;
     }
-    if (this.pollInFlight) return;
+    if (this.pollInFlight) {
+      this.pendingPoll = true;
+      return;
+    }
 
     const currentEpoch = this.epoch;
+    this.pendingPoll = false;
     this.pollInFlight = true;
     let snap: LuckyBagSnapshotResult;
     try {
@@ -440,7 +481,10 @@ export class AutoLuckyBagController {
       this.pollInFlight = false;
     }
 
-    if (this.destroyed || !this.running || currentEpoch !== this.epoch) return;
+    if (this.destroyed || !this.running || currentEpoch !== this.epoch) {
+      this.resumePendingPollIfNeeded();
+      return;
+    }
     if (isOfflineStatus(this.liveStatus)) {
       this.clearAllTimers();
       this.status = 'paused_offline';
@@ -456,8 +500,9 @@ export class AutoLuckyBagController {
       return;
     }
 
-    this.applySnapshotData(snap.pending, snap.running);
+    this.applySnapshotData(snap.pending, snap.running, snap.truncated);
     this.evaluateAndSchedule();
+    this.resumePendingPollIfNeeded();
   }
 
   private schedulePostLaunchVerification(
@@ -498,12 +543,29 @@ export class AutoLuckyBagController {
     if (this.destroyed || expectedEpoch !== this.epoch) return;
 
     if (verifySnap.ok) {
-      this.applySnapshotData(verifySnap.pending, verifySnap.running);
+      this.applySnapshotData(verifySnap.pending, verifySnap.running, verifySnap.truncated);
       const confirmed = verifySnap.running.some((item) => item.activityId === activityId);
       if (confirmed) {
+        this.consecutiveFailures = 0;
+        this.lastError = undefined;
         this.log('info', `已确认福袋「${prizeName}」进入投放中`);
       } else {
-        this.log('warn', `福袋「${prizeName}」暂未在投放中列表确认（已保留防重锁）`);
+        const postCaptcha = this.detectCaptcha();
+        if (postCaptcha) {
+          this.tripCircuitBreaker(
+            `检测到验证码或风控弹窗（${postCaptcha}），自动发福袋已熔断暂停`,
+            'captcha',
+          );
+          return;
+        }
+        this.consecutiveFailures += 1;
+        const unconfirmedMsg = `福袋「${prizeName}」投放后未在投放中列表确认（${this.consecutiveFailures}/${LUCKY_BAG_MAX_CONSECUTIVE_FAILURES}）`;
+        this.lastError = unconfirmedMsg;
+        if (this.consecutiveFailures >= LUCKY_BAG_MAX_CONSECUTIVE_FAILURES) {
+          this.tripCircuitBreaker(unconfirmedMsg, 'circuit_breaker');
+          return;
+        }
+        this.log('warn', `${unconfirmedMsg}（已保留防重锁）`);
       }
     } else {
       this.log('warn', `福袋投放确认查询失败：${verifySnap.error || '未知错误'}`);
@@ -565,7 +627,7 @@ export class AutoLuckyBagController {
       return;
     }
 
-    this.applySnapshotData(fresh.pending, fresh.running);
+    this.applySnapshotData(fresh.pending, fresh.running, fresh.truncated);
     const combinedActiveIds = this.buildCombinedActiveIds(fresh.running);
     const decision = selectNextLuckyBagToLaunch({
       mode: this.config.mode,
@@ -578,6 +640,16 @@ export class AutoLuckyBagController {
 
     if (decision.exhausted) {
       this.launchInFlight = false;
+      if (this.lastSnapshotTruncated) {
+        this.status = 'running';
+        this.log(
+          'warn',
+          '待开始福袋列表超过单次拉取上限（已截断），为避免误判已跳过用尽自动关停，请及时清理多余待开始福袋',
+        );
+        this.scheduleNextPoll();
+        this.emitSnapshot();
+        return;
+      }
       this.stopExhausted();
       return;
     }
@@ -636,8 +708,10 @@ export class AutoLuckyBagController {
       return;
     }
 
-    this.consecutiveFailures = 0;
-    this.lastError = undefined;
+    if (launchRes.verified) {
+      this.consecutiveFailures = 0;
+      this.lastError = undefined;
+    }
     this.launchedCount += 1;
     this.log('info', `已发起福袋「${target.prizeName}」`);
     this.schedulePostLaunchVerification(target.activityId, target.prizeName, currentEpoch);
@@ -648,6 +722,7 @@ export class AutoLuckyBagController {
     if (this.destroyed) return;
     if (!running) {
       this.epoch += 1;
+      this.pendingPoll = false;
       this.clearAllTimers();
       this.running = false;
       this.status = 'idle';
@@ -657,6 +732,7 @@ export class AutoLuckyBagController {
     if (this.running) return;
 
     this.epoch += 1;
+    this.pendingPoll = false;
     this.clearAllTimers();
     this.running = true;
     this.consecutiveFailures = 0;
@@ -724,16 +800,19 @@ export class AutoLuckyBagController {
 
   setLiveStatus(liveStatus?: string): void {
     if (this.destroyed) return;
-    this.liveStatus = liveStatus;
+    const normalized = String(liveStatus || '').trim();
+    if (!normalized) return;
+    this.liveStatus = normalized;
 
     if (!this.running) {
       this.emitSnapshot();
       return;
     }
 
-    if (isOfflineStatus(liveStatus)) {
+    if (isOfflineStatus(normalized)) {
       if (this.status !== 'paused_offline') {
         this.epoch += 1;
+        this.pendingPoll = false;
         this.clearAllTimers();
         this.status = 'paused_offline';
         this.log('info', '检测到直播间未开播，自动发福袋已暂停挂起');
@@ -770,7 +849,7 @@ export class AutoLuckyBagController {
       this.emitSnapshot();
       return;
     }
-    this.applySnapshotData(snap.pending, snap.running);
+    this.applySnapshotData(snap.pending, snap.running, snap.truncated);
     if (this.running && !isOfflineStatus(this.liveStatus)) {
       this.evaluateAndSchedule();
       return;
@@ -873,8 +952,10 @@ export class AutoLuckyBagController {
     }
 
     this.launchedCount += 1;
-    this.consecutiveFailures = 0;
-    this.lastError = undefined;
+    if (res.verified) {
+      this.consecutiveFailures = 0;
+      this.lastError = undefined;
+    }
     this.log('info', `已手动发起福袋「${prizeName}」`);
     this.onToast?.(`已发起福袋「${prizeName}」`, false);
     this.schedulePostLaunchVerification(activityId, prizeName, currentEpoch);
@@ -928,6 +1009,9 @@ export class AutoLuckyBagController {
       }
       this.batchCopyActive = false;
       this.batchCopyProgress = undefined;
+      if (!this.destroyed) {
+        this.emitSnapshot();
+      }
     }
 
     if (this.destroyed || copyEpoch !== this.copyLogsEpoch) return;
@@ -967,27 +1051,41 @@ export class AutoLuckyBagController {
     }
   }
 
+  abortBatchDelete(): void {
+    if (this.batchDeleteAbortController) {
+      this.batchDeleteAbortController.abort();
+    }
+  }
+
   async batchDelete(activityIds: string[]): Promise<void> {
-    if (this.destroyed) return;
+    if (this.destroyed || this.batchDeleteActive) return;
     const ids = Array.from(
       new Set((activityIds || []).map((id) => String(id || '').trim()).filter(Boolean)),
     );
     if (ids.length === 0) return;
+    const controller = new AbortController();
+    this.batchDeleteAbortController = controller;
+    this.batchDeleteActive = true;
     let res: { succeeded: number; failed: number };
     try {
-      res = await this.deleteActivitiesFn(ids);
+      res = await this.deleteActivitiesFn(ids, controller.signal);
     } catch (err) {
       res = { succeeded: 0, failed: ids.length };
       this.log('error', `批量删除福袋异常：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (this.batchDeleteAbortController === controller) {
+        this.batchDeleteAbortController = null;
+      }
+      this.batchDeleteActive = false;
     }
-    if (this.destroyed) return;
+    if (this.destroyed || controller.signal.aborted) return;
     const msg = `批量删除福袋完成：成功 ${res.succeeded}/${ids.length}${res.failed > 0 ? `，失败 ${res.failed}` : ''}`;
     this.log(res.failed > 0 && res.succeeded === 0 ? 'error' : 'info', msg);
     this.onToast?.(msg, res.failed > 0 && res.succeeded === 0);
     if (res.succeeded > 0) {
       await this.waitForPostMutationSettle();
     }
-    if (this.destroyed) return;
+    if (this.destroyed || controller.signal.aborted) return;
     await this.refreshNow();
   }
 
@@ -1012,6 +1110,8 @@ export class AutoLuckyBagController {
     }
 
     this.epoch += 1;
+    this.pendingPoll = false;
+    this.lastSnapshotTruncated = false;
     this.clearAllTimers();
     this.inFlightActivityIds.clear();
     this.recentlyAttemptedIds.clear();
@@ -1072,8 +1172,10 @@ export class AutoLuckyBagController {
   destroy(): void {
     this.destroyed = true;
     this.epoch += 1;
+    this.pendingPoll = false;
     this.clearAllTimers();
     this.abortBatchCopy();
+    this.abortBatchDelete();
     this.running = false;
   }
 }

@@ -157,7 +157,8 @@ function cloneConfig(config: AutoCommentTemplateConfig): AutoCommentTemplateConf
 }
 
 function isOfflineStatus(liveStatus?: string): boolean {
-  return String(liveStatus || '').trim().includes('未开播');
+  const s = String(liveStatus || '').trim();
+  return s.includes('未开播') || s.includes('已下播') || s.includes('已结束');
 }
 
 /**
@@ -573,14 +574,16 @@ export class AutoCommentController {
 
   setLiveStatus(liveStatus?: string): void {
     if (this.destroyed) return;
-    this.liveStatus = liveStatus;
+    const normalized = String(liveStatus || '').trim();
+    if (!normalized) return;
+    this.liveStatus = normalized;
 
     if (!this.running) {
       this.emitSnapshot();
       return;
     }
 
-    if (isOfflineStatus(liveStatus)) {
+    if (isOfflineStatus(normalized)) {
       if (this.status !== 'paused_offline') {
         this.epoch += 1;
         this.pendingStep = false;

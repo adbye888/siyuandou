@@ -310,97 +310,111 @@ export async function fillLiveControlChatInput(
     return { ok: false, method: 'failed', message: '填入内容为空', textLength: 0 };
   }
 
-  const ta = findLiveControlTextarea(document);
-  if (!ta) {
-    return {
-      ok: false,
-      method: 'failed',
-      message: '未定位到中控台“回复观众或直接发评”输入框，请确认当前处于直播中控台页面',
-      textLength: cleanedReply.length,
-    };
-  }
-
-  if (options?.onlyIfEmpty && stripLeadingMentionPrefix(ta.value).length > 0) {
+  const lockOwner = `manual_fill:${++commentBoxLockSeq}`;
+  if (!tryAcquireCommentBoxLock(lockOwner)) {
     return {
       ok: false,
       method: 'skipped-not-empty',
-      message: '中控台回复框已有手动输入内容，已跳过自动预填',
-      textLength: ta.value.length,
+      message: '自动化发评正在使用输入框，请稍候重试',
+      textLength: 0,
     };
   }
 
-  let targetClicked = false;
-  let repliedToAuthor = '';
-
-  if (options?.replyToComment) {
-    if (options.targetElement && options.targetElement.isConnected) {
-      const sel = await selectLiveControlCommentElement(options.targetElement, document);
-      targetClicked = sel.ok;
-      repliedToAuthor = options.targetAuthor || sel.replyBannerText || '';
+  try {
+    const ta = findLiveControlTextarea(document);
+    if (!ta) {
+      return {
+        ok: false,
+        method: 'failed',
+        message: '未定位到中控台“回复观众或直接发评”输入框，请确认当前处于直播中控台页面',
+        textLength: cleanedReply.length,
+      };
     }
-  } else if (options?.clearPreviousReply) {
-    clearLiveControlReplyMode(document);
-    await sleepMs(60);
-    setReactTextareaValue(ta, '');
-  }
 
-  const finalTa = findLiveControlTextarea(document) || ta;
-  const baseValueForPrefix = options?.replyToComment ? finalTa.value : '';
+    if (options?.onlyIfEmpty && stripLeadingMentionPrefix(ta.value).length > 0) {
+      return {
+        ok: false,
+        method: 'skipped-not-empty',
+        message: '中控台回复框已有手动输入内容，已跳过自动预填',
+        textLength: ta.value.length,
+      };
+    }
 
-  let chosen = fitLiveControlReplyText(baseValueForPrefix, cleanedReply, LIVE_CONTROL_MAX_CHARS);
-  finalTa.focus();
-  let ok = setReactTextareaValue(finalTa, chosen.text);
+    let targetClicked = false;
+    let repliedToAuthor = '';
 
-  if ((!ok || stripLeadingMentionPrefix(finalTa.value).length === 0) && chosen.text.length > 40) {
-    for (const limit of [46, 42]) {
-      chosen = fitLiveControlReplyText(baseValueForPrefix, cleanedReply, limit);
-      ok = setReactTextareaValue(finalTa, chosen.text);
-      if (ok && stripLeadingMentionPrefix(finalTa.value).length > 0) {
-        break;
+    if (options?.replyToComment) {
+      if (options.targetElement && options.targetElement.isConnected) {
+        const sel = await selectLiveControlCommentElement(options.targetElement, document);
+        targetClicked = sel.ok;
+        repliedToAuthor = options.targetAuthor || sel.replyBannerText || '';
+      }
+    } else if (options?.clearPreviousReply) {
+      clearLiveControlReplyMode(document);
+      await sleepMs(60);
+      setReactTextareaValue(ta, '');
+    }
+
+    const finalTa = findLiveControlTextarea(document) || ta;
+    const baseValueForPrefix = options?.replyToComment ? finalTa.value : '';
+
+    let chosen = fitLiveControlReplyText(baseValueForPrefix, cleanedReply, LIVE_CONTROL_MAX_CHARS);
+    finalTa.focus();
+    let ok = setReactTextareaValue(finalTa, chosen.text);
+
+    if ((!ok || stripLeadingMentionPrefix(finalTa.value).length === 0) && chosen.text.length > 40) {
+      for (const limit of [46, 42]) {
+        chosen = fitLiveControlReplyText(baseValueForPrefix, cleanedReply, limit);
+        ok = setReactTextareaValue(finalTa, chosen.text);
+        if (ok && stripLeadingMentionPrefix(finalTa.value).length > 0) {
+          break;
+        }
       }
     }
-  }
 
-  if (!ok || stripLeadingMentionPrefix(finalTa.value).length === 0) {
+    if (!ok || stripLeadingMentionPrefix(finalTa.value).length === 0) {
+      return {
+        ok: false,
+        method: 'failed',
+        message: '中控台输入框写入被页面拦截（可能超过字数上限），请精简后重试',
+        textLength: chosen.text.length,
+        targetClicked,
+      };
+    }
+
+    if (options?.pinAfterPublish !== undefined) {
+      setLiveControlPinAfterPublish(options.pinAfterPublish, document);
+    }
+
+    const caretPos = finalTa.value.length;
+    finalTa.setSelectionRange(caretPos, caretPos);
+    flashConsoleInputHighlight(finalTa);
+
+    const trimNote = chosen.truncated
+      ? `（已按抖音50字上限精简 ${chosen.originalTotalLength}→${chosen.text.length}字）`
+      : '';
+    let message = `已填入中控台输入框${trimNote}，请手动确认点击发送`;
+    if (options?.replyToComment) {
+      if (targetClicked) {
+        message = options.targetAuthor
+          ? `已点选回复「${options.targetAuthor}」并填入输入框${trimNote}，请手动确认发送`
+          : `已点选该条评论并填入回复框${trimNote}，请手动确认发送`;
+      } else {
+        message = `原评论已滚出实时列表，已直接填入中控台输入框${trimNote}，请手动确认发送`;
+      }
+    }
+
     return {
-      ok: false,
-      method: 'failed',
-      message: '中控台输入框写入被页面拦截（可能超过字数上限），请精简后重试',
+      ok: true,
+      method: 'textarea-react',
+      message,
       textLength: chosen.text.length,
       targetClicked,
+      repliedToAuthor: repliedToAuthor || undefined,
     };
+  } finally {
+    releaseCommentBoxLock(lockOwner);
   }
-
-  if (options?.pinAfterPublish !== undefined) {
-    setLiveControlPinAfterPublish(options.pinAfterPublish, document);
-  }
-
-  const caretPos = finalTa.value.length;
-  finalTa.setSelectionRange(caretPos, caretPos);
-  flashConsoleInputHighlight(finalTa);
-
-  const trimNote = chosen.truncated
-    ? `（已按抖音50字上限精简 ${chosen.originalTotalLength}→${chosen.text.length}字）`
-    : '';
-  let message = `已填入中控台输入框${trimNote}，请手动确认点击发送`;
-  if (options?.replyToComment) {
-    if (targetClicked) {
-      message = options.targetAuthor
-        ? `已点选回复「${options.targetAuthor}」并填入输入框${trimNote}，请手动确认发送`
-        : `已点选该条评论并填入回复框${trimNote}，请手动确认发送`;
-    } else {
-      message = `原评论已滚出实时列表，已直接填入中控台输入框${trimNote}，请手动确认发送`;
-    }
-  }
-
-  return {
-    ok: true,
-    method: 'textarea-react',
-    message,
-    textLength: chosen.text.length,
-    targetClicked,
-    repliedToAuthor: repliedToAuthor || undefined,
-  };
 }
 
 export const HUMAN_INPUT_IDLE_WINDOW_MS = 4000;
@@ -881,6 +895,9 @@ export async function publishLiveControlComment(
 
     if (!cleared) {
       clearBotTextIfUntouched();
+      if (wantPin) {
+        setLiveControlPinAfterPublish(false, doc);
+      }
       return {
         ok: false,
         reason: 'send_not_confirmed',
@@ -1052,12 +1069,24 @@ export async function publishLiveControlAiReply(
       if (
         current.value &&
         attemptedTexts.size > 0 &&
-        !attemptedTexts.has(current.value)
+        !attemptedTexts.has(current.value) &&
+        current.value !== baseValueForPrefix
       ) {
         return true;
       }
       return false;
     };
+
+    if (options?.deferIfHumanActive !== false && hasHumanIntervened()) {
+      humanIntervenedOnFailure = true;
+      return {
+        ok: false,
+        deferred: true,
+        reason: 'human_active',
+        targetClicked,
+        message: '检测到操作员开始输入，已避让延迟重试',
+      };
+    }
 
     const cleanupBotStateIfUntouched = () => {
       if (hasHumanIntervened()) {

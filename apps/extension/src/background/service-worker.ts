@@ -140,7 +140,38 @@ const STORAGE_KEYS = {
 
 const SESSION_LIVE_PRODUCTS_KEY = 'douyin_live_products_cache_v1';
 const SESSION_LIVE_METRICS_KEY = 'douyin_live_metrics_cache_v1';
+const SESSION_BRIDGE_CLOUD_USER_KEY = 'jjzl_bridge_cloud_user_v1';
 const SESSION_CACHE_TTL_MS = 12 * 3600_000;
+const SW_KEEPALIVE_ALARM_NAME = 'jjzl_sw_keepalive_tick';
+
+const storageLocks = new Map<string, Promise<unknown>>();
+
+function withStorageLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = storageLocks.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.then(
+    () => {
+      if (storageLocks.get(key) === tail) storageLocks.delete(key);
+    },
+    () => {
+      if (storageLocks.get(key) === tail) storageLocks.delete(key);
+    },
+  );
+  storageLocks.set(key, tail);
+  return next;
+}
+
+function withCloudAuthLock<T>(fn: () => Promise<T>): Promise<T> {
+  return withStorageLock('cloudAuth', fn);
+}
+
+function withTopicsLock<T>(fn: () => Promise<T>): Promise<T> {
+  return withStorageLock('topics', fn);
+}
+
+function withStateLock<T>(fn: () => Promise<T>): Promise<T> {
+  return withStorageLock('state', fn);
+}
 
 const DNR_RULE_ID = 9001;
 const liveDataAggregator = new LiveDataAggregator();
@@ -154,6 +185,34 @@ let liveDataPollSyncSeq = 0;
 const lastTier2InitialAttemptByRoom = new Map<string, number>();
 const INITIAL_TIER2_RETRY_COOLDOWN_MS = 8_000;
 
+function ensureKeepaliveAlarm(): void {
+  try {
+    if (!chrome.alarms?.create) return;
+    chrome.alarms.create(SW_KEEPALIVE_ALARM_NAME, { periodInMinutes: 1 });
+  } catch {
+    // Ignore alarms API errors in restricted environments
+  }
+}
+
+async function hydrateLiveDataState(): Promise<void> {
+  await Promise.all([
+    ensureLiveConsoleCachesLoaded(),
+    liveDataAggregator.hydrateTemplates(),
+    liveDataAggregator.hydrateSessionSnapshots(),
+  ]);
+  if (liveMetricsCache?.roomId && liveMetricsCache.snapshot) {
+    const existingSnap = liveDataAggregator.getSnapshot(liveMetricsCache.roomId);
+    if (!existingSnap) {
+      liveDataAggregator.ingestLiveControl(
+        liveMetricsCache.roomId,
+        liveMetricsCache.snapshot,
+        liveProductsCache?.roomId === liveMetricsCache.roomId ? liveProductsCache.products : [],
+        liveMetricsCache.roomTitle,
+      );
+    }
+  }
+}
+
 function broadcastLiveAggregatedData(data: LiveAggregatedScreenData): void {
   broadcastToUi({
     type: 'LIVE_AGGREGATED_DATA_UPDATE',
@@ -163,7 +222,7 @@ function broadcastLiveAggregatedData(data: LiveAggregatedScreenData): void {
 
 function shouldBroadcastRoomSnapshot(prevActiveRoomId: string, roomId: string): boolean {
   if (!roomId) return false;
-  if (!prevActiveRoomId || prevActiveRoomId === 'default') return true;
+  if (!prevActiveRoomId || isPlaceholderRoomId(prevActiveRoomId)) return true;
   return roomId === prevActiveRoomId;
 }
 
@@ -195,6 +254,7 @@ function resolveActiveDataPanelRefreshConfig(state: AssistantStateBundle): {
 }
 
 async function resolveActiveLiveDataRoomId(explicitRoomId?: string): Promise<string> {
+  await hydrateLiveDataState();
   const explicit = String(explicitRoomId ?? '').trim();
   if (explicit && !isPlaceholderRoomId(explicit)) return explicit;
   const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
@@ -321,6 +381,7 @@ async function runLiveDataRefresh(
   explicitRoomId?: string,
   explicitAavid?: string,
 ): Promise<LiveAggregatedScreenData | null> {
+  ensureKeepaliveAlarm();
   const roomId = await resolveActiveLiveDataRoomId(explicitRoomId);
   if (!roomId) return null;
   const now = Date.now();
@@ -448,13 +509,39 @@ void (async () => {
     // Per-tab overrides below still protect the extension UI.
   }
   await syncAllTabsExtensionAvailability();
-  await liveDataAggregator.hydrateTemplates();
+  await hydrateLiveDataState();
   await liveDataAggregator.syncLiveDataDnrRules().catch(() => undefined);
+  ensureKeepaliveAlarm();
 })();
+
+chrome.alarms?.onAlarm?.addListener((alarm) => {
+  if (alarm?.name !== SW_KEEPALIVE_ALARM_NAME) return;
+  void (async () => {
+    const state = await getState();
+    if (state.mode === 'standalone' && state.cloudConfig?.enabled && state.cloudConfig.autoLogin) {
+      void ensureCloudConnection(state);
+    }
+    const { autoRefreshEnabled, intervalMs } = resolveActiveDataPanelRefreshConfig(state);
+    activeLiveDataAutoRefreshEnabled = autoRefreshEnabled;
+    activeLiveDataPollIntervalMs = intervalMs;
+    if (autoRefreshEnabled && Date.now() - lastLiveDataAutoRefreshAt >= intervalMs) {
+      const roomId = await resolveActiveLiveDataRoomId();
+      if (roomId) {
+        scheduleLiveDataRefreshTick();
+      }
+    }
+  })();
+});
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url || changeInfo.status === 'complete') {
     void syncTabExtensionAvailability(tabId, tab.url || changeInfo.url);
+  }
+  if (changeInfo.url) {
+    const updated = liveDataAggregator.handleTabUpdated(tabId, changeInfo.url);
+    if (updated && shouldBroadcastRoomSnapshot(liveDataAggregator.getActiveRoomId(), updated.roomId)) {
+      broadcastLiveAggregatedData(updated);
+    }
   }
 });
 
@@ -508,11 +595,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.runtime.onInstalled.addListener(() => {
   void syncAllTabsExtensionAvailability();
   void liveDataAggregator.syncLiveDataDnrRules().catch(() => undefined);
+  ensureKeepaliveAlarm();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void syncAllTabsExtensionAvailability();
   void liveDataAggregator.syncLiveDataDnrRules().catch(() => undefined);
+  ensureKeepaliveAlarm();
 });
 
 let activeLiveTabPort: chrome.runtime.Port | null = null;
@@ -746,11 +835,16 @@ interface ExtCloudAuth {
 
 let cloudWs: WebSocket | null = null;
 let cloudWsConnected = false;
+let lastCloudWsRxAt = 0;
+let cloudConnectInFlight: Promise<void> | null = null;
+let cloudSyncInFlight: Promise<{ ok: boolean; error?: string; state?: AssistantStateBundle }> | null = null;
 let cloudHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let cloudReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let cloudTopicFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let cloudLastError = '';
 let cachedCloudStatus: CloudClientStatus | null = null;
+let bridgeCloudUserHydrated = false;
+let sessionBridgeCloudUser: CloudUserPublic | undefined;
 let extSessionOps = 0;
 let extSessionWarmups = 0;
 let extSessionReplies = 0;
@@ -829,28 +923,34 @@ async function registerDiscoveredWarmupNickname(
   if (existing.some((n) => normalizeText(n) === normalizeText(nickname))) {
     return state;
   }
-  const mergedGlobal = sanitizeWarmupAccountNicknames([
-    ...(state.filterConfig.warmupAccountNicknames || []),
-    nickname,
-  ]);
-  const nextState: AssistantStateBundle = {
-    ...state,
-    filterConfig: {
-      ...state.filterConfig,
-      warmupAccountNicknames: mergedGlobal,
-    },
-    stores: state.stores.map((store) => ({
-      ...store,
+  const { state: saved, changed } = await updateState((cur) => {
+    const curExisting = collectAllWarmupAccountNicknames(cur);
+    if (curExisting.some((n) => normalizeText(n) === normalizeText(nickname))) {
+      return null;
+    }
+    const mergedGlobal = sanitizeWarmupAccountNicknames([
+      ...(cur.filterConfig.warmupAccountNicknames || []),
+      nickname,
+    ]);
+    return {
+      ...cur,
       filterConfig: {
-        ...store.filterConfig,
-        warmupAccountNicknames: sanitizeWarmupAccountNicknames([
-          ...(store.filterConfig.warmupAccountNicknames || []),
-          nickname,
-        ]),
+        ...cur.filterConfig,
+        warmupAccountNicknames: mergedGlobal,
       },
-    })),
-  };
-  const saved = await saveState(nextState);
+      stores: cur.stores.map((store) => ({
+        ...store,
+        filterConfig: {
+          ...store.filterConfig,
+          warmupAccountNicknames: sanitizeWarmupAccountNicknames([
+            ...(store.filterConfig.warmupAccountNicknames || []),
+            nickname,
+          ]),
+        },
+      })),
+    };
+  });
+  if (!changed) return saved;
 
   const nickNorm = normalizeText(nickname);
   try {
@@ -872,30 +972,32 @@ async function registerDiscoveredWarmupNickname(
       await chrome.storage.local.set({ [STORAGE_KEYS.comments]: recentList });
     }
 
-    const topicList = await getTopics();
-    let topicsDirty = false;
     const updatedTopics: TopicRecord[] = [];
-    for (const rec of topicList.slice(0, 200)) {
-      if (
-        !rec.isSystem &&
-        !rec.isAnchor &&
-        !rec.isWarmupAccount &&
-        normalizeText(rec.author) === nickNorm
-      ) {
-        rec.isWarmupAccount = true;
-        rec.isQuestion = false;
-        rec.messageKind = 'warmup_account';
-        topicsDirty = true;
-        updatedTopics.push(rec);
+    await withTopicsLock(async () => {
+      const topicList = await getTopics();
+      let topicsDirty = false;
+      for (const rec of topicList.slice(0, 200)) {
+        if (
+          !rec.isSystem &&
+          !rec.isAnchor &&
+          !rec.isWarmupAccount &&
+          normalizeText(rec.author) === nickNorm
+        ) {
+          rec.isWarmupAccount = true;
+          rec.isQuestion = false;
+          rec.messageKind = 'warmup_account';
+          topicsDirty = true;
+          updatedTopics.push(rec);
+        }
       }
-    }
-    if (topicsDirty) {
-      await chrome.storage.local.set({ [STORAGE_KEYS.topics]: topicList });
-      for (const rec of updatedTopics.slice(0, 20)) {
-        broadcastToUi({ type: 'TOPIC_UPDATED', payload: rec });
-        broadcastToLiveTabs({ type: 'TOPIC_UPDATED', payload: rec });
-        await queueCloudTopic(rec);
+      if (topicsDirty) {
+        await chrome.storage.local.set({ [STORAGE_KEYS.topics]: topicList });
       }
+    });
+    for (const rec of updatedTopics.slice(0, 20)) {
+      broadcastToUi({ type: 'TOPIC_UPDATED', payload: rec });
+      broadcastToLiveTabs({ type: 'TOPIC_UPDATED', payload: rec });
+      await queueCloudTopic(rec);
     }
   } catch {
     // Ignore local backfill failures
@@ -925,23 +1027,53 @@ async function getState(): Promise<AssistantStateBundle> {
   return normalized;
 }
 
+async function ensureBridgeCloudUserLoaded(): Promise<void> {
+  if (bridgeCloudUserHydrated) return;
+  bridgeCloudUserHydrated = true;
+  try {
+    if (!chrome.storage?.session?.get) return;
+    const raw = await chrome.storage.session.get(SESSION_BRIDGE_CLOUD_USER_KEY);
+    const saved = raw?.[SESSION_BRIDGE_CLOUD_USER_KEY] as CloudUserPublic | undefined;
+    if (saved && typeof saved === 'object' && typeof saved.id === 'string') {
+      sessionBridgeCloudUser = saved;
+    }
+  } catch {
+    // Ignore session storage errors
+  }
+}
+
+async function persistBridgeCloudUser(user: CloudUserPublic | undefined): Promise<void> {
+  sessionBridgeCloudUser = user;
+  bridgeCloudUserHydrated = true;
+  try {
+    if (!chrome.storage?.session) return;
+    if (user) {
+      await chrome.storage.session.set({ [SESSION_BRIDGE_CLOUD_USER_KEY]: user });
+    } else if (chrome.storage.session.remove) {
+      await chrome.storage.session.remove(SESSION_BRIDGE_CLOUD_USER_KEY);
+    }
+  } catch {
+    // Ignore session storage errors
+  }
+}
+
 function resolveEffectiveCloudUser(
   st: AssistantStateBundle,
   auth: ExtCloudAuth,
 ): CloudUserPublic | undefined {
-  return st.mode === 'bridge' ? (cachedCloudStatus?.user ?? auth.user) : auth.user;
+  return st.mode === 'bridge'
+    ? (cachedCloudStatus?.user ?? sessionBridgeCloudUser ?? auth.user)
+    : auth.user;
 }
 
-async function saveState(next: AssistantStateBundle): Promise<AssistantStateBundle> {
-  const auth = await getCloudAuth();
-  const effectiveUser = resolveEffectiveCloudUser(next, auth);
-  const sanitized = sanitizeUnauthorizedAutoSend(next, effectiveUser).state;
-  const normalized = normalizeStateBundle(sanitized);
+async function applySavedStateSideEffects(
+  normalized: AssistantStateBundle,
+  options?: { skipAutoConnect?: boolean },
+): Promise<void> {
   latestAutoDraftSpacingMs = normalized.llmConfig.autoDraftCooldownMs || 1500;
   if (normalized.llmConfig.autoDraftMode === 'off') {
     autoAiQueue.clear();
   }
-  await chrome.storage.local.set({ [STORAGE_KEYS.state]: normalized });
   await syncDnrRules(normalized);
   void syncLiveDataAutoRefreshPolling(normalized);
   broadcastToUi({ type: 'STATE_CHANGED', payload: normalized });
@@ -951,11 +1083,55 @@ async function saveState(next: AssistantStateBundle): Promise<AssistantStateBund
     ensureBridgeSocket(normalized);
   } else {
     closeBridgeSocket();
-    if (normalized.cloudConfig?.enabled && normalized.cloudConfig.autoLogin) {
+    if (!normalized.cloudConfig?.enabled) {
+      closeCloudSocket();
+    } else if (normalized.cloudConfig.autoLogin && !options?.skipAutoConnect) {
       void ensureCloudConnection(normalized);
     }
   }
+}
+
+async function writeNormalizedStateUnlocked(
+  next: AssistantStateBundle,
+): Promise<AssistantStateBundle> {
+  await ensureBridgeCloudUserLoaded();
+  const auth = await getCloudAuth();
+  const skipBridgeSanitize =
+    next.mode === 'bridge' && cachedCloudStatus === null && sessionBridgeCloudUser === undefined;
+  const effectiveUser = resolveEffectiveCloudUser(next, auth);
+  const sanitized = skipBridgeSanitize
+    ? next
+    : sanitizeUnauthorizedAutoSend(next, effectiveUser).state;
+  const normalized = normalizeStateBundle(sanitized);
+  await chrome.storage.local.set({ [STORAGE_KEYS.state]: normalized });
   return normalized;
+}
+
+async function saveState(
+  next: AssistantStateBundle,
+  options?: { skipAutoConnect?: boolean },
+): Promise<AssistantStateBundle> {
+  const normalized = await withStateLock(() => writeNormalizedStateUnlocked(next));
+  await applySavedStateSideEffects(normalized, options);
+  return normalized;
+}
+
+async function updateState(
+  mutator: (cur: AssistantStateBundle) => Promise<AssistantStateBundle | null> | AssistantStateBundle | null,
+  options?: { skipAutoConnect?: boolean },
+): Promise<{ state: AssistantStateBundle; changed: boolean }> {
+  let changed = false;
+  const normalized = await withStateLock(async () => {
+    const cur = await getState();
+    const next = await mutator(cur);
+    if (!next) return cur;
+    changed = true;
+    return writeNormalizedStateUnlocked(next);
+  });
+  if (changed) {
+    await applySavedStateSideEffects(normalized, options);
+  }
+  return { state: normalized, changed };
 }
 
 async function getCloudAuth(): Promise<ExtCloudAuth> {
@@ -1011,6 +1187,7 @@ async function computeExtCloudStatus(stateOverride?: AssistantStateBundle): Prom
 
 function broadcastCloudStatus(status: CloudClientStatus): void {
   cachedCloudStatus = status;
+  void persistBridgeCloudUser(status.user);
   broadcastToUi({ type: 'CLOUD_STATUS', payload: status });
   if (activeLiveTabPort) {
     try {
@@ -1062,6 +1239,46 @@ function sendCloudWs(msg: CloudWsClientMessage): boolean {
   }
 }
 
+async function reconcileAndPersistLiveAutomationRuntime(params: {
+  prevState: Pick<AssistantStateBundle, 'activeStoreId' | 'stores'>;
+  nextState: Pick<AssistantStateBundle, 'activeStoreId' | 'stores'>;
+  bundle: Parameters<typeof applyConfigBundleImport>[1];
+  appliedSections: readonly ConfigBundleSectionKey[];
+  incomingCloudVersion: number;
+  mode: ConfigBundleImportMode;
+}): Promise<boolean> {
+  try {
+    const scope = resolveCloudLiveAutomationTargetStoreIds({
+      prevState: params.prevState,
+      nextState: params.nextState,
+      bundle: params.bundle,
+      appliedSections: params.appliedSections,
+    });
+    const rawRuntime = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_STORAGE_KEY);
+    const existingRuntimeMap = rawRuntime?.[LIVE_AUTOMATION_RUNTIME_STORAGE_KEY] as
+      | Record<string, Partial<LiveAutomationLocalRuntime> | undefined>
+      | undefined;
+    if (existingRuntimeMap && typeof existingRuntimeMap === 'object') {
+      const reconciled = preserveLocalAutomationOnCloudConfig(
+        existingRuntimeMap,
+        params.incomingCloudVersion,
+        params.mode,
+        scope.includesLiveAutomation,
+        scope.targetStoreIds,
+      );
+      if (reconciled.clearedStoreIds.length > 0) {
+        await chrome.storage.local.set({
+          [LIVE_AUTOMATION_RUNTIME_STORAGE_KEY]: reconciled.nextRuntimeMap,
+        });
+        return true;
+      }
+    }
+  } catch {
+    // Ignore local runtime reconciliation storage errors
+  }
+  return false;
+}
+
 async function applyRemoteCloudConfig(payload: {
   configVersion: number;
   mode?: ConfigBundleImportMode;
@@ -1072,75 +1289,57 @@ async function applyRemoteCloudConfig(payload: {
   notice?: string;
   pushedBy?: string;
 }): Promise<AssistantStateBundle> {
-  let cur = await getState();
-  const includesStores = (payload.bundle.sections || []).includes('stores');
-  if (
-    !includesStores &&
-    payload.assignedStoreId &&
-    cur.stores.some((s) => s.id === payload.assignedStoreId) &&
-    cur.activeStoreId !== payload.assignedStoreId
-  ) {
-    cur = applyStoreToState(cur, payload.assignedStoreId);
-  }
-  const res = applyConfigBundleImport(cur, payload.bundle, {
-    mode: payload.mode || 'overwrite',
-    preserveLocalApiKeys: true,
-  });
-  let next = res.nextState;
-  const liveAutomationSyncScope = resolveCloudLiveAutomationTargetStoreIds({
-    prevState: cur,
-    nextState: next,
-    bundle: payload.bundle,
-    appliedSections: res.summary.appliedSections,
-  });
-  if (
-    includesStores &&
-    payload.assignedStoreId &&
-    next.stores.some((s) => s.id === payload.assignedStoreId) &&
-    next.activeStoreId !== payload.assignedStoreId
-  ) {
-    next = applyStoreToState(next, payload.assignedStoreId);
-  }
-  if (payload.forceRoleMode) {
-    next = { ...next, roleMode: payload.forceRoleMode };
-  }
-  if (payload.kpiTargets) {
-    next = { ...next, kpiTargets: payload.kpiTargets };
-  }
-  next = {
-    ...next,
-    cloudConfig: {
-      ...cur.cloudConfig!,
-      ...(next.cloudConfig || {}),
-      appliedConfigVersion: payload.configVersion,
-      lastSyncAt: Date.now(),
-    },
-  };
-  let saved = await saveState(next);
   let clearedLocalCommentGroupsOverride = false;
-  try {
-    const rawRuntime = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_STORAGE_KEY);
-    const existingRuntimeMap = rawRuntime?.[LIVE_AUTOMATION_RUNTIME_STORAGE_KEY] as
-      | Record<string, Partial<LiveAutomationLocalRuntime> | undefined>
-      | undefined;
-    if (existingRuntimeMap && typeof existingRuntimeMap === 'object') {
-      const reconciled = preserveLocalAutomationOnCloudConfig(
-        existingRuntimeMap,
-        payload.configVersion,
-        payload.mode || 'overwrite',
-        liveAutomationSyncScope.includesLiveAutomation,
-        liveAutomationSyncScope.targetStoreIds,
-      );
-      if (reconciled.clearedStoreIds.length > 0) {
-        clearedLocalCommentGroupsOverride = true;
-        await chrome.storage.local.set({
-          [LIVE_AUTOMATION_RUNTIME_STORAGE_KEY]: reconciled.nextRuntimeMap,
-        });
-      }
+  const { state: initialSaved } = await updateState(async (curState) => {
+    let cur = curState;
+    const includesStores = (payload.bundle.sections || []).includes('stores');
+    if (
+      !includesStores &&
+      payload.assignedStoreId &&
+      cur.stores.some((s) => s.id === payload.assignedStoreId) &&
+      cur.activeStoreId !== payload.assignedStoreId
+    ) {
+      cur = applyStoreToState(cur, payload.assignedStoreId);
     }
-  } catch {
-    // Ignore local runtime reconciliation storage errors
-  }
+    const res = applyConfigBundleImport(cur, payload.bundle, {
+      mode: payload.mode || 'overwrite',
+      preserveLocalApiKeys: true,
+    });
+    let next = res.nextState;
+    if (
+      includesStores &&
+      payload.assignedStoreId &&
+      next.stores.some((s) => s.id === payload.assignedStoreId) &&
+      next.activeStoreId !== payload.assignedStoreId
+    ) {
+      next = applyStoreToState(next, payload.assignedStoreId);
+    }
+    if (payload.forceRoleMode) {
+      next = { ...next, roleMode: payload.forceRoleMode };
+    }
+    if (payload.kpiTargets) {
+      next = { ...next, kpiTargets: payload.kpiTargets };
+    }
+    next = {
+      ...next,
+      cloudConfig: {
+        ...cur.cloudConfig!,
+        ...(next.cloudConfig || {}),
+        appliedConfigVersion: payload.configVersion,
+        lastSyncAt: Date.now(),
+      },
+    };
+    clearedLocalCommentGroupsOverride = await reconcileAndPersistLiveAutomationRuntime({
+      prevState: cur,
+      nextState: next,
+      bundle: payload.bundle,
+      appliedSections: res.summary.appliedSections,
+      incomingCloudVersion: payload.configVersion,
+      mode: payload.mode || 'overwrite',
+    });
+    return next;
+  });
+  let saved = initialSaved;
   if (!payload.assignedStoreId) {
     saved = await ensureActiveStoreMatchesRoom(await getRoomStatus(), saved);
   }
@@ -1182,24 +1381,32 @@ async function flushCloudPendingEvents(): Promise<void> {
   const st = await getState();
   if (st.mode !== 'standalone' || !st.cloudConfig?.enabled) return;
   const auth = await getCloudAuth();
-  if (!auth.token || auth.pendingEvents.length === 0) return;
+  const tokenBefore = auth.token;
+  if (!tokenBefore || auth.pendingEvents.length === 0) return;
   const base = (st.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
   if (!base) return;
   const batch = auth.pendingEvents.slice(0, 100);
+  const sentIds = new Set(batch.map((b) => b.id));
   try {
     const resp = await fetch(`${base}/api/client/events`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${auth.token}`,
+        Authorization: `Bearer ${tokenBefore}`,
       },
       body: JSON.stringify({ events: batch }),
     });
     if (resp.ok) {
-      const ids = new Set(batch.map((b) => b.id));
-      auth.pendingEvents = auth.pendingEvents.filter((e) => !ids.has(e.id));
-      await saveCloudAuth(auth);
-      broadcastCloudStatus(await computeExtCloudStatus(st));
+      const updated = await withCloudAuthLock(async () => {
+        const latestAuth = await getCloudAuth();
+        if (!latestAuth.token || latestAuth.token !== tokenBefore) return false;
+        latestAuth.pendingEvents = latestAuth.pendingEvents.filter((e) => !sentIds.has(e.id));
+        await saveCloudAuth(latestAuth);
+        return true;
+      });
+      if (updated) {
+        broadcastCloudStatus(await computeExtCloudStatus(st));
+      }
     }
   } catch {
     // retry later
@@ -1214,25 +1421,30 @@ async function flushCloudPendingTopics(): Promise<void> {
   const st = await getState();
   if (st.mode !== 'standalone' || !st.cloudConfig?.enabled) return;
   const auth = await getCloudAuth();
-  if (!auth.token || auth.pendingTopics.length === 0) return;
+  const tokenBefore = auth.token;
+  if (!tokenBefore || auth.pendingTopics.length === 0) return;
   const base = (st.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
   if (!base) return;
   const batch = auth.pendingTopics.slice(0, 60);
+  const sentIds = new Set(batch.map((item) => item.id));
   try {
     const resp = await fetch(`${base}/api/client/topics`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${auth.token}`,
+        Authorization: `Bearer ${tokenBefore}`,
       },
       body: JSON.stringify({ records: batch, clientType: 'extension' }),
     });
     if (resp.ok) {
-      const ids = new Set(batch.map((item) => item.id));
-      const latestAuth = await getCloudAuth();
-      latestAuth.pendingTopics = latestAuth.pendingTopics.filter((item) => !ids.has(item.id));
-      await saveCloudAuth(latestAuth);
-      if (latestAuth.pendingTopics.length > 0) scheduleCloudTopicFlush(1200);
+      const remaining = await withCloudAuthLock(async () => {
+        const latestAuth = await getCloudAuth();
+        if (!latestAuth.token || latestAuth.token !== tokenBefore) return 0;
+        latestAuth.pendingTopics = latestAuth.pendingTopics.filter((item) => !sentIds.has(item.id));
+        await saveCloudAuth(latestAuth);
+        return latestAuth.pendingTopics.length;
+      });
+      if (remaining > 0) scheduleCloudTopicFlush(1200);
     }
   } catch {
     // retry on next heartbeat
@@ -1250,14 +1462,19 @@ function scheduleCloudTopicFlush(delayMs = 2000): void {
 async function queueCloudTopic(record: TopicRecord): Promise<void> {
   const st = await getState();
   if (st.mode !== 'standalone' || !st.cloudConfig?.enabled) return;
-  const auth = await getCloudAuth();
-  if (!auth.token) return;
-  auth.pendingTopics = [
-    record,
-    ...auth.pendingTopics.filter((item) => item.id !== record.id),
-  ].slice(0, 500);
-  await saveCloudAuth(auth);
-  scheduleCloudTopicFlush(1800);
+  const queued = await withCloudAuthLock(async () => {
+    const auth = await getCloudAuth();
+    if (!auth.token) return false;
+    auth.pendingTopics = [
+      record,
+      ...auth.pendingTopics.filter((item) => item.id !== record.id),
+    ].slice(0, 500);
+    await saveCloudAuth(auth);
+    return true;
+  });
+  if (queued) {
+    scheduleCloudTopicFlush(1800);
+  }
 }
 
 async function uploadLiveProductsToCloud(payload: {
@@ -1341,58 +1558,78 @@ async function syncFromCloud(
   forceApply = false,
   modeOverride?: ConfigBundleImportMode,
 ): Promise<{ ok: boolean; error?: string; state?: AssistantStateBundle }> {
-  const st = await getState();
-  const auth = await getCloudAuth();
-  const base = (st.cloudConfig?.serverUrl || '').trim().replace(/\/+$/, '');
-  if (!base || !auth.token) return { ok: false, error: '尚未登录云端账号' };
-
-  try {
-    const resp = await fetch(`${base}/api/client/bootstrap`, {
-      headers: { Authorization: `Bearer ${auth.token}` },
-    });
-    const data = (await resp.json()) as {
-      ok?: boolean;
-      user?: CloudUserPublic;
-      token?: string;
-      configVersion?: number;
-      mode?: ConfigBundleImportMode;
-      bundle?: Parameters<typeof applyConfigBundleImport>[1];
-      forceRoleMode?: WorkspaceRoleMode;
-      assignedStoreId?: string;
-      kpiTargets?: KpiTargetsConfig;
-      error?: string;
-    };
-    if (!resp.ok || !data.ok || !data.bundle) {
-      return { ok: false, error: data.error || `HTTP ${resp.status}` };
-    }
-    if (data.token) auth.token = data.token;
-    if (data.user) auth.user = data.user;
-    await saveCloudAuth(auth);
-
-    const serverVer = data.configVersion || 1;
-    const localVer = st.cloudConfig?.appliedConfigVersion || 0;
-    if (forceApply || serverVer !== localVer) {
-      const saved = await applyRemoteCloudConfig({
-        configVersion: serverVer,
-        mode: modeOverride || data.mode || 'overwrite',
-        bundle: data.bundle,
-        forceRoleMode: data.forceRoleMode,
-        assignedStoreId: data.assignedStoreId,
-        kpiTargets: data.kpiTargets,
-      });
-      return { ok: true, state: saved };
-    }
-    const effectiveUser = resolveEffectiveCloudUser(st, auth);
-    const sanitized = sanitizeUnauthorizedAutoSend(st, effectiveUser);
-    if (sanitized.changed) {
-      const saved = await saveState(sanitized.state);
-      broadcastCloudStatus(await computeExtCloudStatus(saved));
-      return { ok: true, state: saved };
-    }
-    return { ok: true, state: st };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : '同步失败' };
+  if (!forceApply && cloudSyncInFlight) {
+    return cloudSyncInFlight;
   }
+  const run = (async (): Promise<{ ok: boolean; error?: string; state?: AssistantStateBundle }> => {
+    const st = await getState();
+    const auth = await getCloudAuth();
+    const tokenBefore = auth.token;
+    const base = (st.cloudConfig?.serverUrl || '').trim().replace(/\/+$/, '');
+    if (!base || !tokenBefore) return { ok: false, error: '尚未登录云端账号' };
+
+    try {
+      const resp = await fetch(`${base}/api/client/bootstrap`, {
+        headers: { Authorization: `Bearer ${tokenBefore}` },
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        user?: CloudUserPublic;
+        token?: string;
+        configVersion?: number;
+        mode?: ConfigBundleImportMode;
+        bundle?: Parameters<typeof applyConfigBundleImport>[1];
+        forceRoleMode?: WorkspaceRoleMode;
+        assignedStoreId?: string;
+        kpiTargets?: KpiTargetsConfig;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok || !data.bundle) {
+        return { ok: false, error: data.error || `HTTP ${resp.status}` };
+      }
+      const updatedAuth = await withCloudAuthLock(async () => {
+        const latestAuth = await getCloudAuth();
+        if (!latestAuth.token || latestAuth.token !== tokenBefore) return latestAuth;
+        if (data.token) latestAuth.token = data.token;
+        if (data.user) latestAuth.user = data.user;
+        await saveCloudAuth(latestAuth);
+        return latestAuth;
+      });
+
+      const serverVer = data.configVersion || 1;
+      const latestSt = await getState();
+      const localVer = latestSt.cloudConfig?.appliedConfigVersion || 0;
+      if (forceApply || serverVer !== localVer) {
+        const saved = await applyRemoteCloudConfig({
+          configVersion: serverVer,
+          mode: modeOverride || data.mode || 'overwrite',
+          bundle: data.bundle,
+          forceRoleMode: data.forceRoleMode,
+          assignedStoreId: data.assignedStoreId,
+          kpiTargets: data.kpiTargets,
+        });
+        return { ok: true, state: saved };
+      }
+      const effectiveUser = resolveEffectiveCloudUser(latestSt, updatedAuth);
+      const sanitized = sanitizeUnauthorizedAutoSend(latestSt, effectiveUser);
+      if (sanitized.changed) {
+        const saved = await saveState(sanitized.state);
+        broadcastCloudStatus(await computeExtCloudStatus(saved));
+        return { ok: true, state: saved };
+      }
+      return { ok: true, state: latestSt };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '同步失败' };
+    }
+  })();
+
+  if (!forceApply) {
+    cloudSyncInFlight = run.finally(() => {
+      cloudSyncInFlight = null;
+    });
+    return cloudSyncInFlight;
+  }
+  return run;
 }
 
 async function readLocalPreconfig(): Promise<ExtensionPreconfig | null> {
@@ -1552,49 +1789,64 @@ async function bootstrapPreconfiguredExtension(): Promise<void> {
       return;
     }
 
-    const prevAuth = await getCloudAuth();
-    await saveCloudAuth({
-      token: data.token,
-      user: data.user,
-      pendingEvents: prevAuth.pendingEvents,
-      pendingTopics: prevAuth.pendingTopics,
+    await withCloudAuthLock(async () => {
+      const prevAuth = await getCloudAuth();
+      await saveCloudAuth({
+        token: data.token!,
+        user: data.user!,
+        pendingEvents: prevAuth.pendingEvents,
+        pendingTopics: prevAuth.pendingTopics,
+      });
     });
     cloudBootChecked = true;
     cloudLastError = '';
 
-    const cur = await getState();
-    const imported = applyConfigBundleImport(cur, data.bundle, {
-      mode: 'overwrite',
-      preserveLocalApiKeys: false,
-    }).nextState;
-    let next = imported;
-    if (
-      data.assignedStoreId &&
-      next.stores.some((s) => s.id === data.assignedStoreId) &&
-      next.activeStoreId !== data.assignedStoreId
-    ) {
-      next = applyStoreToState(next, data.assignedStoreId);
-    }
-    if (data.forceRoleMode) next = { ...next, roleMode: data.forceRoleMode };
-    if (data.kpiTargets) next = { ...next, kpiTargets: data.kpiTargets };
-    next = {
-      ...next,
-      mode: 'standalone',
-      cloudConfig: {
-        ...next.cloudConfig!,
-        enabled: true,
-        serverUrl: base,
-        username: data.user.username,
-        displayName: data.user.displayName,
-        role: data.user.role,
-        autoLogin: true,
-        autoSyncConfig: true,
-        autoReportKpi: true,
-        appliedConfigVersion: data.configVersion || preconfig.configVersion || 1,
-        lastSyncAt: Date.now(),
-      },
-    };
-    const saved = await saveState(next);
+    const { state: saved } = await updateState(async (cur) => {
+      const importedRes = applyConfigBundleImport(cur, data.bundle!, {
+        mode: 'overwrite',
+        preserveLocalApiKeys: false,
+      });
+      let next = importedRes.nextState;
+      if (
+        data.assignedStoreId &&
+        next.stores.some((s) => s.id === data.assignedStoreId) &&
+        next.activeStoreId !== data.assignedStoreId
+      ) {
+        next = applyStoreToState(next, data.assignedStoreId);
+      }
+      if (data.forceRoleMode) next = { ...next, roleMode: data.forceRoleMode };
+      if (data.kpiTargets) next = { ...next, kpiTargets: data.kpiTargets };
+      const effectiveVersion = data.configVersion || preconfig.configVersion || 1;
+      next = {
+        ...next,
+        mode: 'standalone',
+        cloudConfig: {
+          ...next.cloudConfig!,
+          enabled: true,
+          serverUrl: base,
+          username: data.user!.username,
+          displayName: data.user!.displayName,
+          role: data.user!.role,
+          autoLogin: true,
+          autoSyncConfig: true,
+          autoReportKpi: true,
+          appliedConfigVersion: effectiveVersion,
+          lastSyncAt: Date.now(),
+        },
+      };
+      await reconcileAndPersistLiveAutomationRuntime({
+        prevState: cur,
+        nextState: next,
+        bundle: data.bundle!,
+        appliedSections: importedRes.summary.appliedSections,
+        incomingCloudVersion: Math.max(
+          effectiveVersion,
+          (cur.cloudConfig?.appliedConfigVersion || 0) + 1,
+        ),
+        mode: 'overwrite',
+      });
+      return next;
+    });
     await chrome.storage.local.set({
       [STORAGE_KEYS.preconfigApplied]: {
         packageId: preconfig.packageId,
@@ -1713,6 +1965,14 @@ async function handleRemoteInspectRequest(payload: {
 }
 
 async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Promise<void> {
+  if (cloudConnectInFlight) return cloudConnectInFlight;
+  cloudConnectInFlight = ensureCloudConnectionInner(stateOverride).finally(() => {
+    cloudConnectInFlight = null;
+  });
+  return cloudConnectInFlight;
+}
+
+async function ensureCloudConnectionInner(stateOverride?: AssistantStateBundle): Promise<void> {
   const st = stateOverride || (await getState());
   if (st.mode === 'bridge' || !st.cloudConfig?.enabled || !st.cloudConfig.autoLogin) {
     return;
@@ -1720,12 +1980,13 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
   const auth = await getCloudAuth();
   const base = (st.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
   if (!auth.token || !base) return;
+  const tokenAtStart = auth.token;
 
   if (!cloudBootChecked) {
     cloudBootChecked = true;
     try {
       const resp = await fetch(`${base}/api/auth/me`, {
-        headers: { Authorization: `Bearer ${auth.token}` },
+        headers: { Authorization: `Bearer ${tokenAtStart}` },
       });
       const data = (await resp.json()) as {
         ok?: boolean;
@@ -1737,11 +1998,15 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
         cloudLastError = data.error || '自动登录校验失败';
         let nextState = st;
         if (resp.status === 401 || resp.status === 403) {
-          await saveCloudAuth({
-            token: '',
-            user: undefined,
-            pendingEvents: auth.pendingEvents,
-            pendingTopics: auth.pendingTopics,
+          await withCloudAuthLock(async () => {
+            const latestAuth = await getCloudAuth();
+            if (latestAuth.token && latestAuth.token !== tokenAtStart) return;
+            await saveCloudAuth({
+              token: '',
+              user: undefined,
+              pendingEvents: latestAuth.pendingEvents,
+              pendingTopics: latestAuth.pendingTopics,
+            });
           });
           await chrome.storage.local.remove(STORAGE_KEYS.preconfigApplied);
           preconfigChecked = false;
@@ -1753,9 +2018,13 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
         broadcastCloudStatus(await computeExtCloudStatus(nextState));
         return;
       }
-      if (data.token) auth.token = data.token;
-      auth.user = data.user;
-      await saveCloudAuth(auth);
+      await withCloudAuthLock(async () => {
+        const latestAuth = await getCloudAuth();
+        if (latestAuth.token && latestAuth.token !== tokenAtStart) return;
+        if (data.token) latestAuth.token = data.token;
+        latestAuth.user = data.user;
+        await saveCloudAuth(latestAuth);
+      });
       cloudLastError = '';
       const sanitized = sanitizeUnauthorizedAutoSend(st, data.user);
       if (sanitized.changed) {
@@ -1770,21 +2039,23 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
     }
   }
 
+  const latestAuthAfterBoot = await getCloudAuth();
+  if (!latestAuthAfterBoot.token) return;
+
   if (cloudWs && (cloudWs.readyState === WebSocket.OPEN || cloudWs.readyState === WebSocket.CONNECTING)) {
     return;
   }
 
   const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
-  const sock = new WebSocket(`${wsBase}/ws/cloud?clientType=extension&token=${encodeURIComponent(auth.token)}`);
+  const sock = new WebSocket(`${wsBase}/ws/cloud?clientType=extension&token=${encodeURIComponent(latestAuthAfterBoot.token)}`);
   cloudWs = sock;
 
   const sendExtHeartbeat = async () => {
-    const [initialState, room, buildInfo] = await Promise.all([
+    const [latest, room, buildInfo] = await Promise.all([
       getState(),
       getRoomStatus(),
       getLocalExtensionBuildInfo(),
     ]);
-    const latest = await ensureActiveStoreMatchesRoom(room, initialState);
     const store = latest.stores.find((s) => s.id === latest.activeStoreId);
     const detectedQc = liveDataAggregator.getDetectedQianchuanInfo();
     sendCloudWs({
@@ -1811,7 +2082,13 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
   };
 
   sock.addEventListener('open', async () => {
+    if (cloudWs !== sock) return;
+    if (cloudReconnectTimer) {
+      clearTimeout(cloudReconnectTimer);
+      cloudReconnectTimer = null;
+    }
     cloudWsConnected = true;
+    lastCloudWsRxAt = Date.now();
     cloudLastError = '';
     const latestState = await getState();
     if (latestState.cloudConfig?.autoSyncConfig !== false) {
@@ -1824,14 +2101,25 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
     broadcastCloudStatus(await computeExtCloudStatus());
     if (cloudHeartbeatTimer) clearInterval(cloudHeartbeatTimer);
     cloudHeartbeatTimer = setInterval(() => {
+      if (cloudWs !== sock || sock.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastCloudWsRxAt > 70_000) {
+        try {
+          sock.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
       void sendExtHeartbeat();
       void flushCloudPendingEvents();
       void flushCloudPendingTopics();
       void checkExtensionUpdate(false);
-    }, 45_000);
+    }, 20_000);
   });
 
   sock.addEventListener('message', async (ev) => {
+    if (cloudWs !== sock) return;
+    lastCloudWsRxAt = Date.now();
     try {
       const msg = JSON.parse(String(ev.data)) as CloudWsServerMessage;
       if (msg.type === 'REMOTE_CONFIG_PUSH') {
@@ -1843,17 +2131,18 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
       } else if (msg.type === 'USER_PERMISSIONS_UPDATED') {
         const updatedUser = msg.payload?.user;
         if (updatedUser) {
-          const auth = await getCloudAuth();
-          await saveCloudAuth({
-            ...auth,
-            user: updatedUser,
+          await withCloudAuthLock(async () => {
+            const latestAuth = await getCloudAuth();
+            await saveCloudAuth({
+              ...latestAuth,
+              user: updatedUser,
+            });
           });
           if (!canUserAutoSendAiReply(updatedUser)) {
-            const curState = await getState();
-            const sanitized = sanitizeUnauthorizedAutoSend(curState, updatedUser);
-            if (sanitized.changed) {
-              await saveState(sanitized.state);
-            }
+            await updateState((curState) => {
+              const sanitized = sanitizeUnauthorizedAutoSend(curState, updatedUser);
+              return sanitized.changed ? sanitized.state : null;
+            });
           }
           broadcastCloudStatus(await computeExtCloudStatus());
           void audioRecordingController.handleUserPermissionsUpdated(updatedUser);
@@ -1865,6 +2154,7 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
   });
 
   sock.addEventListener('close', async () => {
+    if (cloudWs !== sock) return;
     cloudWsConnected = false;
     cloudWs = null;
     if (cloudHeartbeatTimer) {
@@ -1874,7 +2164,12 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
     broadcastCloudStatus(await computeExtCloudStatus());
     const latest = await getState();
     if (latest.mode === 'standalone' && latest.cloudConfig?.enabled && (activeLiveTabPort || sidepanelPorts.size > 0)) {
+      if (cloudReconnectTimer) {
+        clearTimeout(cloudReconnectTimer);
+        cloudReconnectTimer = null;
+      }
       cloudReconnectTimer = setTimeout(() => {
+        cloudReconnectTimer = null;
         void ensureCloudConnection();
       }, 6000);
     }
@@ -1927,10 +2222,19 @@ async function recordExtKpiEvent(patch: {
     sendWs({ type: 'OPERATOR_KPI_EVENT', payload: ev });
   } else if (st.cloudConfig?.enabled && st.cloudConfig.autoReportKpi !== false && auth.token) {
     if (!sendCloudWs({ type: 'CLIENT_EVENT', payload: ev })) {
-      auth.pendingEvents.push(ev);
-      if (auth.pendingEvents.length > 500) auth.pendingEvents = auth.pendingEvents.slice(-500);
-      await saveCloudAuth(auth);
-      void flushCloudPendingEvents();
+      const queued = await withCloudAuthLock(async () => {
+        const latestAuth = await getCloudAuth();
+        if (!latestAuth.token) return false;
+        latestAuth.pendingEvents.push(ev);
+        if (latestAuth.pendingEvents.length > 500) {
+          latestAuth.pendingEvents = latestAuth.pendingEvents.slice(-500);
+        }
+        await saveCloudAuth(latestAuth);
+        return true;
+      });
+      if (queued) {
+        void flushCloudPendingEvents();
+      }
     }
   }
   broadcastToUi({ type: 'KPI_UPDATED', payload: ev });
@@ -1957,10 +2261,12 @@ async function getTopics(): Promise<TopicRecord[]> {
 }
 
 async function appendTopic(record: TopicRecord): Promise<void> {
-  const list = await getTopics();
-  list.unshift(record);
-  if (list.length > 3000) list.length = 3000;
-  await chrome.storage.local.set({ [STORAGE_KEYS.topics]: list });
+  await withTopicsLock(async () => {
+    const list = await getTopics();
+    list.unshift(record);
+    if (list.length > 3000) list.length = 3000;
+    await chrome.storage.local.set({ [STORAGE_KEYS.topics]: list });
+  });
   void queueCloudTopic(record);
 }
 
@@ -1968,15 +2274,19 @@ async function updateTopicRecord(
   commentId: string,
   patch: Partial<TopicRecord>,
 ): Promise<TopicRecord | null> {
-  const list = await getTopics();
-  const idx = list.findIndex((r) => r.id === commentId);
-  if (idx === -1) return null;
-  list[idx] = { ...list[idx], ...patch };
-  await chrome.storage.local.set({ [STORAGE_KEYS.topics]: list });
-  broadcastToUi({ type: 'TOPIC_UPDATED', payload: list[idx] });
-  broadcastToLiveTabs({ type: 'TOPIC_UPDATED', payload: list[idx] });
-  void queueCloudTopic(list[idx]);
-  return list[idx];
+  const updated = await withTopicsLock(async () => {
+    const list = await getTopics();
+    const idx = list.findIndex((r) => r.id === commentId);
+    if (idx === -1) return null;
+    list[idx] = { ...list[idx], ...patch };
+    await chrome.storage.local.set({ [STORAGE_KEYS.topics]: list });
+    return list[idx];
+  });
+  if (!updated) return null;
+  broadcastToUi({ type: 'TOPIC_UPDATED', payload: updated });
+  broadcastToLiveTabs({ type: 'TOPIC_UPDATED', payload: updated });
+  void queueCloudTopic(updated);
+  return updated;
 }
 
 async function getRecentComments(): Promise<CommentItem[]> {
@@ -2025,6 +2335,7 @@ async function ensureActiveStoreMatchesRoom(
   if (!state.autoSwitchStoreByRoom || !room.connected) return state;
   const matched = matchStoreForRoom(state.stores, room);
   if (!matched || matched.store.id === state.activeStoreId) return state;
+  autoAiQueue.clear();
   const switched = await saveState(applyStoreToState(state, matched.store.id));
   await pushStateToServerIfBridge(switched);
   void syncLiveProductsFromCloudIfNeeded(switched);
@@ -2228,11 +2539,30 @@ const autoAiQueue = new AutoAiDraftQueue<AutoAiQueuedWorkItem>({
       emitAutoAiQueueStatus();
     }
     if (res.replies.length > 0) {
+      const latestState = await getState();
+      const latestEffectiveLlm = resolveEffectiveLlmConfig(latestState);
+      if (
+        latestEffectiveLlm.autoDraftMode === 'off' ||
+        latestState.activeStoreId !== state.activeStoreId ||
+        (latestState.mode === 'bridge' && wsConnected)
+      ) {
+        return;
+      }
+
       let targetPort: chrome.runtime.Port | null = null;
       let targetPageMode: PageMode | undefined;
-      if (typeof item.senderTabId === 'number' && liveTabPorts.has(item.senderTabId)) {
+      const isExactSenderTab =
+        typeof item.senderTabId === 'number' && liveTabPorts.has(item.senderTabId);
+      let exactSenderRoomMatches = false;
+      if (isExactSenderTab && typeof item.senderTabId === 'number') {
         targetPort = liveTabPorts.get(item.senderTabId) || null;
-        targetPageMode = liveTabMeta.get(item.senderTabId)?.pageMode;
+        const senderMeta = liveTabMeta.get(item.senderTabId);
+        targetPageMode = senderMeta?.pageMode;
+        const tabRoomNorm = normalizeText(senderMeta?.roomId || '');
+        const commentRoomNorm = normalizeText(item.comment.roomId || '');
+        exactSenderRoomMatches = Boolean(
+          tabRoomNorm && commentRoomNorm && tabRoomNorm === commentRoomNorm,
+        );
       } else if (activeLiveTabPort) {
         targetPort = activeLiveTabPort;
         targetPageMode =
@@ -2242,30 +2572,33 @@ const autoAiQueue = new AutoAiDraftQueue<AutoAiQueuedWorkItem>({
       }
 
       const auth = await getCloudAuth();
-      const effectiveUser = resolveEffectiveCloudUser(state, auth);
-      let allowAutoSend = shouldAutoSendAiReply({
-        autoSendAiReply: effectiveLlm.autoSendAiReply,
-        user: effectiveUser,
-        pageMode: targetPageMode,
-        isBackfill: item.isBackfill,
-        commentTimestamp: item.comment.timestamp,
-      });
+      const effectiveUser = resolveEffectiveCloudUser(latestState, auth);
+      let allowAutoSend =
+        isExactSenderTab &&
+        exactSenderRoomMatches &&
+        shouldAutoSendAiReply({
+          autoSendAiReply: latestEffectiveLlm.autoSendAiReply,
+          user: effectiveUser,
+          pageMode: targetPageMode,
+          isBackfill: item.isBackfill,
+          commentTimestamp: item.comment.timestamp,
+        });
 
       if (allowAutoSend) {
-        const faqMatches = matchFaqs(item.comment.text, state.faqs);
+        const faqMatches = matchFaqs(item.comment.text, latestState.faqs);
         const topFaqScore = faqMatches[0]?.score ?? 0;
         const safety = evaluateAutoSendReplySafety({
           commentText: item.comment.text,
           replyText: res.replies[0],
           faqScore: topFaqScore,
-          guardMode: effectiveLlm.autoSendGuardMode,
+          guardMode: latestEffectiveLlm.autoSendGuardMode,
         });
         if (!safety.allowed) {
           allowAutoSend = false;
         }
       }
 
-      if (targetPort && (effectiveLlm.autoPrefillAiReply || allowAutoSend)) {
+      if (targetPort && (latestEffectiveLlm.autoPrefillAiReply || allowAutoSend)) {
         try {
           targetPort.postMessage({
             type: 'AUTO_AI_PREFILL',
@@ -2297,7 +2630,7 @@ async function maybeEnqueueAutoAi(
 
   const tabMeta = typeof senderTabId === 'number' ? liveTabMeta.get(senderTabId) : undefined;
   const isConsole =
-    tabMeta?.pageMode === 'live_control' || (await getRoomStatus()).pageMode === 'live_control';
+    (tabMeta?.pageMode ?? (await getRoomStatus()).pageMode) === 'live_control';
   if (!isConsole && state.roleMode !== 'admin' && state.roleMode !== 'dual') return false;
 
   const effectiveLlm = resolveEffectiveLlmConfig(state);
@@ -2426,15 +2759,20 @@ async function ensureBridgeSocket(stateOverride?: AssistantStateBundle): Promise
     wsClient = socket;
 
     socket.addEventListener('open', async () => {
+      if (wsClient !== socket) return;
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+      }
       wsConnected = true;
       wsBackoffMs = 2000;
       wsLastPongAt = Date.now();
       if (wsHeartbeatTimer) clearInterval(wsHeartbeatTimer);
       wsHeartbeatTimer = setInterval(() => {
-        if (!wsClient || wsClient.readyState !== WebSocket.OPEN) return;
+        if (wsClient !== socket || socket.readyState !== WebSocket.OPEN) return;
         if (Date.now() - wsLastPongAt > 45_000) {
           try {
-            wsClient.close();
+            socket.close();
           } catch {
             // ignore
           }
@@ -2456,6 +2794,7 @@ async function ensureBridgeSocket(stateOverride?: AssistantStateBundle): Promise
     });
 
     socket.addEventListener('message', async (ev) => {
+      if (wsClient !== socket) return;
       wsLastPongAt = Date.now();
       try {
         const msg = JSON.parse(String(ev.data)) as BridgeWsMessage;
@@ -2504,6 +2843,7 @@ async function ensureBridgeSocket(stateOverride?: AssistantStateBundle): Promise
     });
 
     socket.addEventListener('close', async () => {
+      if (wsClient !== socket) return;
       if (wsHeartbeatTimer) {
         clearInterval(wsHeartbeatTimer);
         wsHeartbeatTimer = null;
@@ -2522,7 +2862,12 @@ async function ensureBridgeSocket(stateOverride?: AssistantStateBundle): Promise
       }
       const latest = await getState();
       if (latest.mode === 'bridge' && (activeLiveTabPort || sidepanelPorts.size > 0)) {
+        if (wsReconnectTimer) {
+          clearTimeout(wsReconnectTimer);
+          wsReconnectTimer = null;
+        }
         wsReconnectTimer = setTimeout(() => {
+          wsReconnectTimer = null;
           void ensureBridgeSocket();
         }, wsBackoffMs);
         wsBackoffMs = Math.min(10_000, Math.round(wsBackoffMs * 1.5));
@@ -2555,12 +2900,19 @@ async function syncDnrRulesForConfigs(configs: LlmConfig[]): Promise<string[]> {
     uniqueConfigs.set(`${url}::${JSON.stringify(forbiddenHeaders)}`, config);
   }
 
-  const ruleIds = Array.from({ length: 8 }, (_, idx) => DNR_RULE_ID + idx);
+  const maxRuleId = DNR_RULE_ID + 99;
+  const existingRules = await chrome.declarativeNetRequest
+    .getSessionRules()
+    .catch(() => [] as chrome.declarativeNetRequest.Rule[]);
+  const removeRuleIds = existingRules
+    .map((r) => r.id)
+    .filter((id) => id >= DNR_RULE_ID && id <= maxRuleId);
   const rules: chrome.declarativeNetRequest.Rule[] = [];
   let ruleId = DNR_RULE_ID;
   const movedNonces: string[] = [];
 
   for (const config of uniqueConfigs.values()) {
+    if (ruleId > maxRuleId) break;
     const url = buildChatCompletionUrl(config);
     const forbiddenHeaders = buildLlmHeaders(config).forbiddenHeaders;
     try {
@@ -2595,7 +2947,7 @@ async function syncDnrRulesForConfigs(configs: LlmConfig[]): Promise<string[]> {
   }
 
   await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: ruleIds,
+    removeRuleIds,
     addRules: rules,
   });
   return [...new Set(movedNonces)];
@@ -2928,36 +3280,43 @@ async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult>
   }
 
   const { redactedHeaders } = buildLlmHeaders(config);
-  const res = await executeDirectLlmRequest('test', config, [
-    { role: 'user', content: '请只回复 OK' },
-  ], state.llmProfiles);
+  try {
+    const res = await executeDirectLlmRequest(
+      'test',
+      config,
+      [{ role: 'user', content: '请只回复 OK' }],
+      state.llmProfiles,
+    );
 
-  return {
-    ok: res.ok,
-    status: res.status,
-    latencyMs: res.latencyMs,
-    ttftMs: res.ttftMs,
-    completionTokens: res.completionTokens,
-    promptTokens: res.promptTokens,
-    cachedPromptTokens: res.cachedPromptTokens,
-    reasoningTokens: res.reasoningTokens,
-    tokensPerSec: res.tokensPerSec,
-    tokensEstimated: res.tokensEstimated,
-    thinkingEnabled: res.thinkingEnabled,
-    finishReason: res.finishReason,
-    reasoningPreview: res.reasoningPreview,
-    streamed: res.streamed,
-    url: res.url,
-    model: res.model,
-    appliedHeaders: redactedHeaders,
-    forbiddenHeadersMovedToDnr: res.forbiddenMoved,
-    rawReply: res.rawText,
-    error: res.error,
-    logEntry: res.logEntry,
-    usedFallback: res.usedFallback,
-    channel: res.channel,
-    attempts: res.attempts,
-  };
+    return {
+      ok: res.ok,
+      status: res.status,
+      latencyMs: res.latencyMs,
+      ttftMs: res.ttftMs,
+      completionTokens: res.completionTokens,
+      promptTokens: res.promptTokens,
+      cachedPromptTokens: res.cachedPromptTokens,
+      reasoningTokens: res.reasoningTokens,
+      tokensPerSec: res.tokensPerSec,
+      tokensEstimated: res.tokensEstimated,
+      thinkingEnabled: res.thinkingEnabled,
+      finishReason: res.finishReason,
+      reasoningPreview: res.reasoningPreview,
+      streamed: res.streamed,
+      url: res.url,
+      model: res.model,
+      appliedHeaders: redactedHeaders,
+      forbiddenHeadersMovedToDnr: res.forbiddenMoved,
+      rawReply: res.rawText,
+      error: res.error,
+      logEntry: res.logEntry,
+      usedFallback: res.usedFallback,
+      channel: res.channel,
+      attempts: res.attempts,
+    };
+  } finally {
+    await syncDnrRules(await getState()).catch(() => undefined);
+  }
 }
 
 function buildLiveDraftCatalog(storeProducts: ProductItem[]): {
@@ -4159,12 +4518,41 @@ async function handleDouyinEcomSnapshot(
 
   if (Array.isArray(ecomPayload.cartProducts) && ecomPayload.cartProducts.length > 0) {
     const existingProducts = liveProductsCache?.products || [];
-    const isSameRoomConsole = Boolean(
-      liveProductsCache &&
-        (liveProductsCache.roomId === roomId ||
-          liveProductsCache.roomId.startsWith('live-control') ||
-          liveProductsCache.roomId === 'cloud-live'),
-    );
+    const isSameRoomConsole = (() => {
+      if (!liveProductsCache) return false;
+      const cacheRoomId = String(liveProductsCache.roomId || '').trim();
+      if (!cacheRoomId) return false;
+      if (cacheRoomId === roomId) return true;
+      if (isPlaceholderRoomId(cacheRoomId) || cacheRoomId === 'cloud-live') {
+        const cacheShop = cacheRoomId.startsWith('live-control:')
+          ? cacheRoomId.slice('live-control:'.length).trim()
+          : String(liveProductsCache.roomTitle || '').trim();
+        const incomingTitle = String(roomTitle || '').trim();
+        if (
+          cacheShop &&
+          cacheShop !== '云端直播商品' &&
+          incomingTitle &&
+          incomingTitle !== '抖音直播间'
+        ) {
+          const normCache = normalizeText(cacheShop);
+          const normTitle = normalizeText(incomingTitle);
+          if (
+            normCache &&
+            normTitle &&
+            (normTitle.includes(normCache) || normCache.includes(normTitle))
+          ) {
+            return true;
+          }
+        }
+        for (const meta of liveTabMeta.values()) {
+          if (meta.pageMode === 'live_control' && meta.roomId === roomId) {
+            return true;
+          }
+        }
+        return false;
+      }
+      return false;
+    })();
     const existingByPid = new Map<string, LiveConsoleProductItem>();
     const existingByLink = new Map<number, LiveConsoleProductItem>();
     if (isSameRoomConsole) {
@@ -4380,6 +4768,9 @@ chrome.runtime.onConnect.addListener((port) => {
           pageMode?: PageMode;
           consoleVideoMode?: ConsoleVideoMode;
         };
+        const prevTabRoomId =
+          typeof senderTabId === 'number' ? liveTabMeta.get(senderTabId)?.roomId : undefined;
+        const prevRoomId = prevTabRoomId || (await getRoomStatus()).roomId;
         const roomStatusPayload: RoomStatus = {
           connected: true,
           roomId: meta.roomId,
@@ -4389,6 +4780,9 @@ chrome.runtime.onConnect.addListener((port) => {
           pageMode: meta.pageMode,
           consoleVideoMode: meta.consoleVideoMode,
         };
+        if (prevRoomId && roomStatusPayload.roomId && prevRoomId !== roomStatusPayload.roomId) {
+          autoAiQueue.clear();
+        }
         if (typeof senderTabId === 'number') {
           liveTabMeta.set(senderTabId, roomStatusPayload);
         }
@@ -4419,10 +4813,12 @@ chrome.runtime.onConnect.addListener((port) => {
             updatedAt: Date.now(),
           };
           void saveLiveProductsCache(liveProductsCache);
-          broadcastToUi({
+          const prodMsg = {
             type: 'LIVE_PRODUCTS_UPDATED',
             payload: liveProductsCache.products,
-          });
+          };
+          broadcastToUi(prodMsg);
+          broadcastToLiveTabs(prodMsg);
           broadcastLiveAggregatedData(
             liveDataAggregator.ingestLiveControl(
               syncPayload.roomId,
@@ -4475,10 +4871,12 @@ chrome.runtime.onConnect.addListener((port) => {
             updatedAt: Date.now(),
           };
           void saveLiveMetricsCache(liveMetricsCache);
-          broadcastToUi({
+          const metricsMsg = {
             type: 'LIVE_METRICS_UPDATED',
             payload: liveMetricsCache.snapshot,
-          });
+          };
+          broadcastToUi(metricsMsg);
+          broadcastToLiveTabs(metricsMsg);
           broadcastLiveAggregatedData(
             liveDataAggregator.ingestLiveControl(
               snapPayload.roomId,
@@ -4514,6 +4912,9 @@ chrome.runtime.onConnect.addListener((port) => {
               evidenceText: matchedProd?.title || metricLinkRaw,
               detectedAt: Date.now(),
             };
+            recomputeAndBroadcastExplaining();
+          } else if (!(liveProductsCache?.products || []).some((p) => p.isExplaining)) {
+            explainingSignalStore.liveControl = null;
             recomputeAndBroadcastExplaining();
           }
 
@@ -4722,9 +5123,10 @@ chrome.runtime.onConnect.addListener((port) => {
         sendWs({ type: 'STREAM_KEEPALIVE_STATUS', payload: latestKeepaliveStatus });
       } else if (msg.type === 'STREAM_KEEPALIVE_SAMPLE') {
         const sample = msg.payload as StreamPauseSample;
-        const st = await getState();
-        const nextSamples = [sample, ...(st.streamPauseSamples || [])].slice(0, 30);
-        const saved = await saveState({ ...st, streamPauseSamples: nextSamples });
+        const { state: saved } = await updateState((st) => ({
+          ...st,
+          streamPauseSamples: [sample, ...(st.streamPauseSamples || [])].slice(0, 30),
+        }));
         await pushStateToServerIfBridge(saved);
       }
     });
@@ -4825,8 +5227,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const payload = message?.payload;
 
     if (type === 'GET_INIT_DATA') {
-      await ensureLiveConsoleCachesLoaded();
-      await liveDataAggregator.hydrateTemplates();
+      ensureKeepaliveAlarm();
+      await hydrateLiveDataState();
       const [state, roomStatus, recentComments, topicRecords, llmLogs, kpiEvents, audioRecordingState] =
         await Promise.all([
           getState(),
@@ -4970,35 +5372,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false, error: data.error || `HTTP ${resp.status}` });
           return;
         }
-        const prevAuth = await getCloudAuth();
-        await saveCloudAuth({
-          token: data.token,
-          user: data.user,
-          pendingEvents: prevAuth.pendingEvents,
-          pendingTopics: prevAuth.pendingTopics,
+        await withCloudAuthLock(async () => {
+          const prevAuth = await getCloudAuth();
+          await saveCloudAuth({
+            token: data.token!,
+            user: data.user!,
+            pendingEvents: prevAuth.pendingEvents,
+            pendingTopics: prevAuth.pendingTopics,
+          });
         });
         cloudBootChecked = true;
         cloudLastError = '';
-        const updated = await saveState({
-          ...st,
-          cloudConfig: {
-            ...st.cloudConfig!,
-            enabled: true,
-            serverUrl: base,
-            username: data.user.username,
-            displayName: data.user.displayName,
-            role: data.user.role,
-            autoLogin: true,
-          },
-        });
+        const { state: updated } = await updateState(
+          (curSt) => ({
+            ...curSt,
+            cloudConfig: {
+              ...curSt.cloudConfig!,
+              enabled: true,
+              serverUrl: base,
+              username: data.user!.username,
+              displayName: data.user!.displayName,
+              role: data.user!.role,
+              autoLogin: true,
+            },
+          }),
+          { skipAutoConnect: true },
+        );
         if (updated.cloudConfig?.autoSyncConfig !== false) {
           await syncFromCloud(false);
         }
-        await ensureCloudConnection(updated);
+        const latestState = await getState();
+        await ensureCloudConnection(latestState);
         void checkExtensionUpdate(true);
-        const cloudStatus = await computeExtCloudStatus(updated);
+        const finalState = await getState();
+        const cloudStatus = await computeExtCloudStatus(finalState);
         broadcastCloudStatus(cloudStatus);
-        sendResponse({ ok: true, status: cloudStatus, state: await getState() });
+        sendResponse({ ok: true, status: cloudStatus, state: finalState });
       } catch (err) {
         sendResponse({ ok: false, error: err instanceof Error ? err.message : '网络请求失败（请先授权域名权限）' });
       }
@@ -5012,18 +5421,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         try {
           const resp = await fetch(`${localBase}/api/cloud/logout`, { method: 'POST' });
           const data = (await resp.json()) as { ok: boolean; status: CloudClientStatus };
-          const prevAuth = await getCloudAuth();
-          await saveCloudAuth({
-            token: '',
-            user: undefined,
-            pendingEvents: prevAuth.pendingEvents,
-            pendingTopics: prevAuth.pendingTopics,
+          await withCloudAuthLock(async () => {
+            const prevAuth = await getCloudAuth();
+            await saveCloudAuth({
+              token: '',
+              user: undefined,
+              pendingEvents: prevAuth.pendingEvents,
+              pendingTopics: prevAuth.pendingTopics,
+            });
           });
           if (data.status) broadcastCloudStatus(data.status);
-          const sanitized = sanitizeUnauthorizedAutoSend(st, data.status?.user);
-          if (sanitized.changed) {
-            await saveState(sanitized.state);
-          }
+          await updateState((curSt) => {
+            const sanitized = sanitizeUnauthorizedAutoSend(curSt, data.status?.user);
+            return sanitized.changed ? sanitized.state : null;
+          });
           sendResponse(data);
         } catch (err) {
           sendResponse({ ok: false, error: String(err) });
@@ -5034,17 +5445,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       extensionUpdateInfo = null;
       extensionUpdateCheckedAt = 0;
       syncExtensionUpdateBadge(null);
-      const prevAuth = await getCloudAuth();
-      await saveCloudAuth({
-        token: '',
-        user: undefined,
-        pendingEvents: prevAuth.pendingEvents,
-        pendingTopics: prevAuth.pendingTopics,
+      await withCloudAuthLock(async () => {
+        const prevAuth = await getCloudAuth();
+        await saveCloudAuth({
+          token: '',
+          user: undefined,
+          pendingEvents: prevAuth.pendingEvents,
+          pendingTopics: prevAuth.pendingTopics,
+        });
       });
-      const saved = await saveState({
-        ...st,
-        cloudConfig: { ...st.cloudConfig!, enabled: false },
-      });
+      const { state: saved } = await updateState((curSt) => ({
+        ...curSt,
+        cloudConfig: { ...curSt.cloudConfig!, enabled: false },
+      }));
       const status = await computeExtCloudStatus(saved);
       broadcastCloudStatus(status);
       sendResponse({ ok: true, status });
@@ -5137,15 +5550,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, error: parsed.error });
         return;
       }
-      const cur = await getState();
-      const { nextState, summary } = applyConfigBundleImport(cur, parsed.bundle, {
-        mode: mode === 'overwrite' ? 'overwrite' : 'merge',
-        selectedSections,
-        preserveLocalApiKeys: preserveLocalApiKeys !== false,
+      const importMode: ConfigBundleImportMode = mode === 'overwrite' ? 'overwrite' : 'merge';
+      let summaryOut: ReturnType<typeof applyConfigBundleImport>['summary'] | undefined;
+      const { state: saved } = await updateState(async (cur) => {
+        const { nextState, summary } = applyConfigBundleImport(cur, parsed.bundle, {
+          mode: importMode,
+          selectedSections,
+          preserveLocalApiKeys: preserveLocalApiKeys !== false,
+        });
+        summaryOut = summary;
+        if (importMode === 'overwrite') {
+          await reconcileAndPersistLiveAutomationRuntime({
+            prevState: cur,
+            nextState,
+            bundle: parsed.bundle,
+            appliedSections: summary.appliedSections,
+            incomingCloudVersion: Number.MAX_SAFE_INTEGER,
+            mode: 'overwrite',
+          });
+        }
+        return nextState;
       });
-      const saved = await saveState(nextState);
       await pushStateToServerIfBridge(saved);
-      sendResponse({ ok: true, summary, state: saved });
+      sendResponse({ ok: true, summary: summaryOut, state: saved });
       return;
     }
 
@@ -5198,28 +5625,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, error: '问题与标准答复不能为空' });
         return;
       }
-      const st = await getState();
       const auth = await getCloudAuth();
-      const item: AiMemoryItem = {
-        id: generateId('aimem'),
-        kind: raw.kind === 'approved_example' ? 'approved_example' : 'correction',
-        question,
-        preferredAnswer,
-        wrongAnswer: raw.wrongAnswer ? String(raw.wrongAnswer).trim().slice(0, 240) : undefined,
-        note: raw.note ? String(raw.note).trim().slice(0, 120) : undefined,
-        createdAt: Date.now(),
-        createdBy: auth.user?.displayName || st.cloudConfig?.displayName || '中控操作员',
-        enabled: true,
-      };
-      const nextMemories = sanitizeAiMemories([item, ...(st.llmConfig.aiMemories || [])]);
-      const nextState = syncActiveStoreFromState({
-        ...st,
-        llmConfig: {
-          ...st.llmConfig,
-          aiMemories: nextMemories,
-        },
+      let createdItem!: AiMemoryItem;
+      const { state: saved } = await updateState((st) => {
+        const item: AiMemoryItem = {
+          id: generateId('aimem'),
+          kind: raw.kind === 'approved_example' ? 'approved_example' : 'correction',
+          question,
+          preferredAnswer,
+          wrongAnswer: raw.wrongAnswer ? String(raw.wrongAnswer).trim().slice(0, 240) : undefined,
+          note: raw.note ? String(raw.note).trim().slice(0, 120) : undefined,
+          createdAt: Date.now(),
+          createdBy: auth.user?.displayName || st.cloudConfig?.displayName || '中控操作员',
+          enabled: true,
+        };
+        createdItem = item;
+        const nextMemories = sanitizeAiMemories([item, ...(st.llmConfig.aiMemories || [])]);
+        return syncActiveStoreFromState({
+          ...st,
+          llmConfig: {
+            ...st.llmConfig,
+            aiMemories: nextMemories,
+          },
+        });
       });
-      const saved = await saveState(nextState);
+      const item = createdItem;
       await pushStateToServerIfBridge(saved);
 
       let cloudSynced = false;
@@ -5254,8 +5684,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, error: '缺少 storeId' });
         return;
       }
-      const st = await getState();
-      const switched = await saveState(applyStoreToState(st, storeId));
+      autoAiQueue.clear();
+      const { state: switched } = await updateState((st) => applyStoreToState(st, storeId));
       await pushStateToServerIfBridge(switched);
       sendResponse({ ok: true, state: switched });
       return;
@@ -5266,31 +5696,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         storeId?: string;
         bindBy?: 'roomId' | 'title' | 'both';
       };
-      const [st, room] = await Promise.all([getState(), getRoomStatus()]);
-      const targetId = storeId || st.activeStoreId;
+      const room = await getRoomStatus();
       const roomId = (room.roomId || '').trim();
       const roomTitle = (room.roomTitle || '').trim();
       const mode = bindBy || 'both';
-      const nextStores = st.stores.map((s) => {
-        if (s.id !== targetId) return s;
-        const roomIds = new Set(s.matchRules.roomIds || []);
-        const titleKeywords = new Set(s.matchRules.titleKeywords || []);
-        if ((mode === 'roomId' || mode === 'both') && roomId && roomId !== 'unknown') {
-          roomIds.add(roomId);
-        }
-        if ((mode === 'title' || mode === 'both') && roomTitle) {
-          titleKeywords.add(roomTitle);
-        }
-        return {
-          ...s,
-          matchRules: {
-            ...s.matchRules,
-            roomIds: [...roomIds],
-            titleKeywords: [...titleKeywords],
-          },
-        };
+      const { state: saved } = await updateState((st) => {
+        const targetId = storeId || st.activeStoreId;
+        const nextStores = st.stores.map((s) => {
+          if (s.id !== targetId) return s;
+          const roomIds = new Set(s.matchRules.roomIds || []);
+          const titleKeywords = new Set(s.matchRules.titleKeywords || []);
+          if ((mode === 'roomId' || mode === 'both') && roomId && roomId !== 'unknown') {
+            roomIds.add(roomId);
+          }
+          if ((mode === 'title' || mode === 'both') && roomTitle) {
+            titleKeywords.add(roomTitle);
+          }
+          return {
+            ...s,
+            matchRules: {
+              ...s.matchRules,
+              roomIds: [...roomIds],
+              titleKeywords: [...titleKeywords],
+            },
+          };
+        });
+        return { ...st, stores: nextStores };
       });
-      const saved = await saveState({ ...st, stores: nextStores });
       await pushStateToServerIfBridge(saved);
       sendResponse({ ok: true, state: saved });
       return;
@@ -5700,7 +6132,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'CLEAR_TOPICS') {
-      await chrome.storage.local.set({ [STORAGE_KEYS.topics]: [] });
+      await withTopicsLock(async () => {
+        await chrome.storage.local.set({ [STORAGE_KEYS.topics]: [] });
+      });
       sendResponse({ ok: true });
       return;
     }
@@ -5776,6 +6210,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'COMPASS_SCREEN_DATA') {
+      await hydrateLiveDataState();
       const compassPayload = (payload || {}) as CompassBridgePayload;
       const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
       const fallbackRoomId =
@@ -5806,7 +6241,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'QIANCHUAN_SCREEN_DATA') {
-      await liveDataAggregator.hydrateTemplates();
+      await hydrateLiveDataState();
       const qcPayload = (payload || {}) as QianchuanBridgePayload;
       const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
       const fallbackRoomId =
@@ -5829,7 +6264,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'GET_LIVE_AGGREGATED_DATA') {
-      await liveDataAggregator.hydrateTemplates();
+      await hydrateLiveDataState();
       const reqRoomId = String((payload as { roomId?: string } | undefined)?.roomId || '').trim();
       const targetRoomId = await resolveActiveLiveDataRoomId(reqRoomId || undefined);
       if (targetRoomId && !liveDataAggregator.hasCompletedTier2Sync(targetRoomId)) {
@@ -5843,6 +6278,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'REFRESH_LIVE_AGGREGATED_DATA') {
+      await hydrateLiveDataState();
       const req = (payload || {}) as { roomId?: string; aavid?: string };
       const data = await runLiveDataRefresh(req.roomId, req.aavid);
       sendResponse({ ok: true, data });
@@ -5850,7 +6286,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'OPEN_LIVE_DATA_SCREEN') {
-      await liveDataAggregator.hydrateTemplates();
+      await hydrateLiveDataState();
       const req = (payload || {}) as {
         target?: 'compass' | 'qianchuan';
         roomId?: string;

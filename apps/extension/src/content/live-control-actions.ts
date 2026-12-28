@@ -16,14 +16,17 @@ function getRowLinkIndex(row: HTMLElement): number {
   return digits ? Number(digits) : 0;
 }
 
-function rowMatchesTarget(
+export function rowMatchesTarget(
   row: HTMLElement,
   linkIndex: number,
   productId?: string,
   title?: string,
 ): boolean {
-  if (linkIndex > 0 && getRowLinkIndex(row) === linkIndex) return true;
   if (productId && (row.textContent || '').includes(productId)) return true;
+  const rowIdx = getRowLinkIndex(row);
+  if (linkIndex > 0 && rowIdx > 0) {
+    return rowIdx === linkIndex;
+  }
   if (title) {
     const normTitle = normalizeText(title).slice(0, 12);
     if (normTitle.length >= 4) {
@@ -156,7 +159,20 @@ function isButtonDisabled(el: HTMLElement): boolean {
   );
 }
 
-async function runWithGoodsRowLookup<T>(
+let goodsRowLookupQueue: Promise<unknown> = Promise.resolve();
+
+function runWithGoodsRowLookup<T>(
+  matcher: (row: HTMLElement) => boolean,
+  searchKeyword: string | undefined,
+  action: (targetRow: HTMLElement | null, findInDom: () => HTMLElement | null) => Promise<T>,
+): Promise<T> {
+  const execute = () => runWithGoodsRowLookupInner(matcher, searchKeyword, action);
+  const next = goodsRowLookupQueue.then(execute, execute);
+  goodsRowLookupQueue = next.catch(() => undefined);
+  return next;
+}
+
+async function runWithGoodsRowLookupInner<T>(
   matcher: (row: HTMLElement) => boolean,
   searchKeyword: string | undefined,
   action: (targetRow: HTMLElement | null, findInDom: () => HTMLElement | null) => Promise<T>,

@@ -138,7 +138,11 @@
     return [];
   }
 
-  window.setInterval(() => {
+  const domScrapeTimer = window.setInterval(() => {
+    if (!chrome?.runtime?.id) {
+      window.clearInterval(domScrapeTimer);
+      return;
+    }
     const roomId = getRoomIdFromLocation();
     syncRoomReset(roomId);
     if (hasApiChannels || !document.body) return;

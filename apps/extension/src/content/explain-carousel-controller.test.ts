@@ -1585,4 +1585,207 @@ describe('ExplainCarouselController & ExplainArbitrator', () => {
 
     ctrl.destroy();
   });
+
+  it('13. treats 已下播 / 已结束 as offline and ignores undefined/empty liveStatus without falsely resuming paused_offline', async () => {
+    const startExplain = vi.fn(async () => ({ ok: true, verified: true, message: 'ok' }));
+    const cancelExplain = vi.fn(async () => ({ ok: true, verified: true, message: 'ok' }));
+
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        singleMode: 'periodic',
+        durationSec: 9,
+        intervalSec: 10,
+        multiEnabled: false,
+      }),
+      initialSingleLinkIndex: 1,
+      initialLiveStatus: '已下播',
+      startExplain,
+      cancelExplain,
+      detectCaptcha: () => null,
+    });
+    ctrl.setProducts([makeLiveProduct(1)]);
+    ctrl.setRunning(true);
+    await flushMicrotasks();
+    expect(ctrl.getSnapshot().status).toBe('paused_offline');
+    expect(startExplain).not.toHaveBeenCalled();
+
+    // Transient undefined/empty liveStatus must NOT resume paused_offline
+    ctrl.setLiveStatus(undefined);
+    ctrl.setLiveStatus('');
+    await flushMicrotasks();
+    expect(ctrl.getSnapshot().status).toBe('paused_offline');
+    expect(startExplain).not.toHaveBeenCalled();
+
+    // Resume on 直播中, then pause on 已结束
+    ctrl.setLiveStatus('直播中');
+    await flushMicrotasks();
+    expect(startExplain).toHaveBeenCalledTimes(1);
+
+    ctrl.setLiveStatus('已结束');
+    await flushMicrotasks();
+    expect(ctrl.getSnapshot().status).toBe('paused_offline');
+
+    ctrl.setLiveStatus(undefined);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await flushMicrotasks();
+    expect(ctrl.getSnapshot().status).toBe('paused_offline');
+    expect(startExplain).toHaveBeenCalledTimes(1);
+
+    ctrl.destroy();
+  });
+
+  it('14. AutoExplainController clears task and releases ExplainArbitrator when follow-up click fails or verifying stalls >35s', async () => {
+    const storeMem: Record<string, unknown> = {
+      jjzl_auto_explain_config: {
+        ...DEFAULT_AUTO_EXPLAIN_CONFIG,
+        configVersion: 4,
+        enabled: true,
+        actionMode: 'auto',
+        countdownSeconds: 0,
+        holdSeconds: 15,
+        cooldownSeconds: 5,
+        autoReturnToDefault: true,
+        waitForCameraReturn: false,
+        defaultMainLinkIndex: 1,
+        visionVerifyEnabled: true,
+        sceneChangeWatchEnabled: false,
+        autoCaptureHistoryRefs: false,
+      },
+    };
+    const videoEl = { readyState: 4, videoWidth: 720, videoHeight: 1280, paused: false };
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async () => ({ ...storeMem })),
+          set: vi.fn(async (patch: Record<string, unknown>) => {
+            Object.assign(storeMem, patch);
+          }),
+        },
+      },
+    });
+    vi.stubGlobal('document', {
+      querySelector: (s: string) => (s === 'video' ? videoEl : null),
+      querySelectorAll: () => [],
+    });
+    vi.stubGlobal('window', {
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    });
+
+    const frameSpy = vi.spyOn(liveControlActions, 'captureLiveVideoFrame').mockReturnValue({
+      dataUrl: 'data:image/jpeg;base64,FRAME',
+      width: 480,
+      height: 640,
+      signature: Array.from({ length: 96 }, () => 120),
+    });
+    const collageSpy = vi
+      .spyOn(liveControlActions, 'buildProductReferenceCollage')
+      .mockResolvedValue({ dataUrl: '', includedLinkIndices: [] });
+
+    // First click (link 2) succeeds, follow-up click (link 4) fails, return click (link 1) succeeds
+    const clickSpy = vi
+      .spyOn(liveControlActions, 'clickLiveControlExplainButton')
+      .mockImplementation(async (linkIndex: number) => {
+        if (linkIndex === 4) {
+          return { ok: false, message: '4号按钮不存在' };
+        }
+        return { ok: true, verified: true, message: `ok ${linkIndex}` };
+      });
+
+    const arbitrator = new ExplainArbitrator();
+    const hungVisionResolvers: Array<() => void> = [];
+    let hangVision = false;
+
+    const aiCtrl = new AutoExplainController({
+      getStoreKey: () => 'store_fail',
+      arbitrator,
+      onSnapshot: () => {},
+      onVisionVerify: async () => {
+        if (hangVision) {
+          await new Promise<void>((resolve) => {
+            hungVisionResolvers.push(resolve);
+          });
+        }
+        return {
+          ok: true,
+          detectedLinkIndex: 4,
+          confidence: 0.95,
+          topCandidates: [{ linkIndex: 4, score: 0.95 }],
+          ambiguous: false,
+          hasFullProduct: true,
+          isOccluded: false,
+          summary: 'follow-up 4',
+          usedSource: 'vision',
+        };
+      },
+    });
+    await flushMicrotasks();
+    aiCtrl.setProducts([1, 2, 4].map((i) => makeLiveProduct(i, { isExplaining: i === 1 })));
+
+    // Buyer asks for "2，4号": primary=2, followUp=[4]
+    aiCtrl.handleComment({
+      id: 'c_followup_fail',
+      roomId: 'r1',
+      roomTitle: 'room',
+      author: '买家戊',
+      text: '看一下2，4号',
+      isAnchor: false,
+      isSystem: false,
+      isQuestion: true,
+      topics: ['看货展示'],
+      timestamp: Date.now(),
+    });
+    await flushMicrotasks();
+    expect(clickSpy).toHaveBeenCalledWith(2, 'pid_2', '商品2号标题');
+    expect(arbitrator.isAiOwning()).toBe(true);
+
+    // Hold expires -> performReturnToDefault -> tries follow-up 4 (fails!) -> falls through to return link 1 & releases arbitrator
+    await vi.advanceTimersByTimeAsync(15_000);
+    await flushMicrotasks();
+    expect(clickSpy).toHaveBeenCalledWith(4, 'pid_4', '商品4号标题');
+    expect(clickSpy).toHaveBeenCalledWith(1, 'pid_1', '商品1号标题');
+    expect(aiCtrl.getSnapshot().task).toBeNull();
+    expect(arbitrator.isAiOwning()).toBe(false);
+
+    // Scenario B: verifying hangs -> 35s stuck-verifying guard in onTick clears task & releases arbitrator
+    hangVision = true;
+    await vi.advanceTimersByTimeAsync(6_000);
+    aiCtrl.handleComment({
+      id: 'c_hang_verify',
+      roomId: 'r1',
+      roomTitle: 'room',
+      author: '买家己',
+      text: '讲一下2号',
+      isAnchor: false,
+      isSystem: false,
+      isQuestion: true,
+      topics: ['看货展示'],
+      timestamp: Date.now(),
+    });
+    await flushMicrotasks();
+    expect(arbitrator.isAiOwning()).toBe(true);
+
+    // Hold expires -> enters verifying phase and hangs inside onVisionVerify
+    await vi.advanceTimersByTimeAsync(15_000);
+    await flushMicrotasks();
+    expect(aiCtrl.getSnapshot().task?.phase).toBe('verifying');
+    expect(arbitrator.isAiOwning()).toBe(true);
+
+    // Advance 35s -> verifying cap clears task and releases arbitrator
+    await vi.advanceTimersByTimeAsync(35_000);
+    await flushMicrotasks();
+    expect(aiCtrl.getSnapshot().task).toBeNull();
+    expect(arbitrator.isAiOwning()).toBe(false);
+
+    for (const resolve of hungVisionResolvers) {
+      resolve();
+    }
+    await flushMicrotasks();
+    aiCtrl.destroy();
+    arbitrator.destroy();
+    frameSpy.mockRestore();
+    collageSpy.mockRestore();
+  });
 });

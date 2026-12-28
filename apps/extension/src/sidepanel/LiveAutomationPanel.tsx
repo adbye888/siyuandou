@@ -745,14 +745,35 @@ export function LiveAutomationPanel({
     snap?.autoLuckyBag.selectedTemplateKeys ??
     runtime.sessionOverrides.selectedLuckyBagTemplateKeys ??
     [];
+  const persistedSelectedBagKeysSig = useMemo(
+    () => JSON.stringify(persistedSelectedBagKeys),
+    [persistedSelectedBagKeys],
+  );
+  const prevPersistedSelectedBagKeysSigRef = useRef(persistedSelectedBagKeysSig);
   const selectedBagKeys = optimisticSelectedBagKeys ?? persistedSelectedBagKeys;
 
   useEffect(() => {
-    setOptimisticSelectedBagKeys(null);
-  }, [
-    snap?.autoLuckyBag.selectedTemplateKeys,
-    runtime.sessionOverrides.selectedLuckyBagTemplateKeys,
-  ]);
+    if (prevPersistedSelectedBagKeysSigRef.current !== persistedSelectedBagKeysSig) {
+      prevPersistedSelectedBagKeysSigRef.current = persistedSelectedBagKeysSig;
+      setOptimisticSelectedBagKeys(null);
+      return;
+    }
+    setOptimisticSelectedBagKeys((prev) =>
+      prev !== null && JSON.stringify(prev) === persistedSelectedBagKeysSig ? null : prev,
+    );
+  }, [persistedSelectedBagKeysSig, optimisticSelectedBagKeys]);
+
+  useEffect(() => {
+    if (!copyModalOpen && !deleteModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setCopyModalOpen(false);
+        setDeleteModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [copyModalOpen, deleteModalOpen]);
 
   const selectedBagSet = useMemo(() => new Set(selectedBagKeys), [selectedBagKeys]);
 
@@ -780,10 +801,15 @@ export function LiveAutomationPanel({
   };
 
   const handleToggleBagTemplate = (templateKey: string) => {
-    const exists = selectedBagSet.has(templateKey);
+    const validKeys = new Set(templateGroups.map((g) => g.templateKey));
+    const baseKeys =
+      validKeys.size > 0
+        ? selectedBagKeys.filter((k) => validKeys.has(k))
+        : selectedBagKeys;
+    const exists = baseKeys.includes(templateKey);
     const next = exists
-      ? selectedBagKeys.filter((k) => k !== templateKey)
-      : [...selectedBagKeys, templateKey];
+      ? baseKeys.filter((k) => k !== templateKey)
+      : [...baseKeys, templateKey];
     void updateSelectedBagKeys(next);
   };
 
@@ -835,11 +861,28 @@ export function LiveAutomationPanel({
       setDeleteModalOpen(false);
       return;
     }
+    const deletedIdSet = new Set(selectedPendingActivityIds);
+    const deletedEmptyKeys = new Set(
+      selectedTemplateGroups
+        .filter(
+          (g) =>
+            g.runningCount === 0 &&
+            g.pendingActivityIds.every((id) => deletedIdSet.has(id)),
+        )
+        .map((g) => g.templateKey),
+    );
     setDeleteModalOpen(false);
     await onDispatchCmd({
       type: 'batch_delete_lucky_bags',
       activityIds: selectedPendingActivityIds,
     });
+    if (deletedEmptyKeys.size > 0) {
+      const validKeys = new Set(templateGroups.map((g) => g.templateKey));
+      const pruned = selectedBagKeys.filter(
+        (k) => validKeys.has(k) && !deletedEmptyKeys.has(k),
+      );
+      await updateSelectedBagKeys(pruned);
+    }
   };
 
   // --- Bulk line over-limit stats for local editor ---

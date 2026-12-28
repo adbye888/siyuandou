@@ -778,8 +778,8 @@ export function buildLuckyBagCreatePayloadFromRaw(
   const ACTION_EXEC_LUCKY_BAG = 'EXEC_LUCKY_BAG_ACTION';
   const LUCKY_BAG_PLATFORM_HEADER = 'fxg|live';
   const LUCKY_BAG_PAGE_SIZE = 20;
-  const LUCKY_BAG_MAX_PAGES = 10;
-  const LUCKY_BAG_MAX_PENDING = 200;
+  const LUCKY_BAG_MAX_PAGES = 25;
+  const LUCKY_BAG_MAX_PENDING = 500;
 
   interface BridgeRawItem {
     index?: number | string;
@@ -1031,12 +1031,15 @@ export function buildLuckyBagCreatePayloadFromRaw(
     ok: boolean;
     pending: LuckyBagActivityRaw[];
     running: LuckyBagActivityRaw[];
+    truncated?: boolean;
     error?: string;
   }> {
     const nowMs = Date.now();
     const pending: LuckyBagActivityRaw[] = [];
     const seenPending = new Set<string>();
     let fetchedRawCount = 0;
+    let truncated = false;
+    let lastTotal: number | undefined;
 
     for (let page = 1; page <= LUCKY_BAG_MAX_PAGES; page += 1) {
       const pendingUrl = `/api/buyin/marketing/draw/search?_bid=mcenter_buyin&_luckybag_bid=buyin_luckybag&from_platform=pc&page=${page}&size=${LUCKY_BAG_PAGE_SIZE}&activity_id=&act_status=1&prize_name=&act_type=100`;
@@ -1045,6 +1048,9 @@ export function buildLuckyBagCreatePayloadFromRaw(
         return { ok: false, pending: [], running: [], error: pageRes.error || '查询待开始福袋失败' };
       }
       const { list, total } = extractLuckyBagListAndTotal(pageRes.json);
+      if (total !== undefined && total > 0) {
+        lastTotal = total;
+      }
       if (list.length === 0) break;
       fetchedRawCount += list.length;
 
@@ -1054,17 +1060,30 @@ export function buildLuckyBagCreatePayloadFromRaw(
         seenPending.add(normalized.activityId);
         putBoundedDrawCache(rawDrawCache, normalized.activityId, raw);
         pending.push(normalized);
-        if (pending.length >= LUCKY_BAG_MAX_PENDING) break;
+        if (pending.length >= LUCKY_BAG_MAX_PENDING) {
+          if (
+            (lastTotal !== undefined && pending.length < lastTotal) ||
+            list.length >= LUCKY_BAG_PAGE_SIZE
+          ) {
+            truncated = true;
+          }
+          break;
+        }
       }
 
+      if (pending.length >= LUCKY_BAG_MAX_PENDING) {
+        break;
+      }
       if (
-        pending.length >= LUCKY_BAG_MAX_PENDING ||
         list.length < LUCKY_BAG_PAGE_SIZE ||
         (total !== undefined &&
           total > 0 &&
           (fetchedRawCount >= total || page * LUCKY_BAG_PAGE_SIZE >= total))
       ) {
         break;
+      }
+      if (page === LUCKY_BAG_MAX_PAGES) {
+        truncated = true;
       }
     }
 
@@ -1086,7 +1105,7 @@ export function buildLuckyBagCreatePayloadFromRaw(
       running.push(normalized);
     }
 
-    return { ok: true, pending, running };
+    return { ok: true, pending, running, ...(truncated ? { truncated: true } : {}) };
   }
 
   async function fetchDrawDetail(activityId: string): Promise<Record<string, unknown> | null> {
@@ -1177,8 +1196,20 @@ export function buildLuckyBagCreatePayloadFromRaw(
       };
     }
 
+    const BUILTIN_LAUNCH_PATHNAME = '/api/buyin/marketing/draw/launch';
     const template = capturedWriteTemplates.get(action);
     if (template) {
+      let templateTargetedBuiltinLaunch = false;
+      if (action === 'launch') {
+        try {
+          const tplPathname = new URL(template.url, location.origin).pathname
+            .toLowerCase()
+            .replace(/\/+$/, '');
+          templateTargetedBuiltinLaunch = tplPathname === BUILTIN_LAUNCH_PATHNAME;
+        } catch {
+          templateTargetedBuiltinLaunch = false;
+        }
+      }
       const nextBody = buildCapturedReplayBody(template, activityId, getCachedDrawMeta(activityId));
       if (nextBody) {
         const posted = await postDrawEndpoint(
@@ -1197,10 +1228,20 @@ export function buildLuckyBagCreatePayloadFromRaw(
               ? evaluated
               : { ok: evaluated.ok, fallbackRequired: false, message: evaluated.message };
           }
+          capturedWriteTemplates.delete(action);
+          if (action === 'launch' && templateTargetedBuiltinLaunch) {
+            return evaluated;
+          }
+        } else {
+          capturedWriteTemplates.delete(action);
+          if (action === 'launch' && templateTargetedBuiltinLaunch) {
+            return { ok: false, fallbackRequired: true, message: posted.networkError };
+          }
         }
+      } else {
+        // Captured template replay could not be built: evict and fall through to built-in endpoint.
+        capturedWriteTemplates.delete(action);
       }
-      // Captured template replay failed (HTTP/network/non-zero code): evict and fall through to built-in endpoint.
-      capturedWriteTemplates.delete(action);
     }
 
     if (action === 'copy') {

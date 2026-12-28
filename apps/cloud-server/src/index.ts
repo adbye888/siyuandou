@@ -260,6 +260,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       ? store.buildEffectiveBundleForUser(pkg.userId, {
           sections: ['liveAutomation', 'stores'],
           includeApiKeys: false,
+          ...(pkg.storeId ? { targetStoreId: pkg.storeId } : {}),
         })
       : null;
     const pkgStore =
@@ -437,7 +438,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
   };
 
   const operatorClients = new Map<WebSocket, ConnectedOperatorClient>();
-  const adminSockets = new Set<WebSocket>();
+  const adminSockets = new Map<WebSocket, string>();
   const pendingInspectRequests = new Map<
     string,
     {
@@ -472,7 +473,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
 
   const broadcastToAdmins = (msg: CloudWsServerMessage) => {
     const raw = JSON.stringify(msg);
-    for (const sock of adminSockets) {
+    for (const sock of adminSockets.keys()) {
       if (sock.readyState === sock.OPEN) {
         sock.send(raw);
       }
@@ -484,6 +485,34 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       type: 'ONLINE_SNAPSHOT',
       payload: getOnlineOperators(),
     });
+  };
+
+  const disconnectUserSockets = (userId: string, reason: string): number => {
+    let disconnected = 0;
+    for (const [sock, client] of [...operatorClients.entries()]) {
+      if (client.userId !== userId) continue;
+      operatorClients.delete(sock);
+      disconnected += 1;
+      try {
+        sock.close(4003, reason);
+      } catch {
+        sock.terminate();
+      }
+    }
+    for (const [sock, adminUserId] of [...adminSockets.entries()]) {
+      if (adminUserId !== userId) continue;
+      adminSockets.delete(sock);
+      disconnected += 1;
+      try {
+        sock.close(4003, reason);
+      } catch {
+        sock.terminate();
+      }
+    }
+    if (disconnected > 0) {
+      broadcastOnlineSnapshot();
+    }
+    return disconnected;
   };
 
   const pushConfigToConnectedUsers = (options: {
@@ -510,11 +539,12 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     for (const client of operatorClients.values()) {
       if (targetSet && !targetSet.has(client.userId)) continue;
       if (client.socket.readyState !== client.socket.OPEN) continue;
+      const user = store.findUserById(client.userId);
+      if (!user || !user.enabled) continue;
 
       if (cleanTargetStoreId) {
-        const user = store.findUserById(client.userId);
         const override = store.getUserOverride(client.userId);
-        const userBoundStoreId = override?.assignedStoreId || user?.boundStoreId;
+        const userBoundStoreId = override?.assignedStoreId || user.boundStoreId;
         if (userBoundStoreId && userBoundStoreId !== cleanTargetStoreId) {
           continue;
         }
@@ -905,6 +935,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const effective = store.buildEffectiveBundleForUser(user.id, {
           sections: packageSections,
           includeApiKeys: true,
+          ...(pkg.storeId ? { targetStoreId: pkg.storeId } : {}),
         });
         store.markExtensionPackageActivated(pkg.id);
         sendJson(res, 200, {
@@ -1571,7 +1602,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           adminPermissions?: Partial<AdminPermissions>;
           featurePermissions?: Partial<UserFeaturePermissions>;
           enabled?: boolean;
-          boundStoreId?: string;
+          boundStoreId?: string | null;
           notes?: string;
           password?: string;
         }>(req);
@@ -1589,7 +1620,11 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         }
         const updated = store.updateUser(userId, body);
         if (updated.ok) {
-          pushUserPermissionsToConnectedUser(updated.user);
+          if (body.enabled === false || !updated.user.enabled) {
+            disconnectUserSockets(userId, 'Account disabled');
+          } else {
+            pushUserPermissionsToConnectedUser(updated.user);
+          }
         }
         sendJson(res, updated.ok ? 200 : 400, updated);
         return;
@@ -1619,6 +1654,9 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           return;
         }
         const deleted = store.deleteUser(userId);
+        if (deleted.ok) {
+          disconnectUserSockets(userId, 'Account deleted');
+        }
         sendJson(res, deleted.ok ? 200 : 400, deleted);
         return;
       }
@@ -1671,13 +1709,21 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           });
           return;
         }
-        if (!store.findUserById(userId)) {
+        const targetUser = store.findUserById(userId);
+        if (!targetUser) {
           sendJson(res, 404, { ok: false, error: '员工不存在' });
           return;
         }
+        if (targetUser.role === 'admin' && auth.claims.sub !== SUPER_ADMIN_ID) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '仅超级管理员可为管理员账号设置远程独立覆盖',
+          });
+          return;
+        }
         const body = await readJsonBody<{
-          forceRoleMode?: CloudUserOverride['forceRoleMode'];
-          assignedStoreId?: string;
+          forceRoleMode?: CloudUserOverride['forceRoleMode'] | '' | null;
+          assignedStoreId?: string | null;
           bundlePatch?: ConfigBundlePackage | null;
           clear?: boolean;
           pushImmediately?: boolean;
@@ -2425,6 +2471,19 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           sendJson(res, 400, { ok: false, error: '请选择要绑定登录的中控员工账号' });
           return;
         }
+        const targetUser = store.findUserById(body.userId);
+        if (
+          targetUser &&
+          targetUser.id !== SUPER_ADMIN_ID &&
+          targetUser.role === 'admin' &&
+          auth.claims.sub !== SUPER_ADMIN_ID
+        ) {
+          sendJson(res, 403, {
+            ok: false,
+            error: '仅超级管理员可为管理员账号生成预配置扩展包',
+          });
+          return;
+        }
         const days = Math.max(1, Math.min(3650, Number(body.expiresInDays) || 365));
         const created = store.createExtensionPackage(
           {
@@ -2435,6 +2494,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             expiresAt: Date.now() + days * 24 * 3600 * 1000,
           },
           auth.claims.displayName,
+          auth.claims.sub,
         );
         sendJson(res, created.ok ? 200 : 400, created);
         return;
@@ -3130,7 +3190,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         socket.close(4003, 'Admin required');
         return;
       }
-      adminSockets.add(socket);
+      adminSockets.set(socket, user.id);
       socket.send(
         JSON.stringify({
           type: 'ONLINE_SNAPSHOT',

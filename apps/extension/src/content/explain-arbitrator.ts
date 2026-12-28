@@ -1,4 +1,5 @@
 export const EXPLAIN_ARBITRATOR_CAMERA_RETURN_CAP_MS = 180_000;
+export const EXPLAIN_ARBITRATOR_VERIFYING_CAP_MS = 45_000;
 export const EXPLAIN_ARBITRATOR_RESUME_GRACE_MS = 3_000;
 
 export type ExplainArbitratorForceResumeReason = 'cap_expired' | 'manual_resume';
@@ -18,6 +19,7 @@ export interface ExplainArbitratorState {
 export interface ExplainArbitratorOptions {
   interleaveEnabled?: boolean;
   cameraReturnCapMs?: number;
+  verifyingCapMs?: number;
   resumeGraceMs?: number;
   now?: () => number;
   setTimeoutFn?: (cb: () => void, ms: number) => unknown;
@@ -35,6 +37,7 @@ export class ExplainArbitrator {
   private aiLinkIndex: number | null = null;
   private aiReason?: string;
   private waitingCameraReturn = false;
+  private aiVerifying = false;
   private claimedAt?: number;
   private releasedAt?: number;
   private resumeGraceUntil?: number;
@@ -42,11 +45,13 @@ export class ExplainArbitrator {
   private interleaveEnabled: boolean;
 
   private cameraReturnCapTimer: unknown = null;
+  private verifyingCapTimer: unknown = null;
   private resumeGraceTimer: unknown = null;
   private subscribers = new Set<(state: ExplainArbitratorState) => void>();
   private forceResumeListeners = new Set<(reason: ExplainArbitratorForceResumeReason) => void>();
 
   private readonly cameraReturnCapMs: number;
+  private readonly verifyingCapMs: number;
   private readonly resumeGraceMs: number;
   private readonly now: () => number;
   private readonly setTimeoutFn: (cb: () => void, ms: number) => unknown;
@@ -55,6 +60,7 @@ export class ExplainArbitrator {
   constructor(options: ExplainArbitratorOptions = {}) {
     this.interleaveEnabled = options.interleaveEnabled !== false;
     this.cameraReturnCapMs = options.cameraReturnCapMs ?? EXPLAIN_ARBITRATOR_CAMERA_RETURN_CAP_MS;
+    this.verifyingCapMs = options.verifyingCapMs ?? EXPLAIN_ARBITRATOR_VERIFYING_CAP_MS;
     this.resumeGraceMs = options.resumeGraceMs ?? EXPLAIN_ARBITRATOR_RESUME_GRACE_MS;
     this.now = options.now ?? (() => Date.now());
     this.setTimeoutFn = options.setTimeoutFn ?? ((cb, ms) => globalThis.setTimeout(cb, ms));
@@ -74,6 +80,13 @@ export class ExplainArbitrator {
     if (this.cameraReturnCapTimer !== null) {
       this.clearTimeoutFn(this.cameraReturnCapTimer);
       this.cameraReturnCapTimer = null;
+    }
+  }
+
+  private clearVerifyingCapTimer(): void {
+    if (this.verifyingCapTimer !== null) {
+      this.clearTimeoutFn(this.verifyingCapTimer);
+      this.verifyingCapTimer = null;
     }
   }
 
@@ -110,11 +123,13 @@ export class ExplainArbitrator {
     startGrace: boolean,
   ): void {
     this.clearCameraCapTimer();
+    this.clearVerifyingCapTimer();
     const prevWasAi = this.owner === 'ai_danmaku';
     this.owner = this.carouselActive ? 'carousel' : 'none';
     this.aiLinkIndex = null;
     this.aiReason = undefined;
     this.waitingCameraReturn = false;
+    this.aiVerifying = false;
     this.claimedAt = undefined;
     if (prevWasAi || forceReason !== null) {
       this.releasedAt = this.now();
@@ -135,8 +150,10 @@ export class ExplainArbitrator {
     linkIndex: number;
     reason: string;
     waitingCameraReturn?: boolean;
+    verifying?: boolean;
   }): void {
     const nextWaiting = Boolean(info.waitingCameraReturn);
+    const nextVerifying = Boolean(info.verifying) && !nextWaiting;
     const changed =
       this.owner !== 'ai_danmaku' ||
       this.aiLinkIndex !== info.linkIndex ||
@@ -151,8 +168,10 @@ export class ExplainArbitrator {
     this.aiLinkIndex = info.linkIndex;
     this.aiReason = info.reason;
     this.waitingCameraReturn = nextWaiting;
+    this.aiVerifying = nextVerifying;
 
     if (nextWaiting) {
+      this.clearVerifyingCapTimer();
       if (this.cameraReturnCapTimer === null) {
         this.cameraReturnCapTimer = this.setTimeoutFn(() => {
           this.cameraReturnCapTimer = null;
@@ -163,6 +182,18 @@ export class ExplainArbitrator {
       }
     } else {
       this.clearCameraCapTimer();
+      if (nextVerifying) {
+        if (this.verifyingCapTimer === null) {
+          this.verifyingCapTimer = this.setTimeoutFn(() => {
+            this.verifyingCapTimer = null;
+            if (this.owner === 'ai_danmaku' && this.aiVerifying) {
+              this.releaseInternal('cap_expired', true);
+            }
+          }, this.verifyingCapMs);
+        }
+      } else {
+        this.clearVerifyingCapTimer();
+      }
     }
 
     if (changed) {
@@ -253,6 +284,7 @@ export class ExplainArbitrator {
 
   destroy(): void {
     this.clearCameraCapTimer();
+    this.clearVerifyingCapTimer();
     this.clearResumeGraceTimer();
     this.subscribers.clear();
     this.forceResumeListeners.clear();

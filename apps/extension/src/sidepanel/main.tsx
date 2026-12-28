@@ -246,6 +246,10 @@ function SidePanelApp() {
   const configSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const configSaveSeqRef = useRef(0);
   const configSaveInFlightRef = useRef(0);
+  const productHistoryRef = useRef<
+    Map<string, Array<{ ts: number; orders: number; gmv: number }>>
+  >(new Map());
+  const productHistoryRoomRef = useRef<string>('');
   journeyStatusesRef.current = journeyStatuses;
   editingStepIdxRef.current = editingStepIdx;
 
@@ -481,16 +485,17 @@ function SidePanelApp() {
   const handleCloudOverwriteCalibration = async () => {
     setCloudBusy(true);
     try {
-      const res = await sendMessage<{
-        ok: boolean;
-        status?: CloudClientStatus;
-        state?: AssistantStateBundle;
-        error?: string;
-      }>('CLOUD_SYNC_NOW', { forceOverwrite: true });
+      const res = await runSerializedStateAction(() =>
+        sendMessage<{
+          ok: boolean;
+          status?: CloudClientStatus;
+          state?: AssistantStateBundle;
+          error?: string;
+        }>('CLOUD_SYNC_NOW', { forceOverwrite: true }),
+      );
       if (res?.ok) {
         if (res.status) setCloudStatus(res.status);
         if (res.state) {
-          setState(res.state);
           setWarmupList(
             pickWarmupSuggestions(
               res.state.warmups,
@@ -610,6 +615,9 @@ function SidePanelApp() {
 
   useEffect(() => {
     let port: chrome.runtime.Port | null = null;
+    let disposed = false;
+    let reconnectTimer: number | null = null;
+    let reconnectAttempt = 0;
 
     const loadInit = async () => {
       const init = await sendMessage<{
@@ -631,7 +639,9 @@ function SidePanelApp() {
         autoExplainSnapshot?: AutoExplainUiSnapshot | null;
         audioRecordingState?: ExtensionAudioRecordingState;
       }>('GET_INIT_DATA');
-      if (init?.state) {
+      if (disposed) return;
+      if (init?.state && configSaveInFlightRef.current === 0) {
+        stateRef.current = init.state;
         setState(init.state);
         setWarmupList(
           pickWarmupSuggestions(
@@ -687,30 +697,55 @@ function SidePanelApp() {
         'CHECK_EXTENSION_UPDATE',
         { force: true },
       ).then((res) => {
-        if (res?.info) setExtensionUpdate(res.info);
+        if (!disposed && res?.info) setExtensionUpdate(res.info);
       });
       void sendMessage<{ ok?: boolean; data?: LiveAggregatedScreenData | null }>(
         'GET_LIVE_AGGREGATED_DATA',
         { roomId: init?.roomStatus?.roomId || '' },
       )
         .then((res) => {
-          if (res?.ok && res.data) setLiveAggregatedData(res.data);
+          if (!disposed && res?.ok && res.data) setLiveAggregatedData(res.data);
         })
         .catch(() => undefined);
       void sendMessage<{ ok?: boolean; snapshot?: LiveAutoUiSnapshot | null }>(
         'GET_LIVE_AUTO_SNAPSHOT',
       )
         .then((res) => {
-          if (res?.ok && res.snapshot) setLiveAutoSnap(res.snapshot);
+          if (!disposed && res?.ok && res.snapshot) setLiveAutoSnap(res.snapshot);
         })
         .catch(() => undefined);
     };
 
     void loadInit();
 
-    const connect = () => {
-      port = chrome.runtime.connect({ name: 'sidepanel' });
-      port.onMessage.addListener((msg: { type: string; payload?: unknown }) => {
+    const scheduleReconnect = () => {
+      if (disposed) return;
+      const delay = Math.min(8000, 800 * Math.pow(2, reconnectAttempt));
+      reconnectAttempt += 1;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connect(true);
+      }, delay);
+    };
+
+    const connect = (isReconnect = false) => {
+      if (disposed) return;
+      let nextPort: chrome.runtime.Port;
+      try {
+        nextPort = chrome.runtime.connect({ name: 'sidepanel' });
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+      port = nextPort;
+      const connectedAt = Date.now();
+      if (isReconnect) {
+        void loadInit();
+      }
+      nextPort.onMessage.addListener((msg: { type: string; payload?: unknown }) => {
+        if (disposed) return;
+        reconnectAttempt = 0;
         if (msg.type === 'STATE_CHANGED') {
           if (configSaveInFlightRef.current > 0) return;
           const next = msg.payload as AssistantStateBundle;
@@ -795,14 +830,26 @@ function SidePanelApp() {
           }
         }
       });
-      port.onDisconnect.addListener(() => {
-        port = null;
+      nextPort.onDisconnect.addListener(() => {
+        if (port === nextPort) {
+          port = null;
+        }
+        if (disposed) return;
+        if (Date.now() - connectedAt > 5000) {
+          reconnectAttempt = 0;
+        }
+        scheduleReconnect();
       });
     };
 
-    connect();
+    connect(false);
     const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => {
+      disposed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       window.clearInterval(timer);
       port?.disconnect();
     };
@@ -903,16 +950,54 @@ function SidePanelApp() {
     );
   }, [explainingLinkNo, followExplainingLink]);
 
-  const persistState = async (next: AssistantStateBundle, showMsg?: string) => {
+  const persistState = (next: AssistantStateBundle, showMsg?: string): Promise<void> => {
     const seq = ++configSaveSeqRef.current;
     stateRef.current = next;
     setState(next);
-    const resp = await sendMessage<{ ok?: boolean; state?: AssistantStateBundle }>('SAVE_STATE', next);
-    if (resp?.state && seq === configSaveSeqRef.current) {
-      stateRef.current = resp.state;
-      setState(resp.state);
-    }
-    if (showMsg) notify(showMsg);
+    configSaveInFlightRef.current += 1;
+
+    const run = configSaveChainRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          const resp = await sendMessage<{ ok?: boolean; state?: AssistantStateBundle }>(
+            'SAVE_STATE',
+            next,
+          );
+          if (resp?.state && seq === configSaveSeqRef.current) {
+            stateRef.current = resp.state;
+            setState(resp.state);
+          }
+          if (showMsg) notify(showMsg);
+        } finally {
+          configSaveInFlightRef.current = Math.max(0, configSaveInFlightRef.current - 1);
+        }
+      });
+    configSaveChainRef.current = run;
+    return run;
+  };
+
+  const runSerializedStateAction = <T extends { ok?: boolean; state?: AssistantStateBundle }>(
+    action: () => Promise<T | undefined>,
+  ): Promise<T | undefined> => {
+    const seq = ++configSaveSeqRef.current;
+    configSaveInFlightRef.current += 1;
+    let result: T | undefined;
+    const run = configSaveChainRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          result = await action();
+          if (result?.ok && result.state && seq === configSaveSeqRef.current) {
+            stateRef.current = result.state;
+            setState(result.state);
+          }
+        } finally {
+          configSaveInFlightRef.current = Math.max(0, configSaveInFlightRef.current - 1);
+        }
+      });
+    configSaveChainRef.current = run;
+    return run.then(() => result);
   };
 
   const updateLlmDraft = (patch: Partial<AssistantStateBundle['llmConfig']>) => {
@@ -942,11 +1027,12 @@ function SidePanelApp() {
   };
 
   const handleSwitchStore = async (storeId: string) => {
-    const res = await sendMessage<{ ok: boolean; state?: AssistantStateBundle }>('SWITCH_STORE', {
-      storeId,
-    });
+    const res = await runSerializedStateAction(() =>
+      sendMessage<{ ok: boolean; state?: AssistantStateBundle }>('SWITCH_STORE', {
+        storeId,
+      }),
+    );
     if (res?.ok && res.state) {
-      setState(res.state);
       void sendMessage('SYNC_CLOUD_LIVE_PRODUCTS');
       const active = res.state.stores.find((s) => s.id === res.state!.activeStoreId);
       notify(`已切换到店铺「${active?.name || storeId}」`);
@@ -1871,15 +1957,16 @@ function SidePanelApp() {
     const bagSnap = liveAutoSnap?.autoLuckyBag;
     if (!bagSnap || bagSnap.lastPollAt === undefined) return undefined;
     const groups = bagSnap.templateGroups || [];
+    if (!bagSnap.running && groups.length === 0) return undefined;
     const selectedKeys =
       bagSnap.selectedTemplateKeys ??
       activeLocalRuntime.sessionOverrides.selectedLuckyBagTemplateKeys ??
       [];
     if (selectedKeys.length > 0) {
       const selectedSet = new Set(selectedKeys);
-      return groups
-        .filter((g) => selectedSet.has(g.templateKey))
-        .reduce((sum, g) => sum + (g.remainingCount || 0), 0);
+      const matchedGroups = groups.filter((g) => selectedSet.has(g.templateKey));
+      const targetGroups = matchedGroups.length > 0 ? matchedGroups : groups;
+      return targetGroups.reduce((sum, g) => sum + (g.remainingCount || 0), 0);
     }
     return groups.reduce((sum, g) => sum + (g.remainingCount || 0), 0);
   }, [liveAutoSnap, activeLocalRuntime.sessionOverrides.selectedLuckyBagTemplateKeys]);
@@ -2460,6 +2547,23 @@ function SidePanelApp() {
   const canAutoSendReply = canUserAutoSendAiReply(cloudStatus?.user);
   const autoSendReplyOn = canAutoSendReply && Boolean(state.llmConfig.autoSendAiReply);
 
+  useEffect(() => {
+    if (!autoSendConfirmOpen) return;
+    if (!canAutoSendReply) {
+      setAutoSendConfirmOpen(false);
+      setAutoSendConfirmAck(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAutoSendConfirmOpen(false);
+        setAutoSendConfirmAck(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [autoSendConfirmOpen, canAutoSendReply]);
+
   const requestToggleAutoSendAiReply = (nextVal: boolean) => {
     if (!canAutoSendReply) return;
     if (!nextVal) {
@@ -2951,6 +3055,8 @@ function SidePanelApp() {
             roomId={roomStatus.roomId}
             refreshing={liveDataRefreshing}
             alerts={liveDataAlerts}
+            productHistoryRef={productHistoryRef}
+            productHistoryRoomRef={productHistoryRoomRef}
             onUpdateDataPanelConfig={(patch) => void handleUpdateDataPanelConfig(patch)}
             onOpenScreen={(target) => void handleOpenLiveDataScreen(target)}
             onRefreshNow={() => void handleRefreshLiveAggregatedData()}
@@ -2960,6 +3066,7 @@ function SidePanelApp() {
 
         {isConsoleMode && page === 'automation' && (
           <LiveAutomationPanel
+            key={activeStoreIdKey}
             config={activeLiveAutomationConfig}
             runtime={activeLocalRuntime}
             snap={liveAutoSnap}
@@ -3519,7 +3626,7 @@ function SidePanelApp() {
 
                   {activeAiReply ? (() => {
                     const autoSendSafety =
-                      autoSendReplyOn && !filledReplies[c.id]
+                      isConsoleMode && autoSendReplyOn && !filledReplies[c.id]
                         ? evaluateAutoSendReplySafety({
                             commentText: c.text,
                             replyText: activeAiReply,
@@ -5352,18 +5459,19 @@ function SidePanelApp() {
                 <button
                   className="sp-btn primary"
                   onClick={async () => {
-                    const res = await sendMessage<{
-                      ok: boolean;
-                      summary?: { totalAdded: number; totalUpdated: number };
-                      state?: AssistantStateBundle;
-                      error?: string;
-                    }>('IMPORT_BUNDLE', {
-                      rawText: bundleRawIn,
-                      mode: bundleModeIn,
-                      preserveLocalApiKeys: true,
-                    });
+                    const res = await runSerializedStateAction(() =>
+                      sendMessage<{
+                        ok: boolean;
+                        summary?: { totalAdded: number; totalUpdated: number };
+                        state?: AssistantStateBundle;
+                        error?: string;
+                      }>('IMPORT_BUNDLE', {
+                        rawText: bundleRawIn,
+                        mode: bundleModeIn,
+                        preserveLocalApiKeys: true,
+                      }),
+                    );
                     if (res?.ok && res.state && res.summary) {
-                      setState(res.state);
                       setBundleRawIn('');
                       notify(
                         `导入成功：新增 ${res.summary.totalAdded} 条，更新 ${res.summary.totalUpdated} 项`,
@@ -5491,20 +5599,21 @@ function SidePanelApp() {
                   disabled={cloudBusy}
                   onClick={async () => {
                     setCloudBusy(true);
-                    const res = await sendMessage<{
-                      ok: boolean;
-                      status?: CloudClientStatus;
-                      state?: AssistantStateBundle;
-                      error?: string;
-                    }>('CLOUD_LOGIN', {
-                      serverUrl: cloudUrlIn,
-                      username: cloudUserIn,
-                      password: cloudPwdIn,
-                    });
+                    const res = await runSerializedStateAction(() =>
+                      sendMessage<{
+                        ok: boolean;
+                        status?: CloudClientStatus;
+                        state?: AssistantStateBundle;
+                        error?: string;
+                      }>('CLOUD_LOGIN', {
+                        serverUrl: cloudUrlIn,
+                        username: cloudUserIn,
+                        password: cloudPwdIn,
+                      }),
+                    );
                     setCloudBusy(false);
                     if (res?.ok) {
                       if (res.status) setCloudStatus(res.status);
-                      if (res.state) setState(res.state);
                       setCloudPwdIn('');
                       notify(`已登录并开启自动同步 (${res.status?.user?.displayName || ''})`);
                     } else {
@@ -5519,16 +5628,17 @@ function SidePanelApp() {
                     <button
                       className="sp-btn success"
                       onClick={async () => {
-                        const res = await sendMessage<{
-                          ok: boolean;
-                          status?: CloudClientStatus;
-                          state?: AssistantStateBundle;
-                          error?: string;
-                        }>('CLOUD_SYNC_NOW');
+                        const res = await runSerializedStateAction(() =>
+                          sendMessage<{
+                            ok: boolean;
+                            status?: CloudClientStatus;
+                            state?: AssistantStateBundle;
+                            error?: string;
+                          }>('CLOUD_SYNC_NOW'),
+                        );
                         if (res?.ok) {
                           if (res.status) setCloudStatus(res.status);
                           if (res.state) {
-                            setState(res.state);
                             setWarmupList(
                               pickWarmupSuggestions(
                                 res.state.warmups,
@@ -6046,7 +6156,7 @@ function SidePanelApp() {
                   min={0}
                   value={state.filterConfig.minDisplayChars ?? 2}
                   onChange={(e) =>
-                    setState({
+                    void persistState({
                       ...state,
                       filterConfig: {
                         ...state.filterConfig,
@@ -6063,7 +6173,7 @@ function SidePanelApp() {
                   min={0}
                   value={state.filterConfig.minAiDraftChars ?? 2}
                   onChange={(e) =>
-                    setState({
+                    void persistState({
                       ...state,
                       filterConfig: {
                         ...state.filterConfig,
@@ -6509,9 +6619,9 @@ function SidePanelApp() {
               <button
                 type="button"
                 className="sp-btn sp-autosend-confirm-btn"
-                disabled={!autoSendConfirmAck}
+                disabled={!canAutoSendReply || !autoSendConfirmAck}
                 onClick={() => {
-                  if (!autoSendConfirmAck) return;
+                  if (!canAutoSendReply || !autoSendConfirmAck) return;
                   const chosenMode = autoSendConfirmGuardMode;
                   setAutoSendConfirmOpen(false);
                   setAutoSendConfirmAck(false);

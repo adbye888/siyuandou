@@ -693,4 +693,48 @@ describe('AutoCommentController', () => {
 
     controller.destroy();
   });
+
+  it('treats 已下播 and 已结束 as offline and ignores undefined/empty liveStatus without falsely waking paused_offline', async () => {
+    const sent: string[] = [];
+    const controller = new AutoCommentController({
+      initialConfig: makeConfig({ intervalSec: 5 }),
+      initialGroups: makeGroups(['开播欢迎']),
+      initialLiveStatus: '已下播',
+      detectCaptcha: () => null,
+      publishComment: async (text) => {
+        sent.push(text);
+        return { ok: true, message: 'ok' };
+      },
+      now: () => Date.now(),
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('paused_offline');
+    expect(sent).toHaveLength(0);
+
+    // Transient scrape miss (undefined / empty string) must NOT wake paused_offline
+    controller.setLiveStatus(undefined);
+    controller.setLiveStatus('   ');
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('paused_offline');
+    expect(sent).toHaveLength(0);
+
+    // Resume on 直播中, then pause again on 已结束
+    controller.setLiveStatus('直播中');
+    await flushMicrotasks();
+    expect(sent).toHaveLength(1);
+
+    controller.setLiveStatus('已结束');
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('paused_offline');
+
+    controller.setLiveStatus(undefined);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('paused_offline');
+    expect(sent).toHaveLength(1);
+
+    controller.destroy();
+  });
 });

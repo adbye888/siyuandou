@@ -173,8 +173,19 @@ function NumericField({
   const [draft, setDraft] = useState(String(value));
 
   useEffect(() => {
-    setDraft(String(value));
-  }, [value]);
+    setDraft((prev) => {
+      const trimmed = prev.trim();
+      if (trimmed !== '') {
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed)) {
+          const normalized =
+            decimals > 0 ? Number(parsed.toFixed(decimals)) : Math.round(parsed);
+          if (normalized === value) return prev;
+        }
+      }
+      return String(value);
+    });
+  }, [value, decimals]);
 
   return (
     <input

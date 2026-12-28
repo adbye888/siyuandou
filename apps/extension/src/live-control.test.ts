@@ -12,9 +12,12 @@ import {
   publishLiveControlAiReply,
   publishLiveControlComment,
   recordHumanCommentInputActivity,
+  releaseCommentBoxLock,
   resetCommentBoxLockForTest,
   stripLeadingMentionPrefix,
+  tryAcquireCommentBoxLock,
 } from './content/live-control-filler.js';
+import { rowMatchesTarget } from './content/live-control-actions.js';
 import {
   detectConsoleVideoModeFromSignals,
   extractConsoleShopName,
@@ -252,6 +255,7 @@ function matchFakeSel(node: FakeNode, rawSel: string): boolean {
   }
   if (s === '#input-comment-block-id') return node.id === 'input-comment-block-id';
   if (s === 'textarea') return node.tagName === 'TEXTAREA';
+  if (s === 'input') return node.tagName === 'INPUT';
   if (s === 'button') return node.tagName === 'BUTTON';
   if (s === 'label') return node.tagName === 'LABEL';
   if (s === 'input[type="checkbox"]') {
@@ -1153,5 +1157,191 @@ describe('publishLiveControlAiReply', () => {
       sleep: async () => {},
     });
     expect(afterRes).toMatchObject({ ok: true });
+  });
+
+  it('cleans up baseValueForPrefix and @reply mode when React rejects write (write_failed)', async () => {
+    const f = buildLiveControlFixture({ clearOnPublish: true });
+    let curVal = '';
+    Object.defineProperty(f.ta, 'value', {
+      configurable: true,
+      get: () => curVal,
+      set: (v: string) => {
+        // Simulate Douyin React rejecting any write beyond the bare @mention prefix and bouncing back to "@买家*** "
+        if (v === '' || v === '@买家*** ') {
+          curVal = v;
+        } else {
+          curVal = '@买家*** ';
+        }
+      },
+    });
+    const descEl = makeFakeNode('span', {
+      className: 'description-1',
+      textContent: '有现货吗',
+      onClick: () => {
+        f.block.className = 'inputBlock-abc replyMode-555';
+        curVal = '@买家*** ';
+      },
+    });
+    const buyerRow = makeFakeNode('div', { className: 'commentItem-buyer', children: [descEl] });
+
+    const res = await publishLiveControlAiReply('亲，都有现货哦', {
+      replyToComment: true,
+      targetElement: buyerRow as unknown as HTMLElement,
+      targetAuthor: '买家***',
+      doc: f.doc,
+      now: 100_000,
+      sleep: async () => {},
+    });
+
+    expect(res).toMatchObject({ ok: false, reason: 'write_failed', targetClicked: true });
+    expect(f.ta.value).toBe('');
+    expect(f.replyCloseBtn.click).toHaveBeenCalledTimes(1);
+    expect(f.block.className).not.toContain('replyMode-');
+  });
+
+  it('aborts publishLiveControlAiReply with deferred human_active if operator starts typing during selectLiveControlCommentElement', async () => {
+    const f = buildLiveControlFixture({ clearOnPublish: true });
+    const descEl = makeFakeNode('span', {
+      className: 'description-1',
+      textContent: '材质是什么',
+      onClick: () => {
+        f.block.className = 'inputBlock-abc replyMode-666';
+        f.ta.value = '@买家乙*** ';
+      },
+    });
+    const buyerRow = makeFakeNode('div', { className: 'commentItem-buyer', children: [descEl] });
+
+    const res = await publishLiveControlAiReply('亲，北美黑胡桃实木哦~', {
+      replyToComment: true,
+      targetElement: buyerRow as unknown as HTMLElement,
+      targetAuthor: '买家乙***',
+      doc: f.doc,
+      now: 100_000,
+      sleep: async () => {
+        // Human starts typing during the 120ms wait after clicking comment
+        recordHumanCommentInputActivity(100_050);
+        f.doc.setActiveElement(f.ta);
+      },
+    });
+
+    expect(res).toMatchObject({ ok: false, deferred: true, reason: 'human_active' });
+    expect(f.publishBtn.click).not.toHaveBeenCalled();
+    expect(f.ta.value).toBe('@买家乙*** ');
+  });
+
+  it('fillLiveControlChatInput respects shared comment-box lock and returns skipped-not-empty while busy', async () => {
+    const f = buildLiveControlFixture();
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    Object.defineProperty(globalThis, 'document', { value: f.doc, configurable: true });
+    Object.defineProperty(globalThis, 'window', {
+      value: { setTimeout: globalThis.setTimeout },
+      configurable: true,
+    });
+    try {
+      expect(tryAcquireCommentBoxLock('comment:test')).toBe(true);
+      const blocked = await fillLiveControlChatInput('手动填词测试');
+      expect(blocked).toMatchObject({
+        ok: false,
+        method: 'skipped-not-empty',
+        message: '自动化发评正在使用输入框，请稍候重试',
+      });
+      expect(f.ta.value).toBe('');
+
+      releaseCommentBoxLock('comment:test');
+      const allowed = await fillLiveControlChatInput('手动填词测试');
+      expect(allowed.ok).toBe(true);
+      expect(f.ta.value).toBe('手动填词测试');
+      expect(isLiveControlCommentBoxBusy()).toBe(false);
+    } finally {
+      resetCommentBoxLockForTest();
+      Object.defineProperty(globalThis, 'document', { value: prevDoc, configurable: true });
+      Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
+    }
+  });
+
+  it('resets 发布后置顶 checkbox when pinned publishLiveControlComment fails to clear', async () => {
+    const f = buildLiveControlFixture({
+      includePinCheckbox: true,
+      pinChecked: false,
+      clearOnPublish: false,
+      clearOnEnter: false,
+    });
+
+    const res = await publishLiveControlComment('置顶失败测试', {
+      pinAfterPublish: true,
+      doc: f.doc,
+      now: 10_000,
+      sleep: async () => {},
+      clearTimeoutMs: 30,
+      clearPollMs: 10,
+      enterFallbackMs: 15,
+    });
+
+    expect(res).toMatchObject({ ok: false, reason: 'send_not_confirmed' });
+    expect(f.ta.value).toBe('');
+    expect(f.pinCheckbox?.checked).toBe(false);
+  });
+
+  it('rowMatchesTarget never matches wrong linkIndex with shared 12-char title prefix, while still matching by productId or title when index is unknown', () => {
+    const sharedPrefix = '北美黑胡桃实木落地衣帽架';
+    const row1 = makeFakeNode('div', {
+      className: 'rpa_lc__live-goods__goods-item',
+      textContent: `1 ${sharedPrefix}A款 ID:111111`,
+      children: [
+        makeFakeNode('div', {
+          className: 'indexWrapper-1',
+          children: [makeFakeNode('input', { value: '1' })],
+        }),
+        makeFakeNode('div', { className: 'title-1', textContent: `${sharedPrefix}A款` }),
+      ],
+    });
+    const row2 = makeFakeNode('div', {
+      className: 'rpa_lc__live-goods__goods-item',
+      textContent: `2 ${sharedPrefix}B款 ID:222222`,
+      children: [
+        makeFakeNode('div', {
+          className: 'indexWrapper-2',
+          children: [makeFakeNode('input', { value: '2' })],
+        }),
+        makeFakeNode('div', { className: 'title-2', textContent: `${sharedPrefix}B款` }),
+      ],
+    });
+    const rowNoIdx = makeFakeNode('div', {
+      className: 'rpa_lc__live-goods__goods-item',
+      textContent: `${sharedPrefix}B款`,
+      children: [
+        makeFakeNode('div', { className: 'title-3', textContent: `${sharedPrefix}B款` }),
+      ],
+    });
+
+    // Searching for link 2 with shared title prefix must NOT match row 1!
+    expect(rowMatchesTarget(row1 as unknown as HTMLElement, 2, '999999', `${sharedPrefix}B款`)).toBe(
+      false,
+    );
+    expect(rowMatchesTarget(row2 as unknown as HTMLElement, 2, '999999', `${sharedPrefix}B款`)).toBe(
+      true,
+    );
+    // ProductId match still takes precedence
+    expect(rowMatchesTarget(row1 as unknown as HTMLElement, 2, '111111', `${sharedPrefix}B款`)).toBe(
+      true,
+    );
+    // Title fallback still works when rowIdx === 0 or linkIndex <= 0
+    expect(
+      rowMatchesTarget(rowNoIdx as unknown as HTMLElement, 2, undefined, `${sharedPrefix}B款`),
+    ).toBe(true);
+    expect(
+      rowMatchesTarget(row1 as unknown as HTMLElement, 0, undefined, `${sharedPrefix}A款`),
+    ).toBe(true);
+
+    // Also verify parseLiveControlBoardMetricsText recognizes 已下播 / 已结束 / 未开播 without matching 直播中控 header
+    const offline1 = parseLiveControlBoardMetricsText('直播中控 未开播 累计成交金额 ¥1200', '累计');
+    expect(offline1?.liveStatus).toBe('未开播');
+    const ended1 = parseLiveControlBoardMetricsText('直播中控 已下播 累计成交金额 ¥1200', '累计');
+    expect(ended1?.liveStatus).toBe('已下播');
+    const ended2 = parseLiveControlBoardMetricsText('直播中控 已结束 累计成交金额 ¥1200', '累计');
+    expect(ended2?.liveStatus).toBe('已结束');
+    const missingStatus = parseLiveControlBoardMetricsText('直播中控 累计成交金额 ¥1200', '累计');
+    expect(missingStatus?.liveStatus).toBeUndefined();
   });
 });

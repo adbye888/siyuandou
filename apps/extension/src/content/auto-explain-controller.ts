@@ -70,6 +70,9 @@ export class AutoExplainController {
   private lastSceneCheckAt = 0;
   private lastProposalAt = 0;
   private ticking = false;
+  private clickInFlight = false;
+  private taskSeq = 0;
+  private verifyingStartedAt: number | null = null;
   private destroyed = false;
   private tickHandle: number | null = null;
   private unsubscribeArbitratorForceResume: (() => void) | null = null;
@@ -116,18 +119,21 @@ export class AutoExplainController {
       linkIndex: t.targetLinkIndex,
       reason: `${t.buyerAuthor} 求讲 ${t.targetLinkIndex}号`,
       waitingCameraReturn: Boolean(t.waitingCameraReturn),
+      verifying: t.phase === 'verifying',
     });
   }
 
   private handleArbitratorForceResume(reason: ExplainArbitratorForceResumeReason): void {
     if (this.destroyed || !this.task) return;
     const prevLink = this.task.targetLinkIndex;
+    this.taskSeq += 1;
+    this.verifyingStartedAt = null;
     this.pendingConfirmTargetAt = null;
     this.task = null;
     this.addLog(
       'returned_default',
       reason === 'cap_expired'
-        ? `等待镜头返回超时（180s），已结束 ${prevLink}号 占用并交回自动讲解轮播`
+        ? `等待镜头返回或核验超时，已结束 ${prevLink}号 占用并交回自动讲解轮播`
         : `已手动恢复自动讲解轮播，已结束 ${prevLink}号 占用`,
       { linkIndex: prevLink },
     );
@@ -326,6 +332,8 @@ export class AutoExplainController {
     // If buyer asks for a product that's already explaining, skip click but still watch follow-up links!
     if (curExp && curExp.linkIndex === match.primaryLinkIndex) {
       if (match.followUpLinkIndices.length > 0) {
+        this.taskSeq += 1;
+        this.verifyingStartedAt = null;
         this.task = {
           phase: 'holding',
           targetLinkIndex: curExp.linkIndex,
@@ -375,6 +383,8 @@ export class AutoExplainController {
     const countdownMs =
       this.config.actionMode === 'auto' ? 0 : this.config.countdownSeconds * 1000;
 
+    this.taskSeq += 1;
+    this.verifyingStartedAt = null;
     this.task = {
       phase: this.config.actionMode === 'manual_only' ? 'countdown' : 'countdown',
       targetLinkIndex: match.primaryLinkIndex,
@@ -425,6 +435,9 @@ export class AutoExplainController {
     this.addLog('explain_skipped', `已手动取消 ${this.task.targetLinkIndex}号 讲解任务`, {
       linkIndex: this.task.targetLinkIndex,
     });
+    this.taskSeq += 1;
+    this.verifyingStartedAt = null;
+    this.pendingConfirmTargetAt = null;
     this.task = null;
     this.emitSnapshot();
   }
@@ -446,19 +459,29 @@ export class AutoExplainController {
   }
 
   private async executeTaskClick(): Promise<void> {
+    if (this.destroyed || this.clickInFlight) return;
     const t = this.task;
-    if (!t) return;
+    if (!t || t.phase !== 'countdown') return;
+    const seq = this.taskSeq;
     const prod = this.getProductByLink(t.targetLinkIndex);
-    const res = await clickLiveControlExplainButton(
-      t.targetLinkIndex,
-      t.targetProductId || prod?.productId,
-      t.targetTitle || prod?.title,
-    );
-    if (this.destroyed || !this.task) return;
+    this.clickInFlight = true;
+    let res: Awaited<ReturnType<typeof clickLiveControlExplainButton>>;
+    try {
+      res = await clickLiveControlExplainButton(
+        t.targetLinkIndex,
+        t.targetProductId || prod?.productId,
+        t.targetTitle || prod?.title,
+      );
+    } finally {
+      this.clickInFlight = false;
+    }
+    if (this.destroyed || !this.task || this.taskSeq !== seq || this.task !== t) return;
     const now = Date.now();
     if (!res.ok) {
       this.addLog('explain_failed', res.message, { linkIndex: t.targetLinkIndex });
       this.callbacks.onToast?.(res.message, true);
+      this.taskSeq += 1;
+      this.verifyingStartedAt = null;
       this.task = null;
       this.emitSnapshot();
       return;
@@ -467,6 +490,7 @@ export class AutoExplainController {
     this.lastSwitchClickAt = now;
     this.stableBaselineSig = null;
     this.candidateChangeSig = null;
+    this.verifyingStartedAt = null;
     this.addLog('explain_clicked', res.message, { linkIndex: t.targetLinkIndex });
     this.callbacks.onToast?.(res.message);
 
@@ -485,24 +509,37 @@ export class AutoExplainController {
     this.emitSnapshot();
   }
 
-  private async switchToFollowUpLink(linkIndex: number, sourceLabel: string, confidence: number): Promise<void> {
+  private async switchToFollowUpLink(
+    linkIndex: number,
+    sourceLabel: string,
+    confidence: number,
+  ): Promise<boolean> {
+    if (this.destroyed || this.clickInFlight) return false;
     const t = this.task;
-    if (!t) return;
+    if (!t) return false;
+    const seq = this.taskSeq;
     const prod = this.getProductByLink(linkIndex);
-    const res = await clickLiveControlExplainButton(linkIndex, prod?.productId, prod?.title);
-    if (this.destroyed || !this.task) return;
+    this.clickInFlight = true;
+    let res: Awaited<ReturnType<typeof clickLiveControlExplainButton>>;
+    try {
+      res = await clickLiveControlExplainButton(linkIndex, prod?.productId, prod?.title);
+    } finally {
+      this.clickInFlight = false;
+    }
+    if (this.destroyed || !this.task || this.taskSeq !== seq) return false;
     const now = Date.now();
     if (!res.ok) {
       this.addLog('explain_failed', `跟切 ${linkIndex}号 失败：${res.message}`, { linkIndex });
       this.emitSnapshot();
-      return;
+      return false;
     }
     this.lastSwitchClickAt = now;
     this.stableBaselineSig = null;
     this.candidateChangeSig = null;
+    this.verifyingStartedAt = null;
     const remaining = t.pendingNextLinks.filter((n) => n !== linkIndex);
     this.task = {
-      ...t,
+      ...this.task,
       phase: 'holding',
       targetLinkIndex: linkIndex,
       targetLinkNo: prod?.linkNo || `${linkIndex}号链接`,
@@ -524,87 +561,121 @@ export class AutoExplainController {
     );
     this.callbacks.onToast?.(`检测到画面切到 ${linkIndex}号，已自动跟切讲解`);
     this.emitSnapshot();
+    return true;
   }
 
   private async performReturnToDefault(): Promise<void> {
+    if (this.destroyed || this.clickInFlight) return;
     const t = this.task;
-    if (!t) return;
+    if (!t || t.phase === 'verifying') return;
+    const seq = this.taskSeq;
+    this.verifyingStartedAt = Date.now();
     this.task = { ...t, phase: 'verifying' };
     this.emitSnapshot();
 
-    // 1. Optional multimodal double-check before blindly switching back
-    if (this.config.visionVerifyEnabled && isLiveVideoReady()) {
-      const check = await this.runVisionOrLocalCheck(t.returnLinkIndex, t.pendingNextLinks);
-      if (this.destroyed || !this.task) return;
-      if (check.ok && !check.ambiguous && check.detectedLinkIndex) {
-        const det = check.detectedLinkIndex;
-        if (
-          t.pendingNextLinks.includes(det) &&
-          check.confidence >= this.config.minVisionConfidence
-        ) {
-          await this.switchToFollowUpLink(
-            det,
-            check.usedSource === 'local' ? '本地快判' : '多模态',
-            check.confidence,
-          );
-          return;
-        }
-        if (
-          det === t.targetLinkIndex &&
-          check.confidence >= this.config.minVisionConfidence &&
-          this.config.autoReturnToDefault
-        ) {
-          // Still on requested item; proceed to return to default main link if configured
-        } else if (
-          t.returnLinkIndex &&
-          det !== t.returnLinkIndex &&
-          check.confidence >= this.config.minVisionConfidence
-        ) {
-          // Anchor actually moved to a different link; open confirmation proposal instead of clobbering
-          this.task = null;
-          this.emitSnapshot();
-          return;
+    try {
+      // 1. Optional multimodal double-check before blindly switching back
+      if (this.config.visionVerifyEnabled && isLiveVideoReady()) {
+        const check = await this.runVisionOrLocalCheck(t.returnLinkIndex, t.pendingNextLinks);
+        if (this.destroyed || !this.task || this.taskSeq !== seq) return;
+        if (check.ok && !check.ambiguous && check.detectedLinkIndex) {
+          const det = check.detectedLinkIndex;
+          if (
+            t.pendingNextLinks.includes(det) &&
+            check.confidence >= this.config.minVisionConfidence
+          ) {
+            const switched = await this.switchToFollowUpLink(
+              det,
+              check.usedSource === 'local' ? '本地快判' : '多模态',
+              check.confidence,
+            );
+            if (switched) return;
+            if (this.destroyed || !this.task || this.taskSeq !== seq) return;
+          } else if (
+            det === t.targetLinkIndex &&
+            check.confidence >= this.config.minVisionConfidence &&
+            this.config.autoReturnToDefault
+          ) {
+            // Still on requested item; proceed to return to default main link if configured
+          } else if (
+            t.returnLinkIndex &&
+            det !== t.returnLinkIndex &&
+            check.confidence >= this.config.minVisionConfidence
+          ) {
+            // Anchor actually moved to a different link; open confirmation proposal instead of clobbering
+            this.taskSeq += 1;
+            this.verifyingStartedAt = null;
+            this.task = null;
+            this.emitSnapshot();
+            return;
+          }
         }
       }
-    }
 
-    const fallbackLink = this.config.defaultMainLinkIndex ?? t.returnLinkIndex;
-    if (!this.config.autoReturnToDefault || !fallbackLink || fallbackLink === t.targetLinkIndex) {
+      const fallbackLink = this.config.defaultMainLinkIndex ?? t.returnLinkIndex;
+      if (!this.config.autoReturnToDefault || !fallbackLink || fallbackLink === t.targetLinkIndex) {
+        this.taskSeq += 1;
+        this.verifyingStartedAt = null;
+        this.task = null;
+        this.emitSnapshot();
+        return;
+      }
+
+      if (this.callbacks.arbitrator?.shouldSuppressAiAutoReturn()) {
+        this.pendingConfirmTargetAt = null;
+        this.addLog(
+          'returned_default',
+          `自动讲解轮播运行中，已跳过切回默认款 ${fallbackLink}号并交回轮播`,
+          { linkIndex: t.targetLinkIndex },
+        );
+        this.taskSeq += 1;
+        this.verifyingStartedAt = null;
+        this.task = null;
+        this.emitSnapshot();
+        return;
+      }
+
+      const prod = this.getProductByLink(fallbackLink);
+      this.clickInFlight = true;
+      let res: Awaited<ReturnType<typeof clickLiveControlExplainButton>>;
+      try {
+        res = await clickLiveControlExplainButton(fallbackLink, prod?.productId, prod?.title);
+      } finally {
+        this.clickInFlight = false;
+      }
+      if (this.destroyed || this.taskSeq !== seq) return;
+      if (res.ok) {
+        this.lastSwitchClickAt = Date.now();
+        this.stableBaselineSig = null;
+        this.candidateChangeSig = null;
+        this.pendingConfirmTargetAt = null;
+        this.addLog('returned_default', `已切回原产品 ${fallbackLink}号`, {
+          linkIndex: fallbackLink,
+        });
+        this.callbacks.onToast?.(`已切回 ${fallbackLink}号`);
+      } else {
+        this.addLog('explain_failed', `切回 ${fallbackLink}号 失败：${res.message}`, {
+          linkIndex: fallbackLink,
+        });
+      }
+      this.taskSeq += 1;
+      this.verifyingStartedAt = null;
       this.task = null;
       this.emitSnapshot();
-      return;
-    }
-
-    if (this.callbacks.arbitrator?.shouldSuppressAiAutoReturn()) {
-      this.pendingConfirmTargetAt = null;
+    } catch (err) {
       this.addLog(
-        'returned_default',
-        `自动讲解轮播运行中，已跳过切回默认款 ${fallbackLink}号并交回轮播`,
+        'explain_failed',
+        `切回默认款异常：${err instanceof Error ? err.message : String(err)}`,
         { linkIndex: t.targetLinkIndex },
       );
-      this.task = null;
-      this.emitSnapshot();
-      return;
+      if (!this.destroyed && this.taskSeq === seq) {
+        this.taskSeq += 1;
+        this.verifyingStartedAt = null;
+        this.pendingConfirmTargetAt = null;
+        this.task = null;
+        this.emitSnapshot();
+      }
     }
-
-    const prod = this.getProductByLink(fallbackLink);
-    const res = await clickLiveControlExplainButton(fallbackLink, prod?.productId, prod?.title);
-    if (res.ok) {
-      this.lastSwitchClickAt = Date.now();
-      this.stableBaselineSig = null;
-      this.candidateChangeSig = null;
-      this.pendingConfirmTargetAt = null;
-      this.addLog('returned_default', `已切回原产品 ${fallbackLink}号`, {
-        linkIndex: fallbackLink,
-      });
-      this.callbacks.onToast?.(`已切回 ${fallbackLink}号`);
-    } else {
-      this.addLog('explain_failed', `切回 ${fallbackLink}号 失败：${res.message}`, {
-        linkIndex: fallbackLink,
-      });
-    }
-    this.task = null;
-    this.emitSnapshot();
   }
 
   private async tryOpenDanmakuTargetConfirm(): Promise<void> {
@@ -681,10 +752,26 @@ export class AutoExplainController {
   }
 
   private async onTick(): Promise<void> {
-    if (this.destroyed || this.ticking) return;
+    if (this.destroyed) return;
+    const now = Date.now();
+    if (
+      this.task?.phase === 'verifying' &&
+      this.verifyingStartedAt !== null &&
+      now - this.verifyingStartedAt >= 35_000
+    ) {
+      const prevLink = this.task.targetLinkIndex;
+      this.taskSeq += 1;
+      this.verifyingStartedAt = null;
+      this.pendingConfirmTargetAt = null;
+      this.task = null;
+      this.addLog('explain_failed', `核验超时（35s），已释放 ${prevLink}号 讲解任务`, {
+        linkIndex: prevLink,
+      });
+      this.emitSnapshot();
+    }
+    if (this.ticking) return;
     this.ticking = true;
     try {
-      const now = Date.now();
       if (this.pendingConfirmTargetAt && now >= this.pendingConfirmTargetAt.readyAt && !this.proposal) {
         await this.tryOpenDanmakuTargetConfirm();
       }
@@ -702,7 +789,12 @@ export class AutoExplainController {
           now >= this.task.expiresAt &&
           !this.task.waitingCameraReturn
         ) {
-          const waitCam = this.config.waitForCameraReturn !== false && isLiveVideoReady();
+          const waitCam =
+            this.config.waitForCameraReturn !== false &&
+            isLiveVideoReady() &&
+            this.config.autoReturnToDefault &&
+            Boolean(this.task.returnLinkIndex) &&
+            this.task.returnLinkIndex !== this.task.targetLinkIndex;
           if (waitCam) {
             // Do NOT blindly switch back to default! Keep holding until camera moves back to returnLinkIndex or another product.
             this.task = { ...this.task, waitingCameraReturn: true };
@@ -735,7 +827,8 @@ export class AutoExplainController {
       // Scene-change watcher every 3s (zero API cost while frame stays steady!)
       const needSceneWatch =
         this.config.sceneChangeWatchEnabled ||
-        Boolean(this.task?.pendingNextLinks?.length);
+        Boolean(this.task?.pendingNextLinks?.length) ||
+        Boolean(this.task?.waitingCameraReturn);
       if (
         needSceneWatch &&
         this.products.length > 0 &&
@@ -746,6 +839,19 @@ export class AutoExplainController {
         this.lastSceneCheckAt = now;
         await this.checkSceneChange(now);
       }
+    } catch (err) {
+      this.addLog(
+        'explain_failed',
+        `自动讲解轮询异常：${err instanceof Error ? err.message : String(err)}`,
+        { linkIndex: this.task?.targetLinkIndex },
+      );
+      if (this.task) {
+        this.taskSeq += 1;
+        this.verifyingStartedAt = null;
+        this.pendingConfirmTargetAt = null;
+        this.task = null;
+      }
+      this.emitSnapshot();
     } finally {
       this.ticking = false;
     }
@@ -829,7 +935,6 @@ export class AutoExplainController {
     }
 
     this.lastOccludedSig = null;
-    this.stableBaselineSig = frame.signature;
 
     // If waiting for a follow-up link (e.g. 4号 after "1，4号") and confidently detected -> auto-switch!
     if (
@@ -840,11 +945,14 @@ export class AutoExplainController {
       pendingLinks.includes(res.detectedLinkIndex) &&
       res.confidence >= (res.usedSource === 'local' ? this.config.localFastMatchThreshold : this.config.minVisionConfidence)
     ) {
-      await this.switchToFollowUpLink(
+      const switched = await this.switchToFollowUpLink(
         res.detectedLinkIndex,
         res.usedSource === 'local' ? '本地指纹' : '多模态',
         res.confidence,
       );
+      if (!switched) {
+        this.stableBaselineSig = null;
+      }
       return;
     }
 
@@ -869,14 +977,24 @@ export class AutoExplainController {
           `摄像头已移回 ${returnLink}号，轮播运行中已跳过自动切回并交回轮播`,
           { linkIndex: returnLink, confidence: res.confidence },
         );
+        this.taskSeq += 1;
+        this.verifyingStartedAt = null;
         this.task = null;
         this.emitSnapshot();
         return;
       }
 
+      if (this.clickInFlight) return;
+      const seq = this.taskSeq;
       const prod = this.getProductByLink(returnLink);
-      const sw = await clickLiveControlExplainButton(returnLink, prod?.productId, prod?.title);
-      if (this.destroyed || !this.task) return;
+      this.clickInFlight = true;
+      let sw: Awaited<ReturnType<typeof clickLiveControlExplainButton>>;
+      try {
+        sw = await clickLiveControlExplainButton(returnLink, prod?.productId, prod?.title);
+      } finally {
+        this.clickInFlight = false;
+      }
+      if (this.destroyed || !this.task || this.taskSeq !== seq) return;
       if (sw.ok) {
         this.lastSwitchClickAt = Date.now();
         this.stableBaselineSig = frame.signature;
@@ -888,11 +1006,23 @@ export class AutoExplainController {
           { linkIndex: returnLink, confidence: res.confidence },
         );
         this.callbacks.onToast?.(`摄像头已移回 ${returnLink}号，已自动切回讲解`);
+        this.taskSeq += 1;
+        this.verifyingStartedAt = null;
         this.task = null;
         this.emitSnapshot();
         return;
       }
+      this.stableBaselineSig = null;
+      this.addLog(
+        'explain_failed',
+        `摄像头已移回 ${returnLink}号，但自动切回失败：${sw.message}`,
+        { linkIndex: returnLink, confidence: res.confidence },
+      );
+      this.emitSnapshot();
+      return;
     }
+
+    this.stableBaselineSig = frame.signature;
 
     // Show interactive confirmation card only when perspective genuinely changed (and not suppressed during danmaku tasks)
     if (this.config.sceneChangeWatchEnabled && !suppressPopup) {
