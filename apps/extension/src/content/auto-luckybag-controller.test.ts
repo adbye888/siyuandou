@@ -15,8 +15,11 @@ import { confirmModalIfShown } from './live-control-luckybag-actions.js';
 import {
   buildCapturedWriteTemplate,
   evaluateLuckyBagExecResponse,
+  extractLuckyBagList,
+  extractLuckyBagListAndTotal,
   getLuckyBagApiErrorMessage,
   isLuckyBagApiSuccessJson,
+  normalizeLuckyBagRawItem,
 } from './live-control-page-bridge.js';
 
 function makeBag(
@@ -1107,5 +1110,142 @@ describe('live-control-page-bridge lucky-bag validation & write URL safety', () 
     expect(safeTpl).not.toBeNull();
     expect(safeTpl?.action).toBe('launch');
     expect(safeTpl?.activityIdField).toBe('activity_id');
+  });
+
+  it('extracts data.draws and normalizes real redpack_prize_info pending & running draw/search fixtures', () => {
+    const pendingResp = {
+      st: 0,
+      code: 0,
+      msg: '',
+      data: {
+        total: 85,
+        draws: [
+          {
+            activity_id: '7724252150959997219',
+            act_status: 1,
+            open_time_info: { open_time_duration: 600, open_time: 1798459100 },
+            limit_win_num: 1,
+            condition: '所有用户，评论"双十二返场，年末最后一场大促！"',
+            task_meta_info: {
+              comment_task_info: { comment_info: '双十二返场，年末最后一场大促！' },
+            },
+            start_time: 1798458500,
+            end_time: 1798459100,
+            prize_info: { prize_id: '', prize_name: '', price: 0, prize_num: 0, img_url: '' },
+            redpack_prize_info: {
+              prize_id: '7724252150960013603',
+              redpack_amount: 1000,
+              redpack_name: '10元店铺红包',
+              img_url: 'https://p9-piu.byteimg.com/redpack.png',
+            },
+          },
+        ],
+      },
+    };
+
+    const { list, total } = extractLuckyBagListAndTotal(pendingResp);
+    expect(total).toBe(85);
+    expect(list).toHaveLength(1);
+    expect(extractLuckyBagList(pendingResp)).toHaveLength(1);
+
+    const nowMs = 1798458800 * 1000;
+    const normalizedPending = normalizeLuckyBagRawItem(list[0], 1, nowMs);
+    expect(normalizedPending).toMatchObject({
+      activityId: '7724252150959997219',
+      prizeId: '7724252150960013603',
+      prizeName: '10元店铺红包',
+      prizeImageUrl: 'https://p9-piu.byteimg.com/redpack.png',
+      prizeValueYuan: 10,
+      prizeCount: 1,
+      drawDurationMin: 10,
+      conditionText: '所有用户，评论"双十二返场，年末最后一场大促！"',
+      actStatus: 1,
+      startTimeMs: 1798458500 * 1000,
+      endTimeMs: 1798459100 * 1000,
+    });
+    expect(normalizedPending?.countdownSec).toBeUndefined();
+
+    // Running fixture (act_status = 2) with empty `condition` falling back to task_meta_info
+    const runningResp = {
+      st: 0,
+      code: 0,
+      msg: '',
+      data: {
+        total: 1,
+        draws: [
+          {
+            activity_id: '7724252150959997220',
+            act_status: 2,
+            open_time_info: { open_time_duration: 600, open_time: 1798459100 },
+            limit_win_num: 1,
+            condition: '',
+            task_meta_info: {
+              comment_task_info: { comment_info: '双十二返场，年末最后一场大促！' },
+            },
+            start_time: 1798458500,
+            end_time: 0,
+            prize_info: { prize_id: '', prize_name: '', price: 0, prize_num: 0, img_url: '' },
+            redpack_prize_info: {
+              prize_id: '7724252150960013604',
+              redpack_amount: 1000,
+              redpack_name: '10元店铺红包',
+              img_url: 'https://p9-piu.byteimg.com/redpack2.png',
+            },
+          },
+        ],
+      },
+    };
+
+    const runningList = extractLuckyBagList(runningResp);
+    expect(runningList).toHaveLength(1);
+    const normalizedRunning = normalizeLuckyBagRawItem(runningList[0], 2, nowMs);
+    expect(normalizedRunning).toMatchObject({
+      activityId: '7724252150959997220',
+      prizeId: '7724252150960013604',
+      prizeName: '10元店铺红包',
+      prizeValueYuan: 10,
+      prizeCount: 1,
+      drawDurationMin: 10,
+      conditionText: '双十二返场，年末最后一场大促！',
+      actStatus: 2,
+      endTimeMs: 1798459100 * 1000,
+      countdownSec: 300,
+    });
+    expect(normalizedRunning?.countdownSec).toBeGreaterThan(0);
+
+    // Physical gift draw using prize_info fields
+    const physicalItem = normalizeLuckyBagRawItem(
+      {
+        activity_id: '7724252150959997221',
+        act_status: 1,
+        open_time_info: { open_time_duration: 300 },
+        limit_win_num: 1,
+        condition: '评论领取好礼',
+        prize_info: {
+          prize_id: 'p_gift_1',
+          prize_name: '实木衣架礼盒',
+          price: 2990,
+          prize_num: 3,
+          img_url: 'https://p9-piu.byteimg.com/gift.png',
+        },
+        redpack_prize_info: {
+          prize_id: '',
+          redpack_amount: 0,
+          redpack_name: '',
+          img_url: '',
+        },
+      },
+      1,
+      nowMs,
+    );
+    expect(physicalItem).toMatchObject({
+      activityId: '7724252150959997221',
+      prizeId: 'p_gift_1',
+      prizeName: '实木衣架礼盒',
+      prizeImageUrl: 'https://p9-piu.byteimg.com/gift.png',
+      prizeValueYuan: 29.9,
+      prizeCount: 3,
+      drawDurationMin: 5,
+    });
   });
 });

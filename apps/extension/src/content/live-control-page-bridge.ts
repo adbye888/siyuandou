@@ -44,6 +44,298 @@ function cloneJsonValueSafe<T>(value: T): T | null {
   }
 }
 
+function round2(value: number): number {
+  return Number(value.toFixed(2));
+}
+
+function toFiniteNumberValue(raw: unknown): number | undefined {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : undefined;
+  if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/[,¥￥%\s]/g, '');
+    if (!cleaned) return undefined;
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? num : undefined;
+  }
+  return undefined;
+}
+
+function normalizeTimestampMsValue(raw: unknown): number | undefined {
+  const num = toFiniteNumberValue(raw);
+  if (num === undefined || num <= 0) return undefined;
+  return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+}
+
+function firstNonEmptyString(...values: unknown[]): string {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim()) return val.trim();
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      const str = String(val).trim();
+      if (str) return str;
+    }
+  }
+  return '';
+}
+
+function firstPositiveNumber(...values: unknown[]): number | undefined {
+  for (const val of values) {
+    const num = toFiniteNumberValue(val);
+    if (num !== undefined && num > 0) return num;
+  }
+  return undefined;
+}
+
+function firstTimestampMs(...values: unknown[]): number | undefined {
+  for (const val of values) {
+    const ts = normalizeTimestampMsValue(val);
+    if (ts !== undefined) return ts;
+  }
+  return undefined;
+}
+
+export function extractLuckyBagListAndTotal(json: unknown): {
+  list: Record<string, unknown>[];
+  total?: number;
+} {
+  if (!isRecordValue(json)) return { list: [] };
+  const data = isRecordValue(json.data) ? json.data : json;
+  const rawList =
+    (Array.isArray(data.draws) && data.draws) ||
+    (Array.isArray(data.list) && data.list) ||
+    (Array.isArray(data.activities) && data.activities) ||
+    (Array.isArray(data.draw_list) && data.draw_list) ||
+    (Array.isArray(data.records) && data.records) ||
+    (Array.isArray(data.items) && data.items) ||
+    (Array.isArray(json.data) && json.data) ||
+    [];
+  const list = rawList.filter((item): item is Record<string, unknown> => isRecordValue(item));
+  const total = toFiniteNumberValue(
+    data.total ??
+      data.total_count ??
+      data.count ??
+      (isRecordValue(data.page_info) ? data.page_info.total : undefined),
+  );
+  return { list, total };
+}
+
+export function extractLuckyBagList(json: unknown): Record<string, unknown>[] {
+  return extractLuckyBagListAndTotal(json).list;
+}
+
+function extractLuckyBagConditionText(raw: Record<string, unknown>): string {
+  if (typeof raw.condition === 'string' && raw.condition.trim()) {
+    return raw.condition.trim();
+  }
+  const taskMeta = isRecordValue(raw.task_meta_info) ? raw.task_meta_info : null;
+  const commentTask =
+    taskMeta && isRecordValue(taskMeta.comment_task_info) ? taskMeta.comment_task_info : null;
+  if (
+    commentTask &&
+    typeof commentTask.comment_info === 'string' &&
+    commentTask.comment_info.trim()
+  ) {
+    return commentTask.comment_info.trim();
+  }
+  for (const key of [
+    'condition_text',
+    'command',
+    'comment_content',
+    'task_desc',
+    'draw_condition',
+    'rule_desc',
+    'join_condition_text',
+  ]) {
+    const val = raw[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  if (Array.isArray(raw.conditions)) {
+    const joined = raw.conditions
+      .map((c) =>
+        typeof c === 'string'
+          ? c.trim()
+          : isRecordValue(c)
+            ? String(c.text ?? c.desc ?? c.name ?? '').trim()
+            : '',
+      )
+      .filter(Boolean)
+      .join(' / ');
+    if (joined) return joined;
+  }
+  if (isRecordValue(raw.condition)) {
+    const inner = String(
+      raw.condition.text ?? raw.condition.command ?? raw.condition.desc ?? '',
+    ).trim();
+    if (inner) return inner;
+  }
+  return '';
+}
+
+export function normalizeLuckyBagRawItem(
+  raw: Record<string, unknown>,
+  defaultStatus: 1 | 2 = 1,
+  nowMs: number = Date.now(),
+): LuckyBagActivityRaw | null {
+  const activityId = firstNonEmptyString(raw.activity_id, raw.id, raw.draw_id);
+  if (!activityId) return null;
+
+  const prizeInfo = isRecordValue(raw.prize_info) ? raw.prize_info : null;
+  const redpackPrizeInfo = isRecordValue(raw.redpack_prize_info) ? raw.redpack_prize_info : null;
+  const prizeObj = isRecordValue(raw.prize)
+    ? raw.prize
+    : isRecordValue(raw.award)
+      ? raw.award
+      : null;
+  const openTimeInfo = isRecordValue(raw.open_time_info) ? raw.open_time_info : null;
+
+  const prizeId = firstNonEmptyString(
+    prizeInfo?.prize_id,
+    redpackPrizeInfo?.prize_id,
+    raw.prize_id,
+    prizeObj?.prize_id,
+    prizeObj?.id,
+  );
+
+  const prizeName =
+    firstNonEmptyString(
+      prizeInfo?.prize_name,
+      redpackPrizeInfo?.redpack_name,
+      raw.prize_name,
+      raw.activity_name,
+      raw.award_name,
+      raw.name,
+      raw.title,
+      prizeObj?.name,
+      prizeObj?.title,
+    ) || '未知奖品';
+
+  const prizeImageUrl =
+    firstNonEmptyString(
+      prizeInfo?.img_url,
+      redpackPrizeInfo?.img_url,
+      raw.img_url,
+      raw.prize_image,
+      raw.prize_img,
+      raw.image_url,
+      raw.cover,
+      prizeObj?.image,
+      prizeObj?.img_url,
+      prizeObj?.cover,
+    ) || undefined;
+
+  const conditionText = extractLuckyBagConditionText(raw);
+  const startTimeMs = firstTimestampMs(raw.start_time, raw.begin_time, raw.start_ts);
+  const endTimeMs = firstTimestampMs(
+    raw.end_time,
+    openTimeInfo?.open_time,
+    raw.open_time,
+    raw.draw_time_ts,
+    raw.lottery_time,
+    raw.end_ts,
+  );
+
+  let drawDurationMin = firstPositiveNumber(raw.draw_duration_min, raw.duration_min);
+  if (drawDurationMin !== undefined) {
+    drawDurationMin = Math.max(0, Math.round(drawDurationMin));
+  } else {
+    const durSec = firstPositiveNumber(
+      openTimeInfo?.open_time_duration,
+      raw.draw_duration_sec,
+      raw.open_duration,
+      raw.lottery_duration,
+    );
+    if (durSec !== undefined) {
+      drawDurationMin = Math.max(1, Math.round(durSec / 60));
+    } else {
+      const genericDur = firstPositiveNumber(raw.draw_duration, raw.duration);
+      if (genericDur !== undefined) {
+        drawDurationMin =
+          genericDur >= 60 ? Math.max(1, Math.round(genericDur / 60)) : Math.round(genericDur);
+      } else if (startTimeMs && endTimeMs && endTimeMs > startTimeMs) {
+        drawDurationMin = Math.max(1, Math.round((endTimeMs - startTimeMs) / 60_000));
+      } else {
+        drawDurationMin = 0;
+      }
+    }
+  }
+
+  const drawTimeText =
+    firstNonEmptyString(raw.draw_time_text, raw.open_time_text, raw.draw_time) || undefined;
+
+  let prizeValueYuan: number;
+  const redpackAmountFen = firstPositiveNumber(redpackPrizeInfo?.redpack_amount);
+  const prizeInfoPriceFen = firstPositiveNumber(prizeInfo?.price);
+  if (redpackAmountFen !== undefined) {
+    prizeValueYuan = round2(redpackAmountFen / 100);
+  } else if (prizeInfoPriceFen !== undefined) {
+    prizeValueYuan = round2(prizeInfoPriceFen / 100);
+  } else {
+    const explicitYuan = toFiniteNumberValue(raw.prize_value_yuan ?? prizeObj?.value_yuan);
+    if (explicitYuan !== undefined) {
+      prizeValueYuan = round2(explicitYuan);
+    } else {
+      const fenVal = toFiniteNumberValue(
+        raw.prize_price_fen ?? raw.prize_amount_fen ?? raw.amount_fen ?? prizeObj?.price_fen,
+      );
+      if (fenVal !== undefined) {
+        prizeValueYuan = round2(fenVal / 100);
+      } else {
+        const rawVal = toFiniteNumberValue(
+          raw.prize_value ??
+            raw.prize_amount ??
+            raw.prize_price ??
+            raw.total_amount ??
+            prizeObj?.value ??
+            prizeObj?.price,
+        );
+        prizeValueYuan = rawVal !== undefined ? round2(rawVal) : 0;
+      }
+    }
+  }
+
+  const prizeCountRaw = firstPositiveNumber(
+    prizeInfo?.prize_num,
+    raw.limit_win_num,
+    raw.prize_count,
+    raw.award_count,
+    raw.stock_num,
+    raw.total_num,
+    prizeObj?.count,
+  );
+  const prizeCount = prizeCountRaw !== undefined ? Math.round(prizeCountRaw) : 1;
+
+  const actStatusRaw = toFiniteNumberValue(raw.act_status ?? raw.status);
+  const actStatus: LuckyBagActivityRaw['actStatus'] =
+    actStatusRaw === 1 || actStatusRaw === 2 ? actStatusRaw : defaultStatus;
+
+  let countdownSec = toFiniteNumberValue(
+    raw.countdown_sec ??
+      raw.left_seconds ??
+      raw.remain_seconds ??
+      raw.left_time ??
+      raw.remain_time,
+  );
+  if (countdownSec === undefined && endTimeMs !== undefined && actStatus === 2) {
+    countdownSec = Math.max(0, Math.ceil((endTimeMs - nowMs) / 1000));
+  } else if (countdownSec !== undefined) {
+    countdownSec = Math.max(0, Math.floor(countdownSec));
+  }
+
+  return {
+    activityId,
+    ...(prizeId ? { prizeId } : {}),
+    prizeName,
+    ...(prizeImageUrl ? { prizeImageUrl } : {}),
+    conditionText,
+    drawDurationMin,
+    ...(drawTimeText ? { drawTimeText } : {}),
+    prizeValueYuan,
+    prizeCount,
+    actStatus,
+    ...(countdownSec !== undefined ? { countdownSec } : {}),
+    ...(startTimeMs !== undefined ? { startTimeMs } : {}),
+    ...(endTimeMs !== undefined ? { endTimeMs } : {}),
+  };
+}
+
 export function getLuckyBagApiErrorMessage(json: unknown): string | null {
   if (!isRecordValue(json)) return '响应格式异常';
   for (const key of API_STATUS_KEYS) {
@@ -260,23 +552,6 @@ export function evaluateLuckyBagExecResponse(
   const cloneJsonSafe = cloneJsonValueSafe;
   const getApiErrorMessage = getLuckyBagApiErrorMessage;
 
-  function toFiniteNumber(raw: unknown): number | undefined {
-    if (typeof raw === 'number') return Number.isFinite(raw) ? raw : undefined;
-    if (typeof raw === 'string') {
-      const cleaned = raw.trim().replace(/[,¥￥%\s]/g, '');
-      if (!cleaned) return undefined;
-      const num = Number(cleaned);
-      return Number.isFinite(num) ? num : undefined;
-    }
-    return undefined;
-  }
-
-  function normalizeTimestampMs(raw: unknown): number | undefined {
-    const num = toFiniteNumber(raw);
-    if (num === undefined || num <= 0) return undefined;
-    return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
-  }
-
   function maybeRecordWriteTemplate(
     method: string,
     urlStr: string,
@@ -435,178 +710,6 @@ export function evaluateLuckyBagExecResponse(
     };
   }
 
-  function extractLuckyBagListAndTotal(json: unknown): {
-    list: Record<string, unknown>[];
-    total?: number;
-  } {
-    if (!isRecord(json)) return { list: [] };
-    const data = isRecord(json.data) ? json.data : json;
-    const rawList =
-      (Array.isArray(data.list) && data.list) ||
-      (Array.isArray(data.activities) && data.activities) ||
-      (Array.isArray(data.draw_list) && data.draw_list) ||
-      (Array.isArray(data.records) && data.records) ||
-      (Array.isArray(data.items) && data.items) ||
-      (Array.isArray(json.data) && json.data) ||
-      [];
-    const list = rawList.filter((item): item is Record<string, unknown> => isRecord(item));
-    const total = toFiniteNumber(
-      data.total ?? data.total_count ?? data.count ?? (isRecord(data.page_info) ? data.page_info.total : undefined),
-    );
-    return { list, total };
-  }
-
-  function extractConditionText(raw: Record<string, unknown>): string {
-    for (const key of [
-      'condition_text',
-      'command',
-      'comment_content',
-      'task_desc',
-      'draw_condition',
-      'rule_desc',
-      'join_condition_text',
-    ]) {
-      const val = raw[key];
-      if (typeof val === 'string' && val.trim()) return val.trim();
-    }
-    if (Array.isArray(raw.conditions)) {
-      const joined = raw.conditions
-        .map((c) => (typeof c === 'string' ? c.trim() : isRecord(c) ? String(c.text ?? c.desc ?? c.name ?? '').trim() : ''))
-        .filter(Boolean)
-        .join(' / ');
-      if (joined) return joined;
-    }
-    if (isRecord(raw.condition)) {
-      const inner = String(raw.condition.text ?? raw.condition.command ?? raw.condition.desc ?? '').trim();
-      if (inner) return inner;
-    }
-    return '';
-  }
-
-  function normalizeLuckyBagActivity(
-    raw: Record<string, unknown>,
-    defaultStatus: 1 | 2,
-    nowMs: number,
-  ): LuckyBagActivityRaw | null {
-    const activityId = String(raw.activity_id ?? raw.id ?? raw.draw_id ?? '').trim();
-    if (!activityId) return null;
-
-    const prizeObj = isRecord(raw.prize) ? raw.prize : isRecord(raw.award) ? raw.award : null;
-    const prizeName =
-      String(
-        raw.prize_name ??
-          raw.award_name ??
-          raw.name ??
-          raw.title ??
-          prizeObj?.name ??
-          prizeObj?.title ??
-          '',
-      ).trim() || '未知奖品';
-
-    const prizeImageRaw =
-      raw.prize_image ??
-      raw.prize_img ??
-      raw.image_url ??
-      raw.cover ??
-      prizeObj?.image ??
-      prizeObj?.img_url ??
-      prizeObj?.cover;
-    const prizeImageUrl =
-      typeof prizeImageRaw === 'string' && prizeImageRaw.trim() ? prizeImageRaw.trim() : undefined;
-
-    const conditionText = extractConditionText(raw);
-    const startTimeMs = normalizeTimestampMs(raw.start_time ?? raw.begin_time ?? raw.start_ts);
-    const endTimeMs = normalizeTimestampMs(
-      raw.end_time ?? raw.open_time ?? raw.draw_time_ts ?? raw.lottery_time ?? raw.end_ts,
-    );
-
-    let drawDurationMin = toFiniteNumber(raw.draw_duration_min ?? raw.duration_min);
-    if (drawDurationMin === undefined) {
-      const durSec = toFiniteNumber(raw.draw_duration_sec ?? raw.open_duration ?? raw.lottery_duration);
-      if (durSec !== undefined && durSec > 0) {
-        drawDurationMin = Math.max(1, Math.round(durSec / 60));
-      } else {
-        const genericDur = toFiniteNumber(raw.draw_duration ?? raw.duration);
-        if (genericDur !== undefined && genericDur > 0) {
-          drawDurationMin =
-            genericDur >= 60 ? Math.max(1, Math.round(genericDur / 60)) : Math.round(genericDur);
-        } else if (startTimeMs && endTimeMs && endTimeMs > startTimeMs) {
-          drawDurationMin = Math.max(1, Math.round((endTimeMs - startTimeMs) / 60_000));
-        } else {
-          drawDurationMin = 0;
-        }
-      }
-    } else {
-      drawDurationMin = Math.max(0, Math.round(drawDurationMin));
-    }
-
-    const drawTimeTextRaw = raw.draw_time_text ?? raw.open_time_text ?? raw.draw_time;
-    const drawTimeText =
-      typeof drawTimeTextRaw === 'string' && drawTimeTextRaw.trim()
-        ? drawTimeTextRaw.trim()
-        : undefined;
-
-    let prizeValueYuan = toFiniteNumber(raw.prize_value_yuan ?? prizeObj?.value_yuan);
-    if (prizeValueYuan === undefined) {
-      const fenVal = toFiniteNumber(
-        raw.prize_price_fen ?? raw.prize_amount_fen ?? raw.amount_fen ?? prizeObj?.price_fen,
-      );
-      if (fenVal !== undefined) {
-        prizeValueYuan = Number((fenVal / 100).toFixed(2));
-      } else {
-        const rawVal = toFiniteNumber(
-          raw.prize_value ??
-            raw.prize_amount ??
-            raw.prize_price ??
-            raw.total_amount ??
-            prizeObj?.value ??
-            prizeObj?.price,
-        );
-        prizeValueYuan = rawVal !== undefined ? Number(rawVal.toFixed(2)) : 0;
-      }
-    } else {
-      prizeValueYuan = Number(prizeValueYuan.toFixed(2));
-    }
-
-    const prizeCountRaw = toFiniteNumber(
-      raw.prize_count ?? raw.award_count ?? raw.stock_num ?? raw.total_num ?? prizeObj?.count,
-    );
-    const prizeCount =
-      prizeCountRaw !== undefined && prizeCountRaw > 0 ? Math.round(prizeCountRaw) : 1;
-
-    const actStatusRaw = toFiniteNumber(raw.act_status ?? raw.status);
-    const actStatus: LuckyBagActivityRaw['actStatus'] =
-      actStatusRaw === 1 || actStatusRaw === 2 ? actStatusRaw : defaultStatus;
-
-    let countdownSec = toFiniteNumber(
-      raw.countdown_sec ??
-        raw.left_seconds ??
-        raw.remain_seconds ??
-        raw.left_time ??
-        raw.remain_time,
-    );
-    if (countdownSec === undefined && endTimeMs !== undefined && actStatus === 2) {
-      countdownSec = Math.max(0, Math.ceil((endTimeMs - nowMs) / 1000));
-    } else if (countdownSec !== undefined) {
-      countdownSec = Math.max(0, Math.floor(countdownSec));
-    }
-
-    return {
-      activityId,
-      prizeName,
-      ...(prizeImageUrl ? { prizeImageUrl } : {}),
-      conditionText,
-      drawDurationMin,
-      ...(drawTimeText ? { drawTimeText } : {}),
-      prizeValueYuan,
-      prizeCount,
-      actStatus,
-      ...(countdownSec !== undefined ? { countdownSec } : {}),
-      ...(startTimeMs !== undefined ? { startTimeMs } : {}),
-      ...(endTimeMs !== undefined ? { endTimeMs } : {}),
-    };
-  }
-
   async function fetchDrawSearchPage(url: string): Promise<{
     ok: boolean;
     json?: unknown;
@@ -653,6 +756,7 @@ export function evaluateLuckyBagExecResponse(
     const nowMs = Date.now();
     const pending: LuckyBagActivityRaw[] = [];
     const seenPending = new Set<string>();
+    let fetchedRawCount = 0;
 
     for (let page = 1; page <= LUCKY_BAG_MAX_PAGES; page += 1) {
       const pendingUrl = `/api/buyin/marketing/draw/search?_bid=mcenter_buyin&_luckybag_bid=buyin_luckybag&from_platform=pc&page=${page}&size=${LUCKY_BAG_PAGE_SIZE}&activity_id=&act_status=1&prize_name=&act_type=100`;
@@ -662,9 +766,10 @@ export function evaluateLuckyBagExecResponse(
       }
       const { list, total } = extractLuckyBagListAndTotal(pageRes.json);
       if (list.length === 0) break;
+      fetchedRawCount += list.length;
 
       for (const raw of list) {
-        const normalized = normalizeLuckyBagActivity(raw, 1, nowMs);
+        const normalized = normalizeLuckyBagRawItem(raw, 1, nowMs);
         if (!normalized || seenPending.has(normalized.activityId)) continue;
         seenPending.add(normalized.activityId);
         pending.push(normalized);
@@ -674,7 +779,9 @@ export function evaluateLuckyBagExecResponse(
       if (
         pending.length >= LUCKY_BAG_MAX_PENDING ||
         list.length < LUCKY_BAG_PAGE_SIZE ||
-        (total !== undefined && total > 0 && page * LUCKY_BAG_PAGE_SIZE >= total)
+        (total !== undefined &&
+          total > 0 &&
+          (fetchedRawCount >= total || page * LUCKY_BAG_PAGE_SIZE >= total))
       ) {
         break;
       }
@@ -691,7 +798,7 @@ export function evaluateLuckyBagExecResponse(
     const running: LuckyBagActivityRaw[] = [];
     const seenRunning = new Set<string>();
     for (const raw of runningRawList) {
-      const normalized = normalizeLuckyBagActivity(raw, 2, nowMs);
+      const normalized = normalizeLuckyBagRawItem(raw, 2, nowMs);
       if (!normalized || seenRunning.has(normalized.activityId)) continue;
       seenRunning.add(normalized.activityId);
       running.push(normalized);

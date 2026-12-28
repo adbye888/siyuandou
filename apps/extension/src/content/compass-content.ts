@@ -8,6 +8,7 @@
   (window as unknown as Record<string, unknown>)[FLAG] = true;
 
   const BRIDGE_SOURCE = 'jjzl-compass-bridge';
+  const REQ_SOURCE = 'jjzl-compass-bridge-req';
   const DOM_SCRAPE_INTERVAL_MS = 10_000;
   const SUMMARY_ROW_RE = /^(?:合计|总计|汇总|总和|全部)$|合计|总计/;
 
@@ -65,6 +66,21 @@
         : undefined,
     );
   });
+
+  try {
+    chrome.runtime?.onMessage?.addListener((msg, _sender, sendResponse) => {
+      if (
+        msg &&
+        typeof msg === 'object' &&
+        (msg as { type?: string }).type === 'COMPASS_TRIGGER_REFRESH'
+      ) {
+        window.postMessage({ source: REQ_SOURCE, type: 'REFRESH_NOW' }, '*');
+        sendResponse({ ok: true });
+      }
+    });
+  } catch {
+    // Extension context may be invalidated during reload
+  }
 
   function scrapeTrafficChannelsFromDom(): Array<{
     id: string;

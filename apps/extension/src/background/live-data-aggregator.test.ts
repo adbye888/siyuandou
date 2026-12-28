@@ -1007,4 +1007,203 @@ describe('LiveDataAggregator', () => {
     expect(closedActiveResult?.roomId).toBe(activeRoom);
     expect(closedActiveResult?.sources.compassTabOpen).toBe(false);
   });
+
+  it('parses real Compass blend_trend_v3 long-format { date_time, point_name, vertical, horizontal } rows', () => {
+    const longFormatTrendRaw = {
+      st: 0,
+      msg: '',
+      data: {
+        trends: [
+          {
+            date_time: 1798430220,
+            display_name: '成交金额',
+            horizontal: '2026/12/28 11:57',
+            point_name: 'new_pay_amt',
+            vertical: 1680.5,
+          },
+          {
+            date_time: 1798430160,
+            display_name: '在线人数',
+            horizontal: '2026/12/28 11:56',
+            point_name: 'online_user_cnt',
+            vertical: 36,
+          },
+          {
+            date_time: 1798430160,
+            display_name: '成交金额',
+            horizontal: '2026/12/28 11:56',
+            point_name: 'new_pay_amt',
+            vertical: 0,
+          },
+          {
+            date_time: 1798430220,
+            display_name: '在线人数',
+            horizontal: '2026/12/28 11:57',
+            point_name: 'online_user_cnt',
+            vertical: 52.4,
+          },
+        ],
+      },
+    };
+
+    const points = aggregator.parseCompassTrendSeries(longFormatTrendRaw);
+    expect(points).toEqual([
+      {
+        ts: 1798430160 * 1000,
+        label: '11:56',
+        onlineUsers: 36,
+        newPayAmtYuan: 0,
+      },
+      {
+        ts: 1798430220 * 1000,
+        label: '11:57',
+        onlineUsers: 52,
+        newPayAmtYuan: 1680.5,
+      },
+    ]);
+  });
+
+  it('parses real Compass core_data index_names including current_cnt, follow_anchor_ucnt, watch_cnt_show_ratio, product_click_pay_ucnt_ratio, and stat_cost', () => {
+    const realCompassCore = {
+      st: 0,
+      data: {
+        pay_amt_all: 2560000,
+        core_data: [
+          { index_name: 'current_cnt', value: { unit: 'count', value: 64 } },
+          { index_name: 'follow_anchor_ucnt', value: { unit: 'count', value: 128 } },
+          { index_name: 'watch_cnt_show_ratio', value: { unit: 'ratio', value: 0.0875 } },
+          { index_name: 'product_click_pay_ucnt_ratio', value: { unit: 'ratio', value: 0.0317 } },
+          { index_name: 'stat_cost', value: { unit: 'price', value: 325480 } },
+          { index_name: 'pay_amt', value: { unit: 'price', value: 2180500 } },
+        ],
+      },
+    };
+
+    const parsed = aggregator.parseCompassCoreData(realCompassCore);
+    expect(parsed).toMatchObject({
+      gmv: 25600,
+      user_pay_amt: 21805,
+      online_users: 64,
+      new_fans: 128,
+      exposure_watch_rate: 8.75,
+      click_pay_rate: 3.17,
+      qc_cost: 3254.8,
+    });
+
+    // Unit-less stat_cost should also fall back to fen -> yuan
+    const fallbackCost = aggregator.parseCompassCoreData({
+      st: 0,
+      data: {
+        core_data: [{ index_name: 'stat_cost', value: 102500 }],
+      },
+    });
+    expect(fallbackCost.qc_cost).toBe(1025);
+  });
+
+  it('parses real Qianchuan settle 1h ROI/pay keys and live_show_count/live_watch_count/total_watch_to_product_click_rate funnel keys', () => {
+    const metricCardReal = {
+      code: 0,
+      data: {
+        StatsData: {
+          Totals: {
+            stat_cost_for_overall_roi2: { Value: 4120.5 },
+            total_prepay_and_pay_settle_realtime_overall_roi2_1h: { Value: 7.45 },
+            total_order_settle_amount_realtime_for_overall_roi2_1h: { Value: 30697.72 },
+            total_product_click_to_pay_rate_for_roi2: { Value: 4.18 },
+          },
+        },
+      },
+    };
+    const metricParsed = aggregator.parseQianchuanStatQuery('commonMetricCard', metricCardReal);
+    expect(metricParsed.metrics).toMatchObject({
+      qc_cost: 4120.5,
+      qc_roi_1h: 7.45,
+      qc_pay_amt_1h: 30697.72,
+      click_pay_rate: 4.18,
+    });
+
+    const funnelReal = {
+      code: 0,
+      data: {
+        StatsData: {
+          Totals: {
+            live_show_count_for_roi2: { Value: 48200 },
+            total_show_to_watch_rate_for_roi2: { Value: 9.15 },
+            live_watch_count_for_roi2: { Value: 4410 },
+            total_watch_to_product_click_rate_for_roi2: { Value: 18.2 },
+            total_product_click_to_pay_rate_for_roi2: { Value: 3.85 },
+            total_pay_order_count_realtime_for_roi2: { Value: 29 },
+          },
+        },
+      },
+    };
+    const funnelParsed = aggregator.parseQianchuanStatQuery('funnelModule', funnelReal);
+    expect(funnelParsed.funnel).toEqual({
+      exposureCount: 48200,
+      exposureWatchRatePct: 9.15,
+      watchCount: 4410,
+      productClickRatePct: 18.2,
+      clickPayRatePct: 3.85,
+      payOrderCount: 29,
+    });
+    expect(funnelParsed.metrics).toMatchObject({
+      exposure_watch_rate: 9.15,
+      click_pay_rate: 3.85,
+    });
+  });
+
+  it('tracks connected Compass and Qianchuan tabs per room via isTabConnectedForRoom and getConnectedCompassTabId', () => {
+    expect(aggregator.isTabConnectedForRoom('compass', ROOM_ID, 55)).toBe(false);
+    expect(aggregator.isTabConnectedForRoom('qianchuan', ROOM_ID, 77)).toBe(false);
+    expect(aggregator.getConnectedCompassTabId(ROOM_ID)).toBeUndefined();
+
+    // Direct Tier 2 Qianchuan ingest without a tabId must NOT treat a pre-existing tab as connected
+    aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: { code: 0, data: { StatsData: { Totals: { stat_cost_for_overall_roi2: { Value: 100 } } } } },
+    });
+    expect(aggregator.getSnapshot(ROOM_ID)?.sources.qianchuanConnected).toBe(true);
+    expect(aggregator.isTabConnectedForRoom('qianchuan', ROOM_ID, 77)).toBe(false);
+
+    // Compass tab bridge reports -> tracked for ROOM_ID + tab 55 only
+    aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'core_data',
+        roomId: ROOM_ID,
+        data: { st: 0, data: { pay_amt_all: 100000 } },
+      },
+      55,
+    );
+    expect(aggregator.isTabConnectedForRoom('compass', ROOM_ID, 55)).toBe(true);
+    expect(aggregator.isTabConnectedForRoom('compass', ROOM_ID, 56)).toBe(false);
+    expect(aggregator.isTabConnectedForRoom('compass', 'other_room', 55)).toBe(false);
+    expect(aggregator.isTabConnectedForRoom('qianchuan', ROOM_ID, 55)).toBe(false);
+    expect(aggregator.getConnectedCompassTabId(ROOM_ID)).toBe(55);
+
+    // Qianchuan tab bridge reports -> tracked for ROOM_ID + tab 77 only
+    aggregator.ingestQianchuanPayload(
+      ROOM_ID,
+      {
+        reqFrom: 'meta',
+        aavid: AAVID,
+        roomId: ROOM_ID,
+        data: null,
+      },
+      77,
+    );
+    expect(aggregator.isTabConnectedForRoom('qianchuan', ROOM_ID, 77)).toBe(true);
+    expect(aggregator.isTabConnectedForRoom('qianchuan', ROOM_ID, 78)).toBe(false);
+    expect(aggregator.isTabConnectedForRoom('compass', ROOM_ID, 77)).toBe(false);
+
+    // Closing tabs clears tracking cleanly
+    aggregator.handleTabClosed(55);
+    expect(aggregator.isTabConnectedForRoom('compass', ROOM_ID, 55)).toBe(false);
+    expect(aggregator.getConnectedCompassTabId(ROOM_ID)).toBeUndefined();
+
+    aggregator.handleTabClosed(77);
+    expect(aggregator.isTabConnectedForRoom('qianchuan', ROOM_ID, 77)).toBe(false);
+  });
 });

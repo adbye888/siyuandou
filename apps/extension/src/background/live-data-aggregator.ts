@@ -34,9 +34,11 @@ const COMPASS_METRIC_MAP: Record<string, LiveDataMetricKey> = {
   click_pay_ucnt_ratio: 'click_pay_rate',
   product_click_pay_ucnt_ratio: 'click_pay_rate',
   show_watch_ucnt_ratio: 'exposure_watch_rate',
+  watch_cnt_show_ratio: 'exposure_watch_rate',
   exposure_watch_ratio: 'exposure_watch_rate',
   avg_watch_duration: 'avg_watch_duration',
   live_follow_ucnt: 'new_fans',
+  follow_anchor_ucnt: 'new_fans',
   incr_fans_cnt: 'new_fans',
   new_fans_cnt: 'new_fans',
   pay_ucnt: 'pay_users',
@@ -44,6 +46,8 @@ const COMPASS_METRIC_MAP: Record<string, LiveDataMetricKey> = {
   live_gpm: 'gpm',
   live_online_ucnt: 'online_users',
   online_user_cnt: 'online_users',
+  current_cnt: 'online_users',
+  stat_cost: 'qc_cost',
 };
 
 const QC_ENTRANCE_NAME_FALLBACK: Record<string, string> = {
@@ -154,7 +158,12 @@ function convertCompassValue(metricKey: LiveDataMetricKey, raw: unknown): number
   }
 
   // Fallback by semantic metric when API omits explicit `unit`
-  if (metricKey === 'gmv' || metricKey === 'user_pay_amt' || metricKey === 'gpm') {
+  if (
+    metricKey === 'gmv' ||
+    metricKey === 'user_pay_amt' ||
+    metricKey === 'gpm' ||
+    metricKey === 'qc_cost'
+  ) {
     return round2(num / 100);
   }
   if (
@@ -176,6 +185,17 @@ function formatTrendLabel(tsMs: number): string {
   const hh = String(date.getHours()).padStart(2, '0');
   const mm = String(date.getMinutes()).padStart(2, '0');
   return `${hh}:${mm}`;
+}
+
+function extractTrendLabelFromHorizontal(horizontal: unknown, tsMs: number): string {
+  if (typeof horizontal === 'string') {
+    const match = horizontal.match(/\b(\d{1,2}:\d{2})(?::\d{2})?\b/);
+    if (match?.[1]) {
+      const [hh, mm] = match[1].split(':');
+      return `${hh.padStart(2, '0')}:${mm}`;
+    }
+  }
+  return formatTrendLabel(tsMs);
 }
 
 function normalizeTimestampMs(raw: unknown, fallbackMs: number): number {
@@ -571,6 +591,31 @@ export class LiveDataAggregator {
     return Boolean(state && state.compassChannelsSource === 'api' && state.compassChannels.length > 0);
   }
 
+  isTabConnectedForRoom(
+    target: 'compass' | 'qianchuan',
+    roomId: string,
+    tabId: number,
+  ): boolean {
+    const cleanRoomId = String(roomId || this.activeRoomId || '').trim();
+    if (!cleanRoomId || typeof tabId !== 'number') return false;
+    const state = this.rooms.get(cleanRoomId);
+    if (!state) return false;
+    if (target === 'compass') {
+      return Boolean(state.sources.compassTabOpen && state.compassTabId === tabId);
+    }
+    return Boolean(state.sources.qianchuanConnected && state.qianchuanTabId === tabId);
+  }
+
+  getConnectedCompassTabId(roomId?: string): number | undefined {
+    const cleanRoomId = String(roomId || this.activeRoomId || '').trim();
+    if (!cleanRoomId) return undefined;
+    const state = this.rooms.get(cleanRoomId);
+    if (!state || !state.sources.compassTabOpen || typeof state.compassTabId !== 'number') {
+      return undefined;
+    }
+    return state.compassTabId;
+  }
+
   private buildSnapshot(state: RoomAggregateState): LiveAggregatedScreenData {
     // Priority: Tier 3 Compass > Tier 2 Qianchuan > Tier 1 Live Control.
     // Qianchuan-specific keys (qc_*) are only emitted by Qianchuan parser so they remain preserved.
@@ -712,8 +757,64 @@ export class LiveDataAggregator {
     const points: LiveDataOnlinePoint[] = [];
 
     if (Array.isArray(trends)) {
-      // Shape A: array of point objects
-      if (trends.length > 0 && isRecord(trends[0]) && !Array.isArray(trends[0].values) && !Array.isArray(trends[0].data)) {
+      const isLongFormat = trends.some(
+        (entry) => isRecord(entry) && typeof entry.point_name === 'string' && 'vertical' in entry,
+      );
+
+      if (isLongFormat) {
+        // Long-format rows: { date_time, point_name, vertical, horizontal }
+        const grouped = new Map<
+          number,
+          { ts: number; label: string; onlineUsers?: number; newPayAmtYuan?: number }
+        >();
+        for (const entry of trends) {
+          if (!isRecord(entry) || typeof entry.point_name !== 'string' || !('vertical' in entry)) {
+            continue;
+          }
+          const pointName = entry.point_name.trim();
+          const vertical = toFiniteNumber(entry.vertical);
+          if (vertical === undefined) continue;
+          const rawTs = entry.date_time ?? entry.ts ?? entry.timestamp ?? entry.time;
+          const ts = normalizeTimestampMs(rawTs, 0);
+          if (ts <= 0) continue;
+
+          let bucket = grouped.get(ts);
+          if (!bucket) {
+            bucket = {
+              ts,
+              label: extractTrendLabelFromHorizontal(entry.horizontal, ts),
+            };
+            grouped.set(ts, bucket);
+          } else if (!bucket.label && typeof entry.horizontal === 'string') {
+            bucket.label = extractTrendLabelFromHorizontal(entry.horizontal, ts);
+          }
+
+          if (
+            pointName === 'online_user_cnt' ||
+            pointName === 'online_users' ||
+            pointName === 'live_online_ucnt'
+          ) {
+            bucket.onlineUsers = Math.round(vertical);
+          } else if (pointName === 'new_pay_amt') {
+            bucket.newPayAmtYuan = round2(vertical);
+          }
+        }
+        for (const bucket of grouped.values()) {
+          if (bucket.onlineUsers === undefined) continue;
+          points.push({
+            ts: bucket.ts,
+            label: bucket.label || formatTrendLabel(bucket.ts),
+            onlineUsers: bucket.onlineUsers,
+            ...(bucket.newPayAmtYuan !== undefined ? { newPayAmtYuan: bucket.newPayAmtYuan } : {}),
+          });
+        }
+      } else if (
+        // Shape A: array of point objects
+        trends.length > 0 &&
+        isRecord(trends[0]) &&
+        !Array.isArray(trends[0].values) &&
+        !Array.isArray(trends[0].data)
+      ) {
         trends.forEach((entry, idx) => {
           if (!isRecord(entry)) return;
           const onlineRaw = entry.online_user_cnt ?? entry.online_users ?? entry.live_online_ucnt;
@@ -1022,6 +1123,7 @@ export class LiveDataAggregator {
     if (normalizedReq === 'funnelModule' || normalizedReq === 'board_roi2_funnel_core') {
       const exposureCount = Math.round(
         extractQcNumber(totals, [
+          'live_show_count_for_roi2',
           'total_show_cnt_for_roi2',
           'total_live_show_cnt_for_roi2',
           'live_show_cnt_for_roi2',
@@ -1031,6 +1133,7 @@ export class LiveDataAggregator {
       );
       const watchCount = Math.round(
         extractQcNumber(totals, [
+          'live_watch_count_for_roi2',
           'live_watch_cnt_for_roi2',
           'total_live_watch_cnt_for_roi2',
           'live_watch_ucount_for_roi2',
@@ -1049,11 +1152,13 @@ export class LiveDataAggregator {
             ? round2((watchCount / exposureCount) * 100)
             : 0;
       const productClickRatePct = extractQcNumber(totals, [
+        'total_watch_to_product_click_rate_for_roi2',
         'live_watch_to_product_click_rate_for_roi2',
         'product_click_rate',
         'click_rate',
       ]);
       const clickPayRatePct = extractQcNumber(totals, [
+        'total_product_click_to_pay_rate_for_roi2',
         'live_product_click_to_pay_rate_for_roi2',
         'click_to_pay_rate_for_roi2',
         'click_pay_rate',
@@ -1102,12 +1207,17 @@ export class LiveDataAggregator {
       ['exposure_watch_rate', ['total_show_to_watch_rate_for_roi2'], 'round2'],
       [
         'click_pay_rate',
-        ['live_product_click_to_pay_rate_for_roi2', 'click_to_pay_rate_for_roi2'],
+        [
+          'total_product_click_to_pay_rate_for_roi2',
+          'live_product_click_to_pay_rate_for_roi2',
+          'click_to_pay_rate_for_roi2',
+        ],
         'round2',
       ],
       [
         'qc_roi_1h',
         [
+          'total_prepay_and_pay_settle_realtime_overall_roi2_1h',
           'total_prepay_and_pay_order_roi2_1h',
           'net_roi_1h',
           'overall_roi_1h',
@@ -1119,6 +1229,7 @@ export class LiveDataAggregator {
       [
         'qc_pay_amt_1h',
         [
+          'total_order_settle_amount_realtime_for_overall_roi2_1h',
           'total_prepay_and_pay_order_gmv_1h',
           'live_watch_pay_amt_1h',
           'total_pay_order_gmv_for_roi2_1h',

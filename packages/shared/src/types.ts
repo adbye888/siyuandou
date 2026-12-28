@@ -2494,6 +2494,7 @@ export interface LiveAggregatedScreenData {
 
 export interface LuckyBagActivityRaw {
   activityId: string;
+  prizeId?: string;
   prizeName: string;
   prizeImageUrl?: string;
   conditionText: string;

@@ -5517,6 +5517,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'REFRESH_LIVE_AGGREGATED_DATA') {
       const req = (payload || {}) as { roomId?: string; aavid?: string };
+      const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
+      const targetRoomId = String(
+        req.roomId ||
+          liveControlMeta?.roomId ||
+          liveMetricsCache?.roomId ||
+          liveDataAggregator.getActiveRoomId() ||
+          (await getRoomStatus()).roomId ||
+          '',
+      ).trim();
+      const compassTabId = liveDataAggregator.getConnectedCompassTabId(targetRoomId || undefined);
+      if (typeof compassTabId === 'number') {
+        void chrome.tabs
+          .sendMessage(compassTabId, { type: 'COMPASS_TRIGGER_REFRESH' })
+          .catch(() => undefined);
+      }
       const data = await refreshLiveDataTier2ForRoom(req.roomId, req.aavid);
       sendResponse({ ok: true, data });
       return;
@@ -5549,6 +5564,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const url = buildLiveDataScreenUrl(target, cleanRoomId, aavid || undefined);
       const expectedHost =
         target === 'compass' ? 'compass.jinritemai.com' : 'qianchuan.jinritemai.com';
+      const expectedPathPrefix = target === 'compass' ? '/screen/live/' : '/board-next';
       try {
         const existingTabs = await chrome.tabs.query({});
         const match = existingTabs.find((t) => {
@@ -5556,6 +5572,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           try {
             const parsed = new URL(t.url);
             if (parsed.hostname !== expectedHost) return false;
+            if (!parsed.pathname.startsWith(expectedPathPrefix)) return false;
             const tabRoomId =
               parsed.searchParams.get('live_room_id') || parsed.searchParams.get('room_id') || '';
             return tabRoomId === cleanRoomId;
@@ -5564,7 +5581,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
         });
         if (match && typeof match.id === 'number') {
-          sendResponse({ ok: true, tabId: match.id, reused: true, url: match.url || url });
+          const connected = liveDataAggregator.isTabConnectedForRoom(
+            target,
+            cleanRoomId,
+            match.id,
+          );
+          if (!connected) {
+            await chrome.tabs.reload(match.id);
+            sendResponse({
+              ok: true,
+              tabId: match.id,
+              reused: true,
+              reloaded: true,
+              url: match.url || url,
+            });
+            return;
+          }
+          if (target === 'compass') {
+            try {
+              await chrome.tabs.sendMessage(match.id, { type: 'COMPASS_TRIGGER_REFRESH' });
+            } catch {
+              // Ignore if content script is temporarily unavailable
+            }
+          }
+          sendResponse({
+            ok: true,
+            tabId: match.id,
+            reused: true,
+            reloaded: false,
+            url: match.url || url,
+          });
           return;
         }
         const created = await chrome.tabs.create({ url, active: false });

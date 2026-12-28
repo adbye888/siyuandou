@@ -173,7 +173,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       refreshing = true;
       try {
         const encodedRoom = encodeURIComponent(roomId);
-        const coreUrl = `/compass_api/shop/live/live_screen/core_data?room_id=${encodedRoom}&index_selected=pay_amt,watch_pay_ucnt_ratio,live_online_ucnt,avg_watch_duration,live_follow_ucnt,pay_ucnt,gpm&version=qc`;
+        const coreUrl = `/compass_api/shop/live/live_screen/core_data?room_id=${encodedRoom}&index_selected=pay_amt,watch_pay_ucnt_ratio,current_cnt,avg_watch_duration,follow_anchor_ucnt,pay_ucnt,gpm,watch_cnt_show_ratio,product_click_pay_ucnt_ratio,stat_cost&version=qc`;
         const trendUrl = `/compass_api/content_live/shop/live_screen/blend_trend_v3?date_type=16&room_id=${encodedRoom}&index_selected=online_user_cnt,new_pay_amt&vertical_order=anchor,warn,record,bless,product,ad&version=qc`;
         await Promise.allSettled([
           window.fetch(coreUrl, { credentials: 'include' }),
@@ -193,6 +193,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         void refreshSignedMetrics();
       }
     });
+
+    window.setTimeout(() => {
+      void refreshSignedMetrics();
+    }, 1500);
 
     window.setInterval(() => {
       void refreshSignedMetrics();
