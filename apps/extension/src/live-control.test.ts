@@ -1,9 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  fillLiveControlChatInput,
   fitLiveControlReplyText,
+  installLiveControlHumanInputTracker,
+  isHumanEditingLiveControlComment,
   isValidLiveControlTextareaMeta,
   LIVE_CONTROL_MAX_CHARS,
   mergeReplyPrefixWithText,
+  pinLatestOwnCommentInDom,
+  publishLiveControlComment,
+  recordHumanCommentInputActivity,
   stripLeadingMentionPrefix,
 } from './content/live-control-filler.js';
 import {
@@ -191,5 +197,523 @@ describe('live control observer & filler helpers', () => {
     expect(metrics?.uvValueYuan).toBe(9.29);
     expect(metrics?.newFansCount).toBe(52);
     expect(metrics?.avgWatchDurationSec).toBe(120);
+  });
+});
+
+interface FakeNode {
+  tagName: string;
+  id: string;
+  className: string;
+  textContent: string;
+  value: string;
+  type: string;
+  checked: boolean;
+  placeholder: string;
+  style: { outline: string; transition: string; display: string; visibility: string };
+  parentElement: FakeNode | null;
+  children: FakeNode[];
+  attrs: Record<string, string>;
+  dispatchedEvents: Array<{ type: string; key?: string; bubbles?: boolean; isTrusted?: boolean }>;
+  click: ReturnType<typeof vi.fn>;
+  focus: ReturnType<typeof vi.fn>;
+  setSelectionRange: ReturnType<typeof vi.fn>;
+  getAttribute: (name: string) => string | null;
+  contains: (other: unknown) => boolean;
+  closest: (sel: string) => FakeNode | null;
+  querySelector: (sel: string) => FakeNode | null;
+  querySelectorAll: (sel: string) => FakeNode[];
+  dispatchEvent: (ev: Event & { key?: string; isTrusted?: boolean }) => boolean;
+}
+
+function matchFakeSel(node: FakeNode, rawSel: string): boolean {
+  const s = rawSel.trim();
+  if (!s) return false;
+  const parts = s.split(/\s+/);
+  if (parts.length > 1) {
+    if (!matchFakeSel(node, parts[parts.length - 1])) return false;
+    let anc = node.parentElement;
+    let idx = parts.length - 2;
+    while (anc && idx >= 0) {
+      if (matchFakeSel(anc, parts[idx])) idx -= 1;
+      anc = anc.parentElement;
+    }
+    return idx < 0;
+  }
+
+  const cls = node.className || node.getAttribute('class') || '';
+  if (s === '#input-comment-block-id textarea') {
+    return node.tagName === 'TEXTAREA' && Boolean(node.closest('#input-comment-block-id'));
+  }
+  if (s === '#input-comment-block-id') return node.id === 'input-comment-block-id';
+  if (s === 'textarea') return node.tagName === 'TEXTAREA';
+  if (s === 'button') return node.tagName === 'BUTTON';
+  if (s === 'label') return node.tagName === 'LABEL';
+  if (s === 'input[type="checkbox"]') {
+    return node.tagName === 'INPUT' && node.type === 'checkbox';
+  }
+  if (s === '[role="button"]') return node.getAttribute('role') === 'button';
+
+  const attrContains = s.match(/^\[class\*="([^"]+)"\]$/);
+  if (attrContains) return cls.includes(attrContains[1]);
+  const titleContains = s.match(/^\[title\*="([^"]+)"\]$/);
+  if (titleContains) return (node.getAttribute('title') || '').includes(titleContains[1]);
+  const ariaContains = s.match(/^\[aria-label\*="([^"]+)"\]$/);
+  if (ariaContains) return (node.getAttribute('aria-label') || '').includes(ariaContains[1]);
+
+  return false;
+}
+
+function matchFakeSelList(node: FakeNode, selList: string): boolean {
+  return selList.split(',').some((part) => matchFakeSel(node, part));
+}
+
+function collectFakeDescendants(root: FakeNode): FakeNode[] {
+  const out: FakeNode[] = [];
+  const walk = (n: FakeNode) => {
+    for (const c of n.children) {
+      out.push(c);
+      walk(c);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+function makeFakeNode(
+  tagName: string,
+  opts: {
+    id?: string;
+    className?: string;
+    textContent?: string;
+    value?: string;
+    type?: string;
+    checked?: boolean;
+    placeholder?: string;
+    attrs?: Record<string, string>;
+    children?: FakeNode[];
+    onClick?: (self: FakeNode) => void;
+    onDispatch?: (self: FakeNode, ev: Event & { key?: string; isTrusted?: boolean }) => void;
+  } = {},
+): FakeNode {
+  const node: FakeNode = {
+    tagName: tagName.toUpperCase(),
+    id: opts.id || '',
+    className: opts.className || '',
+    textContent: opts.textContent || '',
+    value: opts.value || '',
+    type: opts.type || '',
+    checked: Boolean(opts.checked),
+    placeholder: opts.placeholder || '',
+    style: { outline: '', transition: '', display: '', visibility: '' },
+    parentElement: null,
+    children: [],
+    attrs: { ...(opts.attrs || {}) },
+    dispatchedEvents: [],
+    click: vi.fn(() => opts.onClick?.(node)),
+    focus: vi.fn(),
+    setSelectionRange: vi.fn(),
+    getAttribute: (name: string) => {
+      if (name === 'class') return node.className || null;
+      if (name === 'id') return node.id || null;
+      return node.attrs[name] ?? null;
+    },
+    contains: (other: unknown) => {
+      let cur = other as FakeNode | null;
+      while (cur) {
+        if (cur === node) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    },
+    closest: (sel: string) => {
+      let cur: FakeNode | null = node;
+      while (cur) {
+        if (matchFakeSelList(cur, sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelector: (sel: string) =>
+      collectFakeDescendants(node).find((d) => matchFakeSelList(d, sel)) || null,
+    querySelectorAll: (sel: string) =>
+      collectFakeDescendants(node).filter((d) => matchFakeSelList(d, sel)),
+    dispatchEvent: (ev: Event & { key?: string; isTrusted?: boolean }) => {
+      node.dispatchedEvents.push({
+        type: ev.type,
+        key: ev.key,
+        bubbles: ev.bubbles,
+        isTrusted: ev.isTrusted,
+      });
+      opts.onDispatch?.(node, ev);
+      return true;
+    },
+  };
+  for (const child of opts.children || []) {
+    child.parentElement = node;
+    node.children.push(child);
+  }
+  return node;
+}
+
+function makeFakeDoc(root: FakeNode, activeElement: FakeNode | null = null) {
+  const listeners = new Map<string, Array<(ev: unknown) => void>>();
+  const doc = {
+    activeElement,
+    setActiveElement: (el: FakeNode | null) => {
+      doc.activeElement = el;
+    },
+    querySelector: (sel: string) => root.querySelector(sel),
+    querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+    addEventListener: vi.fn((type: string, cb: (ev: unknown) => void) => {
+      const arr = listeners.get(type) || [];
+      arr.push(cb);
+      listeners.set(type, arr);
+    }),
+    removeEventListener: vi.fn((type: string, cb: (ev: unknown) => void) => {
+      const arr = listeners.get(type) || [];
+      listeners.set(
+        type,
+        arr.filter((item) => item !== cb),
+      );
+    }),
+    emit: (type: string, ev: unknown) => {
+      for (const cb of listeners.get(type) || []) {
+        cb(ev);
+      }
+    },
+  };
+  return doc as unknown as Document & {
+    setActiveElement: (el: FakeNode | null) => void;
+    emit: (type: string, ev: unknown) => void;
+  };
+}
+
+function buildLiveControlFixture(opts: {
+  taValue?: string;
+  blockClassName?: string;
+  replyBannerText?: string;
+  includePinCheckbox?: boolean;
+  pinChecked?: boolean;
+  publishDisabled?: boolean;
+  clearOnPublish?: boolean;
+  clearOnEnter?: boolean;
+  commentItems?: FakeNode[];
+} = {}) {
+  const actions: string[] = [];
+  let pinChecked = Boolean(opts.pinChecked);
+
+  const ta = makeFakeNode('textarea', {
+    value: opts.taValue || '',
+    placeholder: '回复观众或直接发评，enter一键发送',
+    onDispatch: (self, ev) => {
+      if (ev.type === 'keydown' && ev.key === 'Enter') {
+        actions.push('enter');
+        if (opts.clearOnEnter) {
+          self.value = '';
+        }
+      }
+    },
+  });
+
+  const pinCheckbox = opts.includePinCheckbox === false
+    ? null
+    : makeFakeNode('input', {
+        type: 'checkbox',
+        checked: pinChecked,
+      });
+
+  const pinLabel = pinCheckbox
+    ? makeFakeNode('label', {
+        textContent: '发布后置顶',
+        children: [pinCheckbox],
+        onClick: () => {
+          pinChecked = !pinChecked;
+          pinCheckbox.checked = pinChecked;
+          actions.push(pinChecked ? 'pin:check' : 'pin:uncheck');
+        },
+      })
+    : null;
+
+  const publishBtn = makeFakeNode('div', {
+    className: opts.publishDisabled ? 'inputSuffix-d44d4b isDisabled-123' : 'inputSuffix-d44d4b',
+    textContent: '发布',
+    onClick: () => {
+      actions.push('publish:click');
+      if (opts.clearOnPublish !== false) {
+        ta.value = '';
+      }
+    },
+  });
+
+  const replyBanner = opts.replyBannerText
+    ? makeFakeNode('div', {
+        className: 'replyCommentText-xyz',
+        textContent: opts.replyBannerText,
+      })
+    : null;
+
+  const block = makeFakeNode('div', {
+    id: 'input-comment-block-id',
+    className: opts.blockClassName || 'inputBlock-abc',
+    children: [
+      ta,
+      ...(pinLabel ? [pinLabel] : []),
+      ...(replyBanner ? [replyBanner] : []),
+      publishBtn,
+    ],
+  });
+
+  const commentList = makeFakeNode('div', {
+    className: 'commentList-xyz',
+    children: opts.commentItems || [],
+  });
+
+  const root = makeFakeNode('div', { children: [commentList, block] });
+  const doc = makeFakeDoc(root, null);
+
+  return { doc, root, block, ta, pinCheckbox, pinLabel, publishBtn, commentList, actions };
+}
+
+describe('publishLiveControlComment & human-collision guard', () => {
+  afterEach(() => {
+    recordHumanCommentInputActivity(0);
+    vi.restoreAllMocks();
+  });
+
+  it('defers without touching textarea when focused, non-empty, in replyMode, or within 4000ms of human input', async () => {
+    const now = 100_000;
+
+    // (a) focused
+    const fFocused = buildLiveControlFixture({ taValue: '' });
+    fFocused.doc.setActiveElement(fFocused.ta);
+    const rFocused = await publishLiveControlComment('自动评论', { doc: fFocused.doc, now });
+    expect(rFocused).toMatchObject({ ok: false, deferred: true, reason: 'human_active' });
+    expect(fFocused.ta.value).toBe('');
+    expect(fFocused.publishBtn.click).not.toHaveBeenCalled();
+
+    // (b) non-empty textarea
+    const fNonEmpty = buildLiveControlFixture({ taValue: '人工草稿' });
+    const rNonEmpty = await publishLiveControlComment('自动评论', { doc: fNonEmpty.doc, now });
+    expect(rNonEmpty).toMatchObject({ ok: false, deferred: true, reason: 'human_active' });
+    expect(fNonEmpty.ta.value).toBe('人工草稿');
+    expect(fNonEmpty.publishBtn.click).not.toHaveBeenCalled();
+
+    // (c) replyMode- class on #input-comment-block-id
+    const fReply = buildLiveControlFixture({
+      blockClassName: 'inputBlock-abc replyMode-999',
+      taValue: '',
+    });
+    const rReply = await publishLiveControlComment('自动评论', { doc: fReply.doc, now });
+    expect(rReply).toMatchObject({ ok: false, deferred: true, reason: 'human_active' });
+    expect(fReply.ta.value).toBe('');
+    expect(fReply.publishBtn.click).not.toHaveBeenCalled();
+
+    // (c2) replyCommentText banner visible
+    const fBanner = buildLiveControlFixture({ replyBannerText: '回复 @张三', taValue: '' });
+    const rBanner = await publishLiveControlComment('自动评论', { doc: fBanner.doc, now });
+    expect(rBanner).toMatchObject({ ok: false, deferred: true, reason: 'human_active' });
+    expect(fBanner.ta.value).toBe('');
+
+    // (d) recent human input within 4000ms
+    const fRecent = buildLiveControlFixture({ taValue: '' });
+    recordHumanCommentInputActivity(now - 1_000);
+    const rRecent = await publishLiveControlComment('自动评论', { doc: fRecent.doc, now });
+    expect(rRecent).toMatchObject({ ok: false, deferred: true, reason: 'human_active' });
+    expect(fRecent.ta.value).toBe('');
+    expect(fRecent.publishBtn.click).not.toHaveBeenCalled();
+
+    // After 4000ms elapsed, no longer busy
+    expect(isHumanEditingLiveControlComment(fRecent.doc, now + 3_000, 4_000)).toEqual({
+      busy: false,
+    });
+  });
+
+  it('tracks only trusted keyboard/input/compositionstart events inside #input-comment-block-id', () => {
+    const f = buildLiveControlFixture();
+    const outside = makeFakeNode('input', { type: 'text' });
+    const cleanup = installLiveControlHumanInputTracker(f.doc);
+
+    // Untrusted event ignored
+    f.doc.emit('keydown', { isTrusted: false, target: f.ta });
+    expect(isHumanEditingLiveControlComment(f.doc, Date.now(), 4_000).busy).toBe(false);
+
+    // Trusted event outside comment block ignored
+    f.doc.emit('input', { isTrusted: true, target: outside });
+    expect(isHumanEditingLiveControlComment(f.doc, Date.now(), 4_000).busy).toBe(false);
+
+    // Trusted event inside comment block recorded
+    f.doc.emit('compositionstart', { isTrusted: true, target: f.ta });
+    expect(isHumanEditingLiveControlComment(f.doc, Date.now(), 4_000)).toEqual({
+      busy: true,
+      reason: 'recent_human_input',
+    });
+
+    cleanup();
+    expect(f.doc.removeEventListener).toHaveBeenCalledTimes(3);
+  });
+
+  it('checks 发布后置顶 for pinned item and explicitly unchecks it for next non-pinned item before clicking publish', async () => {
+    const f = buildLiveControlFixture({
+      includePinCheckbox: true,
+      pinChecked: false,
+      clearOnPublish: true,
+    });
+    const sleep = async () => {};
+
+    // Item #1 with pinAfterPublish: true
+    const r1 = await publishLiveControlComment('一号置顶评论', {
+      pinAfterPublish: true,
+      doc: f.doc,
+      now: 10_000,
+      sleep,
+    });
+    expect(r1).toMatchObject({ ok: true, pinned: true });
+    expect(f.pinCheckbox?.checked).toBe(true);
+    expect(f.actions).toEqual(['pin:check', 'publish:click']);
+
+    // Item #2 with pinAfterPublish: false -> MUST uncheck before clicking publish
+    f.actions.length = 0;
+    const r2 = await publishLiveControlComment('二号普通评论', {
+      pinAfterPublish: false,
+      doc: f.doc,
+      now: 20_000,
+      sleep,
+    });
+    expect(r2).toMatchObject({ ok: true, pinned: false });
+    expect(f.pinCheckbox?.checked).toBe(false);
+    expect(f.actions).toEqual(['pin:uncheck', 'publish:click']);
+  });
+
+  it('falls back to Enter keydown when publish button is disabled or slow to clear, and reports failure when textarea never clears', async () => {
+    const sleep = async () => {};
+
+    const fDisabled = buildLiveControlFixture({
+      publishDisabled: true,
+      clearOnEnter: true,
+    });
+    const rDisabled = await publishLiveControlComment('回车发送测试', {
+      doc: fDisabled.doc,
+      now: 10_000,
+      sleep,
+      clearTimeoutMs: 50,
+      clearPollMs: 10,
+      enterFallbackMs: 20,
+    });
+    expect(rDisabled.ok).toBe(true);
+    expect(fDisabled.publishBtn.click).not.toHaveBeenCalled();
+    expect(fDisabled.actions).toContain('enter');
+
+    const fStuck = buildLiveControlFixture({
+      clearOnPublish: false,
+      clearOnEnter: false,
+    });
+    const rStuck = await publishLiveControlComment('卡住测试', {
+      doc: fStuck.doc,
+      now: 10_000,
+      sleep,
+      clearTimeoutMs: 50,
+      clearPollMs: 10,
+      enterFallbackMs: 20,
+    });
+    expect(rStuck.ok).toBe(false);
+    expect(rStuck.reason).toBe('send_not_confirmed');
+    expect(fStuck.actions).toEqual(['publish:click', 'enter']);
+  });
+
+  it('falls back to pinLatestOwnCommentInDom when 发布后置顶 checkbox is absent, ignoring buyer messages and 取消置顶 buttons', async () => {
+    const buyerPinBtn = makeFakeNode('button', { textContent: '置顶' });
+    const buyerRow = makeFakeNode('div', {
+      className: 'commentItem-buyer',
+      children: [
+        makeFakeNode('span', { className: 'tag-1', textContent: '已加购' }),
+        makeFakeNode('span', { className: 'description-1', textContent: '欢迎来我直播间' }),
+        buyerPinBtn,
+      ],
+    });
+
+    const cancelPinBtn = makeFakeNode('button', { textContent: '取消置顶' });
+    const ownPinBtn = makeFakeNode('button', { textContent: '置顶' });
+    const ownRow = makeFakeNode('div', {
+      className: 'commentItem-own',
+      children: [
+        makeFakeNode('span', { className: 'tag-1', textContent: '主播' }),
+        makeFakeNode('span', { className: 'description-1', textContent: '欢迎来我直播间' }),
+        cancelPinBtn,
+        ownPinBtn,
+      ],
+    });
+
+    const f = buildLiveControlFixture({
+      includePinCheckbox: false,
+      clearOnPublish: true,
+      commentItems: [ownRow, buyerRow],
+    });
+
+    const res = await publishLiveControlComment('欢迎来我直播间', {
+      pinAfterPublish: true,
+      doc: f.doc,
+      now: 10_000,
+      hoverDelayMs: 0,
+      pinPollTimeoutMs: 50,
+      pinPollIntervalMs: 10,
+      sleep: async () => {},
+    });
+
+    expect(res).toMatchObject({ ok: true, pinned: true });
+    expect(ownRow.dispatchedEvents.some((e) => e.type === 'mouseenter')).toBe(true);
+    expect(ownPinBtn.click).toHaveBeenCalledTimes(1);
+    expect(cancelPinBtn.click).not.toHaveBeenCalled();
+    expect(buyerPinBtn.click).not.toHaveBeenCalled();
+
+    // Direct helper returns false when no matching own comment exists
+    const missed = await pinLatestOwnCommentInDom('不存在的话术', f.doc, {
+      hoverDelayMs: 0,
+      pollTimeoutMs: 20,
+      pollIntervalMs: 10,
+      sleep: async () => {},
+    });
+    expect(missed).toBe(false);
+  });
+
+  it('enforces 50-char limit in publishLiveControlComment and preserves fill-only behavior on fillLiveControlChatInput', async () => {
+    const f = buildLiveControlFixture({ clearOnPublish: true });
+    const longText = '这是一段超过五十个字的长评论内容，用来测试自动发评是否会严格按照抖音五十个字上限进行安全精简不会整段回弹报错';
+    const captured: string[] = [];
+    const origSet = Object.getOwnPropertyDescriptor(f.ta, 'value');
+    let curVal = f.ta.value;
+    Object.defineProperty(f.ta, 'value', {
+      configurable: true,
+      get: () => curVal,
+      set: (v: string) => {
+        curVal = v;
+        if (v) captured.push(v);
+      },
+    });
+    expect(origSet).toBeDefined();
+
+    const pubRes = await publishLiveControlComment(longText, {
+      doc: f.doc,
+      now: 10_000,
+      sleep: async () => {},
+    });
+    expect(pubRes.ok).toBe(true);
+    expect(captured[0].length).toBeLessThanOrEqual(LIVE_CONTROL_MAX_CHARS);
+
+    // Ensure fillLiveControlChatInput remains strictly fill-only
+    const fFill = buildLiveControlFixture({ clearOnPublish: true });
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    Object.defineProperty(globalThis, 'document', { value: fFill.doc, configurable: true });
+    Object.defineProperty(globalThis, 'window', { value: { setTimeout: globalThis.setTimeout }, configurable: true });
+    try {
+      const fillRes = await fillLiveControlChatInput('手动确认发送测试');
+      expect(fillRes.ok).toBe(true);
+      expect(fFill.ta.value).toBe('手动确认发送测试');
+      expect(fFill.publishBtn.click).not.toHaveBeenCalled();
+      expect(fFill.actions).toEqual([]);
+    } finally {
+      Object.defineProperty(globalThis, 'document', { value: prevDoc, configurable: true });
+      Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
+    }
   });
 });

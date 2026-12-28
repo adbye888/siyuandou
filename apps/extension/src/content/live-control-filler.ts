@@ -137,7 +137,10 @@ export function findLiveControlTextarea(doc: Document = document): HTMLTextAreaE
 
 function setReactTextareaValue(ta: HTMLTextAreaElement, nextValue: string): boolean {
   const prevVal = ta.value;
-  const descriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+  const descriptor =
+    typeof HTMLTextAreaElement !== 'undefined'
+      ? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
+      : undefined;
   if (descriptor?.set) {
     descriptor.set.call(ta, nextValue);
   } else {
@@ -392,5 +395,411 @@ export async function fillLiveControlChatInput(
     textLength: chosen.text.length,
     targetClicked,
     repliedToAuthor: repliedToAuthor || undefined,
+  };
+}
+
+export const HUMAN_INPUT_IDLE_WINDOW_MS = 4000;
+
+let lastHumanCommentActivityAt = 0;
+
+/**
+ * 记录中控台评论输入框最近一次真实人工输入时间戳（传 0 可重置）。
+ */
+export function recordHumanCommentInputActivity(ts: number = Date.now()): void {
+  lastHumanCommentActivityAt = typeof ts === 'number' && Number.isFinite(ts) ? ts : Date.now();
+}
+
+function isEventInsideCommentBlock(ev: Event, doc: Document): boolean {
+  const target = ev.target as (Node & { closest?: (sel: string) => Element | null }) | null;
+  if (!target) return false;
+  if (typeof target.closest === 'function' && target.closest('#input-comment-block-id')) {
+    return true;
+  }
+  const block = doc.querySelector('#input-comment-block-id');
+  return Boolean(block && typeof block.contains === 'function' && block.contains(target));
+}
+
+/**
+ * 监听中控台评论区内的真实人工键盘/输入/中文组词事件，用于自动发评避让。
+ */
+export function installLiveControlHumanInputTracker(doc: Document = document): () => void {
+  const onHumanEvent = (ev: Event) => {
+    if (!ev.isTrusted) return;
+    if (!isEventInsideCommentBlock(ev, doc)) return;
+    recordHumanCommentInputActivity(Date.now());
+  };
+
+  const eventTypes = ['keydown', 'input', 'compositionstart'] as const;
+  for (const type of eventTypes) {
+    doc.addEventListener(type, onHumanEvent, true);
+  }
+  return () => {
+    for (const type of eventTypes) {
+      doc.removeEventListener(type, onHumanEvent, true);
+    }
+  };
+}
+
+function getElementClassName(el: Element | null): string {
+  if (!el) return '';
+  if (typeof el.className === 'string' && el.className) return el.className;
+  if (typeof el.getAttribute === 'function') return el.getAttribute('class') || '';
+  return '';
+}
+
+const HUMAN_BUSY_MESSAGES: Record<string, string> = {
+  textarea_focused: '检测到操作员正在聚焦评论输入框，已避让延迟重试',
+  textarea_non_empty: '检测到评论输入框已有人工草稿内容，已避让延迟重试',
+  reply_mode: '检测到中控台正处于 @回复 观众模式，已避让延迟重试',
+  recent_human_input: '检测到 4 秒内有人工输入活动，已避让延迟重试',
+};
+
+/**
+ * 判断操作员当前是否正在中控台手动输入或回复买家，命中任一条件即避让。
+ */
+export function isHumanEditingLiveControlComment(
+  doc: Document = document,
+  now: number = Date.now(),
+  idleWindowMs = HUMAN_INPUT_IDLE_WINDOW_MS,
+): { busy: boolean; reason?: string } {
+  const ta = findLiveControlTextarea(doc);
+  if (ta && doc.activeElement === ta) {
+    return { busy: true, reason: 'textarea_focused' };
+  }
+  if (ta && String(ta.value || '').trim().length > 0) {
+    return { busy: true, reason: 'textarea_non_empty' };
+  }
+
+  const block = doc.querySelector('#input-comment-block-id');
+  const replyBanner = (
+    block?.querySelector('[class*="replyCommentText-"]')?.textContent ||
+    doc.querySelector('[class*="replyCommentText-"]')?.textContent ||
+    ''
+  ).trim();
+  if (getElementClassName(block).includes('replyMode-') || replyBanner.length > 0) {
+    return { busy: true, reason: 'reply_mode' };
+  }
+
+  const elapsed = now - lastHumanCommentActivityAt;
+  if (lastHumanCommentActivityAt > 0 && elapsed >= 0 && elapsed < idleWindowMs) {
+    return { busy: true, reason: 'recent_human_input' };
+  }
+
+  return { busy: false };
+}
+
+function defaultSleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+}
+
+function dispatchHoverEvent(el: Element, type: 'mouseenter' | 'mouseover'): void {
+  let ev: Event;
+  try {
+    ev =
+      typeof MouseEvent === 'function'
+        ? new MouseEvent(type, { bubbles: true })
+        : new Event(type, { bubbles: true });
+  } catch {
+    ev = new Event(type, { bubbles: true });
+  }
+  el.dispatchEvent(ev);
+}
+
+function dispatchEnterKey(ta: HTMLTextAreaElement): void {
+  const keyProps = {
+    key: 'Enter',
+    code: 'Enter',
+    keyCode: 13,
+    which: 13,
+  };
+  const eventInit = { bubbles: true, cancelable: true };
+  let ev: Event;
+  try {
+    ev =
+      typeof KeyboardEvent === 'function'
+        ? new KeyboardEvent('keydown', { ...keyProps, ...eventInit })
+        : Object.assign(new Event('keydown', eventInit), keyProps);
+  } catch {
+    ev = Object.assign(new Event('keydown', eventInit), keyProps);
+  }
+  ta.dispatchEvent(ev);
+}
+
+function isOwnAnchorCommentRow(row: Element): boolean {
+  const tags = [...row.querySelectorAll('[class*="tag-"], [class*="tagItem-"]')];
+  const tagTexts = tags
+    .map((t) => (t.textContent || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim())
+    .filter(Boolean);
+
+  if (tagTexts.some((t) => t === '主播' || t === '自动回复')) {
+    return true;
+  }
+  if (tagTexts.length > 0) {
+    return false;
+  }
+
+  const nickEl = row.querySelector('[class*="nickname-"]');
+  const nickText = (nickEl?.textContent || '').replace(/[:：\s]+$/g, '').trim();
+  return nickText === '我' || nickText === '主播' || nickText.endsWith('主播');
+}
+
+function findRowPinButton(row: Element): HTMLElement | null {
+  const candidates = [
+    ...row.querySelectorAll<HTMLElement>(
+      'button, [role="button"], [class*="operationWrapper-"] [class*="iconWrapper-"], [title*="置顶"], [aria-label*="置顶"]',
+    ),
+  ];
+  for (const el of candidates) {
+    const text = (el.textContent || '').replace(/\s+/g, '').trim();
+    const title = (el.getAttribute('title') || '').trim();
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (text.includes('取消置顶') || title.includes('取消置顶') || aria.includes('取消置顶')) {
+      continue;
+    }
+    if (text === '置顶' || title.includes('置顶') || aria.includes('置顶')) {
+      return el;
+    }
+  }
+  return null;
+}
+
+export interface PinLatestOwnCommentOptions {
+  hoverDelayMs?: number;
+  pollTimeoutMs?: number;
+  pollIntervalMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * 兜底置顶：在评论列表中匹配最新一条主播/自身发出的目标评论，悬停后点击其“置顶”按钮。
+ */
+export async function pinLatestOwnCommentInDom(
+  expectedText: string,
+  doc: Document = document,
+  options?: PinLatestOwnCommentOptions,
+): Promise<boolean> {
+  const normExpected = String(expectedText || '').replace(/\s+/g, ' ').trim();
+  if (!normExpected) return false;
+
+  const sleep = options?.sleep ?? defaultSleepMs;
+  const hoverDelayMs = options?.hoverDelayMs ?? 80;
+  const pollTimeoutMs = options?.pollTimeoutMs ?? 1500;
+  const pollIntervalMs = Math.max(1, options?.pollIntervalMs ?? 150);
+
+  const tryPinOnce = async (): Promise<boolean> => {
+    const container =
+      doc.querySelector('[class*="commentList-"]') ||
+      doc.querySelector('[class*="commentListViewport-"]');
+    if (!container) return false;
+
+    const rows = [...container.querySelectorAll<HTMLElement>('[class*="commentItem-"]')];
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      if (!isOwnAnchorCommentRow(row)) continue;
+      const descText = (
+        row.querySelector('[class*="description-"]')?.textContent ||
+        row.textContent ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!descText.includes(normExpected)) continue;
+
+      dispatchHoverEvent(row, 'mouseenter');
+      dispatchHoverEvent(row, 'mouseover');
+      if (hoverDelayMs > 0) {
+        await sleep(hoverDelayMs);
+      }
+
+      const pinBtn = findRowPinButton(row);
+      if (pinBtn) {
+        pinBtn.click();
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (await tryPinOnce()) return true;
+
+  const startMs = Date.now();
+  let elapsed = 0;
+  while (Math.max(elapsed, Date.now() - startMs) < pollTimeoutMs) {
+    await sleep(pollIntervalMs);
+    elapsed += pollIntervalMs;
+    if (await tryPinOnce()) return true;
+  }
+  return false;
+}
+
+export interface PublishLiveControlCommentOptions {
+  pinAfterPublish?: boolean;
+  deferIfHumanActive?: boolean;
+  doc?: Document;
+  now?: number;
+  idleWindowMs?: number;
+  clearTimeoutMs?: number;
+  clearPollMs?: number;
+  enterFallbackMs?: number;
+  hoverDelayMs?: number;
+  pinPollTimeoutMs?: number;
+  pinPollIntervalMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface PublishLiveControlCommentResult {
+  ok: boolean;
+  deferred?: boolean;
+  pinned?: boolean;
+  reason?: string;
+  message: string;
+}
+
+/**
+ * 商家中控台显式自动发评函数（与人工确认填词 `fillLiveControlChatInput` 严格隔离）。
+ * 执行顺序：人工避让校验 → 50 字适配写入 → 显式设置“发布后置顶”状态 → 点击发布/回车兜底 → 校验清空 → 悬停置顶兜底。
+ */
+export async function publishLiveControlComment(
+  rawText: string,
+  options?: PublishLiveControlCommentOptions,
+): Promise<PublishLiveControlCommentResult> {
+  const doc = options?.doc ?? document;
+  const cleanedReply = String(rawText || '').replace(/\r?\n/g, ' ').trim();
+  if (!cleanedReply) {
+    return { ok: false, reason: 'empty_text', message: '发送内容为空' };
+  }
+
+  if (options?.deferIfHumanActive !== false) {
+    const guard = isHumanEditingLiveControlComment(
+      doc,
+      options?.now ?? Date.now(),
+      options?.idleWindowMs ?? HUMAN_INPUT_IDLE_WINDOW_MS,
+    );
+    if (guard.busy) {
+      return {
+        ok: false,
+        deferred: true,
+        reason: 'human_active',
+        message: (guard.reason && HUMAN_BUSY_MESSAGES[guard.reason]) || '检测到人工操作中，已避让延迟重试',
+      };
+    }
+  }
+
+  const ta = findLiveControlTextarea(doc);
+  if (!ta) {
+    return {
+      ok: false,
+      reason: 'textarea_not_found',
+      message: '未定位到中控台“回复观众或直接发评”输入框',
+    };
+  }
+
+  let chosen = fitLiveControlReplyText('', cleanedReply, LIVE_CONTROL_MAX_CHARS);
+  if (!chosen.text) {
+    return { ok: false, reason: 'empty_text', message: '适配后发送内容为空' };
+  }
+
+  let writeOk = setReactTextareaValue(ta, chosen.text);
+  if ((!writeOk || stripLeadingMentionPrefix(ta.value).length === 0) && chosen.text.length > 40) {
+    for (const limit of [46, 42]) {
+      chosen = fitLiveControlReplyText('', cleanedReply, limit);
+      writeOk = setReactTextareaValue(ta, chosen.text);
+      if (writeOk && stripLeadingMentionPrefix(ta.value).length > 0) break;
+    }
+  }
+  if (!writeOk || stripLeadingMentionPrefix(ta.value).length === 0) {
+    return {
+      ok: false,
+      reason: 'write_failed',
+      message: '中控台输入框写入被页面拦截（可能超过字数上限）',
+    };
+  }
+
+  const wantPin = Boolean(options?.pinAfterPublish);
+  const pinCheckboxMatched = setLiveControlPinAfterPublish(wantPin, doc);
+
+  const suffixCandidates = [
+    ...doc.querySelectorAll<HTMLElement>('#input-comment-block-id [class*="inputSuffix-"]'),
+  ];
+  const publishBtn = suffixCandidates.find((el) => {
+    const label = (el.textContent || '').replace(/\s+/g, '').trim();
+    return label === '发布' && !getElementClassName(el).includes('isDisabled-');
+  });
+
+  let clickedPublish = false;
+  let enterDispatched = false;
+  if (publishBtn) {
+    publishBtn.click();
+    clickedPublish = true;
+  } else {
+    dispatchEnterKey(ta);
+    enterDispatched = true;
+  }
+
+  const isCleared = () => {
+    const current = findLiveControlTextarea(doc) || ta;
+    return String(current.value || '').trim().length === 0;
+  };
+
+  let cleared = isCleared();
+  if (!cleared) {
+    const sleep = options?.sleep ?? defaultSleepMs;
+    const clearTimeoutMs = options?.clearTimeoutMs ?? 1500;
+    const clearPollMs = Math.max(1, options?.clearPollMs ?? 100);
+    const enterFallbackMs = options?.enterFallbackMs ?? 400;
+    const startMs = Date.now();
+    let elapsed = 0;
+
+    while (Math.max(elapsed, Date.now() - startMs) < clearTimeoutMs) {
+      await sleep(clearPollMs);
+      elapsed += clearPollMs;
+      if (isCleared()) {
+        cleared = true;
+        break;
+      }
+      if (
+        clickedPublish &&
+        !enterDispatched &&
+        Math.max(elapsed, Date.now() - startMs) >= enterFallbackMs
+      ) {
+        dispatchEnterKey(findLiveControlTextarea(doc) || ta);
+        enterDispatched = true;
+      }
+    }
+    if (!cleared && isCleared()) {
+      cleared = true;
+    }
+  }
+
+  if (!cleared) {
+    return {
+      ok: false,
+      reason: 'send_not_confirmed',
+      message: '点击发布后输入框未清空，未确认发送成功',
+    };
+  }
+
+  let pinned = wantPin && pinCheckboxMatched;
+  if (wantPin && !pinCheckboxMatched) {
+    pinned = await pinLatestOwnCommentInDom(chosen.text, doc, {
+      hoverDelayMs: options?.hoverDelayMs,
+      pollTimeoutMs: options?.pinPollTimeoutMs,
+      pollIntervalMs: options?.pinPollIntervalMs,
+      sleep: options?.sleep,
+    });
+  }
+
+  if (wantPin && !pinned) {
+    return {
+      ok: true,
+      pinned: false,
+      message: '评论已发布，但未定位到置顶入口',
+    };
+  }
+
+  return {
+    ok: true,
+    pinned,
+    message: pinned ? '评论已发布并置顶' : '评论已发布',
   };
 }
