@@ -1908,49 +1908,52 @@ function SidePanelApp() {
   };
 
   const handleDispatchLiveAutoCmd = async (cmd: LiveAutoCommand) => {
-    try {
-      const res = await sendMessage<{
-        ok?: boolean;
-        snapshot?: LiveAutoUiSnapshot;
-        error?: string;
-      }>('LIVE_AUTO_CMD', cmd);
-      if (res?.snapshot) {
-        setLiveAutoSnap(res.snapshot);
-      }
-      if (res?.ok === false) {
-        if (cmd.type === 'update_session_overrides') {
-          try {
-            await mergeLocalRuntimeForActiveStore((existing) => ({
-              ...existing,
-              sessionOverrides: {
-                ...existing.sessionOverrides,
-                ...cmd.patch,
-              },
-            }));
-          } catch {
-            notify('保存本机现场选项失败', true);
-          }
-          return;
+    let res:
+      | {
+          ok?: boolean;
+          snapshot?: LiveAutoUiSnapshot;
+          error?: string;
         }
-        notify(res.error || '中控自动化指令执行失败', true);
+      | undefined;
+    try {
+      res = await sendMessage<typeof res>('LIVE_AUTO_CMD', cmd);
+    } catch {
+      res = undefined;
+    }
+    if (res?.snapshot) {
+      setLiveAutoSnap(res.snapshot);
+    }
+    if (!res?.ok) {
+      if (cmd.type === 'update_session_overrides') {
+        try {
+          await mergeLocalRuntimeForActiveStore((existing) => ({
+            ...existing,
+            sessionOverrides: {
+              ...existing.sessionOverrides,
+              ...cmd.patch,
+            },
+          }));
+        } catch {
+          notify('保存本机现场选项失败', true);
+        }
         return;
       }
-      if (cmd.type === 'toggle_module') {
-        const labelMap: Record<LiveAutoModuleKey, string> = {
-          autoComment: '自动发评',
-          explainCarousel: '自动讲解',
-          autoLuckyBag: '自动发福袋',
-        };
-        notify(`${labelMap[cmd.module]}已${cmd.running ? '开启' : '暂停'}`);
-      } else if (cmd.type === 'restart_carousel') {
-        notify('已重置轮播游标并重新开始');
-      } else if (cmd.type === 'resume_carousel_now') {
-        notify('已请求立即恢复自动讲解轮播');
-      } else if (cmd.type === 'abort_batch_copy_lucky_bags') {
-        notify('已发送中止批量复制指令');
-      }
-    } catch {
-      notify('中控自动化通道暂未就绪', true);
+      notify(res?.error || '中控自动化通道暂未就绪', true);
+      return;
+    }
+    if (cmd.type === 'toggle_module') {
+      const labelMap: Record<LiveAutoModuleKey, string> = {
+        autoComment: '自动发评',
+        explainCarousel: '自动讲解',
+        autoLuckyBag: '自动发福袋',
+      };
+      notify(`${labelMap[cmd.module]}已${cmd.running ? '开启' : '暂停'}`);
+    } else if (cmd.type === 'restart_carousel') {
+      notify('已重置轮播游标并重新开始');
+    } else if (cmd.type === 'resume_carousel_now') {
+      notify('已请求立即恢复自动讲解轮播');
+    } else if (cmd.type === 'abort_batch_copy_lucky_bags') {
+      notify('已发送中止批量复制指令');
     }
   };
 
@@ -1995,39 +1998,50 @@ function SidePanelApp() {
 
   const handleSaveLocalCommentGroups = async (groups: AutoCommentGroup[] | null) => {
     const baseCloudVersion = stateRef.current.cloudConfig?.appliedConfigVersion ?? 0;
-    try {
-      await mergeLocalRuntimeForActiveStore((existing) => {
-        if (groups === null) {
-          const { localCommentGroupsOverride: _removed, ...rest } = existing;
-          return rest;
-        }
-        return {
-          ...existing,
-          localCommentGroupsOverride: {
-            baseCloudVersion,
-            groups,
-          },
-        };
-      });
-
-      try {
-        const res = await sendMessage<{
+    let res:
+      | {
           ok?: boolean;
           snapshot?: LiveAutoUiSnapshot;
-        }>('LIVE_AUTO_CMD', {
-          type: 'update_local_comment_groups',
-          groups,
-          baseCloudVersion,
-        } satisfies LiveAutoCommand);
-        if (res?.snapshot) setLiveAutoSnap(res.snapshot);
-      } catch {
-        // storage.onChanged will sync whenever live_control tab connects
-      }
-
-      notify(groups === null ? '已恢复云端默认发评话术组' : '已保存本机临时发评话术组');
+          error?: string;
+        }
+      | undefined;
+    try {
+      res = await sendMessage<typeof res>('LIVE_AUTO_CMD', {
+        type: 'update_local_comment_groups',
+        groups,
+        baseCloudVersion,
+      } satisfies LiveAutoCommand);
     } catch {
-      notify('保存本机发评话术组失败', true);
+      res = undefined;
     }
+
+    if (res?.snapshot) {
+      setLiveAutoSnap(res.snapshot);
+    }
+
+    if (!res?.ok) {
+      // Offline / live_control tab not connected: fall back to single local write on Side Panel chain
+      try {
+        await mergeLocalRuntimeForActiveStore((existing) => {
+          if (groups === null) {
+            const { localCommentGroupsOverride: _removed, ...rest } = existing;
+            return rest;
+          }
+          return {
+            ...existing,
+            localCommentGroupsOverride: {
+              baseCloudVersion,
+              groups,
+            },
+          };
+        });
+      } catch {
+        notify('保存本机发评话术组失败', true);
+        return;
+      }
+    }
+
+    notify(groups === null ? '已恢复云端默认发评话术组' : '已保存本机临时发评话术组');
   };
 
   const handleOpenCloudAdminAutomation = () => {

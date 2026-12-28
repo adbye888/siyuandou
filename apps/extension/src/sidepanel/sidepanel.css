@@ -2934,6 +2934,10 @@ body {
   margin: 0;
 }
 
+.zkb-subtabs.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .zkb-order-chips {
   display: flex;
   flex-wrap: wrap;

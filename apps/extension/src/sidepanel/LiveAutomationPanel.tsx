@@ -40,6 +40,7 @@ type ModuleStatusCode =
 const COMMENT_MAX_CHARS = 50;
 
 function clampInt(raw: string | number, min: number, max: number, fallback: number): number {
+  if (typeof raw === 'string' && raw.trim() === '') return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.round(n)));
@@ -1671,7 +1672,7 @@ export function LiveAutomationPanel({
                 </div>
 
                 {/* Selection mode switcher */}
-                <div className="zkb-subtabs compact" role="tablist" aria-label="轮播选品方式">
+                <div className="zkb-subtabs compact cols-2" role="tablist" aria-label="轮播选品方式">
                   <button
                     type="button"
                     role="tab"
@@ -1906,7 +1907,7 @@ export function LiveAutomationPanel({
             )}
 
             {/* Sub-tabs: 福袋列表 / 批量复制记录 */}
-            <div className="zkb-subtabs compact" role="tablist" aria-label="福袋视图切换">
+            <div className="zkb-subtabs compact cols-2" role="tablist" aria-label="福袋视图切换">
               <button
                 type="button"
                 role="tab"
