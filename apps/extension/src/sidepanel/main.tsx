@@ -66,6 +66,7 @@ import {
   type FillResult,
   type KnowledgeDocItem,
   type LiveAggregatedScreenData,
+  type LiveAutoCommand,
   type LiveAutoUiSnapshot,
   type LiveAutomationLocalRuntime,
   type LiveConsoleMetricsSnapshot,
@@ -1881,11 +1882,12 @@ function SidePanelApp() {
       autoLuckyBag: '自动发福袋',
     };
     try {
+      const cmd: LiveAutoCommand = { type: 'toggle_module', module: mod, running: next };
       const res = await sendMessage<{
         ok?: boolean;
         snapshot?: LiveAutoUiSnapshot;
         error?: string;
-      }>('LIVE_AUTO_CMD', { action: 'toggle_module', module: mod, running: next });
+      }>('LIVE_AUTO_CMD', cmd);
       if (res?.snapshot) {
         setLiveAutoSnap(res.snapshot);
         notify(`${labelMap[mod]}已${next ? '开启' : '暂停'}`);

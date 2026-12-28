@@ -349,10 +349,10 @@ export function LiveDataPanel({
     onUpdateDataPanelConfig({ secondaryMetrics: nextSlots });
   };
 
-  const toggleChannelExpand = (channelId: string) => {
+  const toggleChannelExpand = (channelKey: string, defaultExpanded: boolean) => {
     setExpandedChannels((prev) => ({
       ...prev,
-      [channelId]: !(prev[channelId] ?? false),
+      [channelKey]: !(prev[channelKey] ?? defaultExpanded),
     }));
   };
 
@@ -635,14 +635,19 @@ export function LiveDataPanel({
                   const color =
                     ch.color || FALLBACK_CHANNEL_COLORS[idx % FALLBACK_CHANNEL_COLORS.length];
                   const hasChildren = Boolean(ch.children && ch.children.length > 0);
-                  const isExpanded =
-                    expandedChannels[ch.id] ?? isLiveRecommendChannel(ch);
+                  const channelKey = ch.id || ch.name;
+                  const defaultExpanded = isLiveRecommendChannel(ch);
+                  const isExpanded = expandedChannels[channelKey] ?? defaultExpanded;
 
                   return (
-                    <React.Fragment key={ch.id || `${ch.name}-${idx}`}>
+                    <React.Fragment key={channelKey || `${idx}`}>
                       <div
                         className={`zkb-traffic-row ${hasChildren ? 'expandable' : ''}`}
-                        onClick={hasChildren ? () => toggleChannelExpand(ch.id) : undefined}
+                        onClick={
+                          hasChildren
+                            ? () => toggleChannelExpand(channelKey, defaultExpanded)
+                            : undefined
+                        }
                         role={hasChildren ? 'button' : undefined}
                         tabIndex={hasChildren ? 0 : undefined}
                         onKeyDown={
@@ -650,7 +655,7 @@ export function LiveDataPanel({
                             ? (e) => {
                                 if (e.key === 'Enter' || e.key === ' ') {
                                   e.preventDefault();
-                                  toggleChannelExpand(ch.id);
+                                  toggleChannelExpand(channelKey, defaultExpanded);
                                 }
                               }
                             : undefined
