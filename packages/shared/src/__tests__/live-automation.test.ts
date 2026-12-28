@@ -55,6 +55,8 @@ describe('live automation schema & normalization', () => {
   it('clamps bounds, enforces 6 secondary metrics, strips empty comment lines, and deduplicates 1-based autoPinIndices', () => {
     const defaults = createDefaultLiveAutomationConfig();
     expect(defaults.dataPanel.secondaryMetrics).toHaveLength(6);
+    expect(defaults.dataPanel.autoRefreshEnabled).toBe(true);
+    expect(defaults.dataPanel.refreshIntervalSec).toBe(30);
     expect(defaults.autoComment.intervalSec).toBe(60);
     expect(defaults.autoComment.cycleIntervalSec).toBe(60);
     expect(defaults.explainCarousel.intervalSec).toBe(10);
@@ -111,6 +113,7 @@ describe('live automation schema & normalization', () => {
       },
     });
 
+    expect(normalized.dataPanel.autoRefreshEnabled).toBe(true);
     expect(normalized.dataPanel.refreshIntervalSec).toBe(3);
     expect(normalized.dataPanel.qianchuanAavid).toBe('1737597317264398');
     expect(normalized.dataPanel.secondaryMetrics).toHaveLength(6);
@@ -138,7 +141,8 @@ describe('live automation schema & normalization', () => {
         primaryMetric: 'gmv',
         secondaryMetrics: ['gmv', 'gpm', 'new_fans', 'pay_users', 'qc_cost', 'qc_roi_1h', 'qc_order_cost'],
         defaultDetailTab: 'qianchuan',
-        refreshIntervalSec: 99,
+        autoRefreshEnabled: false,
+        refreshIntervalSec: 999,
       },
       autoComment: {
         persistent: false,
@@ -171,7 +175,18 @@ describe('live automation schema & normalization', () => {
         maxConcurrent: 0,
       },
     });
-    expect(upperClamped.dataPanel.refreshIntervalSec).toBe(30);
+    expect(upperClamped.dataPanel.autoRefreshEnabled).toBe(false);
+    expect(upperClamped.dataPanel.refreshIntervalSec).toBe(120);
+    expect(
+      normalizeLiveAutomationConfig({
+        dataPanel: {
+          primaryMetric: 'gmv',
+          secondaryMetrics: ['gmv'],
+          defaultDetailTab: 'traffic',
+          refreshIntervalSec: 60,
+        },
+      }).dataPanel.refreshIntervalSec,
+    ).toBe(60);
     expect(upperClamped.dataPanel.secondaryMetrics).toHaveLength(6);
     expect(upperClamped.autoComment.intervalSec).toBe(600);
     expect(upperClamped.autoComment.cycleIntervalSec).toBe(5);

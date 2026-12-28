@@ -10,6 +10,7 @@ import {
 import {
   LIVE_DATA_DNR_RULE_COMPASS_ID,
   LIVE_DATA_DNR_RULE_QIANCHUAN_ID,
+  QC_META_STORAGE_KEY,
   QC_STAT_TEMPLATES_STORAGE_KEY,
   LiveDataAggregator,
   buildLiveDataScreenUrl,
@@ -1205,5 +1206,342 @@ describe('LiveDataAggregator', () => {
 
     aggregator.handleTabClosed(77);
     expect(aggregator.isTabConnectedForRoom('qianchuan', ROOM_ID, 77)).toBe(false);
+  });
+
+  it('parses live-verified funnelModule keys (total_product_click_to_pay_rate_realtime_for_roi2 & total_pay_order_count_for_roi2) and init board_room_detail', () => {
+    const funnelLive = {
+      status_code: 0,
+      data: {
+        StatsData: {
+          Totals: {
+            live_show_count_for_roi2: { Value: 125000 },
+            total_show_to_watch_rate_for_roi2: { Value: 7.25 },
+            live_watch_count_for_roi2: { Value: 9062 },
+            total_watch_to_product_click_rate_for_roi2: { Value: 14.8 },
+            total_product_click_to_pay_rate_realtime_for_roi2: { Value: 5.42 },
+            total_pay_order_count_for_roi2: { Value: 73 },
+          },
+        },
+      },
+    };
+    const parsedFunnel = aggregator.parseQianchuanStatQuery('funnelModule', funnelLive);
+    expect(parsedFunnel.funnel).toEqual({
+      exposureCount: 125000,
+      exposureWatchRatePct: 7.25,
+      watchCount: 9062,
+      productClickRatePct: 14.8,
+      clickPayRatePct: 5.42,
+      payOrderCount: 73,
+    });
+    expect(parsedFunnel.metrics).toMatchObject({
+      exposure_watch_rate: 7.25,
+      click_pay_rate: 5.42,
+    });
+
+    const initLive = {
+      status_code: 0,
+      data: {
+        StatsData: {
+          Rows: [
+            {
+              Dimensions: {
+                room_status: { Value: '2', ValueStr: '直播中' },
+                room_with_anchor_id: { Value: '2309439268861085', ValueStr: '2309439268861085' },
+                room_with_anchor_name: { Value: '测试主播间', ValueStr: '测试主播间' },
+              },
+              Metrics: { stat_cost: { Value: 100 } },
+            },
+          ],
+        },
+      },
+    };
+    const parsedInit = aggregator.parseQianchuanStatQuery('init', initLive);
+    expect(parsedInit.anchorId).toBe('2309439268861085');
+    expect(parsedInit.liveStatus).toBe('直播中');
+  });
+
+  it('uses built-in Qianchuan templates without pre-captured qcTemplates, resolves anchor_id via init once, and gracefully handles init failure', async () => {
+    const ANCHOR_ID = '2309439268861085';
+    const seenPosts: Array<{ reqFrom: string; body: Record<string, unknown> }> = [];
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('live_base_info')) {
+        return new Response(JSON.stringify({ st: 0, data: { live_status: 2 } }), { status: 200 });
+      }
+      if (url.includes('blend_trend_v3')) {
+        return new Response(JSON.stringify({ st: 0, data: { trends: [] } }), { status: 200 });
+      }
+      const parsedUrl = new URL(url);
+      const reqFrom = parsedUrl.searchParams.get('reqFrom') || '';
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      seenPosts.push({ reqFrom, body });
+
+      if (reqFrom === 'init') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Rows: [
+                  {
+                    Dimensions: {
+                      room_status: { Value: '2', ValueStr: '直播中' },
+                      room_with_anchor_id: { Value: ANCHOR_ID, ValueStr: ANCHOR_ID },
+                    },
+                    Metrics: { stat_cost: { Value: 0 } },
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (reqFrom === 'commonMetricCard') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Totals: {
+                  stat_cost_for_overall_roi2: { Value: 1520.4 },
+                  total_prepay_and_pay_settle_realtime_overall_roi2_1h: { Value: 5.88 },
+                  total_order_settle_amount_realtime_for_overall_roi2_1h: { Value: 8939.95 },
+                  total_cost_per_pay_order_realtime_for_roi2: { Value: 126.7 },
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (reqFrom === 'sourceChannel') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Rows: [
+                  {
+                    Dimensions: {
+                      combined_first_compass_entrance_code: { Value: '1', ValueStr: '直播推荐' },
+                    },
+                    Metrics: {
+                      total_live_watch_cnt_for_roi2: { Value: 1000 },
+                      total_live_pay_amt_for_roi2: { Value: 12000 },
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (reqFrom === 'funnelModule') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Totals: {
+                  live_show_count_for_roi2: { Value: 50000 },
+                  total_show_to_watch_rate_for_roi2: { Value: 8.5 },
+                  live_watch_count_for_roi2: { Value: 4250 },
+                  total_watch_to_product_click_rate_for_roi2: { Value: 16.0 },
+                  total_product_click_to_pay_rate_realtime_for_roi2: { Value: 4.5 },
+                  total_pay_order_count_for_roi2: { Value: 31 },
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ status_code: 0, data: {} }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const first = await aggregator.refreshDirectTier2(ROOM_ID, AAVID, mockFetch);
+    expect(first).not.toBeNull();
+    expect(first?.lastError).toBeUndefined();
+    expect(first?.metrics.qc_cost).toBe(1520.4);
+    expect(first?.metrics.qc_roi_1h).toBe(5.88);
+    expect(first?.metrics.qc_pay_amt_1h).toBe(8939.95);
+    expect(first?.channelSource).toBe('qianchuan_primary');
+    expect(first?.trafficChannels).toHaveLength(1);
+    expect(first?.qianchuanFunnel).toMatchObject({
+      exposureCount: 50000,
+      watchCount: 4250,
+      clickPayRatePct: 4.5,
+      payOrderCount: 31,
+      costYuan: 1520.4,
+      roi1h: 5.88,
+    });
+
+    // Verify init ran first and downstream built-in templates received anchor_id + exact funnel keys
+    expect(seenPosts[0].reqFrom).toBe('init');
+    expect(seenPosts[0].body.DataSetKey).toBe('board_room_detail');
+    const funnelPost = seenPosts.find((p) => p.reqFrom === 'funnelModule');
+    expect(funnelPost?.body.DataSetKey).toBe('board_roi2_funnel_core');
+    expect(funnelPost?.body.Metrics).toContain('total_product_click_to_pay_rate_realtime_for_roi2');
+    expect(funnelPost?.body.Metrics).toContain('total_pay_order_count_for_roi2');
+    const funnelConds = (funnelPost?.body.Filters as { Conditions: Array<{ Field: string; Values: string[] }> }).Conditions;
+    expect(funnelConds).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ Field: 'advertiser_id', Values: [AAVID] }),
+        expect.objectContaining({ Field: 'room_id', Values: [ROOM_ID] }),
+        expect.objectContaining({ Field: 'anchor_id', Values: [ANCHOR_ID] }),
+      ]),
+    );
+
+    // Second call must reuse cached anchor_id and NOT call init again
+    seenPosts.length = 0;
+    await aggregator.refreshDirectTier2(ROOM_ID, AAVID, mockFetch);
+    expect(seenPosts.map((p) => p.reqFrom)).not.toContain('init');
+    expect(seenPosts.map((p) => p.reqFrom).sort()).toEqual([
+      'commonMetricCard',
+      'funnelModule',
+      'sourceChannel',
+    ]);
+
+    // If init fails on a brand-new room, downstream built-in queries still run gracefully
+    const freshAgg = new LiveDataAggregator();
+    const initFailsFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('reqFrom=init')) {
+        return new Response('Internal Server Error', { status: 500 });
+      }
+      return mockFetch(input, init);
+    }) as unknown as typeof fetch;
+
+    const degraded = await freshAgg.refreshDirectTier2('8888888888888888888', AAVID, initFailsFetch);
+    expect(degraded?.metrics.qc_cost).toBe(1520.4);
+    expect(degraded?.qianchuanFunnel?.payOrderCount).toBe(31);
+  });
+
+  it('persists and reuses setDetectedQianchuanAavid and anchorIdByRoom across aggregator instances, and substitutes anchor_id for cross-room templates', async () => {
+    const ANCHOR_A = '2309439268861085';
+    const ROOM_B = '7724153917747099999';
+    const ANCHOR_B = '9900112233445566';
+    const store = new Map<string, unknown>();
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: store.get(key) })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(obj)) store.set(k, v);
+          }),
+        },
+      },
+    };
+
+    try {
+      const agg1 = new LiveDataAggregator();
+      agg1.setDetectedQianchuanAavid(AAVID);
+      agg1.ingestQianchuanPayload(
+        ROOM_ID,
+        {
+          reqFrom: 'commonMetricCard',
+          aavid: AAVID,
+          roomId: ROOM_ID,
+          requestBody: {
+            DataSetKey: 'board_roi2_overview_conf_next',
+            Filters: {
+              ConditionRelationshipType: 1,
+              Conditions: [
+                { Field: 'advertiser_id', Operator: 7, Values: [AAVID] },
+                { Field: 'room_id', Operator: 7, Values: [ROOM_ID] },
+                { Field: 'anchor_id', Operator: 7, Values: [ANCHOR_A] },
+              ],
+            },
+          },
+          data: {
+            status_code: 0,
+            data: { StatsData: { Totals: { stat_cost_for_overall_roi2: { Value: 500 } } } },
+          },
+        },
+        10,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const savedMeta = store.get(QC_META_STORAGE_KEY) as {
+        detectedQianchuanAavid?: string;
+        anchorIdByRoom?: Record<string, string>;
+      };
+      expect(savedMeta?.detectedQianchuanAavid).toBe(AAVID);
+      expect(savedMeta?.anchorIdByRoom?.[ROOM_ID]).toBe(ANCHOR_A);
+
+      // Fresh instance hydrates both aavid and anchorIdByRoom without explicit aavid param
+      const agg2 = new LiveDataAggregator();
+      const seenUrls: string[] = [];
+      const seenBodies: Record<string, Record<string, unknown>> = {};
+      const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.includes('live_base_info')) {
+          return new Response(JSON.stringify({ st: 0, data: { live_status: 2 } }), { status: 200 });
+        }
+        if (url.includes('blend_trend_v3')) {
+          return new Response(JSON.stringify({ st: 0, data: { trends: [] } }), { status: 200 });
+        }
+        const reqFrom = new URL(url).searchParams.get('reqFrom') || '';
+        if (init?.body) {
+          seenBodies[reqFrom] = JSON.parse(String(init.body)) as Record<string, unknown>;
+        }
+        if (reqFrom === 'init') {
+          return new Response(
+            JSON.stringify({
+              status_code: 0,
+              data: {
+                StatsData: {
+                  Rows: [
+                    {
+                      Dimensions: {
+                        room_with_anchor_id: { Value: ANCHOR_B },
+                        room_status: { Value: '2', ValueStr: '直播中' },
+                      },
+                    },
+                  ],
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: { StatsData: { Totals: { stat_cost_for_overall_roi2: { Value: 888 } } } },
+          }),
+          { status: 200 },
+        );
+      }) as unknown as typeof fetch;
+
+      const snapA = await agg2.refreshDirectTier2(ROOM_ID, undefined, fetcher);
+      expect(snapA?.metrics.qc_cost).toBe(888);
+      expect(agg2.getDetectedQianchuanInfo().aavid).toBe(AAVID);
+      expect(seenUrls.some((u) => u.includes('reqFrom=init'))).toBe(false);
+      expect(seenUrls.some((u) => u.includes(`aavid=${AAVID}`))).toBe(true);
+
+      // Cross-room call on ROOM_B resolves ANCHOR_B via init and substitutes anchor_id into captured template
+      seenUrls.length = 0;
+      await agg2.refreshDirectTier2(ROOM_B, undefined, fetcher);
+      expect(seenUrls.some((u) => u.includes('reqFrom=init'))).toBe(true);
+      const cardConds = (
+        seenBodies.commonMetricCard?.Filters as {
+          Conditions: Array<{ Field: string; Values: string[] }>;
+        }
+      )?.Conditions;
+      expect(cardConds).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ Field: 'room_id', Values: [ROOM_B] }),
+          expect.objectContaining({ Field: 'anchor_id', Values: [ANCHOR_B] }),
+        ]),
+      );
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
   });
 });

@@ -17,11 +17,13 @@ import {
 } from '@douyin-assistant/shared';
 
 export const QC_STAT_TEMPLATES_STORAGE_KEY = 'jjzl_qc_stat_templates_v1';
+export const QC_META_STORAGE_KEY = 'jjzl_qc_meta_v1';
 export const LIVE_AUTOMATION_RUNTIME_STORAGE_KEY = 'jjzl_live_automation_runtime_v1';
 export const LIVE_DATA_DNR_RULE_COMPASS_ID = 2001;
 export const LIVE_DATA_DNR_RULE_QIANCHUAN_ID = 2002;
 
 const MAX_TREND_POINTS = 240;
+const MAX_CACHED_ANCHOR_ROOMS = 50;
 const QC_DIRECT_REQ_FROMS = ['commonMetricCard', 'sourceChannel', 'funnelModule'] as const;
 const CHANNEL_COLORS = ['#7c5cff', '#3b82f6', '#10b981', '#f59e0b', '#ec4899', '#06b6d4', '#8b5cf6'];
 
@@ -273,6 +275,164 @@ function extractQcString(obj: Record<string, unknown>, keys: string[]): string |
   return undefined;
 }
 
+function extractQcId(obj: Record<string, unknown>, keys: string[]): string | undefined {
+  for (const key of keys) {
+    if (!(key in obj)) continue;
+    const raw = obj[key];
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+    if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+    if (isRecord(raw)) {
+      for (const field of ['Value', 'value', 'ValueStr', 'value_str']) {
+        const inner = raw[field];
+        if (typeof inner === 'string' && inner.trim()) return inner.trim();
+        if (typeof inner === 'number' && Number.isFinite(inner)) return String(inner);
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractAnchorIdFromBody(body: unknown): string | undefined {
+  if (!isRecord(body)) return undefined;
+  if (typeof body.anchor_id === 'string' && body.anchor_id.trim()) {
+    return body.anchor_id.trim();
+  }
+  if (typeof body.anchor_id === 'number' && Number.isFinite(body.anchor_id)) {
+    return String(body.anchor_id);
+  }
+  const filters = isRecord(body.Filters) ? body.Filters : undefined;
+  const conditions = Array.isArray(filters?.Conditions) ? filters.Conditions : [];
+  for (const cond of conditions) {
+    if (!isRecord(cond)) continue;
+    const field = typeof cond.Field === 'string' ? cond.Field.trim() : '';
+    if (!/^(?:anchor_id|room_with_anchor_id)$/i.test(field)) continue;
+    if (Array.isArray(cond.Values) && cond.Values[0] !== undefined && cond.Values[0] !== null) {
+      const val = String(cond.Values[0]).trim();
+      if (val && val !== '0' && val !== '-1') return val;
+    }
+  }
+  return undefined;
+}
+
+function formatLocalYmd(date: Date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function buildDefaultQianchuanInitBody(
+  roomId: string,
+  aavid: string,
+  now: Date = new Date(),
+): Record<string, unknown> {
+  const ymd = formatLocalYmd(now);
+  return {
+    DataSetKey: 'board_room_detail',
+    Metrics: ['stat_cost'],
+    Dimensions: ['room_status', 'room_with_anchor_id', 'room_with_anchor_name'],
+    StartTime: `${ymd} 00:00:00`,
+    EndTime: `${ymd} 23:59:59`,
+    Filters: {
+      ConditionRelationshipType: 1,
+      Conditions: [
+        { Field: 'time_filter', Operator: 7, Values: ['2'] },
+        { Field: 'room_id', Operator: 7, Values: [roomId] },
+        { Field: 'advertiser_id', Operator: 7, Values: [aavid] },
+      ],
+    },
+    PageParams: { Offset: 0, Limit: 1 },
+  };
+}
+
+function buildDefaultQianchuanStatBody(
+  reqFrom: (typeof QC_DIRECT_REQ_FROMS)[number],
+  roomId: string,
+  aavid: string,
+  anchorId?: string,
+): Record<string, unknown> {
+  if (reqFrom === 'commonMetricCard') {
+    const conditions: Array<{ Field: string; Operator: number; Values: string[] }> = [
+      { Field: 'advertiser_id', Operator: 7, Values: [aavid] },
+      { Field: 'room_id', Operator: 7, Values: [roomId] },
+    ];
+    if (anchorId) {
+      conditions.push({ Field: 'anchor_id', Operator: 7, Values: [anchorId] });
+    }
+    return {
+      DataSetKey: 'board_roi2_overview_conf_next',
+      Metrics: [
+        'total_pay_order_count_realtime_for_roi2',
+        'total_live_pay_order_gpm_realtime_for_roi2',
+        'live_watch_to_pay_rate_for_roi2',
+        'total_cost_per_pay_order_realtime_for_roi2',
+        'room_pack_online_user_count',
+        'total_show_to_watch_rate_for_roi2',
+        'live_watch_ucount_for_roi2',
+        'stat_cost_for_overall_roi2',
+        'total_prepay_and_pay_settle_realtime_overall_roi2_1h',
+        'total_order_settle_amount_realtime_for_overall_roi2_1h',
+      ],
+      Dimensions: [],
+      PageParams: { Offset: 0, Limit: -1 },
+      Filters: {
+        ConditionRelationshipType: 1,
+        Conditions: conditions,
+      },
+    };
+  }
+
+  if (reqFrom === 'sourceChannel') {
+    const conditions: Array<{ Field: string; Operator: number; Values: string[] }> = [
+      { Field: 'advertiser_id', Operator: 7, Values: [aavid] },
+    ];
+    if (anchorId) {
+      conditions.push({ Field: 'anchor_id', Operator: 7, Values: [anchorId] });
+    }
+    conditions.push(
+      { Field: 'room_id', Operator: 7, Values: [roomId] },
+      { Field: 'ignore_zero_dimension_with_fill_dimension', Operator: 7, Values: ['on'] },
+    );
+    return {
+      DataSetKey: 'board_roi2_source',
+      Dimensions: ['combined_first_compass_entrance_code'],
+      Metrics: ['total_live_watch_cnt_for_roi2', 'total_live_pay_amt_for_roi2'],
+      PageParams: { Offset: 0, Limit: -1 },
+      Filters: {
+        ConditionRelationshipType: 1,
+        Conditions: conditions,
+      },
+    };
+  }
+
+  const conditions: Array<{ Field: string; Operator: number; Values: string[] }> = [
+    { Field: 'advertiser_id', Operator: 7, Values: [aavid] },
+    { Field: 'room_id', Operator: 7, Values: [roomId] },
+  ];
+  if (anchorId) {
+    conditions.push({ Field: 'anchor_id', Operator: 7, Values: [anchorId] });
+  }
+  return {
+    DataSetKey: 'board_roi2_funnel_core',
+    Dimensions: [],
+    Metrics: [
+      'live_show_count_for_roi2',
+      'total_show_to_watch_rate_for_roi2',
+      'live_watch_count_for_roi2',
+      'total_watch_to_product_click_rate_for_roi2',
+      'total_watch_to_pay_rate_realtime_for_roi2',
+      'live_product_click_count_for_roi2',
+      'total_product_click_to_pay_rate_realtime_for_roi2',
+      'total_pay_order_count_for_roi2',
+    ],
+    PageParams: { Offset: 0, Limit: -1 },
+    Filters: {
+      ConditionRelationshipType: 1,
+      Conditions: conditions,
+    },
+  };
+}
+
 function hasApiError(raw: unknown): string | null {
   if (!isRecord(raw)) return null;
   if ('st' in raw) {
@@ -318,17 +478,42 @@ function replaceTemplateIdentifiers(
   aavid: string,
   oldRoomId?: string,
   oldAavid?: string,
+  anchorId?: string,
+  oldAnchorId?: string,
 ): unknown {
   if (Array.isArray(node)) {
-    return node.map((item) => replaceTemplateIdentifiers(item, roomId, aavid, oldRoomId, oldAavid));
+    return node.map((item) =>
+      replaceTemplateIdentifiers(item, roomId, aavid, oldRoomId, oldAavid, anchorId, oldAnchorId),
+    );
   }
   if (isRecord(node)) {
     const out: Record<string, unknown> = {};
     const fieldName = typeof node.Field === 'string' ? node.Field : '';
     const isRoomField = /room_id/i.test(fieldName);
     const isAavidField = /aavid|advertiser_id/i.test(fieldName);
+    const isAnchorField = /^anchor_id$/i.test(fieldName);
+    const isCrossRoomWithoutAnchor = Boolean(oldRoomId && roomId && oldRoomId !== roomId && !anchorId);
 
     for (const [k, v] of Object.entries(node)) {
+      if (k === 'Conditions' && Array.isArray(v) && isCrossRoomWithoutAnchor) {
+        out[k] = v
+          .filter(
+            (item) =>
+              !(isRecord(item) && typeof item.Field === 'string' && /^anchor_id$/i.test(item.Field)),
+          )
+          .map((item) =>
+            replaceTemplateIdentifiers(
+              item,
+              roomId,
+              aavid,
+              oldRoomId,
+              oldAavid,
+              anchorId,
+              oldAnchorId,
+            ),
+          );
+        continue;
+      }
       if (k === 'Values' && Array.isArray(v)) {
         if (isRoomField && roomId) {
           out[k] = [roomId];
@@ -336,6 +521,10 @@ function replaceTemplateIdentifiers(
         }
         if (isAavidField && aavid) {
           out[k] = [aavid];
+          continue;
+        }
+        if (isAnchorField && anchorId) {
+          out[k] = [anchorId];
           continue;
         }
       }
@@ -347,13 +536,26 @@ function replaceTemplateIdentifiers(
         out[k] = aavid;
         continue;
       }
-      out[k] = replaceTemplateIdentifiers(v, roomId, aavid, oldRoomId, oldAavid);
+      if (/^(anchor_id|anchorId)$/i.test(k) && anchorId) {
+        out[k] = anchorId;
+        continue;
+      }
+      out[k] = replaceTemplateIdentifiers(
+        v,
+        roomId,
+        aavid,
+        oldRoomId,
+        oldAavid,
+        anchorId,
+        oldAnchorId,
+      );
     }
     return out;
   }
   if (typeof node === 'string') {
     if (oldRoomId && roomId && node === oldRoomId) return roomId;
     if (oldAavid && aavid && node === oldAavid) return aavid;
+    if (oldAnchorId && anchorId && node === oldAnchorId) return anchorId;
   }
   return node;
 }
@@ -540,6 +742,7 @@ function createTimeoutAbort(timeoutMs: number): { signal: AbortSignal; cleanup: 
 export class LiveDataAggregator {
   private readonly rooms = new Map<string, RoomAggregateState>();
   private readonly qcTemplates: Record<string, StoredQcTemplate> = {};
+  private readonly anchorIdByRoom: Record<string, string> = {};
   private readonly inFlightRefreshes = new Map<string, Promise<LiveAggregatedScreenData | null>>();
   private activeRoomId = '';
   private detectedQianchuanAavid?: string;
@@ -667,8 +870,11 @@ export class LiveDataAggregator {
     this.hydratePromise = (async () => {
       try {
         if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-          const raw = await chrome.storage.local.get(QC_STAT_TEMPLATES_STORAGE_KEY);
-          const saved = raw?.[QC_STAT_TEMPLATES_STORAGE_KEY];
+          const [rawTemplates, rawMeta] = await Promise.all([
+            chrome.storage.local.get(QC_STAT_TEMPLATES_STORAGE_KEY),
+            chrome.storage.local.get(QC_META_STORAGE_KEY),
+          ]);
+          const saved = rawTemplates?.[QC_STAT_TEMPLATES_STORAGE_KEY];
           if (isRecord(saved)) {
             for (const [reqFrom, entry] of Object.entries(saved)) {
               // Merge storage underneath any templates captured in memory before hydration finished
@@ -684,11 +890,36 @@ export class LiveDataAggregator {
                 };
               }
             }
-            if (!this.detectedQianchuanAavid) {
-              const latestAavid = Object.values(this.qcTemplates).find(
-                (t) => t.capturedAavid,
-              )?.capturedAavid;
-              if (latestAavid) this.detectedQianchuanAavid = latestAavid;
+          }
+          const savedMeta = rawMeta?.[QC_META_STORAGE_KEY];
+          if (isRecord(savedMeta)) {
+            if (
+              !this.detectedQianchuanAavid &&
+              typeof savedMeta.detectedQianchuanAavid === 'string' &&
+              savedMeta.detectedQianchuanAavid.trim()
+            ) {
+              this.detectedQianchuanAavid = savedMeta.detectedQianchuanAavid.trim();
+            }
+            if (isRecord(savedMeta.anchorIdByRoom)) {
+              for (const [rid, aid] of Object.entries(savedMeta.anchorIdByRoom)) {
+                const cleanRid = rid.trim();
+                const cleanAid = typeof aid === 'string' ? aid.trim() : '';
+                if (cleanRid && cleanAid && !(cleanRid in this.anchorIdByRoom)) {
+                  this.anchorIdByRoom[cleanRid] = cleanAid;
+                }
+              }
+            }
+          }
+          if (!this.detectedQianchuanAavid) {
+            const latestAavid = Object.values(this.qcTemplates).find(
+              (t) => t.capturedAavid,
+            )?.capturedAavid;
+            if (latestAavid) this.detectedQianchuanAavid = latestAavid;
+          }
+          for (const tpl of Object.values(this.qcTemplates)) {
+            if (tpl.capturedRoomId && !(tpl.capturedRoomId in this.anchorIdByRoom)) {
+              const aid = extractAnchorIdFromBody(tpl.body);
+              if (aid) this.anchorIdByRoom[tpl.capturedRoomId] = aid;
             }
           }
         }
@@ -713,6 +944,65 @@ export class LiveDataAggregator {
     } catch {
       // Ignore quota/storage errors
     }
+  }
+
+  private async persistMeta(): Promise<void> {
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) return;
+    if (!this.templatesHydrated) {
+      await this.hydrateTemplates();
+    }
+    try {
+      await chrome.storage.local.set({
+        [QC_META_STORAGE_KEY]: {
+          ...(this.detectedQianchuanAavid
+            ? { detectedQianchuanAavid: this.detectedQianchuanAavid }
+            : {}),
+          anchorIdByRoom: { ...this.anchorIdByRoom },
+        },
+      });
+    } catch {
+      // Ignore quota/storage errors
+    }
+  }
+
+  setDetectedQianchuanAavid(aavid: string): void {
+    const clean = String(aavid ?? '').trim();
+    if (!clean || clean === this.detectedQianchuanAavid) return;
+    this.detectedQianchuanAavid = clean;
+    void this.persistMeta();
+  }
+
+  private cacheAnchorId(roomId: string, anchorId: string): void {
+    const cleanRoom = String(roomId ?? '').trim();
+    const cleanAnchor = String(anchorId ?? '').trim();
+    if (!cleanRoom || !cleanAnchor || cleanAnchor === '0' || cleanAnchor === '-1') return;
+    if (this.anchorIdByRoom[cleanRoom] === cleanAnchor) return;
+    this.anchorIdByRoom[cleanRoom] = cleanAnchor;
+    const keys = Object.keys(this.anchorIdByRoom);
+    if (keys.length > MAX_CACHED_ANCHOR_ROOMS) {
+      for (const oldKey of keys.slice(0, keys.length - MAX_CACHED_ANCHOR_ROOMS)) {
+        delete this.anchorIdByRoom[oldKey];
+      }
+    }
+    void this.persistMeta();
+  }
+
+  private getCachedAnchorId(roomId: string): string | undefined {
+    const cleanRoom = String(roomId ?? '').trim();
+    if (!cleanRoom) return undefined;
+    if (this.anchorIdByRoom[cleanRoom]) {
+      return this.anchorIdByRoom[cleanRoom];
+    }
+    for (const tpl of Object.values(this.qcTemplates)) {
+      if (tpl.capturedRoomId === cleanRoom) {
+        const aid = extractAnchorIdFromBody(tpl.body);
+        if (aid) {
+          this.cacheAnchorId(cleanRoom, aid);
+          return aid;
+        }
+      }
+    }
+    return undefined;
   }
 
   parseCompassCoreData(raw: unknown): Partial<Record<LiveDataMetricKey, number>> {
@@ -1043,6 +1333,9 @@ export class LiveDataAggregator {
     metrics?: Partial<Record<LiveDataMetricKey, number>>;
     channels?: LiveDataTrafficChannel[];
     funnel?: LiveDataQianchuanFunnel;
+    anchorId?: string;
+    liveStatus?: string;
+    roomTitle?: string;
   } {
     if (!isRecord(raw) || hasApiError(raw)) return {};
     const data = isRecord(raw.data) ? raw.data : raw;
@@ -1066,6 +1359,40 @@ export class LiveDataAggregator {
             : data;
 
     const normalizedReq = String(reqFrom ?? '').trim();
+
+    if (normalizedReq === 'init' || normalizedReq === 'board_room_detail') {
+      const firstRow = isRecord(rows[0]) ? rows[0] : undefined;
+      const dims =
+        firstRow && isRecord(firstRow.Dimensions)
+          ? firstRow.Dimensions
+          : firstRow || (isRecord(totals) ? totals : data);
+      const rawAnchor = extractQcId(dims, ['room_with_anchor_id', 'anchor_id']);
+      const anchorId =
+        rawAnchor && rawAnchor !== '0' && rawAnchor !== '-1' ? rawAnchor : undefined;
+      const statusField = dims.room_status;
+      let liveStatus: string | undefined;
+      if (isRecord(statusField)) {
+        const valStr =
+          typeof statusField.ValueStr === 'string'
+            ? statusField.ValueStr.trim()
+            : typeof statusField.value_str === 'string'
+              ? statusField.value_str.trim()
+              : '';
+        if (valStr && !/^\d+$/.test(valStr)) {
+          liveStatus = valStr;
+        } else {
+          liveStatus = mapCompassLiveStatus(statusField.Value ?? statusField.value ?? valStr);
+        }
+      } else if (statusField !== undefined) {
+        liveStatus = mapCompassLiveStatus(statusField);
+      }
+      const roomTitle = extractQcString(dims, ['room_with_anchor_name', 'anchor_name']);
+      return {
+        ...(anchorId ? { anchorId } : {}),
+        ...(liveStatus ? { liveStatus } : {}),
+        ...(roomTitle ? { roomTitle } : {}),
+      };
+    }
 
     if (normalizedReq === 'sourceChannel' || normalizedReq === 'board_roi2_source') {
       const parsedRows: Array<{
@@ -1158,6 +1485,7 @@ export class LiveDataAggregator {
         'click_rate',
       ]);
       const clickPayRatePct = extractQcNumber(totals, [
+        'total_product_click_to_pay_rate_realtime_for_roi2',
         'total_product_click_to_pay_rate_for_roi2',
         'live_product_click_to_pay_rate_for_roi2',
         'click_to_pay_rate_for_roi2',
@@ -1165,6 +1493,7 @@ export class LiveDataAggregator {
       ]);
       const payOrderCount = Math.round(
         extractQcNumber(totals, [
+          'total_pay_order_count_for_roi2',
           'total_pay_order_count_realtime_for_roi2',
           'total_pay_order_cnt_for_roi2',
           'pay_order_count',
@@ -1208,6 +1537,7 @@ export class LiveDataAggregator {
       [
         'click_pay_rate',
         [
+          'total_product_click_to_pay_rate_realtime_for_roi2',
           'total_product_click_to_pay_rate_for_roi2',
           'live_product_click_to_pay_rate_for_roi2',
           'click_to_pay_rate_for_roi2',
@@ -1363,7 +1693,7 @@ export class LiveDataAggregator {
     const cleanAavid = String(payload.aavid || '').trim();
     const explicitPayloadRoomId = typeof payload.roomId === 'string' ? payload.roomId.trim() : '';
     const cleanRoomId = String(explicitPayloadRoomId || roomId || this.activeRoomId).trim();
-    if (cleanAavid) this.detectedQianchuanAavid = cleanAavid;
+    if (cleanAavid) this.setDetectedQianchuanAavid(cleanAavid);
     // Only record detected Qianchuan room when reported directly by an open Qianchuan tab
     if (typeof tabId === 'number' && explicitPayloadRoomId) {
       this.detectedQianchuanRoomId = explicitPayloadRoomId;
@@ -1391,6 +1721,10 @@ export class LiveDataAggregator {
       isRecord(payload.requestBody) &&
       Object.keys(payload.requestBody).length > 0
     ) {
+      const bodyAnchorId = extractAnchorIdFromBody(payload.requestBody);
+      if (bodyAnchorId && cleanRoomId) {
+        this.cacheAnchorId(cleanRoomId, bodyAnchorId);
+      }
       this.qcTemplates[payload.reqFrom] = {
         body: payload.requestBody,
         capturedRoomId: cleanRoomId || undefined,
@@ -1413,6 +1747,17 @@ export class LiveDataAggregator {
 
     const parsed = this.parseQianchuanStatQuery(payload.reqFrom, payload.data);
     let updatedAny = false;
+    if (parsed.anchorId && cleanRoomId) {
+      this.cacheAnchorId(cleanRoomId, parsed.anchorId);
+      updatedAny = true;
+    }
+    if (parsed.liveStatus) {
+      state.liveStatus = parsed.liveStatus;
+      updatedAny = true;
+    }
+    if (parsed.roomTitle && !state.roomTitle) {
+      state.roomTitle = parsed.roomTitle;
+    }
     if (parsed.metrics && Object.keys(parsed.metrics).length > 0) {
       state.qianchuanMetrics = { ...state.qianchuanMetrics, ...parsed.metrics };
       updatedAny = true;
@@ -1546,56 +1891,95 @@ export class LiveDataAggregator {
         })(),
       );
 
-      // 3. Qianchuan statQuery (uses captured request template + aavid + room_id)
+      // 3. Qianchuan statQuery (resolves anchor_id via init if unknown, then runs captured or built-in templates)
       if (effectiveAavid) {
-        for (const reqFrom of QC_DIRECT_REQ_FROMS) {
-          const tpl = this.qcTemplates[reqFrom];
-          if (!tpl) continue;
-          tasks.push(
-            (async () => {
-              const url = `https://qianchuan.jinritemai.com/ad/api/data/v1/common/statQuery?reqFrom=${encodeURIComponent(reqFrom)}&aavid=${encodeURIComponent(effectiveAavid)}&gfversion=1.0.0.435`;
-              const body = replaceTemplateIdentifiers(
-                tpl.body,
-                cleanRoomId,
-                effectiveAavid,
-                tpl.capturedRoomId,
-                tpl.capturedAavid,
-              );
-              const timeout = createTimeoutAbort(timeoutMs);
+        tasks.push(
+          (async () => {
+            let anchorId = this.getCachedAnchorId(cleanRoomId);
+            if (!anchorId) {
+              const initUrl = `https://qianchuan.jinritemai.com/ad/api/data/v1/common/statQuery?reqFrom=init&aavid=${encodeURIComponent(effectiveAavid)}&gfversion=1.0.0.435`;
+              const initBody = buildDefaultQianchuanInitBody(cleanRoomId, effectiveAavid);
+              const initTimeout = createTimeoutAbort(timeoutMs);
               try {
-                const resp = await fetcher(url, {
+                const resp = await fetcher(initUrl, {
                   method: 'POST',
                   credentials: 'include',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(body),
-                  signal: timeout.signal,
+                  body: JSON.stringify(initBody),
+                  signal: initTimeout.signal,
                 });
-                if (!resp.ok) {
-                  errors.push(`${reqFrom} HTTP ${resp.status}`);
-                  return;
+                if (resp.ok) {
+                  const json = (await resp.json()) as unknown;
+                  if (!hasApiError(json)) {
+                    this.ingestQianchuanPayload(cleanRoomId, {
+                      reqFrom: 'init',
+                      url: initUrl,
+                      aavid: effectiveAavid,
+                      roomId: cleanRoomId,
+                      data: json,
+                    });
+                    anchorId = this.getCachedAnchorId(cleanRoomId);
+                    anySucceeded = true;
+                  }
                 }
-                const json = (await resp.json()) as unknown;
-                const apiErr = hasApiError(json);
-                if (apiErr) {
-                  errors.push(`${reqFrom} ${apiErr}`);
-                  return;
-                }
-                this.ingestQianchuanPayload(cleanRoomId, {
-                  reqFrom,
-                  url,
-                  aavid: effectiveAavid,
-                  roomId: cleanRoomId,
-                  data: json,
-                });
-                anySucceeded = true;
-              } catch (err) {
-                errors.push(`${reqFrom} ${err instanceof Error ? err.message : String(err)}`);
+              } catch {
+                // Do not fail downstream Qianchuan queries if init fails
               } finally {
-                timeout.cleanup();
+                initTimeout.cleanup();
               }
-            })(),
-          );
-        }
+            }
+
+            await Promise.all(
+              QC_DIRECT_REQ_FROMS.map(async (reqFrom) => {
+                const tpl = this.qcTemplates[reqFrom];
+                const url = `https://qianchuan.jinritemai.com/ad/api/data/v1/common/statQuery?reqFrom=${encodeURIComponent(reqFrom)}&aavid=${encodeURIComponent(effectiveAavid)}&gfversion=1.0.0.435`;
+                const body = tpl
+                  ? replaceTemplateIdentifiers(
+                      tpl.body,
+                      cleanRoomId,
+                      effectiveAavid,
+                      tpl.capturedRoomId,
+                      tpl.capturedAavid,
+                      anchorId,
+                      extractAnchorIdFromBody(tpl.body),
+                    )
+                  : buildDefaultQianchuanStatBody(reqFrom, cleanRoomId, effectiveAavid, anchorId);
+                const timeout = createTimeoutAbort(timeoutMs);
+                try {
+                  const resp = await fetcher(url, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                    signal: timeout.signal,
+                  });
+                  if (!resp.ok) {
+                    errors.push(`${reqFrom} HTTP ${resp.status}`);
+                    return;
+                  }
+                  const json = (await resp.json()) as unknown;
+                  const apiErr = hasApiError(json);
+                  if (apiErr) {
+                    errors.push(`${reqFrom} ${apiErr}`);
+                    return;
+                  }
+                  this.ingestQianchuanPayload(cleanRoomId, {
+                    reqFrom,
+                    url,
+                    aavid: effectiveAavid,
+                    roomId: cleanRoomId,
+                    data: json,
+                  });
+                  anySucceeded = true;
+                } catch (err) {
+                  errors.push(`${reqFrom} ${err instanceof Error ? err.message : String(err)}`);
+                } finally {
+                  timeout.cleanup();
+                }
+              }),
+            );
+          })(),
+        );
       }
 
       await Promise.all(tasks);

@@ -1605,11 +1605,11 @@ export function LiveAutomationEditor({
               </label>
 
               <label className="la-field">
-                <span>刷新间隔（3~30 秒）</span>
+                <span>刷新间隔（3~120 秒）</span>
                 <NumericField
                   value={config.dataPanel.refreshIntervalSec}
                   min={3}
-                  max={30}
+                  max={120}
                   ariaLabel="数据大屏刷新间隔秒数"
                   onChangeValue={(refreshIntervalSec) =>
                     updateConfig((prev) => ({
@@ -1620,6 +1620,20 @@ export function LiveAutomationEditor({
                 />
               </label>
             </div>
+
+            <label className="la-checkbox-row" style={{ marginTop: 10 }}>
+              <input
+                type="checkbox"
+                checked={config.dataPanel.autoRefreshEnabled !== false}
+                onChange={(e) =>
+                  updateConfig((prev) => ({
+                    ...prev,
+                    dataPanel: { ...prev.dataPanel, autoRefreshEnabled: e.target.checked },
+                  }))
+                }
+              />
+              <span>后台自动刷新（按上方间隔自动触发罗盘与千川数据同步，防止后台标签休眠）</span>
+            </label>
 
             <div style={{ marginTop: 12 }}>
               <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>

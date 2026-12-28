@@ -2358,6 +2358,7 @@ export interface LiveDataPanelDefaults {
   secondaryMetrics: Array<LiveDataMetricKey | null>;
   defaultDetailTab: 'traffic' | 'sales' | 'qianchuan';
   qianchuanAavid?: string;
+  autoRefreshEnabled?: boolean;
   refreshIntervalSec: number;
 }
 

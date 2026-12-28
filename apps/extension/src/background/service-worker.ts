@@ -33,6 +33,7 @@ import {
   generateId,
   isActiveOperatorAction,
   isLikelyUnmaskedNickname,
+  isPlaceholderRoomId,
   isWarmupAccountMessage,
   matchFaqs,
   matchPopcardToProduct,
@@ -139,8 +140,13 @@ const SESSION_CACHE_TTL_MS = 12 * 3600_000;
 
 const DNR_RULE_ID = 9001;
 const liveDataAggregator = new LiveDataAggregator();
-let liveDataTier2PollTimer: ReturnType<typeof setInterval> | null = null;
-let liveDataTier2TickRunning = false;
+let liveDataAutoRefreshTimer: ReturnType<typeof setInterval> | null = null;
+let liveDataAutoRefreshTickRunning = false;
+let lastLiveDataAutoRefreshAt = 0;
+let activeLiveDataPollIntervalMs = 30_000;
+let activeLiveDataAutoRefreshEnabled = true;
+let liveDataPollConfigHydrated = false;
+let liveDataPollSyncSeq = 0;
 
 function broadcastLiveAggregatedData(data: LiveAggregatedScreenData): void {
   broadcastToUi({
@@ -162,24 +168,142 @@ function hasConnectedLiveControlTab(): boolean {
   return false;
 }
 
+function resolveActiveDataPanelRefreshConfig(state: AssistantStateBundle): {
+  autoRefreshEnabled: boolean;
+  refreshIntervalSec: number;
+  intervalMs: number;
+} {
+  const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
+  const dataPanel =
+    activeStore?.liveAutomationConfig?.dataPanel || state.liveAutomationConfig?.dataPanel;
+  const autoRefreshEnabled = dataPanel?.autoRefreshEnabled !== false;
+  const rawSec = Number(dataPanel?.refreshIntervalSec);
+  const refreshIntervalSec = Number.isFinite(rawSec)
+    ? Math.min(120, Math.max(3, Math.round(rawSec)))
+    : 30;
+  return {
+    autoRefreshEnabled,
+    refreshIntervalSec,
+    intervalMs: refreshIntervalSec * 1000,
+  };
+}
+
+async function resolveActiveLiveDataRoomId(explicitRoomId?: string): Promise<string> {
+  const explicit = String(explicitRoomId ?? '').trim();
+  if (explicit && !isPlaceholderRoomId(explicit)) return explicit;
+  const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
+  const candidates = [
+    liveControlMeta?.roomId,
+    liveMetricsCache?.roomId,
+    liveDataAggregator.getActiveRoomId(),
+    (await getRoomStatus()).roomId,
+  ];
+  for (const candidate of candidates) {
+    const clean = String(candidate ?? '').trim();
+    if (clean && !isPlaceholderRoomId(clean)) return clean;
+  }
+  return '';
+}
+
+async function discoverQianchuanAavidFromTabs(roomId?: string): Promise<string> {
+  try {
+    const tabs = await chrome.tabs.query({ url: ['https://qianchuan.jinritemai.com/*'] });
+    const cleanRoomId = String(roomId ?? '').trim();
+    let fallbackAavid = '';
+    for (const tab of tabs) {
+      if (!tab.url) continue;
+      try {
+        const parsed = new URL(tab.url);
+        const aavid = (parsed.searchParams.get('aavid') || '').trim();
+        if (!aavid) continue;
+        const tabRoomId = (
+          parsed.searchParams.get('live_room_id') ||
+          parsed.searchParams.get('room_id') ||
+          ''
+        ).trim();
+        if (cleanRoomId && tabRoomId === cleanRoomId) {
+          liveDataAggregator.setDetectedQianchuanAavid(aavid);
+          return aavid;
+        }
+        if (!fallbackAavid) {
+          fallbackAavid = aavid;
+        }
+      } catch {
+        // Ignore malformed URL
+      }
+    }
+    if (fallbackAavid) {
+      liveDataAggregator.setDetectedQianchuanAavid(fallbackAavid);
+    }
+    return fallbackAavid;
+  } catch {
+    return '';
+  }
+}
+
+async function pingCompassTabForRoom(roomId: string): Promise<boolean> {
+  const cleanRoomId = String(roomId ?? '').trim();
+  if (!cleanRoomId) return false;
+  const triedTabIds = new Set<number>();
+
+  const connectedTabId = liveDataAggregator.getConnectedCompassTabId(cleanRoomId);
+  if (typeof connectedTabId === 'number') {
+    triedTabIds.add(connectedTabId);
+    try {
+      await chrome.tabs.sendMessage(connectedTabId, { type: 'COMPASS_TRIGGER_REFRESH' });
+      return true;
+    } catch {
+      // Fall through to query matching Compass tabs without reloading them
+    }
+  }
+
+  try {
+    const tabs = await chrome.tabs.query({
+      url: ['https://compass.jinritemai.com/screen/live/*'],
+    });
+    for (const tab of tabs) {
+      if (typeof tab.id !== 'number' || triedTabIds.has(tab.id) || !tab.url) continue;
+      try {
+        const parsed = new URL(tab.url);
+        const tabRoomId = (
+          parsed.searchParams.get('live_room_id') ||
+          parsed.searchParams.get('room_id') ||
+          ''
+        ).trim();
+        if (tabRoomId !== cleanRoomId) continue;
+        await chrome.tabs.sendMessage(tab.id, { type: 'COMPASS_TRIGGER_REFRESH' });
+        return true;
+      } catch {
+        // Continue trying other matching tabs if any
+      }
+    }
+  } catch {
+    // Ignore tabs query failure
+  }
+  return false;
+}
+
 async function refreshLiveDataTier2ForRoom(
   explicitRoomId?: string,
   explicitAavid?: string,
 ): Promise<LiveAggregatedScreenData | null> {
-  const [state, room] = await Promise.all([getState(), getRoomStatus()]);
-  const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
-  const roomId = String(
-    explicitRoomId || liveControlMeta?.roomId || liveMetricsCache?.roomId || room.roomId || '',
-  ).trim();
+  await liveDataAggregator.hydrateTemplates();
+  const [state, roomId] = await Promise.all([
+    getState(),
+    resolveActiveLiveDataRoomId(explicitRoomId),
+  ]);
   if (!roomId) return null;
   const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
-  const aavid = String(
+  let aavid = String(
     explicitAavid ||
       activeStore?.liveAutomationConfig?.dataPanel.qianchuanAavid ||
       state.liveAutomationConfig?.dataPanel.qianchuanAavid ||
       liveDataAggregator.getDetectedQianchuanInfo().aavid ||
       '',
   ).trim();
+  if (!aavid) {
+    aavid = await discoverQianchuanAavidFromTabs(roomId);
+  }
   const updated = await liveDataAggregator.refreshDirectTier2(roomId, aavid || undefined);
   if (updated && shouldBroadcastRoomSnapshot(liveDataAggregator.getActiveRoomId(), updated.roomId)) {
     broadcastLiveAggregatedData(updated);
@@ -187,28 +311,69 @@ async function refreshLiveDataTier2ForRoom(
   return updated;
 }
 
-function syncLiveDataTier2Polling(): void {
-  if (hasConnectedLiveControlTab()) {
-    if (!liveDataTier2PollTimer) {
-      liveDataTier2PollTimer = setInterval(() => {
-        if (!hasConnectedLiveControlTab()) {
-          if (liveDataTier2PollTimer) {
-            clearInterval(liveDataTier2PollTimer);
-            liveDataTier2PollTimer = null;
-          }
-          return;
-        }
-        if (liveDataTier2TickRunning) return;
-        liveDataTier2TickRunning = true;
-        void refreshLiveDataTier2ForRoom().finally(() => {
-          liveDataTier2TickRunning = false;
-        });
-      }, 10_000);
+async function runLiveDataRefresh(
+  explicitRoomId?: string,
+  explicitAavid?: string,
+): Promise<LiveAggregatedScreenData | null> {
+  const roomId = await resolveActiveLiveDataRoomId(explicitRoomId);
+  if (!roomId) return null;
+  lastLiveDataAutoRefreshAt = Date.now();
+  void pingCompassTabForRoom(roomId);
+  return refreshLiveDataTier2ForRoom(roomId, explicitAavid);
+}
+
+function scheduleLiveDataRefreshTick(): void {
+  if (liveDataAutoRefreshTickRunning) return;
+  liveDataAutoRefreshTickRunning = true;
+  void runLiveDataRefresh().finally(() => {
+    liveDataAutoRefreshTickRunning = false;
+  });
+}
+
+async function syncLiveDataAutoRefreshPolling(
+  stateOverride?: AssistantStateBundle,
+): Promise<void> {
+  const seq = ++liveDataPollSyncSeq;
+  const state = stateOverride ?? (await getState());
+  if (seq !== liveDataPollSyncSeq) return;
+
+  const { autoRefreshEnabled, intervalMs } = resolveActiveDataPanelRefreshConfig(state);
+  activeLiveDataAutoRefreshEnabled = autoRefreshEnabled;
+  liveDataPollConfigHydrated = true;
+  const shouldRun =
+    autoRefreshEnabled && (hasConnectedLiveControlTab() || sidepanelPorts.size > 0);
+
+  if (!shouldRun) {
+    if (liveDataAutoRefreshTimer) {
+      clearInterval(liveDataAutoRefreshTimer);
+      liveDataAutoRefreshTimer = null;
     }
-  } else if (liveDataTier2PollTimer) {
-    clearInterval(liveDataTier2PollTimer);
-    liveDataTier2PollTimer = null;
+    activeLiveDataPollIntervalMs = intervalMs;
+    return;
   }
+
+  if (liveDataAutoRefreshTimer && activeLiveDataPollIntervalMs === intervalMs) {
+    return;
+  }
+
+  if (liveDataAutoRefreshTimer) {
+    clearInterval(liveDataAutoRefreshTimer);
+    liveDataAutoRefreshTimer = null;
+  }
+  activeLiveDataPollIntervalMs = intervalMs;
+  liveDataAutoRefreshTimer = setInterval(() => {
+    if (
+      !activeLiveDataAutoRefreshEnabled ||
+      (!hasConnectedLiveControlTab() && sidepanelPorts.size === 0)
+    ) {
+      if (liveDataAutoRefreshTimer) {
+        clearInterval(liveDataAutoRefreshTimer);
+        liveDataAutoRefreshTimer = null;
+      }
+      return;
+    }
+    scheduleLiveDataRefreshTick();
+  }, intervalMs);
 }
 
 async function syncTabExtensionAvailability(tabId: number, url?: string): Promise<void> {
@@ -741,6 +906,7 @@ async function saveState(next: AssistantStateBundle): Promise<AssistantStateBund
   }
   await chrome.storage.local.set({ [STORAGE_KEYS.state]: normalized });
   await syncDnrRules(normalized);
+  void syncLiveDataAutoRefreshPolling(normalized);
   broadcastToUi({ type: 'STATE_CHANGED', payload: normalized });
   broadcastToLiveTabs({ type: 'STATE_CHANGED', payload: normalized });
   if (normalized.mode === 'bridge') {
@@ -4083,6 +4249,25 @@ chrome.runtime.onConnect.addListener((port) => {
       if (msg.type === 'HEARTBEAT') {
         void ensureBridgeSocket();
         void ensureCloudConnection();
+        if (hasConnectedLiveControlTab() || sidepanelPorts.size > 0) {
+          if (!liveDataPollConfigHydrated) {
+            void syncLiveDataAutoRefreshPolling().then(() => {
+              if (
+                activeLiveDataAutoRefreshEnabled &&
+                Date.now() - lastLiveDataAutoRefreshAt >= activeLiveDataPollIntervalMs
+              ) {
+                scheduleLiveDataRefreshTick();
+              }
+            });
+          } else if (activeLiveDataAutoRefreshEnabled) {
+            if (!liveDataAutoRefreshTimer) {
+              void syncLiveDataAutoRefreshPolling();
+            }
+            if (Date.now() - lastLiveDataAutoRefreshAt >= activeLiveDataPollIntervalMs) {
+              scheduleLiveDataRefreshTick();
+            }
+          }
+        }
       } else if (msg.type === 'ROOM_META') {
         const meta = msg.payload as {
           roomId: string;
@@ -4110,11 +4295,11 @@ chrome.runtime.onConnect.addListener((port) => {
           roomStatusPayload.roomTitle,
         );
         const matchedState = await ensureActiveStoreMatchesRoom(roomStatusPayload);
-        syncLiveDataTier2Polling();
+        void syncLiveDataAutoRefreshPolling(matchedState);
         if (roomStatusPayload.pageMode !== 'live_control') {
           void syncLiveProductsFromCloudIfNeeded(matchedState);
         } else {
-          void refreshLiveDataTier2ForRoom(roomStatusPayload.roomId);
+          void runLiveDataRefresh(roomStatusPayload.roomId);
         }
       } else if (msg.type === 'LIVE_PRODUCTS_SYNC') {
         const syncPayload = msg.payload as {
@@ -4197,7 +4382,7 @@ chrome.runtime.onConnect.addListener((port) => {
               snapPayload.roomTitle,
             ),
           );
-          syncLiveDataTier2Polling();
+          void syncLiveDataAutoRefreshPolling();
           void uploadLiveMetricsToCloud(snapPayload);
 
           const metricLinkRaw = String(snapPayload.snapshot.explainingLinkNo || '').trim();
@@ -4455,7 +4640,7 @@ chrome.runtime.onConnect.addListener((port) => {
         latestLiveAutoSnapshot = fallbackSnap;
         broadcastToUi({ type: 'LIVE_AUTO_SNAPSHOT', payload: fallbackSnap });
       }
-      syncLiveDataTier2Polling();
+      void syncLiveDataAutoRefreshPolling();
       if (activeLiveTabPort === port) {
         const nextEntry = [...liveTabPorts.entries()][0];
         if (nextEntry) {
@@ -4505,8 +4690,20 @@ chrome.runtime.onConnect.addListener((port) => {
         // port may have closed
       }
     }
+    void syncLiveDataAutoRefreshPolling().then(async () => {
+      if (
+        activeLiveDataAutoRefreshEnabled &&
+        Date.now() - lastLiveDataAutoRefreshAt >= activeLiveDataPollIntervalMs
+      ) {
+        const roomId = await resolveActiveLiveDataRoomId();
+        if (roomId) {
+          scheduleLiveDataRefreshTick();
+        }
+      }
+    });
     port.onDisconnect.addListener(() => {
       sidepanelPorts.delete(port);
+      void syncLiveDataAutoRefreshPolling();
     });
   }
 });
@@ -5517,27 +5714,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'REFRESH_LIVE_AGGREGATED_DATA') {
       const req = (payload || {}) as { roomId?: string; aavid?: string };
-      const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
-      const targetRoomId = String(
-        req.roomId ||
-          liveControlMeta?.roomId ||
-          liveMetricsCache?.roomId ||
-          liveDataAggregator.getActiveRoomId() ||
-          (await getRoomStatus()).roomId ||
-          '',
-      ).trim();
-      const compassTabId = liveDataAggregator.getConnectedCompassTabId(targetRoomId || undefined);
-      if (typeof compassTabId === 'number') {
-        void chrome.tabs
-          .sendMessage(compassTabId, { type: 'COMPASS_TRIGGER_REFRESH' })
-          .catch(() => undefined);
-      }
-      const data = await refreshLiveDataTier2ForRoom(req.roomId, req.aavid);
+      const data = await runLiveDataRefresh(req.roomId, req.aavid);
       sendResponse({ ok: true, data });
       return;
     }
 
     if (type === 'OPEN_LIVE_DATA_SCREEN') {
+      await liveDataAggregator.hydrateTemplates();
       const req = (payload || {}) as {
         target?: 'compass' | 'qianchuan';
         roomId?: string;
@@ -5554,13 +5737,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       const state = await getState();
       const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
-      const aavid = String(
+      let aavid = String(
         req.aavid ||
           activeStore?.liveAutomationConfig?.dataPanel.qianchuanAavid ||
           state.liveAutomationConfig?.dataPanel.qianchuanAavid ||
           liveDataAggregator.getDetectedQianchuanInfo().aavid ||
           '',
       ).trim();
+      if (!aavid && target === 'qianchuan') {
+        aavid = await discoverQianchuanAavidFromTabs(cleanRoomId);
+      }
       const url = buildLiveDataScreenUrl(target, cleanRoomId, aavid || undefined);
       const expectedHost =
         target === 'compass' ? 'compass.jinritemai.com' : 'qianchuan.jinritemai.com';

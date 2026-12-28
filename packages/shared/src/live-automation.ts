@@ -60,7 +60,8 @@ export const DEFAULT_LIVE_AUTOMATION_CONFIG: LiveAutomationConfig = {
     primaryMetric: 'gmv',
     secondaryMetrics: [...DEFAULT_SECONDARY_METRICS],
     defaultDetailTab: 'traffic',
-    refreshIntervalSec: 5,
+    autoRefreshEnabled: true,
+    refreshIntervalSec: 30,
   },
   commentGroups: [],
   autoComment: {
@@ -222,10 +223,11 @@ export function normalizeLiveAutomationConfig(
           ? rawData.defaultDetailTab
           : defaults.dataPanel.defaultDetailTab,
       ...(qianchuanAavid ? { qianchuanAavid } : {}),
+      autoRefreshEnabled: rawData?.autoRefreshEnabled !== false,
       refreshIntervalSec: clampInt(
         rawData?.refreshIntervalSec,
         3,
-        30,
+        120,
         defaults.dataPanel.refreshIntervalSec,
       ),
     },

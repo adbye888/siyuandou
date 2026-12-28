@@ -39,7 +39,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     const MSG_SOURCE = 'jjzl-compass-bridge';
     const REQ_SOURCE = 'jjzl-compass-bridge-req';
-    const REFRESH_INTERVAL_MS = 10_000;
+    const FALLBACK_REFRESH_INTERVAL_MS = 30_000;
+    const EXPLICIT_REFRESH_MIN_GAP_MS = 2_500;
+    const FALLBACK_REFRESH_MIN_GAP_MS = 10_000;
 
     function getRoomIdFromUrl(urlStr?: string): string {
       try {
@@ -166,11 +168,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     // Call runtime window.fetch so page secsdk/mssdk signs core_data transparently
     let refreshing = false;
-    async function refreshSignedMetrics(): Promise<void> {
+    let lastRefreshAt = 0;
+    async function refreshSignedMetrics(trigger: 'explicit' | 'fallback'): Promise<void> {
       if (refreshing) return;
+      const now = Date.now();
+      const minGap =
+        trigger === 'explicit' ? EXPLICIT_REFRESH_MIN_GAP_MS : FALLBACK_REFRESH_MIN_GAP_MS;
+      if (lastRefreshAt > 0 && now - lastRefreshAt < minGap) return;
       const roomId = getRoomIdFromUrl();
       if (!roomId) return;
       refreshing = true;
+      lastRefreshAt = now;
       try {
         const encodedRoom = encodeURIComponent(roomId);
         const coreUrl = `/compass_api/shop/live/live_screen/core_data?room_id=${encodedRoom}&index_selected=pay_amt,watch_pay_ucnt_ratio,current_cnt,avg_watch_duration,follow_anchor_ucnt,pay_ucnt,gpm,watch_cnt_show_ratio,product_click_pay_ucnt_ratio,stat_cost&version=qc`;
@@ -190,16 +198,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (event.source !== window) return;
       const data = event.data as { source?: string; type?: string } | null;
       if (data?.source === REQ_SOURCE && data.type === 'REFRESH_NOW') {
-        void refreshSignedMetrics();
+        void refreshSignedMetrics('explicit');
       }
     });
 
     window.setTimeout(() => {
-      void refreshSignedMetrics();
+      void refreshSignedMetrics('fallback');
     }, 1500);
 
     window.setInterval(() => {
-      void refreshSignedMetrics();
-    }, REFRESH_INTERVAL_MS);
+      void refreshSignedMetrics('fallback');
+    }, FALLBACK_REFRESH_INTERVAL_MS);
   })();
 }

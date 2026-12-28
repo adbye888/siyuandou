@@ -436,6 +436,15 @@ export function LiveDataPanel({
   const channels = data?.trafficChannels || [];
   const channelSource = data?.channelSource || 'none';
   const liveStatusText = data?.liveStatus || '';
+  const autoRefreshEnabled = config.autoRefreshEnabled !== false;
+  const refreshIntervalSec = config.refreshIntervalSec || 30;
+  const refreshPresetOptions = useMemo(() => {
+    const base = [10, 15, 30, 60];
+    if (!base.includes(refreshIntervalSec)) {
+      return [...base, refreshIntervalSec].sort((a, b) => a - b);
+    }
+    return base;
+  }, [refreshIntervalSec]);
 
   return (
     <div className="zkb-data-panel">
@@ -835,7 +844,7 @@ export function LiveDataPanel({
               </div>
             ) : (
               <div className="zkb-connect-banner">
-                <span>尚未捕获千川转化漏斗，打开一次千川大屏完成自动同步</span>
+                <span>尚未绑定千川账户，点击「打开千川大屏」识别一次账户后即可后台自动同步</span>
                 <button
                   type="button"
                   className="zkb-btn xs accent"
@@ -880,8 +889,41 @@ export function LiveDataPanel({
             刷新
           </button>
         </div>
-        <div className="zkb-conn-time zkb-tabular">
-          更新于 {formatClock(data?.updatedAt)}
+        <div className="zkb-auto-refresh-row">
+          <div className="zkb-auto-refresh-controls">
+            <button
+              type="button"
+              className={`zkb-auto-refresh-toggle ${autoRefreshEnabled ? 'active' : ''}`}
+              aria-pressed={autoRefreshEnabled}
+              onClick={() =>
+                onUpdateDataPanelConfig({ autoRefreshEnabled: !autoRefreshEnabled })
+              }
+            >
+              <span className="zkb-auto-refresh-dot" aria-hidden="true" />
+              <span>自动刷新</span>
+            </button>
+            <select
+              className="zkb-auto-refresh-select"
+              aria-label="自动刷新频率"
+              value={refreshIntervalSec}
+              onChange={(e) =>
+                onUpdateDataPanelConfig({
+                  refreshIntervalSec: Number(e.target.value),
+                  autoRefreshEnabled: true,
+                })
+              }
+            >
+              {refreshPresetOptions.map((sec) => (
+                <option key={sec} value={sec}>
+                  {sec}秒
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="zkb-conn-time zkb-tabular">
+            {autoRefreshEnabled ? `每 ${refreshIntervalSec}s 自动 · ` : '自动已暂停 · '}
+            更新于 {formatClock(data?.updatedAt)}
+          </div>
         </div>
       </div>
     </div>
