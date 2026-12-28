@@ -11,9 +11,15 @@ import {
   AutoLuckyBagController,
   type LuckyBagSnapshotResult,
 } from './auto-luckybag-controller.js';
-import { confirmModalIfShown } from './live-control-luckybag-actions.js';
+import {
+  confirmModalIfShown,
+  copyLuckyBagActivity,
+  deleteLuckyBagActivities,
+} from './live-control-luckybag-actions.js';
 import {
   buildCapturedWriteTemplate,
+  buildLuckyBagCreatePayloadFromRaw,
+  evaluateLuckyBagCreateResponse,
   evaluateLuckyBagExecResponse,
   extractLuckyBagList,
   extractLuckyBagListAndTotal,
@@ -438,6 +444,7 @@ describe('AutoLuckyBagController', () => {
       initialConfig: makeConfig(),
       initialCopyLogs: existingLogs,
       initialLiveStatus: '直播中',
+      verifyDelayMs: 0,
       fetchSnapshot: async () => ({ ok: true, pending: [], running: [] }),
       launchActivity: async () => ({ ok: true, message: 'ok' }),
       copyActivity: async (_activityId, count, onProgress, signal) => {
@@ -1247,5 +1254,308 @@ describe('live-control-page-bridge lucky-bag validation & write URL safety', () 
       prizeCount: 3,
       drawDurationMin: 5,
     });
+  });
+
+  it('builds verified draw/create payloads for redpack and physical lucky bags while stripping task IDs', () => {
+    const redpackRaw = {
+      activity_id: '7724252150959997219',
+      task_type: 99,
+      task_meta_info: {
+        sub_task_id: 'st_999',
+        task_meta_id: 'tm_888',
+        comment_task_info: {
+          sub_task_id: 'st_inner_1',
+          task_meta_id: 'tm_inner_1',
+          comment_info: '双十二返场，年末最后一场大促！',
+          priority: 0,
+        },
+      },
+      open_time_type: 1,
+      open_time_info: {
+        open_time_duration: 600,
+        open_time: 1798459100,
+      },
+      limit_user_num: 1,
+      limit_win_num: 1,
+      act_type: 20,
+      is_new_draw_activity: true,
+      draw_user: {
+        draw_user_type: 1,
+        level_limit: 0,
+      },
+      redpack_prize_info: {
+        prize_id: '7724252150960013603',
+        redpack_amount: 1000,
+        redpack_valid_days: 3,
+        redpack_name: '10元店铺红包',
+      },
+      draw_play_template: 1,
+      omp_activity_id: '',
+    };
+
+    const redpackPayload = buildLuckyBagCreatePayloadFromRaw(redpackRaw);
+    expect(redpackPayload).toEqual({
+      activity_id: '0',
+      task_type: 99,
+      task_meta_info: {
+        comment_task_info: {
+          comment_info: '双十二返场，年末最后一场大促！',
+          priority: 30,
+        },
+      },
+      open_time_type: 1,
+      open_time_info: {
+        open_time_duration: 600,
+        open_time: 946656000,
+      },
+      limit_user_num: 1,
+      limit_win_num: 1,
+      rel_product_id: '0',
+      act_type: 20,
+      right_circulate_id: '',
+      is_new_draw_activity: true,
+      draw_user: { draw_user_type: 1 },
+      allow_protocol: true,
+      redpack_prize_info: {
+        redpack_amount: 1000,
+        redpack_valid_days: 3,
+      },
+      from_page: 'pc',
+      play_template: 1,
+      prize_meta_info_list: [
+        {
+          rel_product_id: '0',
+          right_circulate_id: '',
+          redpack_prize_info: { redpack_amount: 0 },
+          limit_user_num: 1,
+          limit_win_num: 1,
+          prize_type: 1,
+          level: 1,
+        },
+        {
+          rel_product_id: '0',
+          right_circulate_id: '',
+          redpack_prize_info: { redpack_amount: 0 },
+          limit_user_num: 1,
+          limit_win_num: 1,
+          prize_type: 1,
+          level: 2,
+        },
+        {
+          rel_product_id: '0',
+          right_circulate_id: '',
+          redpack_prize_info: { redpack_amount: 0 },
+          limit_user_num: 1,
+          limit_win_num: 1,
+          prize_type: 1,
+          level: 3,
+        },
+      ],
+      omp_activity_id: '0',
+    });
+
+    // Physical/product prize payload with non-99 task_type and non-zero level_limit
+    const physicalRaw = {
+      activity_id: '7724252150959997888',
+      task_type: 12,
+      task_meta_info: {
+        sub_task_id: 'st_phys',
+        comment_task_info: {
+          comment_info: '想要衣架',
+          priority: 50,
+        },
+        fans_club_task_info: {
+          task_meta_id: 'tm_fans',
+          join_fans_club: true,
+        },
+      },
+      open_time_type: 1,
+      open_time_info: { open_time_duration: 300 },
+      limit_user_num: 3,
+      limit_win_num: 3,
+      act_type: 1,
+      draw_user: { draw_user_type: 2, level_limit: 5 },
+      is_new_draw_activity: true,
+      prize_info: {
+        rel_product_id: '3805505036281315436',
+        prize_id: 'p_gift_99',
+        prize_num: 3,
+        prize_name: '胡桃木衣架礼盒',
+      },
+      omp_activity_id: 'omp_123',
+      play_template: 1,
+    };
+    const physicalPayload = buildLuckyBagCreatePayloadFromRaw(physicalRaw);
+    expect(physicalPayload).toMatchObject({
+      activity_id: '0',
+      task_type: 12,
+      task_meta_info: {
+        comment_task_info: { comment_info: '想要衣架', priority: 50 },
+        fans_club_task_info: { join_fans_club: true },
+      },
+      open_time_info: { open_time_duration: 300, open_time: 946656000 },
+      limit_user_num: 3,
+      limit_win_num: 3,
+      rel_product_id: '3805505036281315436',
+      act_type: 1,
+      draw_user: { draw_user_type: 2, level_limit: 5 },
+      omp_activity_id: 'omp_123',
+      prize_info: {
+        rel_product_id: '3805505036281315436',
+        prize_id: 'p_gift_99',
+        prize_num: 3,
+        prize_name: '胡桃木衣架礼盒',
+      },
+    });
+    expect(physicalPayload?.redpack_prize_info).toBeUndefined();
+
+    // Missing prize info returns null
+    expect(buildLuckyBagCreatePayloadFromRaw({ activity_id: '123' })).toBeNull();
+
+    // Create response requires BOTH API success status AND non-empty data.activity_id
+    expect(
+      evaluateLuckyBagCreateResponse(true, 200, {
+        st: 0,
+        code: 0,
+        data: { activity_id: '7724259999999' },
+      }),
+    ).toMatchObject({ ok: true });
+    expect(
+      evaluateLuckyBagCreateResponse(true, 200, {
+        st: 0,
+        code: 0,
+        data: {},
+      }),
+    ).toMatchObject({ ok: false, fallbackRequired: false });
+    expect(
+      evaluateLuckyBagCreateResponse(true, 200, {
+        st: 10002,
+        msg: '余额不足',
+      }),
+    ).toMatchObject({ ok: false, fallbackRequired: false });
+  });
+});
+
+describe('live-control-luckybag-actions honest copy/delete & post-mutation settle delay', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('copyLuckyBagActivity never fakes success via broken drawer fallback when bridge copy fails', async () => {
+    const listeners: Array<(ev: MessageEvent) => void> = [];
+    const drawerBtnClicks = vi.fn();
+    const fakeWindow = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      addEventListener: (type: string, cb: (ev: MessageEvent) => void) => {
+        if (type === 'message') listeners.push(cb);
+      },
+      removeEventListener: (type: string, cb: (ev: MessageEvent) => void) => {
+        if (type === 'message') {
+          const idx = listeners.indexOf(cb);
+          if (idx >= 0) listeners.splice(idx, 1);
+        }
+      },
+      postMessage: (msg: { source?: string; type?: string; requestId?: string }) => {
+        if (msg?.source === 'jjzl-ext-req' && msg.type === 'EXEC_LUCKY_BAG_ACTION') {
+          queueMicrotask(() => {
+            for (const cb of [...listeners]) {
+              cb({
+                source: fakeWindow,
+                data: {
+                  source: 'jjzl-ext-res',
+                  type: 'EXEC_LUCKY_BAG_ACTION',
+                  requestId: msg.requestId,
+                  // Even if fallbackRequired were true, copy must NEVER click drawer "复制"
+                  payload: { ok: false, fallbackRequired: true, message: 'draw/create failed' },
+                },
+              } as unknown as MessageEvent);
+            }
+          });
+        }
+      },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    };
+
+    const querySelectorAll = vi.fn(() => {
+      drawerBtnClicks();
+      return [];
+    });
+    vi.stubGlobal('window', fakeWindow);
+    vi.stubGlobal('document', { querySelectorAll });
+
+    const res = await copyLuckyBagActivity('7724252150959997219', 2, undefined, undefined, {
+      delayMs: 0,
+    });
+    expect(res).toEqual({ succeeded: 0, failed: 2, aborted: false });
+    expect(drawerBtnClicks).not.toHaveBeenCalled();
+
+    // Also verify deleteLuckyBagActivities respects fallbackRequired: false without touching drawer
+    listeners.length = 0;
+    fakeWindow.postMessage = (msg: { source?: string; type?: string; requestId?: string }) => {
+      if (msg?.source === 'jjzl-ext-req' && msg.type === 'EXEC_LUCKY_BAG_ACTION') {
+        queueMicrotask(() => {
+          for (const cb of [...listeners]) {
+            cb({
+              source: fakeWindow,
+              data: {
+                source: 'jjzl-ext-res',
+                type: 'EXEC_LUCKY_BAG_ACTION',
+                requestId: msg.requestId,
+                payload: { ok: false, fallbackRequired: false, message: 'delete api denied' },
+              },
+            } as unknown as MessageEvent);
+          }
+        });
+      }
+    };
+    const delRes = await deleteLuckyBagActivities(['7724252150959997219'], undefined, {
+      delayMs: 0,
+    });
+    expect(delRes).toEqual({ succeeded: 0, failed: 1 });
+    expect(drawerBtnClicks).not.toHaveBeenCalled();
+  });
+
+  it('waits min(900, verifyDelayMs) before refreshNow after successful batchCopy and batchDelete', async () => {
+    vi.useFakeTimers();
+    const fetchSnapshot = vi.fn(async () => ({
+      ok: true,
+      pending: [],
+      running: [],
+    }));
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig(),
+      initialLiveStatus: '直播中',
+      verifyDelayMs: 1500,
+      fetchSnapshot,
+      copyActivity: async () => ({ succeeded: 2, failed: 0, aborted: false }),
+      deleteActivities: async () => ({ succeeded: 1, failed: 0 }),
+      detectCaptcha: () => null,
+    });
+
+    const copyPromise = controller.batchCopy('bag_1', '10元红包', 2);
+    await flushMicrotasks();
+    // Must wait 900ms before calling refreshNow()
+    expect(fetchSnapshot).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(899);
+    await flushMicrotasks();
+    expect(fetchSnapshot).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await copyPromise;
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+
+    const delPromise = controller.batchDelete(['bag_1']);
+    await flushMicrotasks();
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(899);
+    await flushMicrotasks();
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await delPromise;
+    expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+
+    controller.destroy();
   });
 });

@@ -978,6 +978,54 @@ export class ExplainCarouselController {
     this.emitSnapshot();
   }
 
+  setSingleTarget(linkIndex?: number, productId?: string): void {
+    if (this.destroyed) return;
+    const nextLink =
+      typeof linkIndex === 'number' && Number.isInteger(linkIndex) && linkIndex > 0
+        ? linkIndex
+        : undefined;
+    const nextPid =
+      typeof productId === 'string' && productId.trim() ? productId.trim() : undefined;
+
+    this.explicitSingleLinkIndex = nextLink;
+    this.explicitSingleProductId = nextPid;
+    this.lockedLinkIndex = null;
+    this.lockedProductId = undefined;
+    this.lockedTitle = undefined;
+
+    const resolved = this.resolveSingleTarget();
+    this.lockSingleProduct(resolved);
+
+    if (this.running && !this.config.multiEnabled) {
+      if (
+        !isOfflineStatus(this.liveStatus) &&
+        !this.isYieldedActive() &&
+        this.status !== 'error_paused'
+      ) {
+        this.epoch += 1;
+        this.clearAllTimers();
+        this.selfCancelling = false;
+        this.log(
+          'info',
+          nextLink || nextPid
+            ? `单品锁定目标已切换至 ${resolved ? `${resolved.linkIndex}号` : nextLink ? `${nextLink}号` : nextPid}`
+            : '单品锁定目标已切换为跟随当前讲解',
+        );
+        if (this.inFlight) {
+          this.pendingResume = true;
+          this.emitSnapshot();
+        } else {
+          this.startFromCurrentCursor();
+        }
+        return;
+      }
+      this.emitSnapshot();
+      return;
+    }
+
+    this.emitSnapshot();
+  }
+
   setProducts(liveProducts: LiveConsoleProductItem[], storeProducts?: ProductItem[]): void {
     if (this.destroyed) return;
     this.liveProducts = Array.isArray(liveProducts)
@@ -989,9 +1037,22 @@ export class ExplainCarouselController {
         : [];
     }
 
+    const hasExplicitSingleLock = Boolean(
+      this.explicitSingleProductId ||
+        (this.explicitSingleLinkIndex && this.explicitSingleLinkIndex > 0),
+    );
+
+    if (!this.config.multiEnabled && hasExplicitSingleLock && this.lockedLinkIndex === null) {
+      const resolved = this.resolveSingleTarget();
+      if (resolved) {
+        this.lockSingleProduct(resolved);
+      }
+    }
+
     if (
       this.running &&
       !this.config.multiEnabled &&
+      !hasExplicitSingleLock &&
       !isOfflineStatus(this.liveStatus) &&
       !this.isYieldedActive() &&
       this.resumeGraceTimerHandle === null &&
@@ -1006,8 +1067,6 @@ export class ExplainCarouselController {
         this.lockedLinkIndex !== null &&
         newExplaining.linkIndex !== this.lockedLinkIndex
       ) {
-        this.explicitSingleLinkIndex = newExplaining.linkIndex;
-        this.explicitSingleProductId = newExplaining.productId;
         this.lockSingleProduct(newExplaining);
         this.log(
           'info',

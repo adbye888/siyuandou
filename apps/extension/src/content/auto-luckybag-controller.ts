@@ -145,6 +145,7 @@ export class AutoLuckyBagController {
   private pollTimerHandle: unknown = null;
   private slotWaitTimerHandle: unknown = null;
   private verifyTimerHandles = new Set<unknown>();
+  private settleResolvers = new Set<() => void>();
   private verifyingActivityIds = new Set<string>();
   private pollInFlight = false;
   private launchInFlight = false;
@@ -233,6 +234,32 @@ export class AutoLuckyBagController {
     }
     this.verifyTimerHandles.clear();
     this.verifyingActivityIds.clear();
+    for (const resolve of this.settleResolvers) {
+      resolve();
+    }
+    this.settleResolvers.clear();
+  }
+
+  private waitForPostMutationSettle(): Promise<void> {
+    const settleMs = Math.min(900, Math.max(0, this.verifyDelayMs));
+    if (settleMs <= 0 || this.destroyed) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      let handle: unknown = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (handle !== null) {
+          this.verifyTimerHandles.delete(handle);
+          handle = null;
+        }
+        this.settleResolvers.delete(done);
+        resolve();
+      };
+      this.settleResolvers.add(done);
+      handle = this.setTimeoutFn(done, settleMs);
+      this.verifyTimerHandles.add(handle);
+    });
   }
 
   private clearAllTimers(): void {
@@ -928,6 +955,10 @@ export class AutoLuckyBagController {
     this.log(res.failed > 0 && res.succeeded === 0 ? 'error' : 'info', msg);
     this.onToast?.(msg, res.failed > 0 && res.succeeded === 0);
     this.emitSnapshot();
+    if (res.succeeded > 0) {
+      await this.waitForPostMutationSettle();
+    }
+    if (this.destroyed) return;
     await this.refreshNow();
   }
 
@@ -954,6 +985,10 @@ export class AutoLuckyBagController {
     const msg = `批量删除福袋完成：成功 ${res.succeeded}/${ids.length}${res.failed > 0 ? `，失败 ${res.failed}` : ''}`;
     this.log(res.failed > 0 && res.succeeded === 0 ? 'error' : 'info', msg);
     this.onToast?.(msg, res.failed > 0 && res.succeeded === 0);
+    if (res.succeeded > 0) {
+      await this.waitForPostMutationSettle();
+    }
+    if (this.destroyed) return;
     await this.refreshNow();
   }
 

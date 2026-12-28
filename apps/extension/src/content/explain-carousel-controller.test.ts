@@ -1331,4 +1331,177 @@ describe('ExplainCarouselController & ExplainArbitrator', () => {
 
     ctrl.destroy();
   });
+
+  it('9. preserves explicit single lock when setProducts reports a different explaining product and resolves once products load', async () => {
+    const startExplain = vi.fn(async (linkIndex: number): Promise<ExplainActionResult> => ({
+      ok: true,
+      verified: true,
+      message: `start ${linkIndex}`,
+    }));
+    const cancelExplain = vi.fn(async (): Promise<ExplainActionResult> => ({
+      ok: true,
+      verified: true,
+      message: 'cancel',
+    }));
+
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'continuous',
+      }),
+      initialSingleLinkIndex: 2,
+      initialSingleProductId: 'pid_2',
+      initialLiveStatus: '直播中',
+      startExplain,
+      cancelExplain,
+      detectCaptcha: () => null,
+    });
+
+    // Products load after explicit lock was configured -> locks onto product 2 even though product 5 is explaining
+    ctrl.setProducts([
+      makeLiveProduct(1),
+      makeLiveProduct(2, { isExplaining: false }),
+      makeLiveProduct(5, { isExplaining: true }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(2);
+
+    ctrl.setRunning(true);
+    await flushMicrotasks();
+    expect(startExplain).toHaveBeenCalledTimes(1);
+    expect(startExplain).toHaveBeenLastCalledWith(2, 'pid_2', '商品2号标题');
+
+    // Subsequent DOM/bridge update reports product 5 still explaining -> must NOT overwrite explicit lock #2!
+    ctrl.setProducts([
+      makeLiveProduct(1),
+      makeLiveProduct(2, { isExplaining: false }),
+      makeLiveProduct(5, { isExplaining: true }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(2);
+    expect(ctrl.getSnapshot().currentProductId).toBe('pid_2');
+
+    // 15s patrol must re-explain product 2, NOT product 5
+    await vi.advanceTimersByTimeAsync(15_000);
+    await flushMicrotasks();
+    expect(startExplain).toHaveBeenCalledTimes(2);
+    expect(startExplain).toHaveBeenLastCalledWith(2, 'pid_2', '商品2号标题');
+
+    ctrl.destroy();
+  });
+
+  it('10. setSingleTarget() while running immediately cancels old timer and starts explaining the new locked product', async () => {
+    const events: string[] = [];
+    const startExplain = vi.fn(async (linkIndex: number): Promise<ExplainActionResult> => {
+      events.push(`${Date.now()}:start:${linkIndex}`);
+      return { ok: true, verified: true, message: `start ${linkIndex}` };
+    });
+    const cancelExplain = vi.fn(async (linkIndex?: number): Promise<ExplainActionResult> => {
+      events.push(`${Date.now()}:cancel:${linkIndex}`);
+      return { ok: true, verified: true, message: `cancel ${linkIndex}` };
+    });
+
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'periodic',
+        durationSec: 9,
+        intervalSec: 10,
+      }),
+      initialSingleLinkIndex: 5,
+      initialSingleProductId: 'pid_5',
+      initialLiveStatus: '直播中',
+      startExplain,
+      cancelExplain,
+      detectCaptcha: () => null,
+    });
+    ctrl.setProducts([
+      makeLiveProduct(2),
+      makeLiveProduct(5, { isExplaining: true }),
+    ]);
+
+    ctrl.setRunning(true);
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:5']);
+
+    // Mid-hold at +4s, user changes locked single target to #2 while running
+    await vi.advanceTimersByTimeAsync(4_000);
+    ctrl.setSingleTarget(2, 'pid_2');
+    await flushMicrotasks();
+
+    // Immediately starts explaining #2 without waiting for old #5 timer
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(2);
+    expect(events).toEqual(['1000000:start:5', '1004000:start:2']);
+
+    // Old #5 cancel timer at t=1009000 must NOT fire!
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:5', '1004000:start:2']);
+
+    // New #2 cancel timer fires at t=1004000 + 9000 = 1013000
+    await vi.advanceTimersByTimeAsync(4_000);
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:5', '1004000:start:2', '1013000:cancel:2']);
+
+    ctrl.destroy();
+  });
+
+  it('11. setSingleTarget(undefined, undefined) restores follow-current-explaining mode across manual switches', async () => {
+    const startExplain = vi.fn(async (linkIndex: number): Promise<ExplainActionResult> => ({
+      ok: true,
+      verified: true,
+      message: `start ${linkIndex}`,
+    }));
+    const cancelExplain = vi.fn(async (): Promise<ExplainActionResult> => ({
+      ok: true,
+      verified: true,
+      message: 'cancel',
+    }));
+
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'continuous',
+      }),
+      initialSingleLinkIndex: 2,
+      initialSingleProductId: 'pid_2',
+      initialLiveStatus: '直播中',
+      startExplain,
+      cancelExplain,
+      detectCaptcha: () => null,
+    });
+
+    ctrl.setProducts([
+      makeLiveProduct(1),
+      makeLiveProduct(2),
+      makeLiveProduct(4, { isExplaining: true }),
+      makeLiveProduct(5),
+    ]);
+    ctrl.setRunning(true);
+    await flushMicrotasks();
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(2);
+
+    // Clear explicit lock -> restores follow-current-explaining (#4 is currently explaining)
+    ctrl.setSingleTarget(undefined, undefined);
+    await flushMicrotasks();
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(4);
+
+    // Operator manually switches to #5 -> controller follows #5
+    ctrl.setProducts([
+      makeLiveProduct(1),
+      makeLiveProduct(2),
+      makeLiveProduct(4, { isExplaining: false }),
+      makeLiveProduct(5, { isExplaining: true }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(5);
+
+    // Operator manually switches again to #1 -> controller continues following #1
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: true }),
+      makeLiveProduct(2),
+      makeLiveProduct(4),
+      makeLiveProduct(5, { isExplaining: false }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(1);
+
+    ctrl.destroy();
+  });
 });

@@ -380,7 +380,7 @@ export function isDrawWriteUrl(
   ) {
     return false;
   }
-  return !/\/(search|detail|list|info|query|stat)\b/.test(pathname);
+  return !/\/(search|detail|list|info|query|stat|get)\b/.test(pathname);
 }
 
 export function classifyDrawWriteAction(
@@ -505,6 +505,215 @@ export function evaluateLuckyBagExecResponse(
   return { ok: true, message: '已通过页面签名接口执行' };
 }
 
+export function evaluateLuckyBagCreateResponse(
+  respOk: boolean,
+  status: number,
+  json: unknown,
+): { ok: boolean; fallbackRequired: false; message: string; activityId?: string } {
+  if (!respOk) {
+    return { ok: false, fallbackRequired: false, message: `HTTP ${status}` };
+  }
+  if (!isLuckyBagApiSuccessJson(json)) {
+    const apiErr = getLuckyBagApiErrorMessage(json);
+    return {
+      ok: false,
+      fallbackRequired: false,
+      message: apiErr || '创建福袋接口返回异常状态码',
+    };
+  }
+  const data = isRecordValue(json) && isRecordValue(json.data) ? json.data : null;
+  const newActivityId = data ? firstNonEmptyString(data.activity_id) : '';
+  if (!newActivityId) {
+    return {
+      ok: false,
+      fallbackRequired: false,
+      message: '创建福袋接口未返回新活动 ID',
+    };
+  }
+  return {
+    ok: true,
+    fallbackRequired: false,
+    activityId: newActivityId,
+    message: `已复制创建新福袋（${newActivityId}）`,
+  };
+}
+
+function stripTaskMetaIds(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripTaskMetaIds(item));
+  }
+  if (!isRecordValue(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (k === 'sub_task_id' || k === 'task_meta_id') continue;
+    out[k] = stripTaskMetaIds(v);
+  }
+  return out;
+}
+
+function createDefaultPrizeMetaInfoList(): Record<string, unknown>[] {
+  return [1, 2, 3].map((level) => ({
+    rel_product_id: '0',
+    right_circulate_id: '',
+    redpack_prize_info: { redpack_amount: 0 },
+    limit_user_num: 1,
+    limit_win_num: 1,
+    prize_type: 1,
+    level,
+  }));
+}
+
+export function buildLuckyBagCreatePayloadFromRaw(
+  raw: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (!isRecordValue(raw)) return null;
+
+  const redpackRaw = isRecordValue(raw.redpack_prize_info) ? raw.redpack_prize_info : null;
+  const prizeInfoRaw = isRecordValue(raw.prize_info) ? raw.prize_info : null;
+
+  const redpackAmount = firstPositiveNumber(redpackRaw?.redpack_amount) ?? 0;
+  const isRedpack = redpackAmount > 0;
+
+  const rawRelProductId =
+    firstNonEmptyString(
+      prizeInfoRaw?.rel_product_id,
+      prizeInfoRaw?.product_id,
+      raw.rel_product_id,
+      raw.product_id,
+    ) || '0';
+  const rightCirculateId = firstNonEmptyString(
+    raw.right_circulate_id,
+    prizeInfoRaw?.right_circulate_id,
+  );
+  const physicalPrizeId = firstNonEmptyString(prizeInfoRaw?.prize_id, raw.prize_id);
+  const physicalPrizeNum = firstPositiveNumber(prizeInfoRaw?.prize_num);
+  const physicalPrizeName = firstNonEmptyString(prizeInfoRaw?.prize_name);
+  const hasCustomPrizeMetaList =
+    Array.isArray(raw.prize_meta_info_list) && raw.prize_meta_info_list.length > 0;
+
+  const hasPhysicalPrize =
+    (rawRelProductId !== '' && rawRelProductId !== '0') ||
+    Boolean(rightCirculateId) ||
+    (!isRedpack && (Boolean(physicalPrizeId) || physicalPrizeNum !== undefined));
+
+  if (!isRedpack && !hasPhysicalPrize && !hasCustomPrizeMetaList) {
+    return null;
+  }
+
+  const taskType = toFiniteNumberValue(raw.task_type) ?? 99;
+  const strippedTaskMeta = isRecordValue(raw.task_meta_info)
+    ? (stripTaskMetaIds(cloneJsonValueSafe(raw.task_meta_info) ?? {}) as Record<string, unknown>)
+    : {};
+
+  if (isRecordValue(strippedTaskMeta.comment_task_info)) {
+    const cti = strippedTaskMeta.comment_task_info;
+    const commentInfo = firstNonEmptyString(cti.comment_info);
+    const priority = firstPositiveNumber(cti.priority) ?? 30;
+    if (taskType === 99) {
+      strippedTaskMeta.comment_task_info = {
+        comment_info: commentInfo,
+        priority: Math.round(priority),
+      };
+    } else {
+      strippedTaskMeta.comment_task_info = {
+        ...cti,
+        comment_info: commentInfo,
+        priority: Math.round(priority),
+      };
+    }
+  } else if (taskType === 99) {
+    const condText = extractLuckyBagConditionText(raw);
+    const quotedMatch = condText.match(/评论["“]([^"”]+)["”]/);
+    const commentInfo = (quotedMatch?.[1] || condText).trim();
+    if (commentInfo) {
+      strippedTaskMeta.comment_task_info = {
+        comment_info: commentInfo,
+        priority: 30,
+      };
+    }
+  }
+
+  const openTimeType = toFiniteNumberValue(raw.open_time_type) ?? 1;
+  const rawOpenTimeInfo = isRecordValue(raw.open_time_info) ? raw.open_time_info : null;
+  const openTimeDuration =
+    firstPositiveNumber(rawOpenTimeInfo?.open_time_duration, raw.draw_duration_sec) ?? 600;
+
+  const limitWinNum = Math.round(firstPositiveNumber(raw.limit_win_num, physicalPrizeNum) ?? 1);
+  const limitUserNum = Math.round(firstPositiveNumber(raw.limit_user_num, limitWinNum) ?? 1);
+  const actType = toFiniteNumberValue(raw.act_type) ?? (isRedpack ? 20 : 1);
+
+  const rawDrawUser = isRecordValue(raw.draw_user) ? raw.draw_user : null;
+  const drawUser: Record<string, unknown> = {
+    draw_user_type: toFiniteNumberValue(rawDrawUser?.draw_user_type) ?? 1,
+  };
+  if (rawDrawUser) {
+    for (const [k, v] of Object.entries(rawDrawUser)) {
+      if (k === 'draw_user_type') continue;
+      if (k === 'level_limit' && (v === 0 || v === '0' || v === null || v === undefined)) {
+        continue;
+      }
+      if (v !== undefined && v !== null) {
+        drawUser[k] = cloneJsonValueSafe(v);
+      }
+    }
+  }
+
+  const playTemplate =
+    toFiniteNumberValue(raw.draw_play_template ?? raw.play_template) ?? 1;
+  const ompActivityId =
+    typeof raw.omp_activity_id === 'string' && raw.omp_activity_id.trim()
+      ? raw.omp_activity_id.trim()
+      : '0';
+
+  const payload: Record<string, unknown> = {
+    activity_id: '0',
+    task_type: taskType,
+    task_meta_info: strippedTaskMeta,
+    open_time_type: openTimeType,
+    open_time_info: {
+      open_time_duration: Math.round(openTimeDuration),
+      open_time: 946656000,
+    },
+    limit_user_num: limitUserNum,
+    limit_win_num: limitWinNum,
+    rel_product_id: isRedpack ? '0' : rawRelProductId,
+    act_type: actType,
+    right_circulate_id: rightCirculateId,
+    is_new_draw_activity: raw.is_new_draw_activity !== false,
+    draw_user: drawUser,
+    allow_protocol: true,
+    from_page: 'pc',
+    play_template: playTemplate,
+    omp_activity_id: ompActivityId,
+  };
+
+  if (isRedpack) {
+    const validDays = firstPositiveNumber(redpackRaw?.redpack_valid_days) ?? 3;
+    payload.redpack_prize_info = {
+      redpack_amount: Math.round(redpackAmount),
+      redpack_valid_days: Math.round(validDays),
+    };
+  } else if (prizeInfoRaw) {
+    const cleanPrizeInfo: Record<string, unknown> = {};
+    const pRelProd = firstNonEmptyString(prizeInfoRaw.rel_product_id, prizeInfoRaw.product_id);
+    if (pRelProd && pRelProd !== '0') cleanPrizeInfo.rel_product_id = pRelProd;
+    if (physicalPrizeId) cleanPrizeInfo.prize_id = physicalPrizeId;
+    if (physicalPrizeNum !== undefined) cleanPrizeInfo.prize_num = Math.round(physicalPrizeNum);
+    if (physicalPrizeName) cleanPrizeInfo.prize_name = physicalPrizeName;
+    if (Object.keys(cleanPrizeInfo).length > 0) {
+      payload.prize_info = cleanPrizeInfo;
+    }
+  }
+
+  if (hasCustomPrizeMetaList) {
+    payload.prize_meta_info_list = cloneJsonValueSafe(raw.prize_meta_info_list) ?? [];
+  } else if (playTemplate === 1) {
+    payload.prize_meta_info_list = createDefaultPrizeMetaInfoList();
+  }
+
+  return payload;
+}
+
 (() => {
   if (typeof window === 'undefined') return;
   const FLAG = '__jjzlLiveControlPageBridgeInstalled';
@@ -545,7 +754,27 @@ export function evaluateLuckyBagExecResponse(
   }
 
   const capturedWriteTemplates = new Map<LuckyBagWriteAction, CapturedWriteTemplate>();
+  const rawDrawCache = new Map<string, Record<string, unknown>>();
+  const drawDetailCache = new Map<string, Record<string, unknown>>();
+  const DRAW_CACHE_MAX_SIZE = 300;
   let suppressCaptureDepth = 0;
+
+  function putBoundedDrawCache(
+    cache: Map<string, Record<string, unknown>>,
+    activityId: string,
+    raw: Record<string, unknown>,
+  ): void {
+    if (!activityId) return;
+    if (cache.has(activityId)) {
+      cache.delete(activityId);
+    } else if (cache.size >= DRAW_CACHE_MAX_SIZE) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.delete(oldestKey);
+      }
+    }
+    cache.set(activityId, raw);
+  }
 
   const isRecord = isRecordValue;
   const parseJsonSafe = parseJsonValueSafe;
@@ -772,6 +1001,7 @@ export function evaluateLuckyBagExecResponse(
         const normalized = normalizeLuckyBagRawItem(raw, 1, nowMs);
         if (!normalized || seenPending.has(normalized.activityId)) continue;
         seenPending.add(normalized.activityId);
+        putBoundedDrawCache(rawDrawCache, normalized.activityId, raw);
         pending.push(normalized);
         if (pending.length >= LUCKY_BAG_MAX_PENDING) break;
       }
@@ -801,10 +1031,85 @@ export function evaluateLuckyBagExecResponse(
       const normalized = normalizeLuckyBagRawItem(raw, 2, nowMs);
       if (!normalized || seenRunning.has(normalized.activityId)) continue;
       seenRunning.add(normalized.activityId);
+      putBoundedDrawCache(rawDrawCache, normalized.activityId, raw);
       running.push(normalized);
     }
 
     return { ok: true, pending, running };
+  }
+
+  async function fetchDrawDetail(activityId: string): Promise<Record<string, unknown> | null> {
+    const cachedDetail = drawDetailCache.get(activityId);
+    if (cachedDetail) return cachedDetail;
+
+    const getUrl = `/api/buyin/marketing/draw/get?_bid=mcenter_buyin&_luckybag_bid=buyin_luckybag&from_platform=pc&activity_id=${encodeURIComponent(activityId)}`;
+    const getRes = await fetchDrawSearchPage(getUrl);
+    if (getRes.ok && isRecord(getRes.json) && isRecord(getRes.json.data)) {
+      putBoundedDrawCache(drawDetailCache, activityId, getRes.json.data);
+      return getRes.json.data;
+    }
+    return rawDrawCache.get(activityId) ?? null;
+  }
+
+  async function postDrawEndpoint(
+    url: string,
+    body: Record<string, unknown>,
+    contentType = 'application/json',
+  ): Promise<{ ok: boolean; status: number; json: unknown; networkError?: string }> {
+    suppressCaptureDepth += 1;
+    let promise: Promise<Response>;
+    try {
+      promise = window.fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': contentType,
+          'X-Ecom-Platform-Source': LUCKY_BAG_PLATFORM_HEADER,
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      suppressCaptureDepth = Math.max(0, suppressCaptureDepth - 1);
+      return {
+        ok: false,
+        status: 0,
+        json: null,
+        networkError: err instanceof Error ? err.message : String(err),
+      };
+    }
+    suppressCaptureDepth = Math.max(0, suppressCaptureDepth - 1);
+
+    try {
+      const resp = await promise;
+      const json = resp.ok ? ((await resp.json().catch(() => null)) as unknown) : null;
+      return { ok: resp.ok, status: resp.status, json };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        json: null,
+        networkError: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  function getCachedDrawMeta(activityId: string): { ompActivityId: string; productId: string } {
+    const raw = drawDetailCache.get(activityId) ?? rawDrawCache.get(activityId);
+    const ompActivityId =
+      typeof raw?.omp_activity_id === 'string' && raw.omp_activity_id.trim()
+        ? raw.omp_activity_id.trim()
+        : '0';
+    const prizeInfo = isRecord(raw?.prize_info) ? raw.prize_info : null;
+    const rawProd = firstNonEmptyString(
+      prizeInfo?.rel_product_id,
+      prizeInfo?.product_id,
+      raw?.rel_product_id,
+      raw?.product_id,
+    );
+    return {
+      ompActivityId,
+      productId: rawProd && rawProd !== '0' ? rawProd : '',
+    };
   }
 
   async function execLuckyBagAction(payload?: {
@@ -814,56 +1119,116 @@ export function evaluateLuckyBagExecResponse(
     const action = payload?.action;
     const activityId = String(payload?.activityId || '').trim();
     if (!action || !activityId) {
-      return { ok: false, fallbackRequired: true, message: '缺少福袋操作参数' };
+      return {
+        ok: false,
+        fallbackRequired: action === 'launch',
+        message: '缺少福袋操作参数',
+      };
     }
+
     const template = capturedWriteTemplates.get(action);
-    if (!template) {
+    if (template) {
+      const nextBody = cloneJsonSafe(template.bodyTemplate);
+      if (nextBody) {
+        nextBody[template.activityIdField] = template.isArrayField ? [activityId] : activityId;
+        const posted = await postDrawEndpoint(
+          template.url,
+          nextBody,
+          template.contentType || 'application/json',
+        );
+        if (posted.networkError) {
+          return {
+            ok: false,
+            fallbackRequired: action === 'launch',
+            message: posted.networkError,
+          };
+        }
+        const evaluated = evaluateLuckyBagExecResponse(posted.ok, posted.status, posted.json);
+        if (evaluated.ok && action === 'delete') {
+          rawDrawCache.delete(activityId);
+          drawDetailCache.delete(activityId);
+        }
+        return action === 'launch'
+          ? evaluated
+          : { ok: evaluated.ok, fallbackRequired: false, message: evaluated.message };
+      }
+    }
+
+    if (action === 'copy') {
+      const raw = await fetchDrawDetail(activityId);
+      if (!raw) {
+        return {
+          ok: false,
+          fallbackRequired: false,
+          message: '未获取到该福袋配置详情，请先刷新列表后重试',
+        };
+      }
+      const createPayload = buildLuckyBagCreatePayloadFromRaw(raw);
+      if (!createPayload) {
+        return {
+          ok: false,
+          fallbackRequired: false,
+          message: '该福袋缺少可复制的奖品配置信息',
+        };
+      }
+      const createUrl =
+        '/api/buyin/marketing/draw/create?_bid=mcenter_buyin&_luckybag_bid=buyin_luckybag&from_platform=pc';
+      const posted = await postDrawEndpoint(createUrl, createPayload);
+      if (posted.networkError) {
+        return { ok: false, fallbackRequired: false, message: posted.networkError };
+      }
+      const evaluated = evaluateLuckyBagCreateResponse(posted.ok, posted.status, posted.json);
       return {
-        ok: false,
-        fallbackRequired: true,
-        message: '未捕获已验证的写接口模板，需走原生抽屉兜底',
+        ok: evaluated.ok,
+        fallbackRequired: false,
+        message: evaluated.message,
       };
     }
 
-    const nextBody = cloneJsonSafe(template.bodyTemplate);
-    if (!nextBody) {
-      return { ok: false, fallbackRequired: true, message: '克隆写接口模板失败' };
-    }
-    nextBody[template.activityIdField] = template.isArrayField ? [activityId] : activityId;
-
-    suppressCaptureDepth += 1;
-    let promise: Promise<Response>;
-    try {
-      promise = window.fetch(template.url, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': template.contentType || 'application/json',
-          'X-Ecom-Platform-Source': LUCKY_BAG_PLATFORM_HEADER,
-        },
-        body: JSON.stringify(nextBody),
-      });
-    } catch (err) {
-      suppressCaptureDepth = Math.max(0, suppressCaptureDepth - 1);
-      return {
-        ok: false,
-        fallbackRequired: true,
-        message: err instanceof Error ? err.message : String(err),
+    if (action === 'delete') {
+      const { ompActivityId, productId } = getCachedDrawMeta(activityId);
+      const deleteUrl =
+        '/api/buyin/marketing/draw/delete?_bid=mcenter_buyin&_luckybag_bid=buyin_luckybag&from_platform=pc';
+      const deleteBody: Record<string, unknown> = {
+        activity_id: activityId,
+        is_from_live: true,
+        from_page: 'pc',
+        omp_activity_id: ompActivityId || '0',
+        ...(productId ? { product_id: productId } : {}),
       };
+      const posted = await postDrawEndpoint(deleteUrl, deleteBody);
+      if (posted.networkError) {
+        return { ok: false, fallbackRequired: false, message: posted.networkError };
+      }
+      if (!posted.ok) {
+        return { ok: false, fallbackRequired: false, message: `HTTP ${posted.status}` };
+      }
+      if (!isLuckyBagApiSuccessJson(posted.json)) {
+        const apiErr = getApiErrorMessage(posted.json);
+        return {
+          ok: false,
+          fallbackRequired: false,
+          message: apiErr || '删除福袋接口返回失败',
+        };
+      }
+      rawDrawCache.delete(activityId);
+      drawDetailCache.delete(activityId);
+      return { ok: true, fallbackRequired: false, message: '已删除福袋' };
     }
-    suppressCaptureDepth = Math.max(0, suppressCaptureDepth - 1);
 
-    try {
-      const resp = await promise;
-      const json = resp.ok ? ((await resp.json().catch(() => null)) as unknown) : null;
-      return evaluateLuckyBagExecResponse(resp.ok, resp.status, json);
-    } catch (err) {
-      return {
-        ok: false,
-        fallbackRequired: true,
-        message: err instanceof Error ? err.message : String(err),
-      };
+    // action === 'launch'
+    const { ompActivityId } = getCachedDrawMeta(activityId);
+    const launchUrl =
+      '/api/buyin/marketing/draw/launch?_bid=mcenter_buyin&_luckybag_bid=buyin_luckybag&from_platform=pc';
+    const posted = await postDrawEndpoint(launchUrl, {
+      activity_id: activityId,
+      from_page: 'pc',
+      omp_activity_id: ompActivityId || '0',
+    });
+    if (posted.networkError) {
+      return { ok: false, fallbackRequired: true, message: posted.networkError };
     }
+    return evaluateLuckyBagExecResponse(posted.ok, posted.status, posted.json);
   }
 
   function extractLiveControlSnapshot(): {

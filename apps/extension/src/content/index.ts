@@ -465,12 +465,11 @@ async function handleLiveAutoCommand(
           updated.sessionOverrides.selectedLuckyBagTemplateKeys,
         );
       }
-      if (
-        ('singleExplainLinkIndex' in cmd.patch || 'singleExplainProductId' in cmd.patch) &&
-        !explainCarouselController.getSnapshot().running
-      ) {
-        explainCarouselController.destroy();
-        explainCarouselController = createExplainCarouselInstance(cfg, updated);
+      if ('singleExplainLinkIndex' in cmd.patch || 'singleExplainProductId' in cmd.patch) {
+        explainCarouselController.setSingleTarget(
+          updated.sessionOverrides.singleExplainLinkIndex,
+          updated.sessionOverrides.singleExplainProductId,
+        );
       }
       break;
     }

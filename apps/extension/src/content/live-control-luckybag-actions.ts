@@ -334,7 +334,8 @@ export async function launchLuckyBagActivity(
 }
 
 /**
- * 双通道批量复制福袋模板：600–900ms 串行节流，支持 AbortSignal 中途取消。
+ * 批量复制福袋模板（仅走已验证的 draw/get + draw/create 接口，绝不误点仅打开新页签的原生抽屉「复制」链接）：
+ * 600–900ms 串行节流，支持 AbortSignal 中途取消。
  */
 export async function copyLuckyBagActivity(
   activityId: string,
@@ -351,77 +352,43 @@ export async function copyLuckyBagActivity(
 
   let succeeded = 0;
   let failed = 0;
-  let useDrawerFallback = false;
-  let drawer: HTMLElement | null = null;
-  let openedByUs = false;
 
-  try {
-    for (let i = 0; i < total; i += 1) {
-      if (signal?.aborted) {
-        return { succeeded, failed, aborted: true };
-      }
-
-      let ok = false;
-      if (!useDrawerFallback) {
-        const bridgeRes = await sendBridgeRequest<{
-          ok: boolean;
-          fallbackRequired?: boolean;
-          message: string;
-        }>(
-          ACTION_EXEC_LUCKY_BAG,
-          { action: 'copy', activityId: cleanId },
-          8_000,
-          { ok: false, fallbackRequired: true, message: 'timeout' },
-        );
-        if (bridgeRes.ok) {
-          ok = true;
-        } else if (bridgeRes.fallbackRequired) {
-          useDrawerFallback = true;
-          const opened = await ensureLuckyBagDrawerOpen(signal);
-          drawer = opened.drawer;
-          openedByUs = opened.openedByUs;
-          if (signal?.aborted) {
-            return { succeeded, failed, aborted: true };
-          }
-        }
-      }
-
-      if (useDrawerFallback) {
-        if (!drawer) {
-          failed += 1;
-        } else {
-          const domRes = await executeDrawerAction(drawer, cleanId, 'copy', signal);
-          ok = domRes.ok;
-          if (!ok && !signal?.aborted) {
-            failed += 1;
-          }
-        }
-      } else if (!ok) {
-        failed += 1;
-      }
-
-      if (signal?.aborted) {
-        return { succeeded, failed, aborted: true };
-      }
-      if (ok) {
-        succeeded += 1;
-      }
-
-      onProgress?.({ done: i + 1, total, failed });
-
-      if (i < total - 1) {
-        const slept = await sleepAbortable(getThrottleDelayMs(options), signal);
-        if (!slept) {
-          return { succeeded, failed, aborted: true };
-        }
-      }
+  for (let i = 0; i < total; i += 1) {
+    if (signal?.aborted) {
+      return { succeeded, failed, aborted: true };
     }
-    return { succeeded, failed, aborted: false };
-  } finally {
-    if (openedByUs) {
-      closeLuckyBagDrawer(drawer);
+
+    const bridgeRes = await sendBridgeRequest<{
+      ok: boolean;
+      fallbackRequired?: boolean;
+      message: string;
+    }>(
+      ACTION_EXEC_LUCKY_BAG,
+      { action: 'copy', activityId: cleanId },
+      8_000,
+      { ok: false, fallbackRequired: false, message: '复制福袋接口响应超时' },
+    );
+
+    if (signal?.aborted) {
+      return { succeeded, failed, aborted: true };
+    }
+
+    if (bridgeRes.ok) {
+      succeeded += 1;
+    } else {
+      failed += 1;
+    }
+
+    onProgress?.({ done: i + 1, total, failed });
+
+    if (i < total - 1) {
+      const slept = await sleepAbortable(getThrottleDelayMs(options), signal);
+      if (!slept) {
+        return { succeeded, failed, aborted: true };
+      }
     }
   }
+  return { succeeded, failed, aborted: false };
 }
 
 /**
@@ -460,7 +427,7 @@ export async function deleteLuckyBagActivities(
           ACTION_EXEC_LUCKY_BAG,
           { action: 'delete', activityId },
           8_000,
-          { ok: false, fallbackRequired: true, message: 'timeout' },
+          { ok: false, fallbackRequired: false, message: '删除福袋接口响应超时' },
         );
         if (bridgeRes.ok) {
           ok = true;

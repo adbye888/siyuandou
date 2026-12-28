@@ -13,6 +13,16 @@ interface AutoExplainPanelProps {
   onCommand: (cmd: Record<string, unknown>) => Promise<void> | void;
 }
 
+const SCENE_OPEN_STORAGE_KEY = 'jjzl_sp_ae_scene_open_v1';
+
+function readInitialSceneOpen(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(SCENE_OPEN_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export function AutoExplainPanel({
   snap,
   products,
@@ -20,6 +30,7 @@ export function AutoExplainPanel({
   onCommand,
 }: AutoExplainPanelProps) {
   const [panelOpen, setPanelOpen] = useState(false);
+  const [sceneOpen, setSceneOpen] = useState<boolean>(readInitialSceneOpen);
   const [alsoSwitch, setAlsoSwitch] = useState(true);
   const [zoomed, setZoomed] = useState(false);
   const [zoomedRef, setZoomedRef] = useState<{
@@ -29,8 +40,19 @@ export function AutoExplainPanel({
     dataUrl: string;
   } | null>(null);
 
+  const setSceneOpenPersisted = (next: boolean) => {
+    setSceneOpen(next);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(SCENE_OPEN_STORAGE_KEY, next ? '1' : '0');
+      }
+    } catch {
+      // ignore storage write errors
+    }
+  };
+
   useEffect(() => {
-    if (!snap?.proposal) {
+    if (!snap?.proposal || !sceneOpen) {
       setZoomed(false);
       return;
     }
@@ -40,7 +62,7 @@ export function AutoExplainPanel({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [zoomed, snap?.proposal]);
+  }, [zoomed, snap?.proposal, sceneOpen]);
 
   if (!snap) {
     return (
@@ -78,18 +100,47 @@ export function AutoExplainPanel({
   const updateConfig = (patch: Partial<AutoExplainConfig>) =>
     void onCommand({ action: 'update_config', patch });
 
+  const proposalTopCandidate = snap.proposal?.candidates[0];
+  const proposalBadgeLink =
+    snap.proposal?.expectedLinkIndex ||
+    snap.proposal?.detectedLinkIndex ||
+    proposalTopCandidate?.linkIndex;
+
   return (
     <div className="sp-ae-slot">
-      <button
-        type="button"
-        className={`sp-ae-bar ${cfg.enabled ? '' : 'off'}`}
-        onClick={() => setPanelOpen((v) => !v)}
-      >
-        <span>{statusText}</span>
-        <span className="sp-muted">
-          {panelOpen ? '收起 ▴' : `实拍${snap.confirmedRefCount} ▾`}
-        </span>
-      </button>
+      <div className={`sp-ae-bar ${cfg.enabled ? '' : 'off'}`}>
+        <button
+          type="button"
+          className="sp-ae-bar-main"
+          onClick={() => setPanelOpen((v) => !v)}
+        >
+          <span>{statusText}</span>
+        </button>
+        <div className="sp-ae-bar-actions">
+          {snap.proposal && (
+            <button
+              type="button"
+              className={`sp-ae-scene-toggle ${sceneOpen ? 'open' : ''}`}
+              title={sceneOpen ? '收起直播间截图识别卡片' : '展开直播间截图识别确认卡片'}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSceneOpenPersisted(!sceneOpen);
+              }}
+            >
+              {sceneOpen
+                ? '📸 收起识别 ▴'
+                : `📸 ${proposalBadgeLink ? `待确认 ${proposalBadgeLink}号` : '识别待确认'} ▾`}
+            </button>
+          )}
+          <button
+            type="button"
+            className="sp-ae-panel-toggle sp-muted"
+            onClick={() => setPanelOpen((v) => !v)}
+          >
+            {panelOpen ? '收起 ▴' : `实拍${snap.confirmedRefCount} ▾`}
+          </button>
+        </div>
+      </div>
 
       {snap.task && (
         <div className={`sp-ae-task ${snap.task.phase === 'countdown' ? 'countdown' : ''}`}>
@@ -158,7 +209,7 @@ export function AutoExplainPanel({
         </div>
       )}
 
-      {snap.proposal && (
+      {snap.proposal && sceneOpen && (
         <div className="sp-ae-scene">
           <div className="sp-ae-scene-top">
             {snap.proposal.frameDataUrl && (
@@ -184,17 +235,26 @@ export function AutoExplainPanel({
               </div>
             )}
             <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <strong style={{ fontSize: 11.5 }}>
-                {snap.proposal.kind === 'confirm_danmaku' && snap.proposal.expectedLinkIndex
-                  ? `🎯 请确认当前画面是否为 ${snap.proposal.expectedLinkIndex}号（确认即记住此款）`
-                  : `画面疑似切换 · 请点选确认 (${
-                      snap.proposal.usedSource === 'local'
-                        ? '⚡ 本地指纹'
-                        : snap.proposal.usedSource === 'hybrid'
-                          ? '实拍+多模态'
-                          : '多模态 AI'
-                    }${snap.proposal.confidence ? ` ${Math.round(snap.proposal.confidence * 100)}%` : ''})`}
-              </strong>
+              <div className="sp-ae-scene-head">
+                <strong style={{ fontSize: 11.5 }}>
+                  {snap.proposal.kind === 'confirm_danmaku' && snap.proposal.expectedLinkIndex
+                    ? `🎯 请确认当前画面是否为 ${snap.proposal.expectedLinkIndex}号（确认即记住此款）`
+                    : `画面疑似切换 · 请点选确认 (${
+                        snap.proposal.usedSource === 'local'
+                          ? '⚡ 本地指纹'
+                          : snap.proposal.usedSource === 'hybrid'
+                            ? '实拍+多模态'
+                            : '多模态 AI'
+                      }${snap.proposal.confidence ? ` ${Math.round(snap.proposal.confidence * 100)}%` : ''})`}
+                </strong>
+                <button
+                  type="button"
+                  className="sp-btn xs sp-ae-scene-fold"
+                  onClick={() => setSceneOpenPersisted(false)}
+                >
+                  收起 ▴
+                </button>
+              </div>
               <div className="sp-muted" style={{ fontSize: 10.5 }}>
                 {snap.proposal.summary || '点击正确链接，自动保存该截帧为历史比对样本'}
               </div>
