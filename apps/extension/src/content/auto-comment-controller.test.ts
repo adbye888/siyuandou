@@ -443,11 +443,35 @@ describe('AutoCommentController', () => {
     controller.destroy();
   });
 
-  it('detectLiveControlCaptcha detects captcha containers and verification overlays', () => {
-    const makeFakeDoc = (matchMap: Record<string, Array<{ textContent?: string; hidden?: boolean; style?: { display?: string; visibility?: string } }>>) =>
+  it('detectLiveControlCaptcha detects captcha containers and verification overlays while ignoring hidden elements', () => {
+    const makeFakeDoc = (
+      matchMap: Record<
+        string,
+        Array<{
+          textContent?: string;
+          hidden?: boolean;
+          ariaHidden?: string;
+          style?: { display?: string; visibility?: string; opacity?: string };
+          rect?: { width: number; height: number };
+        }>
+      >,
+    ) =>
       ({
-        querySelector: (sel: string) => (matchMap[sel]?.[0] ?? null) as unknown as Element | null,
-        querySelectorAll: (sel: string) => (matchMap[sel] ?? []) as unknown as NodeListOf<Element>,
+        querySelector: (sel: string) => {
+          const el = matchMap[sel]?.[0];
+          if (!el) return null;
+          return {
+            ...el,
+            getAttribute: (name: string) => (name === 'aria-hidden' ? el.ariaHidden ?? null : null),
+            getBoundingClientRect: el.rect ? () => el.rect : undefined,
+          } as unknown as Element;
+        },
+        querySelectorAll: (sel: string) =>
+          (matchMap[sel] ?? []).map((el) => ({
+            ...el,
+            getAttribute: (name: string) => (name === 'aria-hidden' ? el.ariaHidden ?? null : null),
+            getBoundingClientRect: el.rect ? () => el.rect : undefined,
+          })) as unknown as NodeListOf<Element>,
       }) as unknown as Document;
 
     expect(detectLiveControlCaptcha(makeFakeDoc({}))).toBeNull();
@@ -467,7 +491,7 @@ describe('AutoCommentController', () => {
         }),
       ),
     ).toBeTruthy();
-    // Hidden container should not falsely trigger
+    // Hidden container (inline style, aria-hidden, zero rect) should not falsely trigger
     expect(
       detectLiveControlCaptcha(
         makeFakeDoc({
@@ -475,5 +499,198 @@ describe('AutoCommentController', () => {
         }),
       ),
     ).toBeNull();
+    expect(
+      detectLiveControlCaptcha(
+        makeFakeDoc({
+          '.captcha_verify_container': [{ ariaHidden: 'true' }],
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      detectLiveControlCaptcha(
+        makeFakeDoc({
+          '.captcha_verify_container': [{ rect: { width: 0, height: 0 } }],
+        }),
+      ),
+    ).toBeNull();
+
+    // First match hidden, second match visible -> still detects the visible one
+    expect(
+      detectLiveControlCaptcha(
+        makeFakeDoc({
+          '[id*="captcha"]': [
+            { ariaHidden: 'true' },
+            { style: { display: 'block', visibility: 'visible', opacity: '1' } },
+          ],
+        }),
+      ),
+    ).toBe('[id*="captcha"]');
+
+    // Computed styles (display: none / visibility: hidden / opacity: 0) must be ignored
+    const prevWin = globalThis.window;
+    const fakeWin = {
+      getComputedStyle: (el: { _computed?: { display?: string; visibility?: string; opacity?: string } }) =>
+        el._computed || { display: 'block', visibility: 'visible', opacity: '1' },
+    };
+    Object.defineProperty(globalThis, 'window', { value: fakeWin, configurable: true });
+    try {
+      const makeComputedDoc = (computed: { display?: string; visibility?: string; opacity?: string }) =>
+        ({
+          querySelector: () => null,
+          querySelectorAll: (sel: string) =>
+            sel === '.captcha_verify_container'
+              ? ([{ _computed: computed, getAttribute: () => null }] as unknown as NodeListOf<Element>)
+              : ([] as unknown as NodeListOf<Element>),
+        }) as unknown as Document;
+
+      expect(detectLiveControlCaptcha(makeComputedDoc({ display: 'none' }))).toBeNull();
+      expect(detectLiveControlCaptcha(makeComputedDoc({ visibility: 'hidden' }))).toBeNull();
+      expect(detectLiveControlCaptcha(makeComputedDoc({ opacity: '0' }))).toBeNull();
+      expect(
+        detectLiveControlCaptcha(
+          makeComputedDoc({ display: 'block', visibility: 'visible', opacity: '1' }),
+        ),
+      ).toBe('.captcha_verify_container');
+    } finally {
+      Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
+    }
+  });
+
+  it('resumes cleanly without stalling when restarted or flipped offline->online while a publish is still in flight', async () => {
+    const resolvers: Array<(res: AutoCommentPublishResult) => void> = [];
+    const calls: string[] = [];
+
+    const controller = new AutoCommentController({
+      initialConfig: makeConfig({ intervalSec: 10, cycleIntervalSec: 30 }),
+      initialGroups: makeGroups(['第一条', '第二条']),
+      initialLiveStatus: '直播中',
+      detectCaptcha: () => null,
+      publishComment: (text) => {
+        calls.push(text);
+        return new Promise<AutoCommentPublishResult>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+      now: () => Date.now(),
+    });
+
+    // Scenario A: setRunning(false) -> setRunning(true) while publish #1 is still in flight
+    controller.setRunning(true);
+    await flushMicrotasks();
+    expect(calls).toHaveLength(1);
+
+    controller.setRunning(false);
+    controller.setRunning(true);
+    resolvers[0]({ ok: true, message: 'stale' });
+    await flushMicrotasks();
+
+    expect(calls).toHaveLength(2);
+    expect(controller.getSnapshot().running).toBe(true);
+
+    // Scenario B: 未开播 -> 直播中 while publish #2 is still in flight
+    controller.setLiveStatus('未开播');
+    expect(controller.getSnapshot().status).toBe('paused_offline');
+    controller.setLiveStatus('直播中');
+    resolvers[1]({ ok: true, message: 'stale2' });
+    await flushMicrotasks();
+
+    expect(calls).toHaveLength(3);
+    expect(controller.getSnapshot().running).toBe(true);
+
+    // Complete publish #3 cleanly -> transitions to normal waiting timer
+    resolvers[2]({ ok: true, message: 'ok' });
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('waiting');
+    expect(controller.getSnapshot().nextActionAt).toBeDefined();
+
+    controller.destroy();
+  });
+
+  it('trips circuit breaker cleanly with 3 consecutive failures even after send_not_confirmed via AutoCommentController + publishLiveControlComment', async () => {
+    const makeFakeTextArea = () => {
+      const listeners: Array<() => void> = [];
+      return {
+        tagName: 'TEXTAREA',
+        id: '',
+        className: '',
+        textContent: '',
+        value: '',
+        placeholder: '回复观众或直接发评，enter一键发送',
+        style: { outline: '', transition: '' },
+        parentElement: null,
+        closest: (sel: string) => (sel === '#input-comment-block-id' ? block : null),
+        dispatchEvent: () => true,
+        listeners,
+      };
+    };
+    const ta = makeFakeTextArea();
+    const publishBtn = {
+      tagName: 'DIV',
+      className: 'inputSuffix-d44d4b',
+      textContent: '发布',
+      click: vi.fn(),
+      getAttribute: () => 'inputSuffix-d44d4b',
+    };
+    const block = {
+      id: 'input-comment-block-id',
+      className: 'inputBlock-abc',
+      getAttribute: () => 'inputBlock-abc',
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === 'input[type="checkbox"]' ? [] : [publishBtn]),
+      contains: (n: unknown) => n === ta || n === publishBtn,
+    };
+    const doc = {
+      activeElement: null,
+      querySelector: (sel: string) => {
+        if (sel === '#input-comment-block-id textarea') return ta;
+        if (sel === '#input-comment-block-id') return block;
+        return null;
+      },
+      querySelectorAll: (sel: string) => {
+        if (sel === '#input-comment-block-id [class*="inputSuffix-"]') return [publishBtn];
+        return [];
+      },
+    } as unknown as Document;
+
+    const { publishLiveControlComment } = await import('./live-control-filler.js');
+    const errors: string[] = [];
+    const controller = new AutoCommentController({
+      initialConfig: makeConfig({ intervalSec: 5 }),
+      initialGroups: makeGroups(['卡住消息']),
+      initialLiveStatus: '直播中',
+      detectCaptcha: () => null,
+      onError: (msg) => errors.push(msg),
+      publishComment: (text, opts) =>
+        publishLiveControlComment(text, {
+          ...opts,
+          doc,
+          now: Date.now(),
+          sleep: async () => {},
+          clearTimeoutMs: 30,
+          clearPollMs: 10,
+          enterFallbackMs: 15,
+        }),
+      now: () => Date.now(),
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().consecutiveFailures).toBe(1);
+    expect(controller.getSnapshot().lastError).toContain('未清空');
+    expect(ta.value).toBe('');
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().consecutiveFailures).toBe(2);
+    expect(ta.value).toBe('');
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().consecutiveFailures).toBe(3);
+    expect(controller.getSnapshot().running).toBe(false);
+    expect(controller.getSnapshot().status).toBe('error_paused');
+    expect(errors).toHaveLength(1);
+
+    controller.destroy();
   });
 });

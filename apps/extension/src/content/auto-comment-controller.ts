@@ -53,9 +53,47 @@ export interface AutoCommentControllerDeps {
 function isElementVisiblyShown(el: Element): boolean {
   const candidate = el as HTMLElement & { hidden?: boolean };
   if (candidate.hidden) return false;
+  if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') {
+    return false;
+  }
   const style = candidate.style;
   if (style) {
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      (style.opacity !== undefined && style.opacity !== '' && Number(style.opacity) === 0)
+    ) {
+      return false;
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    try {
+      const computed = window.getComputedStyle(el);
+      if (
+        computed &&
+        (computed.display === 'none' ||
+          computed.visibility === 'hidden' ||
+          (computed.opacity !== undefined &&
+            computed.opacity !== '' &&
+            Number(computed.opacity) === 0))
+      ) {
+        return false;
+      }
+    } catch {
+      // Ignore synthetic elements unsupported by getComputedStyle
+    }
+  }
+  if (typeof el.getBoundingClientRect === 'function') {
+    const rect = el.getBoundingClientRect();
+    if (
+      rect &&
+      typeof rect.width === 'number' &&
+      typeof rect.height === 'number' &&
+      rect.width === 0 &&
+      rect.height === 0
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -75,9 +113,17 @@ export function detectLiveControlCaptcha(
     '[class*="secsdk-captcha"]',
   ];
   for (const sel of containerSelectors) {
-    const el = doc.querySelector(sel);
-    if (el && isElementVisiblyShown(el)) {
-      return sel;
+    const matches =
+      typeof doc.querySelectorAll === 'function'
+        ? [...doc.querySelectorAll(sel)]
+        : (() => {
+            const single = doc.querySelector(sel);
+            return single ? [single] : [];
+          })();
+    for (const el of matches) {
+      if (el && isElementVisiblyShown(el)) {
+        return sel;
+      }
     }
   }
 
@@ -138,6 +184,7 @@ export class AutoCommentController {
 
   private timerHandle: unknown = null;
   private inFlight = false;
+  private pendingStep = false;
   private epoch = 0;
   private destroyed = false;
 
@@ -251,6 +298,7 @@ export class AutoCommentController {
 
   private tripCircuitBreaker(message: string, reason: string): void {
     this.epoch += 1;
+    this.pendingStep = false;
     this.clearTimer();
     this.running = false;
     this.status = 'error_paused';
@@ -261,8 +309,28 @@ export class AutoCommentController {
     this.emitSnapshot();
   }
 
+  private resumeIfPendingAfterStaleEpoch(): void {
+    if (
+      !this.destroyed &&
+      this.pendingStep &&
+      this.running &&
+      !isOfflineStatus(this.liveStatus) &&
+      this.status !== 'error_paused' &&
+      this.status !== 'exhausted' &&
+      this.timerHandle === null
+    ) {
+      this.pendingStep = false;
+      void this.executeStep();
+    }
+  }
+
   private async executeStep(): Promise<void> {
-    if (this.destroyed || !this.running || this.inFlight) return;
+    if (this.destroyed || !this.running) return;
+    if (this.inFlight) {
+      this.pendingStep = true;
+      return;
+    }
+    this.pendingStep = false;
 
     if (isOfflineStatus(this.liveStatus)) {
       this.clearTimer();
@@ -323,6 +391,9 @@ export class AutoCommentController {
     }
 
     if (this.destroyed || !this.running || currentEpoch !== this.epoch) {
+      if (!this.destroyed && currentEpoch !== this.epoch) {
+        this.resumeIfPendingAfterStaleEpoch();
+      }
       return;
     }
 
@@ -404,6 +475,7 @@ export class AutoCommentController {
     if (this.destroyed) return;
     if (!running) {
       this.epoch += 1;
+      this.pendingStep = false;
       this.clearTimer();
       this.running = false;
       this.status = 'idle';
@@ -413,6 +485,7 @@ export class AutoCommentController {
     if (this.running) return;
 
     this.epoch += 1;
+    this.pendingStep = false;
     this.running = true;
     this.consecutiveFailures = 0;
     this.lastError = undefined;
@@ -509,6 +582,7 @@ export class AutoCommentController {
     if (isOfflineStatus(liveStatus)) {
       if (this.status !== 'paused_offline') {
         this.epoch += 1;
+        this.pendingStep = false;
         this.clearTimer();
         this.status = 'paused_offline';
         this.log('info', '检测到直播间未开播，自动发评已暂停挂起');
@@ -552,6 +626,7 @@ export class AutoCommentController {
     }
 
     this.epoch += 1;
+    this.pendingStep = false;
     this.clearTimer();
     this.consecutiveFailures = 0;
     this.lastError = undefined;
@@ -612,6 +687,7 @@ export class AutoCommentController {
   destroy(): void {
     this.destroyed = true;
     this.epoch += 1;
+    this.pendingStep = false;
     this.clearTimer();
     this.running = false;
   }

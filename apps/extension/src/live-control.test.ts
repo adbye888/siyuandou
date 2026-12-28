@@ -618,6 +618,116 @@ describe('publishLiveControlComment & human-collision guard', () => {
     expect(rStuck.ok).toBe(false);
     expect(rStuck.reason).toBe('send_not_confirmed');
     expect(fStuck.actions).toEqual(['publish:click', 'enter']);
+    expect(fStuck.ta.value).toBe('');
+  });
+
+  it('clears untouched bot text on send_not_confirmed so 3 consecutive failures trip the breaker, while leaving human-edited or focused text untouched', async () => {
+    const sleep = async () => {};
+    const f = buildLiveControlFixture({ clearOnPublish: false, clearOnEnter: false });
+
+    const r1 = await publishLiveControlComment('重复失败测试', {
+      doc: f.doc,
+      now: 10_000,
+      sleep,
+      clearTimeoutMs: 30,
+      clearPollMs: 10,
+      enterFallbackMs: 15,
+    });
+    expect(r1).toMatchObject({ ok: false, reason: 'send_not_confirmed' });
+    expect(f.ta.value).toBe('');
+
+    const r2 = await publishLiveControlComment('重复失败测试', {
+      doc: f.doc,
+      now: 15_000,
+      sleep,
+      clearTimeoutMs: 30,
+      clearPollMs: 10,
+      enterFallbackMs: 15,
+    });
+    expect(r2).toMatchObject({ ok: false, reason: 'send_not_confirmed' });
+    expect(f.ta.value).toBe('');
+
+    const r3 = await publishLiveControlComment('重复失败测试', {
+      doc: f.doc,
+      now: 20_000,
+      sleep,
+      clearTimeoutMs: 30,
+      clearPollMs: 10,
+      enterFallbackMs: 15,
+    });
+    expect(r3).toMatchObject({ ok: false, reason: 'send_not_confirmed' });
+    expect(f.ta.value).toBe('');
+
+    // If operator focused textarea mid-poll, bot must NOT clear it
+    const fFocusedMid = buildLiveControlFixture({ clearOnPublish: false, clearOnEnter: false });
+    const rFocusedMid = await publishLiveControlComment('人工聚焦保护', {
+      doc: fFocusedMid.doc,
+      now: 30_000,
+      sleep: async () => {
+        fFocusedMid.doc.setActiveElement(fFocusedMid.ta);
+      },
+      clearTimeoutMs: 20,
+      clearPollMs: 10,
+      enterFallbackMs: 10,
+    });
+    expect(rFocusedMid).toMatchObject({ ok: false, reason: 'send_not_confirmed' });
+    expect(fFocusedMid.ta.value).toBe('人工聚焦保护');
+
+    // If operator typed/modified textarea mid-poll, bot must NOT clear it
+    const fEditedMid = buildLiveControlFixture({ clearOnPublish: false, clearOnEnter: false });
+    const rEditedMid = await publishLiveControlComment('原始机器人文案', {
+      doc: fEditedMid.doc,
+      now: 40_000,
+      sleep: async () => {
+        fEditedMid.ta.value = '人工改成这段话';
+      },
+      clearTimeoutMs: 20,
+      clearPollMs: 10,
+      enterFallbackMs: 10,
+    });
+    expect(rEditedMid).toMatchObject({ ok: false, reason: 'send_not_confirmed' });
+    expect(fEditedMid.ta.value).toBe('人工改成这段话');
+
+    // If trusted human input occurred mid-poll (even with matching text), bot must NOT clear it
+    const fHumanTsMid = buildLiveControlFixture({ clearOnPublish: false, clearOnEnter: false });
+    const rHumanTsMid = await publishLiveControlComment('保留人工输入', {
+      doc: fHumanTsMid.doc,
+      now: 50_000,
+      sleep: async () => {
+        recordHumanCommentInputActivity(50_005);
+      },
+      clearTimeoutMs: 20,
+      clearPollMs: 10,
+      enterFallbackMs: 10,
+    });
+    expect(rHumanTsMid).toMatchObject({ ok: false, reason: 'send_not_confirmed' });
+    expect(fHumanTsMid.ta.value).toBe('保留人工输入');
+  });
+
+  it('retries clicking publishBtn once isDisabled- clears on a subsequent React flush tick before falling back to Enter', async () => {
+    const f = buildLiveControlFixture({
+      publishDisabled: true,
+      clearOnPublish: true,
+      clearOnEnter: false,
+    });
+    let tick = 0;
+    const res = await publishLiveControlComment('延迟启用发布按钮', {
+      doc: f.doc,
+      now: 10_000,
+      sleep: async () => {
+        tick += 1;
+        if (tick === 1) {
+          // Simulate React flushing state and removing isDisabled-
+          f.publishBtn.className = 'inputSuffix-d44d4b';
+        }
+      },
+      clearTimeoutMs: 100,
+      clearPollMs: 10,
+      enterFallbackMs: 40,
+    });
+    expect(res).toMatchObject({ ok: true });
+    expect(f.publishBtn.click).toHaveBeenCalledTimes(1);
+    expect(f.actions).toEqual(['publish:click']);
   });
 
   it('falls back to pinLatestOwnCommentInDom when 发布后置顶 checkbox is absent, ignoring buyer messages and 取消置顶 buttons', async () => {

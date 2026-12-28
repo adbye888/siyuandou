@@ -694,20 +694,42 @@ export async function publishLiveControlComment(
     };
   }
 
+  const baselineHumanActivityAt = lastHumanCommentActivityAt;
+  const attemptedTexts = new Set<string>();
+  const clearBotTextIfUntouched = () => {
+    const current = findLiveControlTextarea(doc) || ta;
+    if (doc.activeElement === current) return;
+    if (!current.value || !attemptedTexts.has(current.value)) return;
+    if (lastHumanCommentActivityAt !== baselineHumanActivityAt) return;
+    const checkNow = options?.now ?? Date.now();
+    const elapsedSinceHuman = checkNow - lastHumanCommentActivityAt;
+    if (
+      lastHumanCommentActivityAt > 0 &&
+      elapsedSinceHuman >= 0 &&
+      elapsedSinceHuman < (options?.idleWindowMs ?? HUMAN_INPUT_IDLE_WINDOW_MS)
+    ) {
+      return;
+    }
+    setReactTextareaValue(current, '');
+  };
+
   let chosen = fitLiveControlReplyText('', cleanedReply, LIVE_CONTROL_MAX_CHARS);
   if (!chosen.text) {
     return { ok: false, reason: 'empty_text', message: '适配后发送内容为空' };
   }
 
+  attemptedTexts.add(chosen.text);
   let writeOk = setReactTextareaValue(ta, chosen.text);
   if ((!writeOk || stripLeadingMentionPrefix(ta.value).length === 0) && chosen.text.length > 40) {
     for (const limit of [46, 42]) {
       chosen = fitLiveControlReplyText('', cleanedReply, limit);
+      attemptedTexts.add(chosen.text);
       writeOk = setReactTextareaValue(ta, chosen.text);
       if (writeOk && stripLeadingMentionPrefix(ta.value).length > 0) break;
     }
   }
   if (!writeOk || stripLeadingMentionPrefix(ta.value).length === 0) {
+    clearBotTextIfUntouched();
     return {
       ok: false,
       reason: 'write_failed',
@@ -718,22 +740,25 @@ export async function publishLiveControlComment(
   const wantPin = Boolean(options?.pinAfterPublish);
   const pinCheckboxMatched = setLiveControlPinAfterPublish(wantPin, doc);
 
-  const suffixCandidates = [
-    ...doc.querySelectorAll<HTMLElement>('#input-comment-block-id [class*="inputSuffix-"]'),
-  ];
-  const publishBtn = suffixCandidates.find((el) => {
-    const label = (el.textContent || '').replace(/\s+/g, '').trim();
-    return label === '发布' && !getElementClassName(el).includes('isDisabled-');
-  });
+  const findEnabledPublishButton = (): HTMLElement | null => {
+    const suffixCandidates = [
+      ...doc.querySelectorAll<HTMLElement>('#input-comment-block-id [class*="inputSuffix-"]'),
+    ];
+    return (
+      suffixCandidates.find((el) => {
+        const label = (el.textContent || '').replace(/\s+/g, '').trim();
+        return label === '发布' && !getElementClassName(el).includes('isDisabled-');
+      }) || null
+    );
+  };
 
   let clickedPublish = false;
+  let clickedPublishAtElapsed = 0;
   let enterDispatched = false;
-  if (publishBtn) {
-    publishBtn.click();
+  const initialPublishBtn = findEnabledPublishButton();
+  if (initialPublishBtn) {
+    initialPublishBtn.click();
     clickedPublish = true;
-  } else {
-    dispatchEnterKey(ta);
-    enterDispatched = true;
   }
 
   const isCleared = () => {
@@ -757,13 +782,35 @@ export async function publishLiveControlComment(
         cleared = true;
         break;
       }
-      if (
-        clickedPublish &&
-        !enterDispatched &&
-        Math.max(elapsed, Date.now() - startMs) >= enterFallbackMs
-      ) {
+
+      const totalElapsed = Math.max(elapsed, Date.now() - startMs);
+      if (!clickedPublish) {
+        const retryBtn = findEnabledPublishButton();
+        if (retryBtn) {
+          retryBtn.click();
+          clickedPublish = true;
+          clickedPublishAtElapsed = totalElapsed;
+          if (isCleared()) {
+            cleared = true;
+            break;
+          }
+          continue;
+        }
+        if (!enterDispatched && totalElapsed >= enterFallbackMs) {
+          dispatchEnterKey(findLiveControlTextarea(doc) || ta);
+          enterDispatched = true;
+          if (isCleared()) {
+            cleared = true;
+            break;
+          }
+        }
+      } else if (!enterDispatched && totalElapsed - clickedPublishAtElapsed >= enterFallbackMs) {
         dispatchEnterKey(findLiveControlTextarea(doc) || ta);
         enterDispatched = true;
+        if (isCleared()) {
+          cleared = true;
+          break;
+        }
       }
     }
     if (!cleared && isCleared()) {
@@ -772,6 +819,7 @@ export async function publishLiveControlComment(
   }
 
   if (!cleared) {
+    clearBotTextIfUntouched();
     return {
       ok: false,
       reason: 'send_not_confirmed',
