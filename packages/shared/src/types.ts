@@ -276,6 +276,7 @@ export interface LlmConfig {
   autoDraftMode: AutoDraftMode;
   autoDraftUnmatched: boolean;
   autoPrefillAiReply: boolean;
+  autoSendAiReply?: boolean;
   contextWindowSize: number;
   autoDraftCooldownMs: number;
   fallbackEnabled: boolean;
@@ -342,6 +343,7 @@ export interface StoreLlmOverride {
   autoDraftMode: AutoDraftMode;
   autoDraftUnmatched: boolean;
   autoPrefillAiReply: boolean;
+  autoSendAiReply?: boolean;
   contextWindowSize: number;
   autoDraftCooldownMs: number;
 }
@@ -468,6 +470,7 @@ export interface ConfigBundleLlmPromptsPayload {
   autoDraftMode: AutoDraftMode;
   autoDraftUnmatched: boolean;
   autoPrefillAiReply: boolean;
+  autoSendAiReply?: boolean;
   contextWindowSize: number;
   autoDraftCooldownMs: number;
 }
@@ -659,6 +662,8 @@ export interface OperatorKpiSummary {
 export interface UserFeaturePermissions {
   /** 允许在插件端开启直播间音频录制并提交转写（默认：管理员 true，员工 false） */
   canRecordLiveAudio: boolean;
+  /** 允许在插件端开启自动回复自动填入并发送（默认：管理员 true，员工 false；即使授权也需手动打开开关） */
+  canAutoSendAiReply: boolean;
 }
 
 export interface AdminPermissions {

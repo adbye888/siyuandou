@@ -17,6 +17,7 @@ function makeUser(canRecordLiveAudio: boolean): CloudUserPublic {
     createdAt: 1000,
     featurePermissions: {
       canRecordLiveAudio,
+      canAutoSendAiReply: false,
     },
   };
 }

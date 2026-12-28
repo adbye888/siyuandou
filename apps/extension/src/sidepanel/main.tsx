@@ -8,6 +8,7 @@ import {
   buildBlankProductLinkTemplate,
   buildBuyerJourneySequence,
   buildBuyerJourneyVersions,
+  canUserAutoSendAiReply,
   collectAllStoreWarmupTexts,
   copyStoreLibraryBetweenStores,
   computeOperatorKpi,
@@ -2391,6 +2392,8 @@ function SidePanelApp() {
 
   const activeStoreName =
     (state.stores || []).find((s) => s.id === state.activeStoreId)?.name || '默认店铺';
+  const canAutoSendReply = canUserAutoSendAiReply(cloudStatus?.user);
+  const autoSendReplyOn = canAutoSendReply && Boolean(state.llmConfig.autoSendAiReply);
   const updateKey = extensionUpdate?.updateAvailable
     ? `${extensionUpdate.appVersion}:${extensionUpdate.latestBuildId || ''}`
     : '';
@@ -3077,10 +3080,10 @@ function SidePanelApp() {
               </div>
             )}
             <div className="sp-between">
-              <div className="sp-row">
+              <div className="sp-row wrap" style={{ gap: 4 }}>
                 <select
                   className="sp-select"
-                  style={{ width: 138, padding: '4px 6px', fontSize: 11.5 }}
+                  style={{ width: 132, padding: '4px 6px', fontSize: 11.5 }}
                   value={state.llmConfig.autoDraftMode}
                   onChange={(e) => {
                     const val = e.target.value as AutoDraftMode;
@@ -3108,6 +3111,46 @@ function SidePanelApp() {
                 >
                   {backfillBusy ? '排队中...' : '补分析'}
                 </button>
+                {isConsoleMode &&
+                  (canAutoSendReply ? (
+                    <button
+                      type="button"
+                      className={`sp-autosend-pill ${autoSendReplyOn ? 'on' : ''}`}
+                      title={
+                        autoSendReplyOn
+                          ? '已开启中控台自动回复填入并发送（仅对45秒内新评论生效，人工输入或验证码时自动避让）；点击切回仅填入'
+                          : '当前默认仅填入不自动发送；管理员已授权，点击可开启中控台自动回复填入并发送'
+                      }
+                      onClick={() => {
+                        const nextVal = !autoSendReplyOn;
+                        void persistState(
+                          {
+                            ...state,
+                            llmConfig: {
+                              ...state.llmConfig,
+                              autoSendAiReply: nextVal,
+                            },
+                          },
+                          nextVal
+                            ? state.llmConfig.autoDraftMode === 'off'
+                              ? '已开启自动回复发送，请同时将左侧“自动AI”切换为开启模式'
+                              : '已开启中控台自动回复填入并发送（仅新评论生效，人工输入时自动避让）'
+                            : '已关闭自动回复自动发送，恢复仅填入模式',
+                        );
+                      }}
+                    >
+                      {autoSendReplyOn ? '⚡ 自动发:开' : '仅填入'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="sp-autosend-pill locked"
+                      disabled
+                      title="默认关闭仅填入；需管理员在云端后台「团队账号管理」为该员工开启「允许自动回复自动填入发送」权限"
+                    >
+                      🔒 自动发(需授权)
+                    </button>
+                  ))}
               </div>
               <button
                 type="button"
@@ -5592,6 +5635,27 @@ function SidePanelApp() {
                     onChange={(e) => updateLlmDraft({ autoPrefillAiReply: e.target.checked })}
                   />
                   自动预填(不发)
+                </label>
+                <label
+                  className="sp-row sp-muted"
+                  title={
+                    canAutoSendReply
+                      ? '仅在抖店中控台生效，对45秒内新评论自动填入并点击发送（人工输入/验证码自动避让）'
+                      : '默认关闭仅填入；需管理员在云端后台「团队账号管理」为该员工开启「允许自动回复自动填入发送」权限'
+                  }
+                  style={{ opacity: canAutoSendReply ? 1 : 0.65 }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={autoSendReplyOn}
+                    disabled={!canAutoSendReply}
+                    onChange={(e) => {
+                      if (!canAutoSendReply) return;
+                      updateLlmDraft({ autoSendAiReply: e.target.checked });
+                    }}
+                  />
+                  自动回复填入并发送
+                  <span>{canAutoSendReply ? '(管理员已授权)' : '(仅填入·需管理员后台开启)'}</span>
                 </label>
                 <div className="sp-row">
                   <span className="sp-muted" style={{ whiteSpace: 'nowrap' }}>

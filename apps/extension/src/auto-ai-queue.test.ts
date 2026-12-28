@@ -1,8 +1,16 @@
-import type { AutoAiQueueStatus, CommentItem } from '@douyin-assistant/shared';
+import {
+  createDefaultStateBundle,
+  createStoreProfile,
+  type AutoAiQueueStatus,
+  type CloudUserPublic,
+  type CommentItem,
+} from '@douyin-assistant/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AutoAiDraftQueue,
   computeAutoAiPriority,
+  sanitizeUnauthorizedAutoSend,
+  shouldAutoSendAiReply,
   type AutoAiQueuedWorkItem,
 } from './auto-ai-queue.js';
 
@@ -179,5 +187,139 @@ describe('AutoAiDraftQueue', () => {
     expect(queue.enqueue({ comment: makeComment('fresh_ok', '恢复正常'), priority: 30 })).toBe(true);
     await vi.advanceTimersByTimeAsync(200);
     expect(executed).toEqual(['fresh_ok']);
+  });
+});
+
+describe('auto-send AI reply governance & safety guardrails', () => {
+  const authorizedOp: CloudUserPublic = {
+    id: 'op_ok',
+    username: 'op_ok',
+    displayName: '已授权员工',
+    role: 'operator',
+    isSuperAdmin: false,
+    enabled: true,
+    createdAt: 1,
+    featurePermissions: { canRecordLiveAudio: false, canAutoSendAiReply: true },
+  };
+  const unauthorizedOp: CloudUserPublic = {
+    ...authorizedOp,
+    id: 'op_no',
+    username: 'op_no',
+    featurePermissions: { canRecordLiveAudio: true, canAutoSendAiReply: false },
+  };
+
+  it('strips unauthorized autoSendAiReply across root llmConfig and all stores', () => {
+    const base = createDefaultStateBundle();
+    const store2 = createStoreProfile({ id: 'store_2', name: '二店', cloneFrom: base });
+    store2.llmOverride.autoSendAiReply = true;
+    const enabledState = {
+      ...base,
+      llmConfig: { ...base.llmConfig, autoSendAiReply: true },
+      stores: [
+        { ...base.stores[0], llmOverride: { ...base.stores[0].llmOverride, autoSendAiReply: true } },
+        store2,
+      ],
+    };
+
+    const allowed = sanitizeUnauthorizedAutoSend(enabledState, authorizedOp);
+    expect(allowed.changed).toBe(false);
+    expect(allowed.state.llmConfig.autoSendAiReply).toBe(true);
+
+    const revoked = sanitizeUnauthorizedAutoSend(enabledState, unauthorizedOp);
+    expect(revoked.changed).toBe(true);
+    expect(revoked.state.llmConfig.autoSendAiReply).toBe(false);
+    expect(revoked.state.stores.every((s) => s.llmOverride.autoSendAiReply === false)).toBe(true);
+
+    const loggedOut = sanitizeUnauthorizedAutoSend(enabledState, undefined);
+    expect(loggedOut.changed).toBe(true);
+    expect(loggedOut.state.llmConfig.autoSendAiReply).toBe(false);
+    expect(loggedOut.state.stores.every((s) => s.llmOverride.autoSendAiReply === false)).toBe(true);
+  });
+
+  it('allows auto-send only on live_control for authorized users with toggle ON and fresh non-backfill comments', () => {
+    const now = 1_797_500_000_000;
+
+    expect(
+      shouldAutoSendAiReply({
+        autoSendAiReply: true,
+        user: authorizedOp,
+        pageMode: 'live_control',
+        isBackfill: false,
+        commentTimestamp: now - 5_000,
+        now,
+      }),
+    ).toBe(true);
+
+    // Toggle OFF
+    expect(
+      shouldAutoSendAiReply({
+        autoSendAiReply: false,
+        user: authorizedOp,
+        pageMode: 'live_control',
+        isBackfill: false,
+        commentTimestamp: now - 5_000,
+        now,
+      }),
+    ).toBe(false);
+
+    // Unauthorized operator
+    expect(
+      shouldAutoSendAiReply({
+        autoSendAiReply: true,
+        user: unauthorizedOp,
+        pageMode: 'live_control',
+        isBackfill: false,
+        commentTimestamp: now - 5_000,
+        now,
+      }),
+    ).toBe(false);
+
+    // Audience live_room is strictly forbidden
+    expect(
+      shouldAutoSendAiReply({
+        autoSendAiReply: true,
+        user: authorizedOp,
+        pageMode: 'live_room',
+        isBackfill: false,
+        commentTimestamp: now - 5_000,
+        now,
+      }),
+    ).toBe(false);
+
+    // Backfill is strictly forbidden
+    expect(
+      shouldAutoSendAiReply({
+        autoSendAiReply: true,
+        user: authorizedOp,
+        pageMode: 'live_control',
+        isBackfill: true,
+        commentTimestamp: now - 5_000,
+        now,
+      }),
+    ).toBe(false);
+
+    // Comment older than 45s is strictly forbidden
+    expect(
+      shouldAutoSendAiReply({
+        autoSendAiReply: true,
+        user: authorizedOp,
+        pageMode: 'live_control',
+        isBackfill: false,
+        commentTimestamp: now - 45_001,
+        now,
+      }),
+    ).toBe(false);
+
+    // Missing/zero timestamp is forbidden
+    expect(
+      shouldAutoSendAiReply({
+        autoSendAiReply: true,
+        user: authorizedOp,
+        pageMode: 'live_control',
+        isBackfill: false,
+        commentTimestamp: 0,
+        now,
+      }),
+    ).toBe(false);
   });
 });

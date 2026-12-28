@@ -223,7 +223,12 @@ export function setLiveControlPinAfterPublish(pin: boolean, doc: Document = docu
 export async function selectLiveControlCommentElement(
   itemEl: HTMLElement,
   doc: Document = document,
+  options?: {
+    sleep?: (ms: number) => Promise<void>;
+    focusInput?: boolean;
+  },
 ): Promise<{ ok: boolean; mentionPrefix: string; replyBannerText: string }> {
+  const sleep = options?.sleep ?? defaultSleepMs;
   try {
     itemEl.scrollIntoView({ block: 'nearest' });
   } catch {
@@ -240,10 +245,10 @@ export async function selectLiveControlCommentElement(
   const tryClick = async (target: HTMLElement | null): Promise<boolean> => {
     if (!target) return false;
     target.click();
-    await sleepMs(120);
+    await sleep(120);
     const block = doc.querySelector('#input-comment-block-id');
     const hasReplyMode =
-      Boolean(block && String(block.className || '').includes('replyMode-')) ||
+      Boolean(block && getElementClassName(block).includes('replyMode-')) ||
       Boolean(readReplyBanner());
     return hasReplyMode;
   };
@@ -258,9 +263,9 @@ export async function selectLiveControlCommentElement(
   }
 
   if (!activated) {
-    itemEl.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-    itemEl.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    await sleepMs(80);
+    dispatchHoverEvent(itemEl, 'mouseenter');
+    dispatchHoverEvent(itemEl, 'mouseover');
+    await sleep(80);
     const iconBtn = itemEl.querySelector<HTMLElement>(
       '[class*="operationWrapper-"] [class*="iconWrapper-"]',
     );
@@ -272,7 +277,7 @@ export async function selectLiveControlCommentElement(
   const mentionMatch = currentVal.match(/^(@[^\s@]+[\s\u00a0]+)/);
   const replyBannerText = readReplyBanner();
 
-  if (ta) {
+  if (ta && options?.focusInput !== false) {
     ta.focus();
     const len = ta.value.length;
     ta.setSelectionRange(len, len);
@@ -849,5 +854,251 @@ export async function publishLiveControlComment(
     ok: true,
     pinned,
     message: pinned ? '评论已发布并置顶' : '评论已发布',
+  };
+}
+
+export interface PublishLiveControlAiReplyOptions {
+  replyToComment?: boolean;
+  targetElement?: HTMLElement | null;
+  targetAuthor?: string;
+  deferIfHumanActive?: boolean;
+  doc?: Document;
+  now?: number;
+  idleWindowMs?: number;
+  clearTimeoutMs?: number;
+  clearPollMs?: number;
+  enterFallbackMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface PublishLiveControlAiReplyResult {
+  ok: boolean;
+  sent?: boolean;
+  deferred?: boolean;
+  targetClicked?: boolean;
+  textLength?: number;
+  reason?: string;
+  message: string;
+}
+
+/**
+ * 商家中控台 AI 自动回复自动填入并发送函数（管理员授权 + 操作员显式开启后才调用）。
+ * 支持 @买家 回复模式、50 字前缀保留裁剪、强制取消“发布后置顶”、人工避让与失败清理。
+ */
+export async function publishLiveControlAiReply(
+  rawText: string,
+  options?: PublishLiveControlAiReplyOptions,
+): Promise<PublishLiveControlAiReplyResult> {
+  const doc = options?.doc ?? document;
+  const sleep = options?.sleep ?? defaultSleepMs;
+  const cleanedReply = String(rawText || '').replace(/\r?\n/g, ' ').trim();
+  if (!cleanedReply) {
+    return { ok: false, reason: 'empty_text', message: '发送内容为空' };
+  }
+
+  if (options?.deferIfHumanActive !== false) {
+    const guard = isHumanEditingLiveControlComment(
+      doc,
+      options?.now ?? Date.now(),
+      options?.idleWindowMs ?? HUMAN_INPUT_IDLE_WINDOW_MS,
+    );
+    if (guard.busy) {
+      return {
+        ok: false,
+        deferred: true,
+        reason: 'human_active',
+        message:
+          (guard.reason && HUMAN_BUSY_MESSAGES[guard.reason]) ||
+          '检测到人工操作中，已避让延迟重试',
+      };
+    }
+  }
+
+  const ta = findLiveControlTextarea(doc);
+  if (!ta) {
+    return {
+      ok: false,
+      reason: 'textarea_not_found',
+      message: '未定位到中控台“回复观众或直接发评”输入框',
+    };
+  }
+
+  const baselineHumanActivityAt = lastHumanCommentActivityAt;
+  let targetClicked = false;
+  if (options?.replyToComment && options.targetElement && options.targetElement.isConnected) {
+    const sel = await selectLiveControlCommentElement(options.targetElement, doc, {
+      sleep,
+      focusInput: false,
+    });
+    targetClicked = sel.ok;
+  }
+
+  const finalTa = findLiveControlTextarea(doc) || ta;
+  const baseValueForPrefix = options?.replyToComment ? finalTa.value : '';
+
+  const attemptedTexts = new Set<string>();
+  const hasHumanIntervened = (): boolean => {
+    const current = findLiveControlTextarea(doc) || finalTa;
+    if (doc.activeElement === current) return true;
+    if (lastHumanCommentActivityAt !== baselineHumanActivityAt) return true;
+    const checkNow = options?.now ?? Date.now();
+    const elapsedSinceHuman = checkNow - lastHumanCommentActivityAt;
+    if (
+      lastHumanCommentActivityAt > 0 &&
+      elapsedSinceHuman >= 0 &&
+      elapsedSinceHuman < (options?.idleWindowMs ?? HUMAN_INPUT_IDLE_WINDOW_MS)
+    ) {
+      return true;
+    }
+    if (
+      current.value &&
+      attemptedTexts.size > 0 &&
+      !attemptedTexts.has(current.value)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const cleanupBotStateIfUntouched = () => {
+    if (hasHumanIntervened()) return;
+    const current = findLiveControlTextarea(doc) || finalTa;
+    if (current.value && (attemptedTexts.has(current.value) || current.value === baseValueForPrefix)) {
+      setReactTextareaValue(current, '');
+    }
+    if (targetClicked) {
+      clearLiveControlReplyMode(doc);
+    }
+  };
+
+  let chosen = fitLiveControlReplyText(baseValueForPrefix, cleanedReply, LIVE_CONTROL_MAX_CHARS);
+  if (!chosen.text) {
+    cleanupBotStateIfUntouched();
+    return { ok: false, reason: 'empty_text', targetClicked, message: '适配后发送内容为空' };
+  }
+
+  attemptedTexts.add(chosen.text);
+  let writeOk = setReactTextareaValue(finalTa, chosen.text);
+  if ((!writeOk || stripLeadingMentionPrefix(finalTa.value).length === 0) && chosen.text.length > 40) {
+    for (const limit of [46, 42]) {
+      chosen = fitLiveControlReplyText(baseValueForPrefix, cleanedReply, limit);
+      attemptedTexts.add(chosen.text);
+      writeOk = setReactTextareaValue(finalTa, chosen.text);
+      if (writeOk && stripLeadingMentionPrefix(finalTa.value).length > 0) break;
+    }
+  }
+  if (!writeOk || stripLeadingMentionPrefix(finalTa.value).length === 0) {
+    cleanupBotStateIfUntouched();
+    return {
+      ok: false,
+      reason: 'write_failed',
+      targetClicked,
+      textLength: chosen.text.length,
+      message: '中控台输入框写入被页面拦截（可能超过字数上限）',
+    };
+  }
+
+  // Never accidentally pin buyer replies
+  setLiveControlPinAfterPublish(false, doc);
+
+  const findEnabledPublishButton = (): HTMLElement | null => {
+    const suffixCandidates = [
+      ...doc.querySelectorAll<HTMLElement>('#input-comment-block-id [class*="inputSuffix-"]'),
+    ];
+    return (
+      suffixCandidates.find((el) => {
+        const label = (el.textContent || '').replace(/\s+/g, '').trim();
+        return label === '发布' && !getElementClassName(el).includes('isDisabled-');
+      }) || null
+    );
+  };
+
+  let clickedPublish = false;
+  let clickedPublishAtElapsed = 0;
+  let enterDispatched = false;
+  const initialPublishBtn = findEnabledPublishButton();
+  if (initialPublishBtn) {
+    initialPublishBtn.click();
+    clickedPublish = true;
+  }
+
+  const isCleared = () => {
+    const current = findLiveControlTextarea(doc) || finalTa;
+    return String(current.value || '').trim().length === 0;
+  };
+
+  let cleared = isCleared();
+  if (!cleared) {
+    const clearTimeoutMs = options?.clearTimeoutMs ?? 1500;
+    const clearPollMs = Math.max(1, options?.clearPollMs ?? 100);
+    const enterFallbackMs = options?.enterFallbackMs ?? 400;
+    const startMs = Date.now();
+    let elapsed = 0;
+
+    while (Math.max(elapsed, Date.now() - startMs) < clearTimeoutMs) {
+      await sleep(clearPollMs);
+      elapsed += clearPollMs;
+      if (isCleared()) {
+        cleared = true;
+        break;
+      }
+
+      const totalElapsed = Math.max(elapsed, Date.now() - startMs);
+      if (!clickedPublish && !enterDispatched) {
+        const retryBtn = findEnabledPublishButton();
+        if (retryBtn) {
+          retryBtn.click();
+          clickedPublish = true;
+          clickedPublishAtElapsed = totalElapsed;
+          if (isCleared()) {
+            cleared = true;
+            break;
+          }
+          continue;
+        }
+        if (totalElapsed >= enterFallbackMs) {
+          dispatchEnterKey(findLiveControlTextarea(doc) || finalTa);
+          enterDispatched = true;
+          if (isCleared()) {
+            cleared = true;
+            break;
+          }
+        }
+      } else if (
+        clickedPublish &&
+        !enterDispatched &&
+        totalElapsed - clickedPublishAtElapsed >= enterFallbackMs
+      ) {
+        dispatchEnterKey(findLiveControlTextarea(doc) || finalTa);
+        enterDispatched = true;
+        if (isCleared()) {
+          cleared = true;
+          break;
+        }
+      }
+    }
+    if (!cleared && isCleared()) {
+      cleared = true;
+    }
+  }
+
+  if (!cleared) {
+    cleanupBotStateIfUntouched();
+    return {
+      ok: false,
+      reason: 'send_not_confirmed',
+      targetClicked,
+      textLength: chosen.text.length,
+      message: '点击发布后输入框未清空，未确认发送成功',
+    };
+  }
+
+  const authorSuffix = options?.targetAuthor ? `「${options.targetAuthor}」` : '';
+  return {
+    ok: true,
+    sent: true,
+    targetClicked,
+    textLength: chosen.text.length,
+    message: targetClicked ? `已自动回复${authorSuffix}` : `已自动发送答疑回复${authorSuffix}`,
   };
 }

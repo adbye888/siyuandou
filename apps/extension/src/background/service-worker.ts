@@ -12,6 +12,7 @@ import {
   buildTopicRecordFromComment,
   buildVisionVerifyMessages,
   buildWarmupMessages,
+  canUserAutoSendAiReply,
   parseBuyerJourneyVersions,
   classifyFillActionType,
   collectAllStoreWarmupTexts,
@@ -103,6 +104,8 @@ import { sanitizeInspectUrl, summarizeInspectTabs } from '../inspect.js';
 import {
   AutoAiDraftQueue,
   computeAutoAiPriority,
+  sanitizeUnauthorizedAutoSend,
+  shouldAutoSendAiReply,
   type AutoAiQueuedWorkItem,
 } from '../auto-ai-queue.js';
 import {
@@ -899,7 +902,9 @@ async function getState(): Promise<AssistantStateBundle> {
 }
 
 async function saveState(next: AssistantStateBundle): Promise<AssistantStateBundle> {
-  const normalized = normalizeStateBundle(next);
+  const auth = await getCloudAuth();
+  const sanitized = sanitizeUnauthorizedAutoSend(next, auth.user).state;
+  const normalized = normalizeStateBundle(sanitized);
   latestAutoDraftSpacingMs = normalized.llmConfig.autoDraftCooldownMs || 1500;
   if (normalized.llmConfig.autoDraftMode === 'off') {
     autoAiQueue.clear();
@@ -1795,6 +1800,13 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
             ...auth,
             user: updatedUser,
           });
+          if (!canUserAutoSendAiReply(updatedUser)) {
+            const curState = await getState();
+            const sanitized = sanitizeUnauthorizedAutoSend(curState, updatedUser);
+            if (sanitized.changed) {
+              await saveState(sanitized.state);
+            }
+          }
           broadcastCloudStatus(await computeExtCloudStatus());
           void audioRecordingController.handleUserPermissionsUpdated(updatedUser);
         }
@@ -2167,11 +2179,30 @@ const autoAiQueue = new AutoAiDraftQueue<AutoAiQueuedWorkItem>({
       lastAutoAiDiagnostic = null;
       emitAutoAiQueueStatus();
     }
-    if (res.replies.length > 0 && effectiveLlm.autoPrefillAiReply) {
-      const targetPort =
-        (typeof item.senderTabId === 'number' ? liveTabPorts.get(item.senderTabId) : undefined) ||
-        activeLiveTabPort;
-      if (targetPort) {
+    if (res.replies.length > 0) {
+      let targetPort: chrome.runtime.Port | null = null;
+      let targetPageMode: PageMode | undefined;
+      if (typeof item.senderTabId === 'number' && liveTabPorts.has(item.senderTabId)) {
+        targetPort = liveTabPorts.get(item.senderTabId) || null;
+        targetPageMode = liveTabMeta.get(item.senderTabId)?.pageMode;
+      } else if (activeLiveTabPort) {
+        targetPort = activeLiveTabPort;
+        targetPageMode =
+          (typeof activeLiveTabId === 'number'
+            ? liveTabMeta.get(activeLiveTabId)?.pageMode
+            : undefined) ?? (await getRoomStatus()).pageMode;
+      }
+
+      const auth = await getCloudAuth();
+      const allowAutoSend = shouldAutoSendAiReply({
+        autoSendAiReply: effectiveLlm.autoSendAiReply,
+        user: auth.user,
+        pageMode: targetPageMode,
+        isBackfill: item.isBackfill,
+        commentTimestamp: item.comment.timestamp,
+      });
+
+      if (targetPort && (effectiveLlm.autoPrefillAiReply || allowAutoSend)) {
         try {
           targetPort.postMessage({
             type: 'AUTO_AI_PREFILL',
@@ -2180,6 +2211,7 @@ const autoAiQueue = new AutoAiDraftQueue<AutoAiQueuedWorkItem>({
               text: res.replies[0],
               author: item.comment.author,
               commentText: item.comment.text,
+              autoSend: allowAutoSend,
             },
           });
         } catch {
@@ -2195,6 +2227,7 @@ async function maybeEnqueueAutoAi(
   matches: ReturnType<typeof matchFaqs>,
   state: AssistantStateBundle,
   senderTabId?: number,
+  isBackfill = false,
 ): Promise<boolean> {
   if (comment.isSystem || comment.isAnchor || comment.isWarmupAccount) return false;
   if (state.mode === 'bridge' && wsConnected) return false;
@@ -2234,6 +2267,7 @@ async function maybeEnqueueAutoAi(
     comment,
     senderTabId,
     priority: computeAutoAiPriority(comment, userContext.length > 0),
+    isBackfill,
   });
 }
 
@@ -2262,7 +2296,7 @@ async function backfillAutoAiForRecentComments(
     const rec = topicById.get(c.id);
     if (rec?.aiDrafts?.length || rec?.filledText) continue;
     const matches = matchFaqs(c.text, state.faqs);
-    const added = await maybeEnqueueAutoAi(c, matches, state, activeLiveTabId ?? undefined);
+    const added = await maybeEnqueueAutoAi(c, matches, state, activeLiveTabId ?? undefined, true);
     if (added) queued += 1;
   }
   return queued;
@@ -4901,6 +4935,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         try {
           const resp = await fetch(`${localBase}/api/cloud/logout`, { method: 'POST' });
           const data = (await resp.json()) as { ok: boolean; status: CloudClientStatus };
+          const prevAuth = await getCloudAuth();
+          await saveCloudAuth({
+            token: '',
+            user: undefined,
+            pendingEvents: prevAuth.pendingEvents,
+            pendingTopics: prevAuth.pendingTopics,
+          });
+          const sanitized = sanitizeUnauthorizedAutoSend(st, undefined);
+          if (sanitized.changed) {
+            await saveState(sanitized.state);
+          }
           if (data.status) broadcastCloudStatus(data.status);
           sendResponse(data);
         } catch (err) {

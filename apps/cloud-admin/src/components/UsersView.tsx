@@ -245,6 +245,19 @@ export function UsersView({
               />
               <span>允许插件端直播间录音</span>
             </label>
+            <label className="row" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={createFeaturePerms.canAutoSendAiReply}
+                onChange={(e) =>
+                  setCreateFeaturePerms({
+                    ...createFeaturePerms,
+                    canAutoSendAiReply: e.target.checked,
+                  })
+                }
+              />
+              <span>允许自动回复自动填入发送</span>
+            </label>
           </div>
           {currentUser.isSuperAdmin && role === 'admin' && (
             <>
@@ -448,7 +461,7 @@ export function UsersView({
                           </button>
                         </div>
                         <div className="row wrap" style={{ marginTop: 8, gap: 14 }}>
-                          <span className="muted">插件录音权限：</span>
+                          <span className="muted">员工功能权限：</span>
                           <label className="row" style={{ gap: 6 }}>
                             <input
                               type="checkbox"
@@ -464,6 +477,22 @@ export function UsersView({
                               }
                             />
                             <span>允许插件端直播间录音</span>
+                          </label>
+                          <label className="row" style={{ gap: 6 }}>
+                            <input
+                              type="checkbox"
+                              checked={editing.featurePermissions.canAutoSendAiReply}
+                              onChange={(e) =>
+                                setEditing({
+                                  ...editing,
+                                  featurePermissions: {
+                                    ...editing.featurePermissions,
+                                    canAutoSendAiReply: e.target.checked,
+                                  },
+                                })
+                              }
+                            />
+                            <span>允许自动回复自动填入发送</span>
                           </label>
                         </div>
                         {currentUser.isSuperAdmin && editing.role === 'admin' && (
@@ -609,9 +638,14 @@ export function UsersView({
                         </>
                       )}
                       {!u.isSuperAdmin && (
-                        <span className={`tag ${userFeaturePerms.canRecordLiveAudio ? 'ok' : ''}`}>
-                          {userFeaturePerms.canRecordLiveAudio ? '可录音' : '禁录音'}
-                        </span>
+                        <>
+                          <span className={`tag ${userFeaturePerms.canRecordLiveAudio ? 'ok' : ''}`}>
+                            {userFeaturePerms.canRecordLiveAudio ? '可录音' : '禁录音'}
+                          </span>
+                          <span className={`tag ${userFeaturePerms.canAutoSendAiReply ? 'ok' : ''}`}>
+                            {userFeaturePerms.canAutoSendAiReply ? '可自动发答疑' : '答疑仅填入'}
+                          </span>
+                        </>
                       )}
                       {!u.isSuperAdmin && userPerms && (
                         <>

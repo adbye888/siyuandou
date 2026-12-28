@@ -239,15 +239,17 @@ export function normalizeUserFeaturePermissions(
   isSuperAdmin = false,
 ): UserFeaturePermissions {
   if (isSuperAdmin) {
-    return { canRecordLiveAudio: true };
+    return { canRecordLiveAudio: true, canAutoSendAiReply: true };
   }
   if (role === 'admin') {
     return {
       canRecordLiveAudio: raw?.canRecordLiveAudio !== false,
+      canAutoSendAiReply: raw?.canAutoSendAiReply !== false,
     };
   }
   return {
     canRecordLiveAudio: Boolean(raw?.canRecordLiveAudio),
+    canAutoSendAiReply: Boolean(raw?.canAutoSendAiReply),
   };
 }
 
@@ -258,6 +260,15 @@ export function canUserRecordLiveAudio(user?: CloudUserPublic | null): boolean {
     user.role,
     user.isSuperAdmin,
   ).canRecordLiveAudio;
+}
+
+export function canUserAutoSendAiReply(user?: CloudUserPublic | null): boolean {
+  if (!user || !user.enabled) return false;
+  return normalizeUserFeaturePermissions(
+    user.featurePermissions,
+    user.role,
+    user.isSuperAdmin,
+  ).canAutoSendAiReply;
 }
 
 export function canAdminManageAudioScripts(user?: CloudUserPublic | null): boolean {
@@ -638,6 +649,7 @@ export function createDefaultLlmConfig(preset: LlmPresetId = 'opencode-go'): Llm
     autoDraftMode: 'all_questions',
     autoDraftUnmatched: true,
     autoPrefillAiReply: false,
+    autoSendAiReply: false,
     contextWindowSize: 5,
     autoDraftCooldownMs: 1500,
     fallbackEnabled: false,
@@ -739,6 +751,7 @@ export function createStoreLlmOverride(
     autoDraftMode: config.autoDraftMode,
     autoDraftUnmatched: config.autoDraftUnmatched,
     autoPrefillAiReply: config.autoPrefillAiReply,
+    autoSendAiReply: Boolean(config.autoSendAiReply),
     contextWindowSize: config.contextWindowSize,
     autoDraftCooldownMs: config.autoDraftCooldownMs,
   };
@@ -926,6 +939,7 @@ export function applyStoreToState(
     autoDraftMode: target.llmOverride.autoDraftMode,
     autoDraftUnmatched: target.llmOverride.autoDraftUnmatched,
     autoPrefillAiReply: target.llmOverride.autoPrefillAiReply,
+    autoSendAiReply: Boolean(target.llmOverride.autoSendAiReply),
     contextWindowSize: target.llmOverride.contextWindowSize,
     autoDraftCooldownMs: target.llmOverride.autoDraftCooldownMs,
   };
@@ -1610,6 +1624,7 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
       rawLlm.autoDraftMode === 'all_buyer'
         ? rawLlm.autoDraftMode
         : defaultLlm.autoDraftMode,
+    autoSendAiReply: Boolean(rawLlm.autoSendAiReply),
     autoDraftCooldownMs:
       typeof rawLlm.autoDraftCooldownMs === 'number' && Number.isFinite(rawLlm.autoDraftCooldownMs)
         ? Math.max(400, Math.min(15_000, Math.round(rawLlm.autoDraftCooldownMs)))
@@ -1875,6 +1890,7 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
             typeof s.llmOverride?.maxProductsInPrompt === 'number'
               ? Math.max(1, Math.min(20, Math.round(s.llmOverride.maxProductsInPrompt)))
               : 5,
+          autoSendAiReply: Boolean(s.llmOverride?.autoSendAiReply),
         },
       };
     });

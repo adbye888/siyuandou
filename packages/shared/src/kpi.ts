@@ -39,7 +39,14 @@ export function classifyFillActionType(
   if (source === 'warmup') return 'warmup_fill';
   if (source === 'script') return 'script_fill';
   if (source === 'reminder') return 'reminder_fill';
-  if (commentId || source === 'faq' || source === 'ai' || source === 'ai-auto' || source === 'manual') {
+  if (
+    commentId ||
+    source === 'faq' ||
+    source === 'ai' ||
+    source === 'ai-auto' ||
+    source === 'ai-auto-send' ||
+    source === 'manual'
+  ) {
     return roleMode === 'warmup' && !commentId ? 'warmup_fill' : 'reply_fill';
   }
   return roleMode === 'warmup' ? 'warmup_fill' : 'reply_fill';

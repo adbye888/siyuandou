@@ -250,6 +250,7 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
       expect(superLogin.status).toBe(200);
       expect(superLogin.body.user.isSuperAdmin).toBe(true);
       expect(superLogin.body.user.featurePermissions?.canRecordLiveAudio).toBe(true);
+      expect(superLogin.body.user.featurePermissions?.canAutoSendAiReply).toBe(true);
       const superToken = superLogin.body.token;
 
       const normalAdminRes = await apiRequest<{ ok: boolean; user: CloudUserPublic }>(
@@ -272,6 +273,7 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
       expect(normalAdminRes.status).toBe(200);
       expect(normalAdminRes.body.user.adminPermissions?.canManageAsrAccounts).toBe(false);
       expect(normalAdminRes.body.user.adminPermissions?.canManageAudioScripts).toBe(true);
+      expect(normalAdminRes.body.user.featurePermissions?.canAutoSendAiReply).toBe(true);
 
       const opRes = await apiRequest<{ ok: boolean; user: CloudUserPublic }>(
         `${base}/api/admin/users`,
@@ -288,6 +290,7 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
       );
       expect(opRes.status).toBe(200);
       expect(opRes.body.user.featurePermissions?.canRecordLiveAudio).toBe(false);
+      expect(opRes.body.user.featurePermissions?.canAutoSendAiReply).toBe(false);
       const operatorId = opRes.body.user.id;
 
       const op2Res = await apiRequest<{ ok: boolean; user: CloudUserPublic }>(
@@ -306,6 +309,7 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
       );
       expect(op2Res.status).toBe(200);
       expect(op2Res.body.user.featurePermissions?.canRecordLiveAudio).toBe(true);
+      expect(op2Res.body.user.featurePermissions?.canAutoSendAiReply).toBe(false);
 
       const normalAdminLogin = await apiRequest<{ ok: boolean; token: string }>(
         `${base}/api/auth/login`,
@@ -466,6 +470,64 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
         if (wsPermMsg.type === 'USER_PERMISSIONS_UPDATED') {
           expect(wsPermMsg.payload.user.id).toBe(operatorId);
           expect(wsPermMsg.payload.user.featurePermissions?.canRecordLiveAudio).toBe(true);
+          expect(wsPermMsg.payload.user.featurePermissions?.canAutoSendAiReply).toBe(false);
+        }
+
+        // Normal admin grants and then revokes canAutoSendAiReply -> WS USER_PERMISSIONS_UPDATED reflects both
+        opWs.messages.length = 0;
+        const grantAutoSendPromise = opWs.waitForMessage(
+          (m) =>
+            m.type === 'USER_PERMISSIONS_UPDATED' &&
+            m.payload.user.featurePermissions?.canAutoSendAiReply === true,
+        );
+        const grantAutoSendRes = await apiRequest<{ ok: boolean; user: CloudUserPublic }>(
+          `${base}/api/admin/users/${operatorId}`,
+          {
+            method: 'PUT',
+            token: normalAdminToken,
+            body: JSON.stringify({
+              featurePermissions: { canAutoSendAiReply: true },
+            }),
+          },
+        );
+        expect(grantAutoSendRes.status).toBe(200);
+        expect(grantAutoSendRes.body.user.featurePermissions?.canAutoSendAiReply).toBe(true);
+        expect(grantAutoSendRes.body.user.featurePermissions?.canRecordLiveAudio).toBe(true);
+
+        const wsGrantAutoSend = await grantAutoSendPromise;
+        expect(wsGrantAutoSend.type).toBe('USER_PERMISSIONS_UPDATED');
+        if (wsGrantAutoSend.type === 'USER_PERMISSIONS_UPDATED') {
+          expect(wsGrantAutoSend.payload.user.id).toBe(operatorId);
+          expect(wsGrantAutoSend.payload.user.featurePermissions?.canAutoSendAiReply).toBe(true);
+          expect(wsGrantAutoSend.payload.user.featurePermissions?.canRecordLiveAudio).toBe(true);
+        }
+
+        opWs.messages.length = 0;
+        const revokeAutoSendPromise = opWs.waitForMessage(
+          (m) =>
+            m.type === 'USER_PERMISSIONS_UPDATED' &&
+            m.payload.user.featurePermissions?.canAutoSendAiReply === false,
+        );
+        const revokeAutoSendRes = await apiRequest<{ ok: boolean; user: CloudUserPublic }>(
+          `${base}/api/admin/users/${operatorId}`,
+          {
+            method: 'PUT',
+            token: normalAdminToken,
+            body: JSON.stringify({
+              featurePermissions: { canAutoSendAiReply: false },
+            }),
+          },
+        );
+        expect(revokeAutoSendRes.status).toBe(200);
+        expect(revokeAutoSendRes.body.user.featurePermissions?.canAutoSendAiReply).toBe(false);
+        expect(revokeAutoSendRes.body.user.featurePermissions?.canRecordLiveAudio).toBe(true);
+
+        const wsRevokeAutoSend = await revokeAutoSendPromise;
+        expect(wsRevokeAutoSend.type).toBe('USER_PERMISSIONS_UPDATED');
+        if (wsRevokeAutoSend.type === 'USER_PERMISSIONS_UPDATED') {
+          expect(wsRevokeAutoSend.payload.user.id).toBe(operatorId);
+          expect(wsRevokeAutoSend.payload.user.featurePermissions?.canAutoSendAiReply).toBe(false);
+          expect(wsRevokeAutoSend.payload.user.featurePermissions?.canRecordLiveAudio).toBe(true);
         }
 
         // 5. Before ASR accounts exist, quota-summary is exhausted and start session returns 429 ASR_POOL_EXHAUSTED

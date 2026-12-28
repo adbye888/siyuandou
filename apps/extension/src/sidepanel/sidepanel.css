@@ -3941,3 +3941,40 @@ body {
   justify-content: flex-end;
   gap: 6px;
 }
+
+.sp-autosend-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.sp-autosend-pill:hover:not(:disabled) {
+  border-color: rgba(148, 163, 184, 0.5);
+  color: #e2e8f0;
+}
+
+.sp-autosend-pill.on {
+  border-color: rgba(52, 211, 153, 0.65);
+  background: rgba(16, 185, 129, 0.22);
+  color: #a7f3d0;
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.22);
+}
+
+.sp-autosend-pill.locked {
+  border-style: dashed;
+  border-color: rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.45);
+  color: #64748b;
+  cursor: not-allowed;
+}

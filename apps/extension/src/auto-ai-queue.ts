@@ -1,13 +1,77 @@
 import {
+  canUserAutoSendAiReply,
   getBuyerTagMeta,
+  type AssistantStateBundle,
   type AutoAiQueueStatus,
+  type CloudUserPublic,
   type CommentItem,
+  type PageMode,
 } from '@douyin-assistant/shared';
+
+export const AUTO_SEND_AI_REPLY_MAX_COMMENT_AGE_MS = 45_000;
 
 export interface AutoAiQueuedWorkItem {
   comment: CommentItem;
   senderTabId?: number;
   priority?: number;
+  isBackfill?: boolean;
+}
+
+export function sanitizeUnauthorizedAutoSend(
+  state: AssistantStateBundle,
+  user?: CloudUserPublic | null,
+): { state: AssistantStateBundle; changed: boolean } {
+  if (canUserAutoSendAiReply(user)) {
+    return { state, changed: false };
+  }
+  const rootEnabled = Boolean(state.llmConfig?.autoSendAiReply);
+  const anyStoreEnabled = (state.stores || []).some((s) =>
+    Boolean(s.llmOverride?.autoSendAiReply),
+  );
+  if (!rootEnabled && !anyStoreEnabled) {
+    return { state, changed: false };
+  }
+  return {
+    changed: true,
+    state: {
+      ...state,
+      llmConfig: {
+        ...state.llmConfig,
+        autoSendAiReply: false,
+      },
+      stores: (state.stores || []).map((s) =>
+        s.llmOverride?.autoSendAiReply
+          ? {
+              ...s,
+              llmOverride: {
+                ...s.llmOverride,
+                autoSendAiReply: false,
+              },
+            }
+          : s,
+      ),
+    },
+  };
+}
+
+export function shouldAutoSendAiReply(params: {
+  autoSendAiReply?: boolean;
+  user?: CloudUserPublic | null;
+  pageMode?: PageMode;
+  isBackfill?: boolean;
+  commentTimestamp?: number;
+  now?: number;
+  maxAgeMs?: number;
+}): boolean {
+  if (!params.autoSendAiReply) return false;
+  if (!canUserAutoSendAiReply(params.user)) return false;
+  if (params.pageMode !== 'live_control') return false;
+  if (params.isBackfill) return false;
+  const ts = Number(params.commentTimestamp || 0);
+  if (!Number.isFinite(ts) || ts <= 0) return false;
+  const now = params.now ?? Date.now();
+  const maxAgeMs = params.maxAgeMs ?? AUTO_SEND_AI_REPLY_MAX_COMMENT_AGE_MS;
+  return now - ts <= maxAgeMs;
 }
 
 interface QueueEntry<T extends { comment: CommentItem; priority?: number }> {

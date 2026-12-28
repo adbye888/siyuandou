@@ -34,7 +34,10 @@ import {
   type TopicRecord,
   type VisionVerifyResult,
 } from '@douyin-assistant/shared';
-import { AutoCommentController } from './auto-comment-controller.js';
+import {
+  AutoCommentController,
+  detectLiveControlCaptcha,
+} from './auto-comment-controller.js';
 import { AutoExplainController } from './auto-explain-controller.js';
 import { AutoLuckyBagController } from './auto-luckybag-controller.js';
 import { AssistantDrawer, SHOW_IN_PAGE_DRAWER_STORAGE_KEY } from './drawer.js';
@@ -46,6 +49,7 @@ import { clickLiveControlExplainButton } from './live-control-actions.js';
 import {
   fillLiveControlChatInput,
   installLiveControlHumanInputTracker,
+  publishLiveControlAiReply,
   selectLiveControlCommentElement,
 } from './live-control-filler.js';
 import { LiveControlObserver } from './live-control-observer.js';
@@ -54,8 +58,22 @@ import { DouyinStreamKeepalive } from './stream-keepalive.js';
 import { detectPageMode, isSupportedExtensionUrl } from '../domain.js';
 
 const LIVE_AUTOMATION_RUNTIME_STORAGE_KEY = 'jjzl_live_automation_runtime_v1';
+const AUTO_AI_SEND_COOLDOWN_MS = 3000;
+const AUTO_AI_SENT_IDS_MAX = 200;
 
 let currentState: AssistantStateBundle = createDefaultStateBundle();
+const autoSentCommentIds = new Set<string>();
+let lastAutoAiSendAt = 0;
+
+function rememberAutoSentCommentId(commentId?: string): void {
+  if (!commentId) return;
+  autoSentCommentIds.add(commentId);
+  while (autoSentCommentIds.size > AUTO_AI_SENT_IDS_MAX) {
+    const oldest = autoSentCommentIds.values().next().value;
+    if (!oldest) break;
+    autoSentCommentIds.delete(oldest);
+  }
+}
 let activePageMode: PageMode | null = null;
 let port: chrome.runtime.Port | null = null;
 let drawer: AssistantDrawer | null = null;
@@ -890,21 +908,59 @@ function connectPort(): void {
         text?: string;
         author?: string;
         commentText?: string;
+        autoSend?: boolean;
       };
       if (p?.text) {
-        const res = await performFillInput(p.text, {
-          onlyIfEmpty: true,
-          commentId: p.commentId,
-          replyToComment: activePageMode === 'live_control',
-          commentAuthor: p.author,
-          commentText: p.commentText,
-        });
-        if (res.ok && p.commentId) {
-          await sendRuntimeMessage('MARK_TOPIC_FILLED', {
-            commentId: p.commentId,
-            text: p.text,
-            source: 'ai-auto',
+        if (p.autoSend && activePageMode === 'live_control') {
+          if (p.commentId && autoSentCommentIds.has(p.commentId)) {
+            return;
+          }
+          if (Date.now() - lastAutoAiSendAt < AUTO_AI_SEND_COOLDOWN_MS) {
+            return;
+          }
+          if (detectLiveControlCaptcha()) {
+            drawer?.showExternalToast('检测到验证码，已跳过自动回复发送', true);
+            return;
+          }
+          liveControlObserver?.pauseAutoKeepLatestTemporarily(2500);
+          const targetElement =
+            liveControlObserver?.getCommentElement(p.commentId, p.author, p.commentText) || null;
+          const sendRes = await publishLiveControlAiReply(p.text, {
+            replyToComment: true,
+            targetElement,
+            targetAuthor: p.author,
+            deferIfHumanActive: true,
           });
+          if (sendRes.ok) {
+            lastAutoAiSendAt = Date.now();
+            rememberAutoSentCommentId(p.commentId);
+            drawer?.resetInteractionTimer();
+            if (p.commentId) {
+              await sendRuntimeMessage('MARK_TOPIC_FILLED', {
+                commentId: p.commentId,
+                text: p.text,
+                source: 'ai-auto-send',
+              });
+            }
+            drawer?.showExternalToast(`已自动回复「${p.author || '买家'}」`);
+          } else if (!sendRes.deferred) {
+            drawer?.showExternalToast(sendRes.message || '自动回复发送未确认', true);
+          }
+        } else {
+          const res = await performFillInput(p.text, {
+            onlyIfEmpty: true,
+            commentId: p.commentId,
+            replyToComment: activePageMode === 'live_control',
+            commentAuthor: p.author,
+            commentText: p.commentText,
+          });
+          if (res.ok && p.commentId) {
+            await sendRuntimeMessage('MARK_TOPIC_FILLED', {
+              commentId: p.commentId,
+              text: p.text,
+              source: 'ai-auto',
+            });
+          }
         }
       }
     } else if (msg.type === 'INTERACTION_RESET') {

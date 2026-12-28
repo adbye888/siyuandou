@@ -8,6 +8,7 @@ import {
   LIVE_CONTROL_MAX_CHARS,
   mergeReplyPrefixWithText,
   pinLatestOwnCommentInDom,
+  publishLiveControlAiReply,
   publishLiveControlComment,
   recordHumanCommentInputActivity,
   stripLeadingMentionPrefix,
@@ -209,6 +210,7 @@ interface FakeNode {
   type: string;
   checked: boolean;
   placeholder: string;
+  isConnected: boolean;
   style: { outline: string; transition: string; display: string; visibility: string };
   parentElement: FakeNode | null;
   children: FakeNode[];
@@ -217,6 +219,7 @@ interface FakeNode {
   click: ReturnType<typeof vi.fn>;
   focus: ReturnType<typeof vi.fn>;
   setSelectionRange: ReturnType<typeof vi.fn>;
+  scrollIntoView: ReturnType<typeof vi.fn>;
   getAttribute: (name: string) => string | null;
   contains: (other: unknown) => boolean;
   closest: (sel: string) => FakeNode | null;
@@ -289,6 +292,7 @@ function makeFakeNode(
     type?: string;
     checked?: boolean;
     placeholder?: string;
+    isConnected?: boolean;
     attrs?: Record<string, string>;
     children?: FakeNode[];
     onClick?: (self: FakeNode) => void;
@@ -304,6 +308,7 @@ function makeFakeNode(
     type: opts.type || '',
     checked: Boolean(opts.checked),
     placeholder: opts.placeholder || '',
+    isConnected: opts.isConnected ?? true,
     style: { outline: '', transition: '', display: '', visibility: '' },
     parentElement: null,
     children: [],
@@ -312,6 +317,7 @@ function makeFakeNode(
     click: vi.fn(() => opts.onClick?.(node)),
     focus: vi.fn(),
     setSelectionRange: vi.fn(),
+    scrollIntoView: vi.fn(),
     getAttribute: (name: string) => {
       if (name === 'class') return node.className || null;
       if (name === 'id') return node.id || null;
@@ -452,6 +458,16 @@ function buildLiveControlFixture(opts: {
       })
     : null;
 
+  const replyCloseBtn = makeFakeNode('span', {
+    className: 'replyCommentClose-xyz',
+    textContent: '×',
+    onClick: () => {
+      actions.push('reply:close');
+      block.className = block.className.replace(/\breplyMode-\S+/g, '').trim();
+      if (replyBanner) replyBanner.textContent = '';
+    },
+  });
+
   const block = makeFakeNode('div', {
     id: 'input-comment-block-id',
     className: opts.blockClassName || 'inputBlock-abc',
@@ -459,6 +475,7 @@ function buildLiveControlFixture(opts: {
       ta,
       ...(pinLabel ? [pinLabel] : []),
       ...(replyBanner ? [replyBanner] : []),
+      replyCloseBtn,
       publishBtn,
     ],
   });
@@ -471,7 +488,7 @@ function buildLiveControlFixture(opts: {
   const root = makeFakeNode('div', { children: [commentList, block] });
   const doc = makeFakeDoc(root, null);
 
-  return { doc, root, block, ta, pinCheckbox, pinLabel, publishBtn, commentList, actions };
+  return { doc, root, block, ta, pinCheckbox, pinLabel, publishBtn, replyCloseBtn, commentList, actions };
 }
 
 describe('publishLiveControlComment & human-collision guard', () => {
@@ -855,5 +872,146 @@ describe('publishLiveControlComment & human-collision guard', () => {
       Object.defineProperty(globalThis, 'document', { value: prevDoc, configurable: true });
       Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
     }
+  });
+});
+
+describe('publishLiveControlAiReply', () => {
+  afterEach(() => {
+    recordHumanCommentInputActivity(0);
+    vi.restoreAllMocks();
+  });
+
+  it('defers without clicking target comment or touching textarea when human is active', async () => {
+    const f = buildLiveControlFixture({ taValue: '人工正在输入' });
+    const descEl = makeFakeNode('span', { className: 'description-1', textContent: '多少钱' });
+    const buyerRow = makeFakeNode('div', { className: 'commentItem-buyer', children: [descEl] });
+
+    const res = await publishLiveControlAiReply('亲，2号链接看详情价~', {
+      replyToComment: true,
+      targetElement: buyerRow as unknown as HTMLElement,
+      targetAuthor: '买家A',
+      doc: f.doc,
+      now: 100_000,
+      sleep: async () => {},
+    });
+
+    expect(res).toMatchObject({ ok: false, deferred: true, reason: 'human_active' });
+    expect(descEl.click).not.toHaveBeenCalled();
+    expect(f.ta.value).toBe('人工正在输入');
+    expect(f.publishBtn.click).not.toHaveBeenCalled();
+  });
+
+  it('selects buyer comment for @reply, preserves @mention within 50 chars, forces pin OFF, and clicks publish', async () => {
+    const f = buildLiveControlFixture({
+      includePinCheckbox: true,
+      pinChecked: true,
+      clearOnPublish: true,
+    });
+    const capturedValues: string[] = [];
+    let curVal = f.ta.value;
+    Object.defineProperty(f.ta, 'value', {
+      configurable: true,
+      get: () => curVal,
+      set: (v: string) => {
+        curVal = v;
+        if (v) capturedValues.push(v);
+      },
+    });
+
+    const descEl = makeFakeNode('span', {
+      className: 'description-1',
+      textContent: '这款承重怎么样会晃吗',
+      onClick: () => {
+        f.actions.push('comment:select');
+        f.block.className = 'inputBlock-abc replyMode-888';
+        f.ta.value = '@🦄*** ';
+      },
+    });
+    const buyerRow = makeFakeNode('div', {
+      className: 'commentItem-buyer',
+      children: [descEl],
+    });
+
+    const longReply =
+      '亲，整块高密度天然真岩板底座配加厚不锈钢管材，挂满十多件冬天厚羊绒大衣和羽绒服依然非常稳固不晃动不侧翻哦~';
+    const res = await publishLiveControlAiReply(longReply, {
+      replyToComment: true,
+      targetElement: buyerRow as unknown as HTMLElement,
+      targetAuthor: '🦄***',
+      doc: f.doc,
+      now: 100_000,
+      sleep: async () => {},
+    });
+
+    expect(res).toMatchObject({ ok: true, sent: true, targetClicked: true });
+    expect(res.textLength).toBeLessThanOrEqual(LIVE_CONTROL_MAX_CHARS);
+    const finalSubmitted = capturedValues[capturedValues.length - 1];
+    expect(finalSubmitted.startsWith('@🦄*** ')).toBe(true);
+    expect(finalSubmitted.length).toBeLessThanOrEqual(LIVE_CONTROL_MAX_CHARS);
+    expect(f.pinCheckbox?.checked).toBe(false);
+    expect(f.actions).toEqual(['comment:select', 'pin:uncheck', 'publish:click']);
+    expect(f.ta.value).toBe('');
+  });
+
+  it('cleans up untouched bot text and closes @reply mode when send fails, while respecting mid-poll human focus', async () => {
+    const fFail = buildLiveControlFixture({
+      clearOnPublish: false,
+      clearOnEnter: false,
+      pinChecked: true,
+    });
+    const descEl = makeFakeNode('span', {
+      className: 'description-1',
+      textContent: '包邮吗',
+      onClick: () => {
+        fFail.block.className = 'inputBlock-abc replyMode-777';
+        fFail.ta.value = '@小王*** ';
+      },
+    });
+    const buyerRow = makeFakeNode('div', { className: 'commentItem-buyer', children: [descEl] });
+
+    const failRes = await publishLiveControlAiReply('亲，包邮发货的哦~', {
+      replyToComment: true,
+      targetElement: buyerRow as unknown as HTMLElement,
+      targetAuthor: '小王***',
+      doc: fFail.doc,
+      now: 100_000,
+      clearTimeoutMs: 30,
+      clearPollMs: 10,
+      enterFallbackMs: 15,
+      sleep: async () => {},
+    });
+
+    expect(failRes).toMatchObject({ ok: false, reason: 'send_not_confirmed' });
+    expect(fFail.ta.value).toBe('');
+    expect(fFail.replyCloseBtn.click).toHaveBeenCalledTimes(1);
+    expect(fFail.block.className).not.toContain('replyMode-');
+
+    // If operator focused textarea mid-poll, bot must NOT clear text or close reply mode
+    const fHumanMid = buildLiveControlFixture({ clearOnPublish: false, clearOnEnter: false });
+    const descEl2 = makeFakeNode('span', {
+      className: 'description-1',
+      textContent: '包邮吗',
+      onClick: () => {
+        fHumanMid.block.className = 'inputBlock-abc replyMode-777';
+        fHumanMid.ta.value = '@小李*** ';
+      },
+    });
+    const buyerRow2 = makeFakeNode('div', { className: 'commentItem-buyer', children: [descEl2] });
+    const midRes = await publishLiveControlAiReply('亲，包邮发货的哦~', {
+      replyToComment: true,
+      targetElement: buyerRow2 as unknown as HTMLElement,
+      targetAuthor: '小李***',
+      doc: fHumanMid.doc,
+      now: 100_000,
+      clearTimeoutMs: 20,
+      clearPollMs: 10,
+      enterFallbackMs: 10,
+      sleep: async () => {
+        fHumanMid.doc.setActiveElement(fHumanMid.ta);
+      },
+    });
+    expect(midRes).toMatchObject({ ok: false, reason: 'send_not_confirmed' });
+    expect(fHumanMid.ta.value).toBe('@小李*** 亲，包邮发货的哦~');
+    expect(fHumanMid.replyCloseBtn.click).not.toHaveBeenCalled();
   });
 });

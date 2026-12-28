@@ -1,26 +1,54 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyConfigBundleImport,
+  applyStoreToState,
   canAdminManageAsrAccounts,
   canAdminManageAudioScripts,
+  canUserAutoSendAiReply,
   canUserRecordLiveAudio,
   createDefaultAsrAccountQuotas,
   createDefaultAsrRoutingConfig,
+  createDefaultLlmConfig,
+  createDefaultStateBundle,
+  createStoreProfile,
+  exportConfigBundle,
   formatChinaMonthKey,
   normalizeAdminPermissions,
+  normalizeStateBundle,
   normalizeUserFeaturePermissions,
+  syncActiveStoreFromState,
   type CloudUserPublic,
 } from '../index.js';
 
 describe('audio/ASR permissions and defaults', () => {
-  it('enforces default-admin-only recording and super-admin ASR governance', () => {
+  it('enforces default-admin-only recording/auto-send and super-admin ASR governance', () => {
     expect(normalizeUserFeaturePermissions(undefined, 'operator', false)).toEqual({
       canRecordLiveAudio: false,
+      canAutoSendAiReply: false,
     });
     expect(normalizeUserFeaturePermissions(undefined, 'admin', false)).toEqual({
       canRecordLiveAudio: true,
+      canAutoSendAiReply: true,
     });
-    expect(normalizeUserFeaturePermissions({ canRecordLiveAudio: false }, 'admin', true)).toEqual({
+    expect(
+      normalizeUserFeaturePermissions(
+        { canRecordLiveAudio: false, canAutoSendAiReply: false },
+        'admin',
+        false,
+      ),
+    ).toEqual({
+      canRecordLiveAudio: false,
+      canAutoSendAiReply: false,
+    });
+    expect(
+      normalizeUserFeaturePermissions(
+        { canRecordLiveAudio: false, canAutoSendAiReply: false },
+        'admin',
+        true,
+      ),
+    ).toEqual({
       canRecordLiveAudio: true,
+      canAutoSendAiReply: true,
     });
     expect(normalizeAdminPermissions(undefined, false)).toMatchObject({
       canManageAudioScripts: true,
@@ -37,19 +65,85 @@ describe('audio/ASR permissions and defaults', () => {
       id: 'u1', username: 'op1', displayName: '员工1', role: 'operator',
       isSuperAdmin: false, enabled: true, createdAt: 1,
     };
-    const grantedOp: CloudUserPublic = {
-      ...legacyOp, featurePermissions: { canRecordLiveAudio: true },
+    const grantedAudioOp: CloudUserPublic = {
+      ...legacyOp,
+      featurePermissions: { canRecordLiveAudio: true, canAutoSendAiReply: false },
+    };
+    const grantedAutoSendOp: CloudUserPublic = {
+      ...legacyOp,
+      featurePermissions: { canRecordLiveAudio: false, canAutoSendAiReply: true },
+    };
+    const disabledOp: CloudUserPublic = {
+      ...grantedAutoSendOp,
+      enabled: false,
     };
     const normalAdmin: CloudUserPublic = {
       ...legacyOp, id: 'u2', role: 'admin',
       adminPermissions: normalizeAdminPermissions(undefined, false),
     };
+    const revokedAdmin: CloudUserPublic = {
+      ...normalAdmin,
+      featurePermissions: { canRecordLiveAudio: true, canAutoSendAiReply: false },
+    };
+    const superAdmin: CloudUserPublic = {
+      ...normalAdmin,
+      id: 'u_super',
+      isSuperAdmin: true,
+      featurePermissions: { canRecordLiveAudio: false, canAutoSendAiReply: false },
+    };
+
     expect(canUserRecordLiveAudio(legacyOp)).toBe(false);
-    expect(canUserRecordLiveAudio(grantedOp)).toBe(true);
+    expect(canUserRecordLiveAudio(grantedAudioOp)).toBe(true);
     expect(canUserRecordLiveAudio(normalAdmin)).toBe(true);
-    expect(canAdminManageAudioScripts(grantedOp)).toBe(false);
+    expect(canAdminManageAudioScripts(grantedAudioOp)).toBe(false);
     expect(canAdminManageAudioScripts(normalAdmin)).toBe(true);
     expect(canAdminManageAsrAccounts(normalAdmin)).toBe(false);
+
+    expect(canUserAutoSendAiReply(null)).toBe(false);
+    expect(canUserAutoSendAiReply(undefined)).toBe(false);
+    expect(canUserAutoSendAiReply(legacyOp)).toBe(false);
+    expect(canUserAutoSendAiReply(grantedAudioOp)).toBe(false);
+    expect(canUserAutoSendAiReply(grantedAutoSendOp)).toBe(true);
+    expect(canUserAutoSendAiReply(disabledOp)).toBe(false);
+    expect(canUserAutoSendAiReply(normalAdmin)).toBe(true);
+    expect(canUserAutoSendAiReply(revokedAdmin)).toBe(false);
+    expect(canUserAutoSendAiReply(superAdmin)).toBe(true);
+  });
+
+  it('defaults autoSendAiReply to false and preserves it across store switches and bundle import/export', () => {
+    expect(createDefaultLlmConfig().autoSendAiReply).toBe(false);
+
+    const base = createDefaultStateBundle();
+    expect(base.llmConfig.autoSendAiReply).toBe(false);
+    expect(base.stores[0].llmOverride.autoSendAiReply).toBe(false);
+
+    const store2 = createStoreProfile({
+      id: 'store_2',
+      name: '二号店铺',
+      cloneFrom: base,
+    });
+    const withTwoStores = normalizeStateBundle({
+      ...base,
+      llmConfig: { ...base.llmConfig, autoSendAiReply: true },
+      stores: [base.stores[0], store2],
+    });
+    expect(withTwoStores.llmConfig.autoSendAiReply).toBe(true);
+    expect(withTwoStores.stores[0].llmOverride.autoSendAiReply).toBe(true);
+    expect(withTwoStores.stores[1].llmOverride.autoSendAiReply).toBe(false);
+
+    const switchedTo2 = applyStoreToState(syncActiveStoreFromState(withTwoStores), 'store_2');
+    expect(switchedTo2.llmConfig.autoSendAiReply).toBe(false);
+
+    const switchedBack = applyStoreToState(switchedTo2, base.stores[0].id);
+    expect(switchedBack.llmConfig.autoSendAiReply).toBe(true);
+
+    const exported = exportConfigBundle(withTwoStores, { sections: ['llmPrompts', 'stores'] });
+    expect(exported.data.llmPrompts?.autoSendAiReply).toBe(true);
+    const imported = applyConfigBundleImport(createDefaultStateBundle(), exported, {
+      mode: 'overwrite',
+    }).nextState;
+    expect(imported.llmConfig.autoSendAiReply).toBe(true);
+    expect(imported.stores.find((s) => s.id === 'store_2')?.llmOverride.autoSendAiReply).toBe(false);
   });
 
   it('computes Asia/Shanghai month key and spec-pinned ASR defaults', () => {

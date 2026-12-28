@@ -172,6 +172,7 @@ export function extractPromptsPayload(llmConfig: LlmConfig): ConfigBundleLlmProm
     autoDraftMode: llmConfig.autoDraftMode,
     autoDraftUnmatched: llmConfig.autoDraftUnmatched,
     autoPrefillAiReply: llmConfig.autoPrefillAiReply,
+    autoSendAiReply: Boolean(llmConfig.autoSendAiReply),
     contextWindowSize: llmConfig.contextWindowSize,
     autoDraftCooldownMs: llmConfig.autoDraftCooldownMs,
   };
@@ -762,6 +763,10 @@ function mergeStoreLlmOverride(
       typeof incoming.maxProductsInPrompt === 'number'
         ? Math.max(1, Math.min(20, Math.round(incoming.maxProductsInPrompt)))
         : Math.max(1, Math.min(20, Math.round(existing.maxProductsInPrompt ?? 5))),
+    autoSendAiReply:
+      typeof incoming.autoSendAiReply === 'boolean'
+        ? incoming.autoSendAiReply
+        : Boolean(existing.autoSendAiReply),
   };
 }
 
@@ -1477,6 +1482,10 @@ export function applyConfigBundleImport(
               typeof inc.maxProductsInPrompt === 'number'
                 ? Math.max(1, Math.min(20, Math.round(inc.maxProductsInPrompt)))
                 : Math.max(1, Math.min(20, Math.round(base.llmConfig.maxProductsInPrompt ?? 5))),
+            autoSendAiReply:
+              typeof inc.autoSendAiReply === 'boolean'
+                ? inc.autoSendAiReply
+                : Boolean(base.llmConfig.autoSendAiReply),
           };
           previews.push({
             section,
@@ -1773,6 +1782,7 @@ export function applyConfigBundleImport(
               autoDraftMode: activeStore.llmOverride.autoDraftMode,
               autoDraftUnmatched: activeStore.llmOverride.autoDraftUnmatched,
               autoPrefillAiReply: activeStore.llmOverride.autoPrefillAiReply,
+              autoSendAiReply: Boolean(activeStore.llmOverride.autoSendAiReply),
               contextWindowSize: activeStore.llmOverride.contextWindowSize,
               autoDraftCooldownMs: activeStore.llmOverride.autoDraftCooldownMs,
             };
