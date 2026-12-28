@@ -1,0 +1,652 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  AutoLuckyBagRuntimeSnapshot,
+  AutoLuckyBagTemplateConfig,
+  LiveAutomationLocalRuntime,
+  LuckyBagActivityRaw,
+} from '@douyin-assistant/shared';
+import {
+  AutoLuckyBagController,
+  type LuckyBagSnapshotResult,
+} from './auto-luckybag-controller.js';
+
+function makeBag(
+  activityId: string,
+  prizeName: string,
+  overrides: Partial<LuckyBagActivityRaw> = {},
+): LuckyBagActivityRaw {
+  return {
+    activityId,
+    prizeName,
+    conditionText: '评论666',
+    drawDurationMin: 5,
+    prizeValueYuan: 10,
+    prizeCount: 1,
+    actStatus: 1,
+    ...overrides,
+  };
+}
+
+function makeConfig(
+  overrides: Partial<AutoLuckyBagTemplateConfig> = {},
+): AutoLuckyBagTemplateConfig {
+  return {
+    persistent: false,
+    intervalSec: 3,
+    mode: 'multi_loop',
+    maxConcurrent: 2,
+    ...overrides,
+  };
+}
+
+async function flushMicrotasks(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe('AutoLuckyBagController', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-28T10:00:00.000Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('launches up to maxConcurrent=2 in multi_loop with 3s delay and verification, clamping >2 to 2', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const t2Key = '20元红包|评论666|5|20|1';
+
+    let pending: LuckyBagActivityRaw[] = [
+      makeBag('bag_1', '10元红包', { actStatus: 1, prizeValueYuan: 10 }),
+      makeBag('bag_2', '10元红包', { actStatus: 1, prizeValueYuan: 10 }),
+      makeBag('bag_3', '20元红包', { actStatus: 1, prizeValueYuan: 20 }),
+      makeBag('bag_4', '20元红包', { actStatus: 1, prizeValueYuan: 20 }),
+    ];
+    let running: LuckyBagActivityRaw[] = [];
+    const launches: Array<{ id: string; at: number }> = [];
+    const snapshots: AutoLuckyBagRuntimeSnapshot[] = [];
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'multi_loop', maxConcurrent: 5, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key, t2Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async (): Promise<LuckyBagSnapshotResult> => ({
+        ok: true,
+        pending: pending.map((p) => ({ ...p })),
+        running: running.map((r) => ({ ...r })),
+      }),
+      launchActivity: async (id) => {
+        launches.push({ id, at: Date.now() });
+        const idx = pending.findIndex((p) => p.activityId === id);
+        if (idx >= 0) {
+          const [item] = pending.splice(idx, 1);
+          running.push({
+            ...item,
+            actStatus: 2,
+            countdownSec: 120,
+            endTimeMs: Date.now() + 120_000,
+          });
+        }
+        return { ok: true, message: 'launched' };
+      },
+      detectCaptcha: () => null,
+      onSnapshot: (snap) => snapshots.push(snap),
+    });
+
+    const t0 = Date.now();
+    expect(controller.getSnapshot().maxConcurrent).toBe(2);
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+
+    // Immediately after enabling, no launch yet (must wait intervalSec=3s)
+    expect(launches).toHaveLength(0);
+    expect(controller.getSnapshot().status).toBe('waiting');
+    expect(controller.getSnapshot().nextActionAt).toBe(t0 + 3000);
+
+    await vi.advanceTimersByTimeAsync(2999);
+    await flushMicrotasks();
+    expect(launches).toHaveLength(0);
+
+    // At +3s, bag_1 launches
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+    expect(launches).toEqual([{ id: 'bag_1', at: t0 + 3000 }]);
+
+    // During 1500ms verification window, bag_3 must not launch yet
+    await vi.advanceTimersByTimeAsync(1499);
+    await flushMicrotasks();
+    expect(launches).toHaveLength(1);
+
+    // At +4500ms verification confirms bag_1 running and schedules bag_3 (unrepresented template T2) after 3s
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+    expect(launches).toHaveLength(1);
+    expect(controller.getSnapshot().runningActivities.map((r) => r.activityId)).toEqual(['bag_1']);
+
+    await vi.advanceTimersByTimeAsync(2999);
+    await flushMicrotasks();
+    expect(launches).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+    expect(launches).toEqual([
+      { id: 'bag_1', at: t0 + 3000 },
+      { id: 'bag_3', at: t0 + 7500 },
+    ]);
+
+    // Verify bag_3 completes and stops launching while running === 2
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().runningActivities).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    await flushMicrotasks();
+    expect(launches).toHaveLength(2);
+    expect(running).toHaveLength(2);
+    expect(snapshots.some((s) => s.launchedCount === 2)).toBe(true);
+
+    controller.destroy();
+  });
+
+  it('prevents duplicate launch and exceeding concurrency=2 when a poll fires while launch is in-flight', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const pending: LuckyBagActivityRaw[] = [
+      makeBag('bag_1', '10元红包'),
+      makeBag('bag_2', '10元红包'),
+      makeBag('bag_3', '10元红包'),
+    ];
+    const running: LuckyBagActivityRaw[] = [];
+    const launches: string[] = [];
+    let resolveFirstLaunch!: (v: { ok: boolean; message: string }) => void;
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'multi_loop', maxConcurrent: 2, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({
+        ok: true,
+        pending: pending.map((p) => ({ ...p })),
+        running: running.map((r) => ({ ...r })),
+      }),
+      launchActivity: (id) => {
+        launches.push(id);
+        if (id === 'bag_1') {
+          return new Promise((resolve) => {
+            resolveFirstLaunch = resolve;
+          });
+        }
+        return Promise.resolve({ ok: true, message: 'ok' });
+      },
+      detectCaptcha: () => null,
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(3000);
+    await flushMicrotasks();
+    expect(launches).toEqual(['bag_1']);
+    expect(controller.getSnapshot().inFlightActivityIds).toEqual(['bag_1']);
+
+    // Overlapping poll / manual refresh fires while bag_1 launch promise is still pending
+    await controller.refreshNow();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+
+    expect(launches).toEqual(['bag_1']);
+
+    // Now resolve bag_1; move it to running on backend and verify after 1500ms
+    const launched = pending.shift()!;
+    running.push({ ...launched, actStatus: 2, countdownSec: 60, endTimeMs: Date.now() + 60_000 });
+    resolveFirstLaunch({ ok: true, message: 'ok' });
+    await flushMicrotasks();
+    expect(controller.getSnapshot().inFlightActivityIds).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+
+    // Still only bag_1 launched until slot-open delay passes
+    expect(launches).toEqual(['bag_1']);
+
+    await vi.advanceTimersByTimeAsync(3000);
+    await flushMicrotasks();
+    expect(launches).toEqual(['bag_1', 'bag_2']);
+
+    controller.destroy();
+  });
+
+  it('speeds up polling to 1500ms near expiry (<=3s), re-verifies slot after 3s delay, and launches bag 3 when open', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const pending: LuckyBagActivityRaw[] = [makeBag('bag_3', '10元红包')];
+    let running: LuckyBagActivityRaw[] = [
+      makeBag('bag_1', '10元红包', {
+        actStatus: 2,
+        countdownSec: 2,
+        endTimeMs: Date.now() + 2000,
+      }),
+      makeBag('bag_2', '10元红包', {
+        actStatus: 2,
+        countdownSec: 90,
+        endTimeMs: Date.now() + 90_000,
+      }),
+    ];
+    let fetchCalls = 0;
+    const launches: string[] = [];
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'multi_loop', maxConcurrent: 2, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => {
+        fetchCalls += 1;
+        return {
+          ok: true,
+          pending: pending.map((p) => ({ ...p })),
+          running: running.map((r) => ({ ...r })),
+        };
+      },
+      launchActivity: async (id) => {
+        launches.push(id);
+        return { ok: true, message: 'ok' };
+      },
+      detectCaptcha: () => null,
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+    expect(fetchCalls).toBe(1);
+    expect(launches).toHaveLength(0);
+
+    // Near expiry triggers 1500ms poll instead of 5000ms
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+    expect(fetchCalls).toBe(2);
+
+    // Simulate bag_1 ending before the next 1500ms poll
+    running = [
+      makeBag('bag_2', '10元红包', {
+        actStatus: 2,
+        countdownSec: 88,
+        endTimeMs: Date.now() + 88_000,
+      }),
+    ];
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+    expect(fetchCalls).toBe(3);
+    expect(launches).toHaveLength(0);
+
+    // Wait 3s slot-open delay, controller re-verifies snapshot before launching bag_3
+    await vi.advanceTimersByTimeAsync(3000);
+    await flushMicrotasks();
+    expect(fetchCalls).toBeGreaterThanOrEqual(4);
+    expect(launches).toEqual(['bag_3']);
+
+    controller.destroy();
+  });
+
+  it('aborts launch if slot gets filled externally during the 3s slot-open delay', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const pending: LuckyBagActivityRaw[] = [makeBag('bag_3', '10元红包')];
+    const running: LuckyBagActivityRaw[] = [
+      makeBag('bag_1', '10元红包', { actStatus: 2, countdownSec: 60 }),
+    ];
+    const launches: string[] = [];
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'multi_loop', maxConcurrent: 2, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({
+        ok: true,
+        pending: pending.map((p) => ({ ...p })),
+        running: running.map((r) => ({ ...r })),
+      }),
+      launchActivity: async (id) => {
+        launches.push(id);
+        return { ok: true, message: 'ok' };
+      },
+      detectCaptcha: () => null,
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+
+    // Someone manually starts another bag before 3s delay finishes
+    await vi.advanceTimersByTimeAsync(1500);
+    running.push(makeBag('bag_external', '10元红包', { actStatus: 2, countdownSec: 60 }));
+
+    await vi.advanceTimersByTimeAsync(1500);
+    await flushMicrotasks();
+    expect(launches).toHaveLength(0);
+    expect(controller.getSnapshot().runningActivities).toHaveLength(2);
+
+    controller.destroy();
+  });
+
+  it('auto-stops with exact log and toast when all selected templates have 0 pending bags', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const logs: Array<{ level: string; message: string }> = [];
+    const toasts: Array<{ message: string; err?: boolean }> = [];
+    const runningChanges: Array<{ running: boolean; reason: string }> = [];
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'multi_loop', maxConcurrent: 2, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({
+        ok: true,
+        pending: [],
+        running: [],
+      }),
+      launchActivity: async () => ({ ok: true, message: 'ok' }),
+      detectCaptcha: () => null,
+      onLog: (level, message) => logs.push({ level, message }),
+      onToast: (message, err) => toasts.push({ message, err }),
+      onRunningChange: (running, reason) => runningChanges.push({ running, reason }),
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+
+    const snap = controller.getSnapshot();
+    expect(snap.running).toBe(false);
+    expect(snap.status).toBe('exhausted');
+    expect(logs.some((l) => l.message === '循环福袋已用尽，自动发福袋开关已自动关闭')).toBe(true);
+    expect(toasts.some((t) => t.message.includes('循环福袋已用尽'))).toBe(true);
+    expect(runningChanges).toEqual([{ running: false, reason: 'exhausted' }]);
+
+    controller.destroy();
+  });
+
+  it('enforces concurrency=1 in single_loop and list_loop even if maxConcurrent=2', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const pending = [makeBag('bag_1', '10元红包'), makeBag('bag_2', '10元红包')];
+    const running = [makeBag('bag_live', '10元红包', { actStatus: 2, countdownSec: 60 })];
+    const launches: string[] = [];
+
+    const singleCtrl = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'single_loop', maxConcurrent: 2, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({ ok: true, pending, running }),
+      launchActivity: async (id) => {
+        launches.push(id);
+        return { ok: true, message: 'ok' };
+      },
+      detectCaptcha: () => null,
+    });
+    expect(singleCtrl.getSnapshot().maxConcurrent).toBe(1);
+    singleCtrl.setRunning(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(launches).toHaveLength(0);
+    singleCtrl.destroy();
+
+    const listCtrl = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'list_loop', maxConcurrent: 2, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({ ok: true, pending, running }),
+      launchActivity: async (id) => {
+        launches.push(id);
+        return { ok: true, message: 'ok' };
+      },
+      detectCaptcha: () => null,
+    });
+    expect(listCtrl.getSnapshot().maxConcurrent).toBe(1);
+    listCtrl.setRunning(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(launches).toHaveLength(0);
+    listCtrl.destroy();
+  });
+
+  it('executes batchCopy serially with throttle, aborts cleanly mid-run, and prepends luckyBagCopyLogs (capped at 50)', async () => {
+    const existingLogs: LiveAutomationLocalRuntime['luckyBagCopyLogs'] = Array.from(
+      { length: 50 },
+      (_, i) => ({
+        id: `old_${i}`,
+        timestamp: 1000 + i,
+        prizeName: `旧记录${i}`,
+        requestedCount: 1,
+        succeededCount: 1,
+        failedCount: 0,
+        status: 'done' as const,
+      }),
+    );
+
+    const logUpdates: LiveAutomationLocalRuntime['luckyBagCopyLogs'][] = [];
+    let attempted = 0;
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig(),
+      initialCopyLogs: existingLogs,
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({ ok: true, pending: [], running: [] }),
+      launchActivity: async () => ({ ok: true, message: 'ok' }),
+      copyActivity: async (_activityId, count, onProgress, signal) => {
+        let succeeded = 0;
+        for (let i = 0; i < count; i += 1) {
+          if (signal?.aborted) {
+            return { succeeded, failed: 0, aborted: true };
+          }
+          attempted += 1;
+          succeeded += 1;
+          onProgress?.({ done: i + 1, total: count, failed: 0 });
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 700);
+            signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+        }
+        return { succeeded, failed: 0, aborted: false };
+      },
+      onCopyLogsChange: (logs) => logUpdates.push(logs),
+      detectCaptcha: () => null,
+    });
+
+    const copyPromise = controller.batchCopy('bag_tpl_1', '10元店铺红包', 5);
+    await flushMicrotasks();
+
+    // First copy done immediately; second runs at +700ms
+    expect(attempted).toBe(1);
+    expect(controller.getSnapshot().batchCopyProgress).toEqual({
+      active: true,
+      prizeName: '10元店铺红包',
+      done: 1,
+      total: 5,
+      failed: 0,
+    });
+
+    await vi.advanceTimersByTimeAsync(700);
+    await flushMicrotasks();
+    expect(attempted).toBe(2);
+
+    // Abort mid-run
+    controller.abortBatchCopy();
+    await copyPromise;
+    await flushMicrotasks();
+
+    const snap = controller.getSnapshot();
+    expect(snap.batchCopyProgress).toBeUndefined();
+    expect(snap.copyLogs).toHaveLength(50);
+    expect(snap.copyLogs[0]).toMatchObject({
+      prizeName: '10元店铺红包',
+      requestedCount: 5,
+      succeededCount: 2,
+      failedCount: 0,
+      status: 'aborted',
+    });
+    expect(snap.copyLogs[1].id).toBe('old_0');
+    expect(logUpdates).toHaveLength(1);
+
+    controller.destroy();
+  });
+
+  it('pauses when liveStatus is 未开播 and resumes polling when live again', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const fetchSnapshot = vi.fn(async () => ({
+      ok: true,
+      pending: [makeBag('bag_1', '10元红包')],
+      running: [],
+    }));
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig(),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '未开播',
+      fetchSnapshot,
+      launchActivity: async () => ({ ok: true, message: 'ok' }),
+      detectCaptcha: () => null,
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('paused_offline');
+    expect(fetchSnapshot).not.toHaveBeenCalled();
+
+    // Transition to live
+    controller.setLiveStatus('直播中');
+    await flushMicrotasks();
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().status).toBe('waiting');
+
+    // Back to offline cancels pending launch timer
+    controller.setLiveStatus('未开播');
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().status).toBe('paused_offline');
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+
+    controller.destroy();
+  });
+
+  it('auto-pauses with error toast after 3 consecutive launch failures', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const toasts: Array<{ message: string; err?: boolean }> = [];
+    const runningChanges: Array<{ running: boolean; reason: string }> = [];
+    let launchCalls = 0;
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'single_loop', maxConcurrent: 1, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({
+        ok: true,
+        pending: [makeBag('bag_1', '10元红包')],
+        running: [],
+      }),
+      launchActivity: async () => {
+        launchCalls += 1;
+        return { ok: false, message: `发放失败#${launchCalls}` };
+      },
+      detectCaptcha: () => null,
+      onToast: (message, err) => toasts.push({ message, err }),
+      onRunningChange: (running, reason) => runningChanges.push({ running, reason }),
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+
+    // Failure 1
+    await vi.advanceTimersByTimeAsync(3000);
+    await flushMicrotasks();
+    expect(launchCalls).toBe(1);
+    expect(controller.getSnapshot().consecutiveFailures).toBe(1);
+    expect(controller.getSnapshot().running).toBe(true);
+
+    // Next poll (5s) + slot wait (3s) -> Failure 2
+    await vi.advanceTimersByTimeAsync(8000);
+    await flushMicrotasks();
+    expect(launchCalls).toBe(2);
+    expect(controller.getSnapshot().consecutiveFailures).toBe(2);
+    expect(controller.getSnapshot().running).toBe(true);
+
+    // Next poll (5s) + slot wait (3s) -> Failure 3 trips breaker
+    await vi.advanceTimersByTimeAsync(8000);
+    await flushMicrotasks();
+    expect(launchCalls).toBe(3);
+
+    const snap = controller.getSnapshot();
+    expect(snap.running).toBe(false);
+    expect(snap.status).toBe('error_paused');
+    expect(snap.consecutiveFailures).toBe(3);
+    expect(toasts.some((t) => Boolean(t.err) && t.message.includes('发放失败#3'))).toBe(true);
+    expect(runningChanges).toEqual([{ running: false, reason: 'circuit_breaker' }]);
+
+    controller.destroy();
+  });
+
+  it('auto-pauses immediately when captcha is detected', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const runningChanges: Array<{ running: boolean; reason: string }> = [];
+    const fetchSnapshot = vi.fn(async () => ({
+      ok: true,
+      pending: [makeBag('bag_1', '10元红包')],
+      running: [],
+    }));
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig(),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot,
+      launchActivity: async () => ({ ok: true, message: 'ok' }),
+      detectCaptcha: () => '.captcha_verify_container',
+      onRunningChange: (running, reason) => runningChanges.push({ running, reason }),
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+
+    expect(fetchSnapshot).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().running).toBe(false);
+    expect(controller.getSnapshot().status).toBe('error_paused');
+    expect(runningChanges).toEqual([{ running: false, reason: 'captcha' }]);
+
+    controller.destroy();
+  });
+
+  it('resets selectedTemplateKeys and stops non-persistent loop on room transition', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const runningChanges: Array<{ running: boolean; reason: string }> = [];
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ persistent: false }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialRoomId: 'room_1',
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({
+        ok: true,
+        pending: [makeBag('bag_1', '10元红包')],
+        running: [],
+      }),
+      launchActivity: async () => ({ ok: true, message: 'ok' }),
+      detectCaptcha: () => null,
+      onRunningChange: (running, reason) => runningChanges.push({ running, reason }),
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+    expect(controller.getSnapshot().running).toBe(true);
+
+    controller.onRoomChanged('room_2');
+    await flushMicrotasks();
+
+    const snap = controller.getSnapshot();
+    expect(snap.running).toBe(false);
+    expect(snap.selectedTemplateKeys).toEqual([]);
+    expect(runningChanges).toEqual([{ running: false, reason: 'room_changed_non_persistent' }]);
+
+    controller.destroy();
+  });
+});

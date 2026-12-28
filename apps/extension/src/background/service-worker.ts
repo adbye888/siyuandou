@@ -73,6 +73,7 @@ import {
   type FillResult,
   type KpiTargetsConfig,
   type LiveAggregatedScreenData,
+  type LiveAutoUiSnapshot,
   type LiveAutomationLocalRuntime,
   type LiveConsoleMetricsSnapshot,
   type LiveConsoleProductItem,
@@ -278,6 +279,11 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
           await setRoomStatus(meta);
           await ensureActiveStoreMatchesRoom(meta);
         }
+        if (meta?.pageMode === 'live_control') {
+          const tabSnap = liveAutoSnapshotByTab.get(tabId) ?? null;
+          latestLiveAutoSnapshot = tabSnap;
+          broadcastToUi({ type: 'LIVE_AUTO_SNAPSHOT', payload: tabSnap });
+        }
       }
     })
     .catch(() => undefined);
@@ -317,6 +323,8 @@ let liveMetricsCache: {
   updatedAt: number;
 } | null = null;
 let latestAutoExplainSnapshot: AutoExplainUiSnapshot | null = null;
+let latestLiveAutoSnapshot: LiveAutoUiSnapshot | null = null;
+const liveAutoSnapshotByTab = new Map<number, LiveAutoUiSnapshot>();
 let liveConsoleCachesHydrated = false;
 
 let explainingSignalStore: {
@@ -3384,6 +3392,69 @@ async function resolvePreferredLiveTarget(): Promise<{
   return { port: null, tabId: activeLiveTabId };
 }
 
+async function resolveLiveControlTarget(): Promise<{
+  port: chrome.runtime.Port | null;
+  tabId: number | null;
+}> {
+  const isLiveControlUrl = (url?: string): boolean => {
+    if (!url || !isSupportedExtensionUrl(url)) return false;
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      return host === 'fxg.jinritemai.com' || host === 'buyin.jinritemai.com';
+    } catch {
+      return false;
+    }
+  };
+
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (activeTab?.id !== undefined) {
+      const meta = liveTabMeta.get(activeTab.id);
+      if (meta?.pageMode === 'live_control' || isLiveControlUrl(activeTab.url)) {
+        return {
+          port: liveTabPorts.get(activeTab.id) || null,
+          tabId: activeTab.id,
+        };
+      }
+    }
+  } catch {
+    // Ignore tab query failure
+  }
+
+  if (
+    activeLiveTabId !== null &&
+    liveTabMeta.get(activeLiveTabId)?.pageMode === 'live_control'
+  ) {
+    return {
+      port: liveTabPorts.get(activeLiveTabId) || activeLiveTabPort,
+      tabId: activeLiveTabId,
+    };
+  }
+
+  for (const [tabId, meta] of liveTabMeta.entries()) {
+    if (meta.pageMode === 'live_control') {
+      return {
+        port: liveTabPorts.get(tabId) || null,
+        tabId,
+      };
+    }
+  }
+
+  try {
+    const tabs = await chrome.tabs.query({
+      url: ['https://fxg.jinritemai.com/*', 'https://buyin.jinritemai.com/*'],
+    });
+    const matched = tabs.find((t) => t.id !== undefined && isLiveControlUrl(t.url));
+    if (matched?.id !== undefined) {
+      return { port: liveTabPorts.get(matched.id) || null, tabId: matched.id };
+    }
+  } catch {
+    // Ignore
+  }
+
+  return { port: null, tabId: null };
+}
+
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 const OFFSCREEN_OUTBOUND_COMMANDS = new Set([
   'OFFSCREEN_START_RECORDING',
@@ -4152,6 +4223,27 @@ chrome.runtime.onConnect.addListener((port) => {
             payload: snap,
           });
         }
+      } else if (msg.type === 'LIVE_AUTO_SNAPSHOT') {
+        const snap = msg.payload as LiveAutoUiSnapshot | undefined;
+        if (snap && typeof snap === 'object') {
+          if (typeof senderTabId === 'number') {
+            liveAutoSnapshotByTab.set(senderTabId, snap);
+          }
+          const activeIsLiveControl =
+            activeLiveTabId !== null &&
+            liveTabMeta.get(activeLiveTabId)?.pageMode === 'live_control';
+          if (
+            !activeIsLiveControl ||
+            senderTabId === activeLiveTabId ||
+            !latestLiveAutoSnapshot
+          ) {
+            latestLiveAutoSnapshot = snap;
+            broadcastToUi({
+              type: 'LIVE_AUTO_SNAPSHOT',
+              payload: snap,
+            });
+          }
+        }
       } else if (msg.type === 'DOUYIN_SELECT_RESULT') {
         const resPayload = msg.payload as {
           requestId: string;
@@ -4327,6 +4419,18 @@ chrome.runtime.onConnect.addListener((port) => {
       if (typeof senderTabId === 'number' && liveTabPorts.get(senderTabId) === port) {
         liveTabPorts.delete(senderTabId);
         liveTabMeta.delete(senderTabId);
+        liveAutoSnapshotByTab.delete(senderTabId);
+      }
+      const nextLiveControl = [...liveTabMeta.entries()].find(
+        ([, meta]) => meta.pageMode === 'live_control',
+      );
+      if (!nextLiveControl) {
+        latestLiveAutoSnapshot = null;
+        broadcastToUi({ type: 'LIVE_AUTO_SNAPSHOT', payload: null });
+      } else if (typeof senderTabId === 'number' && activeLiveTabId === senderTabId) {
+        const fallbackSnap = liveAutoSnapshotByTab.get(nextLiveControl[0]) ?? null;
+        latestLiveAutoSnapshot = fallbackSnap;
+        broadcastToUi({ type: 'LIVE_AUTO_SNAPSHOT', payload: fallbackSnap });
       }
       syncLiveDataTier2Polling();
       if (activeLiveTabPort === port) {
@@ -4367,6 +4471,13 @@ chrome.runtime.onConnect.addListener((port) => {
     if (queueStatus.processingCommentId || queueStatus.pendingCount > 0) {
       try {
         port.postMessage({ type: 'AUTO_AI_QUEUE_STATUS', payload: queueStatus });
+      } catch {
+        // port may have closed
+      }
+    }
+    if (latestLiveAutoSnapshot) {
+      try {
+        port.postMessage({ type: 'LIVE_AUTO_SNAPSHOT', payload: latestLiveAutoSnapshot });
       } catch {
         // port may have closed
       }
@@ -5022,6 +5133,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ok: false,
           error: `转发指令到中控台失败：${err instanceof Error ? err.message : String(err)}（请刷新中控台页面后重试）`,
         });
+      }
+      return;
+    }
+
+    if (type === 'GET_LIVE_AUTO_SNAPSHOT') {
+      if (latestLiveAutoSnapshot) {
+        sendResponse({ ok: true, snapshot: latestLiveAutoSnapshot });
+        return;
+      }
+      const target = await resolveLiveControlTarget();
+      if (target.tabId === null) {
+        sendResponse({ ok: true, snapshot: null });
+        return;
+      }
+      try {
+        const res = (await chrome.tabs.sendMessage(target.tabId, {
+          type: 'GET_LIVE_AUTO_SNAPSHOT',
+        })) as { ok?: boolean; snapshot?: LiveAutoUiSnapshot; error?: string } | undefined;
+        if (res?.snapshot) {
+          liveAutoSnapshotByTab.set(target.tabId, res.snapshot);
+          latestLiveAutoSnapshot = res.snapshot;
+          broadcastToUi({ type: 'LIVE_AUTO_SNAPSHOT', payload: res.snapshot });
+        }
+        sendResponse({ ok: true, snapshot: res?.snapshot ?? null });
+      } catch {
+        sendResponse({ ok: true, snapshot: null });
+      }
+      return;
+    }
+
+    if (type === 'LIVE_AUTO_CMD') {
+      const target = await resolveLiveControlTarget();
+      if (target.tabId === null) {
+        sendResponse({ ok: false, error: '未连接直播中控台页面' });
+        return;
+      }
+      try {
+        const res = (await chrome.tabs.sendMessage(target.tabId, {
+          type: 'LIVE_AUTO_CMD',
+          payload,
+        })) as { ok?: boolean; snapshot?: LiveAutoUiSnapshot; error?: string } | undefined;
+        if (res?.snapshot) {
+          liveAutoSnapshotByTab.set(target.tabId, res.snapshot);
+          latestLiveAutoSnapshot = res.snapshot;
+          broadcastToUi({ type: 'LIVE_AUTO_SNAPSHOT', payload: res.snapshot });
+        }
+        sendResponse(res || { ok: false, error: '未连接直播中控台页面' });
+      } catch {
+        sendResponse({ ok: false, error: '未连接直播中控台页面' });
       }
       return;
     }

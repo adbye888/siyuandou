@@ -1,7 +1,12 @@
 /**
- * 运行在 MAIN world 的只读数据桥：仅在 fxg.jinritemai.com / buyin.jinritemai.com 中控台激活，
- * 负责读取页面 React 挂车商品列表中公开展示给中控操作员的字段，并通过 postMessage 返回纯 JSON。
+ * 运行在 MAIN world 的中控台数据桥：仅在 fxg.jinritemai.com / buyin.jinritemai.com 中控台激活。
+ * 1) 读取页面 React 挂车商品列表中公开展示给中控操作员的字段；
+ * 2) 通过页面自身 secsdk 包裹的 window.fetch（携带 X-Ecom-Platform-Source: fxg|live）分页查询超级福袋；
+ * 3) 被动观察原生福袋写接口模板，仅在已捕获已验证模板时执行签发/复制/删除，否则交回原生抽屉兜底。
+ * 严禁逆向或伪造任何 a_bogus / msToken / verifyFp 签名。
  */
+import type { LuckyBagActivityRaw } from '@douyin-assistant/shared';
+
 (() => {
   const FLAG = '__jjzlLiveControlPageBridgeInstalled';
   if ((window as unknown as Record<string, unknown>)[FLAG]) return;
@@ -10,6 +15,14 @@
   const REQ_SOURCE = 'jjzl-ext-req';
   const RES_SOURCE = 'jjzl-ext-res';
   const ACTION_SNAPSHOT = 'SNAPSHOT_LIVE_CONTROL_GOODS';
+  const ACTION_SNAPSHOT_LUCKY_BAGS = 'SNAPSHOT_LUCKY_BAGS';
+  const ACTION_EXEC_LUCKY_BAG = 'EXEC_LUCKY_BAG_ACTION';
+  const LUCKY_BAG_PLATFORM_HEADER = 'fxg|live';
+  const LUCKY_BAG_PAGE_SIZE = 20;
+  const LUCKY_BAG_MAX_PAGES = 10;
+  const LUCKY_BAG_MAX_PENDING = 200;
+
+  type LuckyBagWriteAction = 'launch' | 'copy' | 'delete';
 
   interface BridgeRawItem {
     index?: number | string;
@@ -32,6 +45,628 @@
       create_ucnt_in_live?: number;
       pay_ucnt_in_live?: number;
     };
+  }
+
+  interface CapturedWriteTemplate {
+    action: LuckyBagWriteAction;
+    url: string;
+    contentType: string;
+    bodyTemplate: Record<string, unknown>;
+    activityIdField: string;
+    isArrayField: boolean;
+    capturedAt: number;
+  }
+
+  const capturedWriteTemplates = new Map<LuckyBagWriteAction, CapturedWriteTemplate>();
+  let suppressCaptureDepth = 0;
+
+  function isRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function toFiniteNumber(raw: unknown): number | undefined {
+    if (typeof raw === 'number') return Number.isFinite(raw) ? raw : undefined;
+    if (typeof raw === 'string') {
+      const cleaned = raw.trim().replace(/[,¥￥%\s]/g, '');
+      if (!cleaned) return undefined;
+      const num = Number(cleaned);
+      return Number.isFinite(num) ? num : undefined;
+    }
+    return undefined;
+  }
+
+  function normalizeTimestampMs(raw: unknown): number | undefined {
+    const num = toFiniteNumber(raw);
+    if (num === undefined || num <= 0) return undefined;
+    return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+  }
+
+  function parseJsonSafe(raw: unknown): unknown {
+    if (typeof raw !== 'string') return isRecord(raw) ? raw : undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    try {
+      return JSON.parse(trimmed) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function getApiErrorMessage(json: unknown): string | null {
+    if (!isRecord(json)) return '响应格式异常';
+    for (const key of ['st', 'code', 'status_code'] as const) {
+      if (!(key in json) || json[key] === undefined || json[key] === null) continue;
+      const val = json[key];
+      if (val !== 0 && val !== '0') {
+        const msg =
+          (typeof json.msg === 'string' && json.msg) ||
+          (typeof json.message === 'string' && json.message) ||
+          '';
+        return msg ? `${String(val)}: ${msg}` : String(val);
+      }
+    }
+    return null;
+  }
+
+  function isApiSuccessJson(json: unknown): boolean {
+    if (!isRecord(json)) return false;
+    const hasStatusKey =
+      ('st' in json && json.st !== undefined && json.st !== null) ||
+      ('code' in json && json.code !== undefined && json.code !== null) ||
+      ('status_code' in json && json.status_code !== undefined && json.status_code !== null);
+    if (!hasStatusKey) return false;
+    return getApiErrorMessage(json) === null;
+  }
+
+  function isDrawWriteUrl(urlStr: string): boolean {
+    let pathname = '';
+    try {
+      pathname = new URL(urlStr, location.origin).pathname.toLowerCase();
+    } catch {
+      pathname = urlStr.toLowerCase();
+    }
+    if (
+      !pathname.includes('/api/buyin/marketing/draw/') &&
+      !pathname.includes('/api/anchor/draw/')
+    ) {
+      return false;
+    }
+    return !/\/(search|detail|list|info|query|stat)\b/.test(pathname);
+  }
+
+  function classifyDrawWriteAction(urlStr: string): LuckyBagWriteAction | null {
+    let pathname = '';
+    try {
+      pathname = new URL(urlStr, location.origin).pathname.toLowerCase();
+    } catch {
+      pathname = urlStr.toLowerCase();
+    }
+    if (/(start|launch|begin|open|publish)/.test(pathname)) return 'launch';
+    if (/(copy|clone|duplicate)/.test(pathname)) return 'copy';
+    if (/(delete|remove|cancel)/.test(pathname)) return 'delete';
+    return null;
+  }
+
+  function detectActivityIdField(body: Record<string, unknown>): {
+    field: string;
+    isArray: boolean;
+  } | null {
+    for (const key of ['activity_id', 'activityId', 'draw_id', 'id']) {
+      const val = body[key];
+      if ((typeof val === 'string' && val.trim()) || (typeof val === 'number' && val > 0)) {
+        return { field: key, isArray: false };
+      }
+    }
+    for (const key of ['activity_ids', 'activityIds', 'draw_ids', 'ids']) {
+      const val = body[key];
+      if (Array.isArray(val) && val.length === 1 && val[0] !== undefined && val[0] !== null) {
+        return { field: key, isArray: true };
+      }
+    }
+    return null;
+  }
+
+  function cloneJsonSafe<T>(value: T): T | null {
+    try {
+      return JSON.parse(JSON.stringify(value)) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  function maybeRecordWriteTemplate(
+    method: string,
+    urlStr: string,
+    contentType: string,
+    reqBody: unknown,
+    respJson: unknown,
+  ): void {
+    if (method.toUpperCase() !== 'POST') return;
+    if (!isDrawWriteUrl(urlStr)) return;
+    if (!isApiSuccessJson(respJson)) return;
+    const action = classifyDrawWriteAction(urlStr);
+    if (!action) return;
+    const parsedBody = parseJsonSafe(reqBody);
+    if (!isRecord(parsedBody)) return;
+    const detected = detectActivityIdField(parsedBody);
+    if (!detected) return;
+    const clonedBody = cloneJsonSafe(parsedBody);
+    if (!clonedBody) return;
+
+    capturedWriteTemplates.set(action, {
+      action,
+      url: urlStr,
+      contentType: contentType || 'application/json',
+      bodyTemplate: clonedBody,
+      activityIdField: detected.field,
+      isArrayField: detected.isArray,
+      capturedAt: Date.now(),
+    });
+  }
+
+  function installPassiveDrawWriteObserver(): void {
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function wrappedDrawFetch(
+        input: RequestInfo | URL,
+        init?: RequestInit,
+      ): Promise<Response> {
+        const shouldInspect = suppressCaptureDepth === 0;
+        const urlStr =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input?.url || '';
+        const method =
+          init?.method ||
+          (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET');
+        const isTarget = shouldInspect && method.toUpperCase() === 'POST' && isDrawWriteUrl(urlStr);
+
+        let contentType = 'application/json';
+        let reqBodyPromise: Promise<unknown> = Promise.resolve(undefined);
+        if (isTarget) {
+          const hdrs = init?.headers;
+          if (hdrs instanceof Headers) {
+            contentType = hdrs.get('content-type') || contentType;
+          } else if (Array.isArray(hdrs)) {
+            const match = hdrs.find(([k]) => k.toLowerCase() === 'content-type');
+            if (match?.[1]) contentType = match[1];
+          } else if (isRecord(hdrs)) {
+            const matchKey = Object.keys(hdrs).find((k) => k.toLowerCase() === 'content-type');
+            if (matchKey && typeof hdrs[matchKey] === 'string') {
+              contentType = hdrs[matchKey] as string;
+            }
+          }
+          if (init?.body !== undefined) {
+            reqBodyPromise = Promise.resolve(parseJsonSafe(init.body));
+          } else if (typeof Request !== 'undefined' && input instanceof Request) {
+            reqBodyPromise = input
+              .clone()
+              .text()
+              .then((txt) => parseJsonSafe(txt))
+              .catch(() => undefined);
+          }
+        }
+
+        const promise = origFetch.call(this, input, init);
+        if (isTarget) {
+          promise
+            .then((resp) => {
+              if (!resp || !resp.ok) return;
+              Promise.all([reqBodyPromise, resp.clone().json().catch(() => undefined)])
+                .then(([reqBody, json]) => {
+                  maybeRecordWriteTemplate(method, urlStr, contentType, reqBody, json);
+                })
+                .catch(() => undefined);
+            })
+            .catch(() => undefined);
+        }
+        return promise;
+      };
+    }
+
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+    const origSend = XMLHttpRequest.prototype.send;
+    const xhrMetaMap = new WeakMap<
+      XMLHttpRequest,
+      { method: string; url: string; contentType: string; isTarget: boolean }
+    >();
+
+    XMLHttpRequest.prototype.open = function wrappedDrawOpen(
+      this: XMLHttpRequest,
+      method: string,
+      url: string | URL,
+      ...rest: unknown[]
+    ): void {
+      const urlStr = typeof url === 'string' ? url : url?.toString?.() || '';
+      const isTarget =
+        suppressCaptureDepth === 0 && method.toUpperCase() === 'POST' && isDrawWriteUrl(urlStr);
+      xhrMetaMap.set(this, {
+        method,
+        url: urlStr,
+        contentType: 'application/json',
+        isTarget,
+      });
+      return (origOpen as unknown as (...args: unknown[]) => void).call(
+        this,
+        method,
+        url,
+        ...rest,
+      );
+    };
+
+    XMLHttpRequest.prototype.setRequestHeader = function wrappedDrawSetHeader(
+      this: XMLHttpRequest,
+      name: string,
+      value: string,
+    ): void {
+      const meta = xhrMetaMap.get(this);
+      if (meta && name.toLowerCase() === 'content-type' && value) {
+        meta.contentType = value;
+      }
+      return origSetHeader.call(this, name, value);
+    };
+
+    XMLHttpRequest.prototype.send = function wrappedDrawSend(
+      this: XMLHttpRequest,
+      body?: Document | XMLHttpRequestBodyInit | null,
+    ): void {
+      const meta = xhrMetaMap.get(this);
+      if (meta?.isTarget) {
+        const reqBody = parseJsonSafe(body);
+        const { method, url, contentType } = meta;
+        this.addEventListener(
+          'load',
+          () => {
+            if (this.status < 200 || this.status >= 300) return;
+            try {
+              const json =
+                this.responseType === 'json'
+                  ? this.response
+                  : parseJsonSafe(this.responseText);
+              maybeRecordWriteTemplate(method, url, contentType, reqBody, json);
+            } catch {
+              // Ignore non-JSON responses
+            }
+          },
+          { once: true },
+        );
+      }
+      return origSend.call(this, body);
+    };
+  }
+
+  function extractLuckyBagListAndTotal(json: unknown): {
+    list: Record<string, unknown>[];
+    total?: number;
+  } {
+    if (!isRecord(json)) return { list: [] };
+    const data = isRecord(json.data) ? json.data : json;
+    const rawList =
+      (Array.isArray(data.list) && data.list) ||
+      (Array.isArray(data.activities) && data.activities) ||
+      (Array.isArray(data.draw_list) && data.draw_list) ||
+      (Array.isArray(data.records) && data.records) ||
+      (Array.isArray(data.items) && data.items) ||
+      (Array.isArray(json.data) && json.data) ||
+      [];
+    const list = rawList.filter((item): item is Record<string, unknown> => isRecord(item));
+    const total = toFiniteNumber(
+      data.total ?? data.total_count ?? data.count ?? (isRecord(data.page_info) ? data.page_info.total : undefined),
+    );
+    return { list, total };
+  }
+
+  function extractConditionText(raw: Record<string, unknown>): string {
+    for (const key of [
+      'condition_text',
+      'command',
+      'comment_content',
+      'task_desc',
+      'draw_condition',
+      'rule_desc',
+      'join_condition_text',
+    ]) {
+      const val = raw[key];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+    }
+    if (Array.isArray(raw.conditions)) {
+      const joined = raw.conditions
+        .map((c) => (typeof c === 'string' ? c.trim() : isRecord(c) ? String(c.text ?? c.desc ?? c.name ?? '').trim() : ''))
+        .filter(Boolean)
+        .join(' / ');
+      if (joined) return joined;
+    }
+    if (isRecord(raw.condition)) {
+      const inner = String(raw.condition.text ?? raw.condition.command ?? raw.condition.desc ?? '').trim();
+      if (inner) return inner;
+    }
+    return '';
+  }
+
+  function normalizeLuckyBagActivity(
+    raw: Record<string, unknown>,
+    defaultStatus: 1 | 2,
+    nowMs: number,
+  ): LuckyBagActivityRaw | null {
+    const activityId = String(raw.activity_id ?? raw.id ?? raw.draw_id ?? '').trim();
+    if (!activityId) return null;
+
+    const prizeObj = isRecord(raw.prize) ? raw.prize : isRecord(raw.award) ? raw.award : null;
+    const prizeName =
+      String(
+        raw.prize_name ??
+          raw.award_name ??
+          raw.name ??
+          raw.title ??
+          prizeObj?.name ??
+          prizeObj?.title ??
+          '',
+      ).trim() || '未知奖品';
+
+    const prizeImageRaw =
+      raw.prize_image ??
+      raw.prize_img ??
+      raw.image_url ??
+      raw.cover ??
+      prizeObj?.image ??
+      prizeObj?.img_url ??
+      prizeObj?.cover;
+    const prizeImageUrl =
+      typeof prizeImageRaw === 'string' && prizeImageRaw.trim() ? prizeImageRaw.trim() : undefined;
+
+    const conditionText = extractConditionText(raw);
+    const startTimeMs = normalizeTimestampMs(raw.start_time ?? raw.begin_time ?? raw.start_ts);
+    const endTimeMs = normalizeTimestampMs(
+      raw.end_time ?? raw.open_time ?? raw.draw_time_ts ?? raw.lottery_time ?? raw.end_ts,
+    );
+
+    let drawDurationMin = toFiniteNumber(raw.draw_duration_min ?? raw.duration_min);
+    if (drawDurationMin === undefined) {
+      const durSec = toFiniteNumber(raw.draw_duration_sec ?? raw.open_duration ?? raw.lottery_duration);
+      if (durSec !== undefined && durSec > 0) {
+        drawDurationMin = Math.max(1, Math.round(durSec / 60));
+      } else {
+        const genericDur = toFiniteNumber(raw.draw_duration ?? raw.duration);
+        if (genericDur !== undefined && genericDur > 0) {
+          drawDurationMin =
+            genericDur >= 60 ? Math.max(1, Math.round(genericDur / 60)) : Math.round(genericDur);
+        } else if (startTimeMs && endTimeMs && endTimeMs > startTimeMs) {
+          drawDurationMin = Math.max(1, Math.round((endTimeMs - startTimeMs) / 60_000));
+        } else {
+          drawDurationMin = 0;
+        }
+      }
+    } else {
+      drawDurationMin = Math.max(0, Math.round(drawDurationMin));
+    }
+
+    const drawTimeTextRaw = raw.draw_time_text ?? raw.open_time_text ?? raw.draw_time;
+    const drawTimeText =
+      typeof drawTimeTextRaw === 'string' && drawTimeTextRaw.trim()
+        ? drawTimeTextRaw.trim()
+        : undefined;
+
+    let prizeValueYuan = toFiniteNumber(raw.prize_value_yuan ?? prizeObj?.value_yuan);
+    if (prizeValueYuan === undefined) {
+      const fenVal = toFiniteNumber(
+        raw.prize_price_fen ?? raw.prize_amount_fen ?? raw.amount_fen ?? prizeObj?.price_fen,
+      );
+      if (fenVal !== undefined) {
+        prizeValueYuan = Number((fenVal / 100).toFixed(2));
+      } else {
+        const rawVal = toFiniteNumber(
+          raw.prize_value ??
+            raw.prize_amount ??
+            raw.prize_price ??
+            raw.total_amount ??
+            prizeObj?.value ??
+            prizeObj?.price,
+        );
+        prizeValueYuan = rawVal !== undefined ? Number(rawVal.toFixed(2)) : 0;
+      }
+    } else {
+      prizeValueYuan = Number(prizeValueYuan.toFixed(2));
+    }
+
+    const prizeCountRaw = toFiniteNumber(
+      raw.prize_count ?? raw.award_count ?? raw.stock_num ?? raw.total_num ?? prizeObj?.count,
+    );
+    const prizeCount =
+      prizeCountRaw !== undefined && prizeCountRaw > 0 ? Math.round(prizeCountRaw) : 1;
+
+    const actStatusRaw = toFiniteNumber(raw.act_status ?? raw.status);
+    const actStatus: LuckyBagActivityRaw['actStatus'] =
+      actStatusRaw === 1 || actStatusRaw === 2 ? actStatusRaw : defaultStatus;
+
+    let countdownSec = toFiniteNumber(
+      raw.countdown_sec ??
+        raw.left_seconds ??
+        raw.remain_seconds ??
+        raw.left_time ??
+        raw.remain_time,
+    );
+    if (countdownSec === undefined && endTimeMs !== undefined && actStatus === 2) {
+      countdownSec = Math.max(0, Math.ceil((endTimeMs - nowMs) / 1000));
+    } else if (countdownSec !== undefined) {
+      countdownSec = Math.max(0, Math.floor(countdownSec));
+    }
+
+    return {
+      activityId,
+      prizeName,
+      ...(prizeImageUrl ? { prizeImageUrl } : {}),
+      conditionText,
+      drawDurationMin,
+      ...(drawTimeText ? { drawTimeText } : {}),
+      prizeValueYuan,
+      prizeCount,
+      actStatus,
+      ...(countdownSec !== undefined ? { countdownSec } : {}),
+      ...(startTimeMs !== undefined ? { startTimeMs } : {}),
+      ...(endTimeMs !== undefined ? { endTimeMs } : {}),
+    };
+  }
+
+  async function fetchDrawSearchPage(url: string): Promise<{
+    ok: boolean;
+    json?: unknown;
+    error?: string;
+  }> {
+    suppressCaptureDepth += 1;
+    let promise: Promise<Response>;
+    try {
+      promise = window.fetch(url, {
+        method: 'GET',
+        credentials: 'include',
+        headers: {
+          'X-Ecom-Platform-Source': LUCKY_BAG_PLATFORM_HEADER,
+        },
+      });
+    } catch (err) {
+      suppressCaptureDepth = Math.max(0, suppressCaptureDepth - 1);
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    suppressCaptureDepth = Math.max(0, suppressCaptureDepth - 1);
+
+    try {
+      const resp = await promise;
+      if (!resp.ok) {
+        return { ok: false, error: `HTTP ${resp.status}` };
+      }
+      const json = (await resp.json()) as unknown;
+      const apiErr = getApiErrorMessage(json);
+      if (apiErr) {
+        return { ok: false, error: apiErr };
+      }
+      return { ok: true, json };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function snapshotLuckyBags(): Promise<{
+    ok: boolean;
+    pending: LuckyBagActivityRaw[];
+    running: LuckyBagActivityRaw[];
+    error?: string;
+  }> {
+    const nowMs = Date.now();
+    const pending: LuckyBagActivityRaw[] = [];
+    const seenPending = new Set<string>();
+
+    for (let page = 1; page <= LUCKY_BAG_MAX_PAGES; page += 1) {
+      const pendingUrl = `/api/buyin/marketing/draw/search?_bid=mcenter_buyin&_luckybag_bid=buyin_luckybag&from_platform=pc&page=${page}&size=${LUCKY_BAG_PAGE_SIZE}&activity_id=&act_status=1&prize_name=&act_type=100`;
+      const pageRes = await fetchDrawSearchPage(pendingUrl);
+      if (!pageRes.ok) {
+        return { ok: false, pending: [], running: [], error: pageRes.error || '查询待开始福袋失败' };
+      }
+      const { list, total } = extractLuckyBagListAndTotal(pageRes.json);
+      if (list.length === 0) break;
+
+      for (const raw of list) {
+        const normalized = normalizeLuckyBagActivity(raw, 1, nowMs);
+        if (!normalized || seenPending.has(normalized.activityId)) continue;
+        seenPending.add(normalized.activityId);
+        pending.push(normalized);
+        if (pending.length >= LUCKY_BAG_MAX_PENDING) break;
+      }
+
+      if (
+        pending.length >= LUCKY_BAG_MAX_PENDING ||
+        list.length < LUCKY_BAG_PAGE_SIZE ||
+        (total !== undefined && total > 0 && page * LUCKY_BAG_PAGE_SIZE >= total)
+      ) {
+        break;
+      }
+    }
+
+    const runningUrl =
+      '/api/buyin/marketing/draw/search?_bid=mcenter_buyin&_luckybag_bid=buyin_luckybag&from_platform=pc&page=1&size=10&activity_id=&act_status=2&act_type=0&search_scene=1';
+    const runningRes = await fetchDrawSearchPage(runningUrl);
+    if (!runningRes.ok) {
+      return { ok: false, pending: [], running: [], error: runningRes.error || '查询投放中福袋失败' };
+    }
+
+    const { list: runningRawList } = extractLuckyBagListAndTotal(runningRes.json);
+    const running: LuckyBagActivityRaw[] = [];
+    const seenRunning = new Set<string>();
+    for (const raw of runningRawList) {
+      const normalized = normalizeLuckyBagActivity(raw, 2, nowMs);
+      if (!normalized || seenRunning.has(normalized.activityId)) continue;
+      seenRunning.add(normalized.activityId);
+      running.push(normalized);
+    }
+
+    return { ok: true, pending, running };
+  }
+
+  async function execLuckyBagAction(payload?: {
+    action?: LuckyBagWriteAction;
+    activityId?: string;
+  }): Promise<{ ok: boolean; fallbackRequired?: boolean; message: string }> {
+    const action = payload?.action;
+    const activityId = String(payload?.activityId || '').trim();
+    if (!action || !activityId) {
+      return { ok: false, fallbackRequired: true, message: '缺少福袋操作参数' };
+    }
+    const template = capturedWriteTemplates.get(action);
+    if (!template) {
+      return {
+        ok: false,
+        fallbackRequired: true,
+        message: '未捕获已验证的写接口模板，需走原生抽屉兜底',
+      };
+    }
+
+    const nextBody = cloneJsonSafe(template.bodyTemplate);
+    if (!nextBody) {
+      return { ok: false, fallbackRequired: true, message: '克隆写接口模板失败' };
+    }
+    nextBody[template.activityIdField] = template.isArrayField ? [activityId] : activityId;
+
+    suppressCaptureDepth += 1;
+    let promise: Promise<Response>;
+    try {
+      promise = window.fetch(template.url, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': template.contentType || 'application/json',
+          'X-Ecom-Platform-Source': LUCKY_BAG_PLATFORM_HEADER,
+        },
+        body: JSON.stringify(nextBody),
+      });
+    } catch (err) {
+      suppressCaptureDepth = Math.max(0, suppressCaptureDepth - 1);
+      return {
+        ok: false,
+        fallbackRequired: true,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+    suppressCaptureDepth = Math.max(0, suppressCaptureDepth - 1);
+
+    try {
+      const resp = await promise;
+      if (!resp.ok) {
+        return { ok: false, fallbackRequired: true, message: `HTTP ${resp.status}` };
+      }
+      const json = (await resp.json().catch(() => null)) as unknown;
+      const apiErr = getApiErrorMessage(json);
+      if (apiErr) {
+        return { ok: false, fallbackRequired: true, message: apiErr };
+      }
+      return { ok: true, message: '已通过页面签名接口执行' };
+    } catch (err) {
+      return {
+        ok: false,
+        fallbackRequired: true,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   function extractLiveControlSnapshot(): {
@@ -146,21 +781,65 @@
     }
   }
 
+  installPassiveDrawWriteObserver();
+
   window.addEventListener('message', (event: MessageEvent) => {
     if (event.source !== window) return;
-    const data = event.data as { source?: string; type?: string; requestId?: string } | null;
-    if (!data || data.source !== REQ_SOURCE || data.type !== ACTION_SNAPSHOT || !data.requestId) {
+    const data = event.data as {
+      source?: string;
+      type?: string;
+      requestId?: string;
+      payload?: unknown;
+    } | null;
+    if (!data || data.source !== REQ_SOURCE || !data.type || !data.requestId) {
       return;
     }
-    const payload = extractLiveControlSnapshot();
-    window.postMessage(
-      {
-        source: RES_SOURCE,
-        type: ACTION_SNAPSHOT,
-        requestId: data.requestId,
-        payload,
-      },
-      '*',
-    );
+
+    if (data.type === ACTION_SNAPSHOT) {
+      const payload = extractLiveControlSnapshot();
+      window.postMessage(
+        {
+          source: RES_SOURCE,
+          type: ACTION_SNAPSHOT,
+          requestId: data.requestId,
+          payload,
+        },
+        '*',
+      );
+      return;
+    }
+
+    if (data.type === ACTION_SNAPSHOT_LUCKY_BAGS) {
+      const requestId = data.requestId;
+      void snapshotLuckyBags().then((payload) => {
+        window.postMessage(
+          {
+            source: RES_SOURCE,
+            type: ACTION_SNAPSHOT_LUCKY_BAGS,
+            requestId,
+            payload,
+          },
+          '*',
+        );
+      });
+      return;
+    }
+
+    if (data.type === ACTION_EXEC_LUCKY_BAG) {
+      const requestId = data.requestId;
+      void execLuckyBagAction(
+        data.payload as { action?: LuckyBagWriteAction; activityId?: string } | undefined,
+      ).then((payload) => {
+        window.postMessage(
+          {
+            source: RES_SOURCE,
+            type: ACTION_EXEC_LUCKY_BAG,
+            requestId,
+            payload,
+          },
+          '*',
+        );
+      });
+    }
   });
 })();

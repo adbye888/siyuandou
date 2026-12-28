@@ -1,18 +1,29 @@
 import {
+  applyRoomSessionTransition,
   buildTopicRecordFromComment,
   collectAllStoreWarmupTexts,
   collectAllWarmupAccountNicknames,
+  createDefaultLiveAutomationLocalRuntime,
   createDefaultStateBundle,
   DEFAULT_DOUYIN_SELECTORS,
+  generateId,
   isLikelyUnmaskedNickname,
   isWarmupAccountMessage,
   matchFaqs,
+  normalizeLiveAutomationConfig,
+  normalizeLiveAutomationLocalRuntime,
+  resolveEffectiveCommentGroups,
   type AssistantStateBundle,
   type AutoAiQueueStatus,
   type CloudClientStatus,
   type CommentItem,
   type ExtensionUpdateInfo,
   type FillResult,
+  type LiveAutoCommand,
+  type LiveAutoLogEntry,
+  type LiveAutomationConfig,
+  type LiveAutomationLocalRuntime,
+  type LiveAutoUiSnapshot,
   type LiveConsoleMetricsSnapshot,
   type LiveConsoleProductItem,
   type LlmConfig,
@@ -22,18 +33,27 @@ import {
   type TopicRecord,
   type VisionVerifyResult,
 } from '@douyin-assistant/shared';
+import { AutoCommentController } from './auto-comment-controller.js';
 import { AutoExplainController } from './auto-explain-controller.js';
+import { AutoLuckyBagController } from './auto-luckybag-controller.js';
 import { AssistantDrawer, SHOW_IN_PAGE_DRAWER_STORAGE_KEY } from './drawer.js';
 import { DouyinEcomObserver } from './douyin-ecom-observer.js';
 import { DouyinChatObserver } from './douyin-observer.js';
+import { ExplainArbitrator } from './explain-arbitrator.js';
+import { ExplainCarouselController } from './explain-carousel-controller.js';
+import { clickLiveControlExplainButton } from './live-control-actions.js';
 import {
   fillLiveControlChatInput,
+  installLiveControlHumanInputTracker,
   selectLiveControlCommentElement,
 } from './live-control-filler.js';
 import { LiveControlObserver } from './live-control-observer.js';
 import { fillDouyinChatInput, sendPrefilledDouyinChat } from './slate-filler.js';
 import { DouyinStreamKeepalive } from './stream-keepalive.js';
 import { detectPageMode, isSupportedExtensionUrl } from '../domain.js';
+
+const LIVE_AUTOMATION_RUNTIME_STORAGE_KEY = 'jjzl_live_automation_runtime_v1';
+const PLACEHOLDER_ROOM_IDS = new Set(['live-control', 'live_control', 'unknown', 'default']);
 
 let currentState: AssistantStateBundle = createDefaultStateBundle();
 let activePageMode: PageMode | null = null;
@@ -43,12 +63,433 @@ let douyinObserver: DouyinChatObserver | null = null;
 let douyinEcomObserver: DouyinEcomObserver | null = null;
 let liveControlObserver: LiveControlObserver | null = null;
 let autoExplainController: AutoExplainController | null = null;
+let explainArbitrator: ExplainArbitrator | null = null;
+let autoCommentController: AutoCommentController | null = null;
+let explainCarouselController: ExplainCarouselController | null = null;
+let autoLuckyBagController: AutoLuckyBagController | null = null;
+let disposeHumanInputTracker: (() => void) | null = null;
 let keepalive: DouyinStreamKeepalive | null = null;
 let heartbeatTimer: number | null = null;
 let invalidated = false;
 let bootstrapped = false;
 let spaWatcherStarted = false;
 let warmupKeyListenerBound = false;
+
+let liveAutoRuntime: LiveAutomationLocalRuntime = createDefaultLiveAutomationLocalRuntime();
+let liveAutoStoreId = 'default';
+let liveAutoLogs: LiveAutoLogEntry[] = [];
+let latestLiveControlProducts: LiveConsoleProductItem[] = [];
+let latestLiveControlStatus: string | undefined;
+let liveAutoPendingResumeChecked = false;
+let liveAutoRuntimeWriteChain: Promise<void> = Promise.resolve();
+
+function getActiveStoreId(): string {
+  return currentState.activeStoreId || 'default';
+}
+
+function getEffectiveLiveAutomationConfig(): LiveAutomationConfig {
+  const activeStore = currentState.stores?.find((s) => s.id === currentState.activeStoreId);
+  return normalizeLiveAutomationConfig(
+    currentState.liveAutomationConfig || activeStore?.liveAutomationConfig,
+  );
+}
+
+function isRealRoomId(roomId?: string): boolean {
+  const clean = String(roomId || '').trim();
+  return Boolean(clean) && !PLACEHOLDER_ROOM_IDS.has(clean.toLowerCase());
+}
+
+function getCurrentLiveControlRoomId(): string {
+  const roomId = liveControlObserver?.getRoomMeta().roomId || '';
+  return isRealRoomId(roomId) ? roomId : liveAutoRuntime.lastRoomId || '';
+}
+
+async function readLiveAutoRuntime(storeId: string): Promise<LiveAutomationLocalRuntime> {
+  try {
+    const res = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_STORAGE_KEY);
+    const rawMap = res?.[LIVE_AUTOMATION_RUNTIME_STORAGE_KEY];
+    if (rawMap && typeof rawMap === 'object') {
+      const entry = (rawMap as Record<string, Partial<LiveAutomationLocalRuntime> | undefined>)[
+        storeId
+      ];
+      return normalizeLiveAutomationLocalRuntime(entry ?? null);
+    }
+  } catch {
+    // ignore storage read errors
+  }
+  return createDefaultLiveAutomationLocalRuntime();
+}
+
+function persistLiveAutoRuntimePatch(
+  mutator: (current: LiveAutomationLocalRuntime) => LiveAutomationLocalRuntime,
+  storeIdOverride?: string,
+): Promise<LiveAutomationLocalRuntime> {
+  const targetStoreId = storeIdOverride || getActiveStoreId();
+  let nextResult = liveAutoRuntime;
+  liveAutoRuntimeWriteChain = liveAutoRuntimeWriteChain
+    .catch(() => undefined)
+    .then(async () => {
+      try {
+        const res = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_STORAGE_KEY);
+        const rawMap =
+          res?.[LIVE_AUTOMATION_RUNTIME_STORAGE_KEY] &&
+          typeof res[LIVE_AUTOMATION_RUNTIME_STORAGE_KEY] === 'object'
+            ? {
+                ...(res[LIVE_AUTOMATION_RUNTIME_STORAGE_KEY] as Record<
+                  string,
+                  Partial<LiveAutomationLocalRuntime> | undefined
+                >),
+              }
+            : {};
+        const existing = normalizeLiveAutomationLocalRuntime(rawMap[targetStoreId] ?? null);
+        const updated = normalizeLiveAutomationLocalRuntime(mutator(existing));
+        rawMap[targetStoreId] = updated;
+        if (targetStoreId === getActiveStoreId()) {
+          liveAutoRuntime = updated;
+        }
+        nextResult = updated;
+        await chrome.storage.local.set({ [LIVE_AUTOMATION_RUNTIME_STORAGE_KEY]: rawMap });
+      } catch {
+        // ignore storage write errors
+      }
+    });
+  return liveAutoRuntimeWriteChain.then(() => nextResult);
+}
+
+function pushLiveAutoLog(
+  module: LiveAutoLogEntry['module'],
+  level: LiveAutoLogEntry['level'],
+  message: string,
+): void {
+  const clean = String(message || '').trim();
+  if (!clean) return;
+  liveAutoLogs = [
+    {
+      id: generateId('lauto'),
+      timestamp: Date.now(),
+      module,
+      level,
+      message: clean,
+    },
+    ...liveAutoLogs,
+  ].slice(0, 50);
+  emitLiveAutoSnapshot();
+}
+
+function buildLiveAutoUiSnapshot(): LiveAutoUiSnapshot | null {
+  if (
+    activePageMode !== 'live_control' ||
+    !autoCommentController ||
+    !explainCarouselController ||
+    !autoLuckyBagController
+  ) {
+    return null;
+  }
+  return {
+    roomId: getCurrentLiveControlRoomId(),
+    ...(latestLiveControlStatus ? { liveStatus: latestLiveControlStatus } : {}),
+    autoComment: autoCommentController.getSnapshot(),
+    explainCarousel: explainCarouselController.getSnapshot(),
+    autoLuckyBag: autoLuckyBagController.getSnapshot(),
+    logs: [...liveAutoLogs],
+    updatedAt: Date.now(),
+  };
+}
+
+function emitLiveAutoSnapshot(): void {
+  const snap = buildLiveAutoUiSnapshot();
+  if (!snap || !port) return;
+  try {
+    port.postMessage({ type: 'LIVE_AUTO_SNAPSHOT', payload: snap });
+  } catch {
+    // wait for reconnect
+  }
+}
+
+function createExplainCarouselInstance(
+  cfg: LiveAutomationConfig,
+  runtime: LiveAutomationLocalRuntime,
+): ExplainCarouselController {
+  const ctrl = new ExplainCarouselController({
+    initialConfig: cfg.explainCarousel,
+    initialSingleLinkIndex: runtime.sessionOverrides.singleExplainLinkIndex,
+    initialSingleProductId: runtime.sessionOverrides.singleExplainProductId,
+    initialCursor: runtime.sessionOverrides.carouselCursor,
+    initialLiveStatus: latestLiveControlStatus,
+    arbitrator: explainArbitrator ?? undefined,
+    onSnapshot: () => emitLiveAutoSnapshot(),
+    onLog: (level, message) => pushLiveAutoLog('explainCarousel', level, message),
+    onError: (message) => drawer?.showExternalToast(message, true),
+    onRunningChange: (running) => {
+      void persistLiveAutoRuntimePatch((cur) => ({
+        ...cur,
+        running: { ...cur.running, explainCarousel: running },
+      }));
+    },
+  });
+  if (latestLiveControlProducts.length > 0 || currentState.products.length > 0) {
+    ctrl.setProducts(latestLiveControlProducts, currentState.products);
+  }
+  return ctrl;
+}
+
+function syncControllersFromStateChange(): void {
+  if (activePageMode !== 'live_control') return;
+  const cfg = getEffectiveLiveAutomationConfig();
+  const nextStoreId = getActiveStoreId();
+
+  const applyConfigs = (runtime: LiveAutomationLocalRuntime) => {
+    const resolved = resolveEffectiveCommentGroups(cfg, runtime);
+    autoCommentController?.updateConfig(cfg.autoComment, resolved.groups, {
+      isLocalOverride: resolved.isLocalOverride,
+    });
+    explainCarouselController?.updateConfig(cfg.explainCarousel);
+    explainCarouselController?.setProducts(latestLiveControlProducts, currentState.products);
+    autoLuckyBagController?.updateConfig(
+      cfg.autoLuckyBag,
+      runtime.sessionOverrides.selectedLuckyBagTemplateKeys,
+    );
+    emitLiveAutoSnapshot();
+  };
+
+  if (nextStoreId !== liveAutoStoreId) {
+    liveAutoStoreId = nextStoreId;
+    void readLiveAutoRuntime(nextStoreId).then((loaded) => {
+      if (invalidated || getActiveStoreId() !== nextStoreId) return;
+      liveAutoRuntime = loaded;
+      applyConfigs(loaded);
+    });
+    return;
+  }
+  applyConfigs(liveAutoRuntime);
+}
+
+async function handleLiveAutoRoomChange(nextRoomId: string): Promise<void> {
+  if (activePageMode !== 'live_control' || !isRealRoomId(nextRoomId)) return;
+  const cfg = getEffectiveLiveAutomationConfig();
+  const wasPendingInitialCheck = !liveAutoPendingResumeChecked;
+  liveAutoPendingResumeChecked = true;
+
+  let transitionChanged = false;
+  let previousRoomId = '';
+  const updated = await persistLiveAutoRuntimePatch((cur) => {
+    previousRoomId = cur.lastRoomId;
+    const res = applyRoomSessionTransition(cur, cfg, nextRoomId);
+    transitionChanged = res.changed;
+    return res.runtime;
+  });
+
+  if (wasPendingInitialCheck) {
+    if (transitionChanged && previousRoomId) {
+      autoCommentController?.onRoomChanged(nextRoomId);
+      autoLuckyBagController?.onRoomChanged(nextRoomId);
+      if (!cfg.explainCarousel.persistent && explainCarouselController?.getSnapshot().running) {
+        explainCarouselController.setRunning(false);
+      }
+      pushLiveAutoLog('system', 'info', '检测到进入新直播间，已按常驻规则同步自动化开关');
+    }
+    if (updated.running.autoComment && !autoCommentController?.getSnapshot().running) {
+      autoCommentController?.setRunning(true);
+    }
+    if (updated.running.explainCarousel && !explainCarouselController?.getSnapshot().running) {
+      explainCarouselController?.setRunning(true);
+    }
+    if (updated.running.autoLuckyBag && !autoLuckyBagController?.getSnapshot().running) {
+      autoLuckyBagController?.setRunning(true);
+    }
+    emitLiveAutoSnapshot();
+    return;
+  }
+
+  if (!transitionChanged) return;
+  autoCommentController?.onRoomChanged(nextRoomId);
+  autoLuckyBagController?.onRoomChanged(nextRoomId);
+  if (!cfg.explainCarousel.persistent && explainCarouselController?.getSnapshot().running) {
+    explainCarouselController.setRunning(false);
+    pushLiveAutoLog('explainCarousel', 'info', '进入新直播间且未开启常驻，自动讲解轮播已停止');
+  }
+  emitLiveAutoSnapshot();
+}
+
+async function handleLiveAutoCommand(
+  cmd: LiveAutoCommand,
+): Promise<{ ok: boolean; snapshot?: LiveAutoUiSnapshot; error?: string }> {
+  if (
+    activePageMode !== 'live_control' ||
+    !autoCommentController ||
+    !explainCarouselController ||
+    !autoLuckyBagController
+  ) {
+    return { ok: false, error: '当前页面不是直播中控台' };
+  }
+  if (!cmd || typeof cmd !== 'object' || !('type' in cmd)) {
+    return { ok: false, error: '无效的自动化指令' };
+  }
+
+  const cfg = getEffectiveLiveAutomationConfig();
+
+  switch (cmd.type) {
+    case 'toggle_module': {
+      liveAutoPendingResumeChecked = true;
+      await persistLiveAutoRuntimePatch((cur) => ({
+        ...cur,
+        running: {
+          ...cur.running,
+          [cmd.module]: Boolean(cmd.running),
+        },
+      }));
+      if (cmd.module === 'autoComment') {
+        autoCommentController.setRunning(Boolean(cmd.running));
+      } else if (cmd.module === 'explainCarousel') {
+        explainCarouselController.setRunning(Boolean(cmd.running));
+      } else if (cmd.module === 'autoLuckyBag') {
+        autoLuckyBagController.setRunning(Boolean(cmd.running));
+      }
+      break;
+    }
+    case 'update_config': {
+      const merged = normalizeLiveAutomationConfig({
+        ...cfg,
+        ...cmd.patch,
+        dataPanel: cmd.patch.dataPanel
+          ? { ...cfg.dataPanel, ...cmd.patch.dataPanel }
+          : cfg.dataPanel,
+        autoComment: cmd.patch.autoComment
+          ? { ...cfg.autoComment, ...cmd.patch.autoComment }
+          : cfg.autoComment,
+        explainCarousel: cmd.patch.explainCarousel
+          ? { ...cfg.explainCarousel, ...cmd.patch.explainCarousel }
+          : cfg.explainCarousel,
+        autoLuckyBag: cmd.patch.autoLuckyBag
+          ? { ...cfg.autoLuckyBag, ...cmd.patch.autoLuckyBag }
+          : cfg.autoLuckyBag,
+        commentGroups: cmd.patch.commentGroups ?? cfg.commentGroups,
+      });
+      const activeId = currentState.activeStoreId;
+      const nextStores = (currentState.stores || []).map((store) =>
+        store.id === activeId ? { ...store, liveAutomationConfig: merged } : store,
+      );
+      currentState = {
+        ...currentState,
+        liveAutomationConfig: merged,
+        stores: nextStores,
+      };
+      syncControllersFromStateChange();
+      await sendRuntimeMessage('SAVE_STATE', currentState);
+      break;
+    }
+    case 'update_local_comment_groups': {
+      const updated = await persistLiveAutoRuntimePatch((cur) => {
+        if (cmd.groups === null) {
+          const { localCommentGroupsOverride: _removed, ...rest } = cur;
+          return rest;
+        }
+        return {
+          ...cur,
+          localCommentGroupsOverride: {
+            baseCloudVersion:
+              cmd.baseCloudVersion ?? currentState.cloudConfig?.appliedConfigVersion ?? 0,
+            groups: cmd.groups,
+          },
+        };
+      });
+      const resolved = resolveEffectiveCommentGroups(cfg, updated);
+      autoCommentController.updateConfig(cfg.autoComment, resolved.groups, {
+        isLocalOverride: resolved.isLocalOverride,
+      });
+      pushLiveAutoLog(
+        'autoComment',
+        'info',
+        cmd.groups === null ? '已恢复云端默认发评话术组' : '已应用本机临时发评话术组',
+      );
+      break;
+    }
+    case 'update_session_overrides': {
+      const updated = await persistLiveAutoRuntimePatch((cur) => ({
+        ...cur,
+        sessionOverrides: {
+          ...cur.sessionOverrides,
+          ...cmd.patch,
+        },
+      }));
+      if ('selectedLuckyBagTemplateKeys' in cmd.patch) {
+        autoLuckyBagController.updateConfig(
+          cfg.autoLuckyBag,
+          updated.sessionOverrides.selectedLuckyBagTemplateKeys,
+        );
+      }
+      if (
+        ('singleExplainLinkIndex' in cmd.patch || 'singleExplainProductId' in cmd.patch) &&
+        !explainCarouselController.getSnapshot().running
+      ) {
+        explainCarouselController.destroy();
+        explainCarouselController = createExplainCarouselInstance(cfg, updated);
+      }
+      break;
+    }
+    case 'refresh_lucky_bags': {
+      await autoLuckyBagController.refreshNow();
+      break;
+    }
+    case 'start_lucky_bag_now': {
+      await autoLuckyBagController.launchTemplateOnce(cmd.templateKey || '', cmd.activityId);
+      break;
+    }
+    case 'batch_copy_lucky_bags': {
+      void autoLuckyBagController.batchCopy(cmd.activityId, cmd.prizeName, cmd.count);
+      break;
+    }
+    case 'abort_batch_copy_lucky_bags': {
+      autoLuckyBagController.abortBatchCopy();
+      break;
+    }
+    case 'batch_delete_lucky_bags': {
+      await autoLuckyBagController.batchDelete(cmd.activityIds);
+      break;
+    }
+    case 'manual_explain': {
+      if (autoExplainController && cmd.linkIndex > 0) {
+        await autoExplainController.manualExplain(cmd.linkIndex);
+      } else {
+        const res = await clickLiveControlExplainButton(cmd.linkIndex, cmd.productId, cmd.title);
+        drawer?.showExternalToast(res.message, !res.ok);
+      }
+      break;
+    }
+    case 'restart_carousel': {
+      const wasRunning = explainCarouselController.getSnapshot().running;
+      const updated = await persistLiveAutoRuntimePatch((cur) => ({
+        ...cur,
+        sessionOverrides: {
+          ...cur.sessionOverrides,
+          carouselCursor: 0,
+        },
+      }));
+      explainCarouselController.destroy();
+      explainCarouselController = createExplainCarouselInstance(cfg, updated);
+      if (wasRunning) {
+        explainCarouselController.setRunning(true);
+      }
+      pushLiveAutoLog('explainCarousel', 'info', '已重置轮播游标并重新开始');
+      break;
+    }
+    case 'resume_carousel_now': {
+      explainCarouselController.resumeFromAiYieldNow();
+      break;
+    }
+    default: {
+      const _exhaustive: never = cmd;
+      return { ok: false, error: `未知自动化指令：${String(_exhaustive)}` };
+    }
+  }
+
+  const snapshot = buildLiveAutoUiSnapshot();
+  if (snapshot) {
+    emitLiveAutoSnapshot();
+    return { ok: true, snapshot };
+  }
+  return { ok: false, error: '无法生成自动化快照' };
+}
 
 function markCommentWarmupStatus(comment: CommentItem): CommentItem {
   if (comment.isSystem || comment.isAnchor) return comment;
@@ -164,6 +605,18 @@ function handleExtensionInvalidated(): void {
     window.clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+  disposeHumanInputTracker?.();
+  disposeHumanInputTracker = null;
+  autoCommentController?.destroy();
+  autoCommentController = null;
+  explainCarouselController?.destroy();
+  explainCarouselController = null;
+  autoLuckyBagController?.destroy();
+  autoLuckyBagController = null;
+  autoExplainController?.destroy();
+  autoExplainController = null;
+  explainArbitrator?.destroy();
+  explainArbitrator = null;
   douyinObserver?.stop();
   douyinEcomObserver?.stop();
   liveControlObserver?.stop();
@@ -334,6 +787,10 @@ function connectPort(): void {
       });
     }
   }
+  const initialLiveAutoSnap = buildLiveAutoUiSnapshot();
+  if (initialLiveAutoSnap) {
+    port.postMessage({ type: 'LIVE_AUTO_SNAPSHOT', payload: initialLiveAutoSnap });
+  }
 
   port.onMessage.addListener(async (msg: { type: string; payload?: unknown }) => {
     if (msg.type === 'STATE_CHANGED') {
@@ -341,6 +798,9 @@ function connectPort(): void {
       drawer?.setState(currentState);
       douyinObserver?.updateSelectors(currentState.selectors);
       keepalive?.updateConfig(currentState.streamKeepaliveConfig);
+      syncControllersFromStateChange();
+    } else if (msg.type === 'LIVE_AUTO_CMD') {
+      await handleLiveAutoCommand(msg.payload as LiveAutoCommand);
     } else if (msg.type === 'STREAM_KEEPALIVE_CMD') {
       const cmd = msg.payload as { action?: 'pulse_now' | 'recover_now' };
       if (cmd?.action === 'pulse_now') {
@@ -622,6 +1082,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     })();
     return true;
   }
+  if (msg?.type === 'GET_LIVE_AUTO_SNAPSHOT') {
+    const snapshot = buildLiveAutoUiSnapshot();
+    if (!snapshot) {
+      sendResponse({ ok: false, error: '当前页面不是直播中控台' });
+      return undefined;
+    }
+    sendResponse({ ok: true, snapshot });
+    return undefined;
+  }
+  if (msg?.type === 'LIVE_AUTO_CMD') {
+    (async () => {
+      const res = await handleLiveAutoCommand(msg.payload as LiveAutoCommand);
+      sendResponse(res);
+    })();
+    return true;
+  }
   return undefined;
 });
 
@@ -829,8 +1305,45 @@ async function bootstrap(): Promise<void> {
   }
   try {
     chrome.storage.onChanged.addListener((changes, areaName) => {
-      if (areaName === 'local' && SHOW_IN_PAGE_DRAWER_STORAGE_KEY in changes) {
+      if (areaName !== 'local') return;
+      if (SHOW_IN_PAGE_DRAWER_STORAGE_KEY in changes) {
         drawer?.setHostVisible(Boolean(changes[SHOW_IN_PAGE_DRAWER_STORAGE_KEY]?.newValue));
+      }
+      if (
+        activePageMode === 'live_control' &&
+        LIVE_AUTOMATION_RUNTIME_STORAGE_KEY in changes
+      ) {
+        const nextRaw = changes[LIVE_AUTOMATION_RUNTIME_STORAGE_KEY]?.newValue as
+          | Record<string, Partial<LiveAutomationLocalRuntime> | undefined>
+          | undefined;
+        const storeId = getActiveStoreId();
+        if (nextRaw && typeof nextRaw === 'object') {
+          const prevOverrideSig = JSON.stringify(liveAutoRuntime.localCommentGroupsOverride ?? null);
+          const prevBagKeysSig = JSON.stringify(
+            liveAutoRuntime.sessionOverrides.selectedLuckyBagTemplateKeys,
+          );
+          liveAutoRuntime = normalizeLiveAutomationLocalRuntime(nextRaw[storeId] ?? null);
+          const nextOverrideSig = JSON.stringify(liveAutoRuntime.localCommentGroupsOverride ?? null);
+          const nextBagKeysSig = JSON.stringify(
+            liveAutoRuntime.sessionOverrides.selectedLuckyBagTemplateKeys,
+          );
+          const cfg = getEffectiveLiveAutomationConfig();
+          if (nextOverrideSig !== prevOverrideSig) {
+            const resolved = resolveEffectiveCommentGroups(cfg, liveAutoRuntime);
+            autoCommentController?.updateConfig(cfg.autoComment, resolved.groups, {
+              isLocalOverride: resolved.isLocalOverride,
+            });
+          }
+          if (nextBagKeysSig !== prevBagKeysSig) {
+            autoLuckyBagController?.updateConfig(
+              cfg.autoLuckyBag,
+              liveAutoRuntime.sessionOverrides.selectedLuckyBagTemplateKeys,
+            );
+          }
+          if (nextOverrideSig !== prevOverrideSig || nextBagKeysSig !== prevBagKeysSig) {
+            emitLiveAutoSnapshot();
+          }
+        }
       }
     });
   } catch {
@@ -845,11 +1358,20 @@ async function bootstrap(): Promise<void> {
   }
 
   if (pageMode === 'live_control') {
+    liveAutoStoreId = getActiveStoreId();
+    liveAutoRuntime = await readLiveAutoRuntime(liveAutoStoreId);
+    latestLiveControlProducts = Array.isArray(init?.liveProducts) ? init.liveProducts : [];
+    latestLiveControlStatus = init?.liveMetrics?.liveStatus;
+
+    disposeHumanInputTracker = installLiveControlHumanInputTracker(document);
+    explainArbitrator = new ExplainArbitrator();
+
     autoExplainController = new AutoExplainController({
       getStoreKey: () =>
         currentState.activeStoreId ||
         currentState.stores?.find((s) => s.id === currentState.activeStoreId)?.name ||
         'default',
+      arbitrator: explainArbitrator,
       onSnapshot: (snap) => {
         drawer?.setAutoExplainSnapshot(snap);
         try {
@@ -888,6 +1410,52 @@ async function bootstrap(): Promise<void> {
       autoExplainController.setProducts(init.liveProducts);
     }
 
+    const initialAutoCfg = getEffectiveLiveAutomationConfig();
+    const resolvedCommentGroups = resolveEffectiveCommentGroups(initialAutoCfg, liveAutoRuntime);
+
+    autoCommentController = new AutoCommentController({
+      initialConfig: initialAutoCfg.autoComment,
+      initialGroups: resolvedCommentGroups.groups,
+      initialIsLocalOverride: resolvedCommentGroups.isLocalOverride,
+      initialRoomId: liveAutoRuntime.lastRoomId,
+      initialLiveStatus: latestLiveControlStatus,
+      initialCursor: liveAutoRuntime.sessionOverrides.commentCursor,
+      onSnapshot: () => emitLiveAutoSnapshot(),
+      onLog: (level, message) => pushLiveAutoLog('autoComment', level, message),
+      onError: (message) => drawer?.showExternalToast(message, true),
+      onRunningChange: (running) => {
+        void persistLiveAutoRuntimePatch((cur) => ({
+          ...cur,
+          running: { ...cur.running, autoComment: running },
+        }));
+      },
+    });
+
+    explainCarouselController = createExplainCarouselInstance(initialAutoCfg, liveAutoRuntime);
+
+    autoLuckyBagController = new AutoLuckyBagController({
+      initialConfig: initialAutoCfg.autoLuckyBag,
+      initialSelectedTemplateKeys: liveAutoRuntime.sessionOverrides.selectedLuckyBagTemplateKeys,
+      initialCopyLogs: liveAutoRuntime.luckyBagCopyLogs,
+      initialRoomId: liveAutoRuntime.lastRoomId,
+      initialLiveStatus: latestLiveControlStatus,
+      onSnapshot: () => emitLiveAutoSnapshot(),
+      onLog: (level, message) => pushLiveAutoLog('autoLuckyBag', level, message),
+      onToast: (message, isError) => drawer?.showExternalToast(message, isError),
+      onRunningChange: (running) => {
+        void persistLiveAutoRuntimePatch((cur) => ({
+          ...cur,
+          running: { ...cur.running, autoLuckyBag: running },
+        }));
+      },
+      onCopyLogsChange: (logs) => {
+        void persistLiveAutoRuntimePatch((cur) => ({
+          ...cur,
+          luckyBagCopyLogs: logs,
+        }));
+      },
+    });
+
     liveControlObserver = new LiveControlObserver({
       onComment: (comment) => {
         const finalComment = markCommentWarmupStatus(comment);
@@ -908,6 +1476,7 @@ async function bootstrap(): Promise<void> {
       },
       onRoomChange: (meta) => {
         drawer?.setRoomMeta(meta);
+        void handleLiveAutoRoomChange(meta.roomId);
         try {
           port?.postMessage({ type: 'ROOM_META', payload: meta });
         } catch {
@@ -915,8 +1484,10 @@ async function bootstrap(): Promise<void> {
         }
       },
       onProductsChange: (products, meta) => {
+        latestLiveControlProducts = products;
         drawer?.setLiveProducts(products);
         autoExplainController?.setProducts(products);
+        explainCarouselController?.setProducts(products, currentState.products);
         try {
           port?.postMessage({
             type: 'LIVE_PRODUCTS_SYNC',
@@ -927,6 +1498,10 @@ async function bootstrap(): Promise<void> {
         }
       },
       onMetricsSnapshot: (snapshot, meta) => {
+        latestLiveControlStatus = snapshot.liveStatus;
+        autoCommentController?.setLiveStatus(snapshot.liveStatus);
+        explainCarouselController?.setLiveStatus(snapshot.liveStatus);
+        autoLuckyBagController?.setLiveStatus(snapshot.liveStatus);
         drawer?.setLiveMetrics(snapshot);
         try {
           port?.postMessage({
