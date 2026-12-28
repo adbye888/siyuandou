@@ -807,16 +807,21 @@ describe('AutoLuckyBagController', () => {
       },
     ];
     const onCopyLogsChange = vi.fn();
-    let resolveCopy!: (v: { succeeded: number; failed: number; aborted: boolean }) => void;
 
     const controller = new AutoLuckyBagController({
       initialConfig: makeConfig(),
       initialCopyLogs: storeALogs,
       initialLiveStatus: '直播中',
       fetchSnapshot: async () => ({ ok: true, pending: [], running: [] }),
-      copyActivity: () =>
+      copyActivity: (_activityId, _count, _onProgress, signal) =>
         new Promise((resolve) => {
-          resolveCopy = resolve;
+          signal?.addEventListener(
+            'abort',
+            () => {
+              resolve({ succeeded: 1, failed: 0, aborted: true });
+            },
+            { once: true },
+          );
         }),
       onCopyLogsChange,
       detectCaptcha: () => null,
@@ -824,19 +829,23 @@ describe('AutoLuckyBagController', () => {
 
     expect(controller.getSnapshot().copyLogs.map((l) => l.id)).toEqual(['storeA_1']);
 
-    // Start a copy under Store A, then switch to Store B mid-flight
+    // Start an abort-sensitive copy under Store A, then switch to Store B mid-flight
     const copyPromise = controller.batchCopy('bag_a', '店铺A红包', 3);
     await flushMicrotasks();
 
+    // Synchronously clear logs (bumping copyLogsEpoch) BEFORE aborting, then flush microtasks
+    // before Store B's async storage read resolves
+    controller.setCopyLogs([]);
     controller.abortBatchCopy();
-    controller.setCopyLogs(storeBLogs);
-    expect(controller.getSnapshot().copyLogs.map((l) => l.id)).toEqual(['storeB_1']);
-
-    // Resolving Store A's aborted copy must NOT pollute Store B's copyLogs
-    resolveCopy({ succeeded: 1, failed: 0, aborted: true });
     await copyPromise;
     await flushMicrotasks();
 
+    expect(onCopyLogsChange).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().copyLogs).toEqual([]);
+    expect(controller.getSnapshot().batchCopyProgress).toBeUndefined();
+
+    // Now Store B's storage read resolves and populates Store B's logs cleanly
+    controller.setCopyLogs(storeBLogs);
     expect(controller.getSnapshot().copyLogs.map((l) => l.id)).toEqual(['storeB_1']);
     expect(onCopyLogsChange).not.toHaveBeenCalled();
 

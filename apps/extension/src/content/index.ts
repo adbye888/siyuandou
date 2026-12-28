@@ -261,6 +261,7 @@ function syncControllersFromStateChange(): void {
 
     autoCommentController?.setRunning(false);
     explainCarouselController?.setRunning(false);
+    autoLuckyBagController?.setCopyLogs([]);
     autoLuckyBagController?.abortBatchCopy();
     autoLuckyBagController?.setRunning(false);
 
@@ -1502,10 +1503,15 @@ async function bootstrap(): Promise<void> {
         }));
       },
       onCopyLogsChange: (logs) => {
-        void persistLiveAutoRuntimePatch((cur) => ({
-          ...cur,
-          luckyBagCopyLogs: logs,
-        }));
+        if (liveAutoStoreLoading || liveAutoStoreId !== getActiveStoreId()) return;
+        const targetStoreId = liveAutoStoreId;
+        void persistLiveAutoRuntimePatch(
+          (cur) => ({
+            ...cur,
+            luckyBagCopyLogs: logs,
+          }),
+          targetStoreId,
+        );
       },
     });
 
