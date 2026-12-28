@@ -719,6 +719,7 @@ export function LiveAutomationEditor({
                           style={{ padding: '2px 7px', fontSize: 11.5 }}
                           onClick={(e) => {
                             e.stopPropagation();
+                            setSelectedGroupId(group.id);
                             setRenamingGroupId(group.id);
                             setRenameDraft(group.name);
                           }}
@@ -1433,19 +1434,32 @@ export function LiveAutomationEditor({
                 <span className="muted">当前店铺商品参数库暂无商品，可上方手动输入抖音商品 ID。</span>
               ) : (
                 state.products.map((prod) => {
-                  const targetId = (prod.douyinProductId || prod.id || '').trim();
-                  const selected = config.explainCarousel.selectedProductIds.includes(targetId);
+                  const douyinId = (prod.douyinProductId || '').trim();
+                  const hasDouyinId = Boolean(douyinId);
+                  const selected =
+                    hasDouyinId && config.explainCarousel.selectedProductIds.includes(douyinId);
                   return (
                     <button
                       key={prod.id}
                       type="button"
+                      disabled={!hasDouyinId}
                       className={`la-product-pick-btn ${selected ? 'active' : ''}`}
-                      onClick={() => handleToggleCarouselProductId(targetId)}
+                      title={
+                        hasDouyinId
+                          ? `抖音商品 ID：${douyinId}（点击加入/移出轮播）`
+                          : '未同步抖店商品ID，请先在中控台同步或上方手动填写ID'
+                      }
+                      onClick={() => {
+                        if (!hasDouyinId) return;
+                        handleToggleCarouselProductId(douyinId);
+                      }}
                     >
                       <strong>{prod.linkNo}</strong>
                       <span>{prod.name || '未命名商品'}</span>
                       <span className="muted" style={{ fontSize: 11 }}>
-                        ID: {targetId}
+                        {hasDouyinId
+                          ? `抖店 ID: ${douyinId}`
+                          : '未同步抖店商品ID，请先在中控台同步或上方手动填写ID'}
                       </span>
                     </button>
                   );

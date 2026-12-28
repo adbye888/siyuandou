@@ -3153,18 +3153,45 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         }
         if (msg.type === 'CLIENT_HEARTBEAT') {
           const p = msg.payload;
-          const detectedQianchuanAavid =
+          const prevStoreName = (clientInfo.online.storeName || '').trim();
+          const nextStoreName = (p.storeName || '').trim();
+          const storeChanged = Boolean(
+            prevStoreName && nextStoreName && prevStoreName !== nextStoreName,
+          );
+          const explicitEmptyAavid =
+            typeof p.detectedQianchuanAavid === 'string' && !p.detectedQianchuanAavid.trim();
+          const incomingAavid =
             typeof p.detectedQianchuanAavid === 'string' && p.detectedQianchuanAavid.trim()
               ? p.detectedQianchuanAavid.trim().slice(0, 64)
-              : clientInfo.detectedQianchuanAavid;
-          const detectedQianchuanRoomId =
+              : undefined;
+          const incomingRoomId =
             typeof p.detectedQianchuanRoomId === 'string' && p.detectedQianchuanRoomId.trim()
               ? p.detectedQianchuanRoomId.trim().slice(0, 64)
-              : clientInfo.detectedQianchuanRoomId;
+              : undefined;
+
+          let detectedQianchuanAavid: string | undefined;
+          let detectedQianchuanRoomId: string | undefined;
+          if (incomingAavid) {
+            detectedQianchuanAavid = incomingAavid;
+            detectedQianchuanRoomId =
+              incomingRoomId ?? (storeChanged ? undefined : clientInfo.detectedQianchuanRoomId);
+          } else if (storeChanged || explicitEmptyAavid) {
+            detectedQianchuanAavid = undefined;
+            detectedQianchuanRoomId = undefined;
+          } else {
+            detectedQianchuanAavid = clientInfo.detectedQianchuanAavid;
+            detectedQianchuanRoomId = incomingRoomId ?? clientInfo.detectedQianchuanRoomId;
+          }
           clientInfo.detectedQianchuanAavid = detectedQianchuanAavid;
           clientInfo.detectedQianchuanRoomId = detectedQianchuanRoomId;
+
+          const {
+            detectedQianchuanAavid: _prevDetectedAavid,
+            detectedQianchuanRoomId: _prevDetectedRoomId,
+            ...onlineBase
+          } = clientInfo.online;
           clientInfo.online = {
-            ...clientInfo.online,
+            ...onlineBase,
             clientType: p.clientType || clientInfo.online.clientType,
             roomId: p.roomId,
             roomTitle: p.roomTitle,

@@ -2686,6 +2686,86 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
           .qianchuanAavid,
       ).toBeUndefined();
 
+      // Switching to another store on the same WebSocket without detectedQianchuanAavid must clear stale aavid/roomId
+      ws.send(
+        JSON.stringify({
+          type: 'CLIENT_HEARTBEAT',
+          payload: {
+            clientType: 'extension',
+            roomId: '8800112233445566778',
+            roomTitle: '另一家切换店铺直播间',
+            storeName: '另一家切换店铺',
+            roleMode: 'admin',
+            idleSeconds: 2,
+            configVersion: cfgBefore.configVersion * 10_000,
+            sessionOps: 13,
+            sessionWarmups: 3,
+            sessionReplies: 10,
+          },
+        }),
+      );
+      await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+
+      const afterSwitchRes = await jsonRequest<{
+        ok: boolean;
+        operators: CloudOnlineOperator[];
+      }>(`${base}/api/admin/operators`, { token: adminToken });
+      expect(afterSwitchRes.ok).toBe(true);
+      const switchedOp = afterSwitchRes.operators.find((o) => o.userId === createdUser.user.id);
+      expect(switchedOp).toBeDefined();
+      expect(switchedOp?.storeName).toBe('另一家切换店铺');
+      expect(switchedOp?.detectedQianchuanAavid).toBeUndefined();
+      expect(switchedOp?.detectedQianchuanRoomId).toBeUndefined();
+
+      // Explicit empty detectedQianchuanAavid on the same store also clears cached aavid/roomId
+      ws.send(
+        JSON.stringify({
+          type: 'CLIENT_HEARTBEAT',
+          payload: {
+            clientType: 'extension',
+            roomId: '8800112233445566778',
+            roomTitle: '另一家切换店铺直播间',
+            storeName: '另一家切换店铺',
+            roleMode: 'admin',
+            idleSeconds: 1,
+            configVersion: cfgBefore.configVersion * 10_000,
+            sessionOps: 14,
+            sessionWarmups: 3,
+            sessionReplies: 11,
+            detectedQianchuanAavid: '9988776655443322',
+            detectedQianchuanRoomId: '8800112233445566778',
+          },
+        }),
+      );
+      await new Promise((resolveWait) => setTimeout(resolveWait, 60));
+      ws.send(
+        JSON.stringify({
+          type: 'CLIENT_HEARTBEAT',
+          payload: {
+            clientType: 'extension',
+            roomId: '8800112233445566778',
+            roomTitle: '另一家切换店铺直播间',
+            storeName: '另一家切换店铺',
+            roleMode: 'admin',
+            idleSeconds: 1,
+            configVersion: cfgBefore.configVersion * 10_000,
+            sessionOps: 15,
+            sessionWarmups: 3,
+            sessionReplies: 12,
+            detectedQianchuanAavid: '',
+          },
+        }),
+      );
+      await new Promise((resolveWait) => setTimeout(resolveWait, 60));
+
+      const afterClearRes = await jsonRequest<{
+        ok: boolean;
+        operators: CloudOnlineOperator[];
+      }>(`${base}/api/admin/operators`, { token: adminToken });
+      const clearedOp = afterClearRes.operators.find((o) => o.userId === createdUser.user.id);
+      expect(clearedOp?.detectedQianchuanAavid).toBeUndefined();
+      expect(clearedOp?.detectedQianchuanRoomId).toBeUndefined();
+
       ws.close();
     } finally {
       await app.close();

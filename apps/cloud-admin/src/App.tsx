@@ -296,6 +296,7 @@ export function App() {
 
   const selectTab = useCallback((next: TabKey) => {
     if (next !== 'remote_dispatch') setFocusUserId(undefined);
+    if (next !== 'knowledge') setLibrarySubTabReq(null);
     setTab(next);
     setMobileDrawerOpen(false);
     try {

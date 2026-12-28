@@ -4740,6 +4740,11 @@ table.tbl tr:last-child td {
   background: var(--primary-soft);
 }
 
+.la-product-pick-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .la-aavid-suggest-box {
   margin-top: 10px;
   padding: 9px 10px;
