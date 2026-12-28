@@ -33,6 +33,8 @@ import {
   LLM_PRESETS,
   MAX_IDLE_WARMUP_SECONDS,
   matchFaqs,
+  normalizeLiveAutomationConfig,
+  normalizeLiveAutomationLocalRuntime,
   parseFaqText,
   parseProductLinkTemplates,
   parseWarmupText,
@@ -63,8 +65,12 @@ import {
   type ExtensionUpdateInfo,
   type FillResult,
   type KnowledgeDocItem,
+  type LiveAggregatedScreenData,
+  type LiveAutoUiSnapshot,
+  type LiveAutomationLocalRuntime,
   type LiveConsoleMetricsSnapshot,
   type LiveConsoleProductItem,
+  type LiveDataPanelDefaults,
   type LlmCacheTestResult,
   type LlmDraftResult,
   type LlmLogEntry,
@@ -91,6 +97,12 @@ import {
 import { AudioRecorderCard } from './AudioRecorderCard.js';
 import { AutoExplainPanel } from './AutoExplainPanel.js';
 import {
+  LiveConsoleTopStrip,
+  type LiveAutoModuleKey,
+  type LiveConsoleTabKey,
+} from './LiveConsoleTopStrip.js';
+import { LiveDataPanel } from './LiveDataPanel.js';
+import {
   buildStepStatusesFromSent,
   findNextUnsentStepIdx,
   normalizeWarmupKey,
@@ -99,7 +111,9 @@ import {
 } from './journey-progress.js';
 import './sidepanel.css';
 
-type PageKey = 'workspace' | 'topics' | 'settings';
+type PageKey = 'workspace' | 'data' | 'automation' | 'topics' | 'settings';
+
+const LIVE_AUTOMATION_RUNTIME_KEY = 'jjzl_live_automation_runtime_v1';
 
 function sendMessage<T>(type: string, payload?: unknown): Promise<T> {
   return new Promise((resolve) => {
@@ -275,6 +289,16 @@ function SidePanelApp() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [liveProducts, setLiveProducts] = useState<LiveConsoleProductItem[]>([]);
   const [liveMetrics, setLiveMetrics] = useState<LiveConsoleMetricsSnapshot | null>(null);
+  const [liveAggregatedData, setLiveAggregatedData] = useState<LiveAggregatedScreenData | null>(
+    null,
+  );
+  const [liveAutoSnap, setLiveAutoSnap] = useState<LiveAutoUiSnapshot | null>(null);
+  const [localAutoRuntimeMap, setLocalAutoRuntimeMap] = useState<
+    Record<string, LiveAutomationLocalRuntime>
+  >({});
+  const [localRuntimeLoaded, setLocalRuntimeLoaded] = useState(false);
+  const consoleAutoLandedRef = useRef(false);
+  const lastConsoleTabRef = useRef<LiveConsoleTabKey>('workspace');
   const [autoExplainSnap, setAutoExplainSnap] = useState<AutoExplainUiSnapshot | null>(null);
   const [audioRecState, setAudioRecState] = useState<ExtensionAudioRecordingState>(() =>
     createDefaultRecordingState(),
@@ -455,9 +479,56 @@ function SidePanelApp() {
       void chrome.storage.local.get('jjzl_show_in_page_drawer_v1').then((res) => {
         setShowInPageDrawer(Boolean(res?.jjzl_show_in_page_drawer_v1));
       });
+      void chrome.storage.local
+        .get(LIVE_AUTOMATION_RUNTIME_KEY)
+        .then((res) => {
+          const rawMap = res?.[LIVE_AUTOMATION_RUNTIME_KEY];
+          if (rawMap && typeof rawMap === 'object') {
+            const normalizedMap: Record<string, LiveAutomationLocalRuntime> = {};
+            for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+              normalizedMap[k] = normalizeLiveAutomationLocalRuntime(
+                (v as Partial<LiveAutomationLocalRuntime> | undefined) ?? null,
+              );
+            }
+            setLocalAutoRuntimeMap(normalizedMap);
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          setLocalRuntimeLoaded(true);
+        });
     } catch {
-      // ignore storage errors
+      setLocalRuntimeLoaded(true);
     }
+
+    const onStorageChanged = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      area: string,
+    ) => {
+      if (area !== 'local' || !changes[LIVE_AUTOMATION_RUNTIME_KEY]) return;
+      const nextRaw = changes[LIVE_AUTOMATION_RUNTIME_KEY].newValue;
+      if (nextRaw && typeof nextRaw === 'object') {
+        const normalizedMap: Record<string, LiveAutomationLocalRuntime> = {};
+        for (const [k, v] of Object.entries(nextRaw as Record<string, unknown>)) {
+          normalizedMap[k] = normalizeLiveAutomationLocalRuntime(
+            (v as Partial<LiveAutomationLocalRuntime> | undefined) ?? null,
+          );
+        }
+        setLocalAutoRuntimeMap(normalizedMap);
+      }
+    };
+    try {
+      chrome.storage.onChanged.addListener(onStorageChanged);
+    } catch {
+      // ignore storage listener errors
+    }
+    return () => {
+      try {
+        chrome.storage.onChanged.removeListener(onStorageChanged);
+      } catch {
+        // ignore cleanup errors
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -515,6 +586,7 @@ function SidePanelApp() {
         autoAiQueueStatus?: AutoAiQueueStatus;
         liveProducts?: LiveConsoleProductItem[];
         liveMetrics?: LiveConsoleMetricsSnapshot | null;
+        liveAggregatedData?: LiveAggregatedScreenData | null;
         explainingDetection?: ExplainingDetectionResult | null;
         autoExplainSnapshot?: AutoExplainUiSnapshot | null;
         audioRecordingState?: ExtensionAudioRecordingState;
@@ -541,6 +613,7 @@ function SidePanelApp() {
       }
       if (init?.liveProducts) setLiveProducts(init.liveProducts);
       if (init?.liveMetrics) setLiveMetrics(init.liveMetrics);
+      if (init?.liveAggregatedData) setLiveAggregatedData(init.liveAggregatedData);
       if (init?.explainingDetection) setExplainingDetection(init.explainingDetection);
       if (init?.autoExplainSnapshot) setAutoExplainSnap(init.autoExplainSnapshot);
       if (init?.audioRecordingState) setAudioRecState(init.audioRecordingState);
@@ -576,6 +649,21 @@ function SidePanelApp() {
       ).then((res) => {
         if (res?.info) setExtensionUpdate(res.info);
       });
+      void sendMessage<{ ok?: boolean; data?: LiveAggregatedScreenData | null }>(
+        'GET_LIVE_AGGREGATED_DATA',
+        { roomId: init?.roomStatus?.roomId || '' },
+      )
+        .then((res) => {
+          if (res?.ok && res.data) setLiveAggregatedData(res.data);
+        })
+        .catch(() => undefined);
+      void sendMessage<{ ok?: boolean; snapshot?: LiveAutoUiSnapshot | null }>(
+        'GET_LIVE_AUTO_SNAPSHOT',
+      )
+        .then((res) => {
+          if (res?.ok && res.snapshot) setLiveAutoSnap(res.snapshot);
+        })
+        .catch(() => undefined);
     };
 
     void loadInit();
@@ -603,6 +691,10 @@ function SidePanelApp() {
           setLiveProducts(Array.isArray(msg.payload) ? (msg.payload as LiveConsoleProductItem[]) : []);
         } else if (msg.type === 'LIVE_METRICS_UPDATED') {
           setLiveMetrics((msg.payload as LiveConsoleMetricsSnapshot) || null);
+        } else if (msg.type === 'LIVE_AGGREGATED_DATA_UPDATE') {
+          setLiveAggregatedData((msg.payload as LiveAggregatedScreenData) || null);
+        } else if (msg.type === 'LIVE_AUTO_SNAPSHOT') {
+          setLiveAutoSnap((msg.payload as LiveAutoUiSnapshot) || null);
         } else if (msg.type === 'EXPLAINING_PRODUCT_UPDATED') {
           setExplainingDetection((msg.payload as ExplainingDetectionResult) || null);
         } else if (msg.type === 'AUTO_EXPLAIN_SNAPSHOT') {
@@ -1708,6 +1800,193 @@ function SidePanelApp() {
   );
 
   const isConsoleMode = roomStatus.pageMode === 'live_control';
+  const activeStoreIdKey = state.activeStoreId || 'default';
+  const activeLocalRuntime = useMemo(
+    () =>
+      localAutoRuntimeMap[activeStoreIdKey] ||
+      normalizeLiveAutomationLocalRuntime(null),
+    [localAutoRuntimeMap, activeStoreIdKey],
+  );
+  const activeDataPanelConfig = useMemo<LiveDataPanelDefaults>(() => {
+    const activeStore = (state.stores || []).find((s) => s.id === state.activeStoreId);
+    const cfg = normalizeLiveAutomationConfig(
+      state.liveAutomationConfig || activeStore?.liveAutomationConfig,
+    );
+    return cfg.dataPanel;
+  }, [state.liveAutomationConfig, state.stores, state.activeStoreId]);
+
+  useEffect(() => {
+    if (!initLoaded || !localRuntimeLoaded) return;
+    if (isConsoleMode) {
+      if (!consoleAutoLandedRef.current) {
+        consoleAutoLandedRef.current = true;
+        const landing = activeLocalRuntime.defaultConsoleTab || 'workspace';
+        lastConsoleTabRef.current = landing;
+        setPage(landing);
+      }
+    } else {
+      consoleAutoLandedRef.current = false;
+      setPage((prev) => (prev === 'data' || prev === 'automation' ? 'workspace' : prev));
+    }
+  }, [initLoaded, localRuntimeLoaded, isConsoleMode, activeLocalRuntime.defaultConsoleTab]);
+
+  useEffect(() => {
+    if (page === 'data' || page === 'automation' || page === 'workspace') {
+      lastConsoleTabRef.current = page;
+    }
+  }, [page]);
+
+  const activeConsoleTab: LiveConsoleTabKey =
+    page === 'data' || page === 'automation' || page === 'workspace'
+      ? page
+      : lastConsoleTabRef.current;
+
+  const handleSelectConsoleTab = (tab: LiveConsoleTabKey) => {
+    lastConsoleTabRef.current = tab;
+    setPage(tab);
+  };
+
+  const handleUpdateDefaultConsoleTab = async (tab: LiveConsoleTabKey) => {
+    const storeKey = stateRef.current.activeStoreId || 'default';
+    try {
+      const rawRes = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_KEY);
+      const rawMap =
+        rawRes?.[LIVE_AUTOMATION_RUNTIME_KEY] &&
+        typeof rawRes[LIVE_AUTOMATION_RUNTIME_KEY] === 'object'
+          ? (rawRes[LIVE_AUTOMATION_RUNTIME_KEY] as Record<
+              string,
+              Partial<LiveAutomationLocalRuntime> | undefined
+            >)
+          : {};
+      const existing = normalizeLiveAutomationLocalRuntime(rawMap[storeKey] ?? null);
+      const updated = normalizeLiveAutomationLocalRuntime({
+        ...existing,
+        defaultConsoleTab: tab,
+      });
+      const nextMap = { ...rawMap, [storeKey]: updated };
+      await chrome.storage.local.set({ [LIVE_AUTOMATION_RUNTIME_KEY]: nextMap });
+      setLocalAutoRuntimeMap((prev) => ({ ...prev, [storeKey]: updated }));
+      const label =
+        tab === 'data' ? '实时数据' : tab === 'automation' ? '中控自动化' : '互动答疑';
+      notify(`本机中控台默认首屏已设为「${label}」`);
+    } catch {
+      notify('保存本机首屏偏好失败', true);
+    }
+  };
+
+  const handleToggleAutoModule = async (mod: LiveAutoModuleKey, next: boolean) => {
+    const labelMap: Record<LiveAutoModuleKey, string> = {
+      autoComment: '自动发评',
+      explainCarousel: '自动讲解',
+      autoLuckyBag: '自动发福袋',
+    };
+    try {
+      const res = await sendMessage<{
+        ok?: boolean;
+        snapshot?: LiveAutoUiSnapshot;
+        error?: string;
+      }>('LIVE_AUTO_CMD', { action: 'toggle_module', module: mod, running: next });
+      if (res?.snapshot) {
+        setLiveAutoSnap(res.snapshot);
+        notify(`${labelMap[mod]}已${next ? '开启' : '暂停'}`);
+      } else if (res?.ok) {
+        notify(`${labelMap[mod]}已${next ? '开启' : '暂停'}`);
+      } else {
+        notify(res?.error || `中控自动化通道暂未就绪（${labelMap[mod]}）`, true);
+      }
+    } catch {
+      notify(`中控自动化通道暂未就绪（${labelMap[mod]}）`, true);
+    }
+  };
+
+  const handleUpdateDataPanelConfig = async (patch: Partial<LiveDataPanelDefaults>) => {
+    const latest = stateRef.current;
+    const activeStore = (latest.stores || []).find((s) => s.id === latest.activeStoreId);
+    const currentCfg = normalizeLiveAutomationConfig(
+      latest.liveAutomationConfig || activeStore?.liveAutomationConfig,
+    );
+    const nextCfg = normalizeLiveAutomationConfig({
+      ...currentCfg,
+      dataPanel: {
+        ...currentCfg.dataPanel,
+        ...patch,
+      },
+    });
+    const nextState: AssistantStateBundle = {
+      ...latest,
+      liveAutomationConfig: nextCfg,
+    };
+    stateRef.current = nextState;
+    await persistState(nextState);
+  };
+
+  const handleOpenLiveDataScreen = async (target: 'compass' | 'qianchuan') => {
+    const targetRoomId = roomStatus.roomId || liveAggregatedData?.roomId || '';
+    if (!targetRoomId) {
+      notify('暂未获取到直播间 roomId，请先打开中控台页面', true);
+      return;
+    }
+    try {
+      const res = await sendMessage<{ ok?: boolean; reused?: boolean; error?: string }>(
+        'OPEN_LIVE_DATA_SCREEN',
+        {
+          target,
+          roomId: targetRoomId,
+          aavid: activeDataPanelConfig.qianchuanAavid,
+        },
+      );
+      if (res?.ok) {
+        const label = target === 'compass' ? '罗盘大屏' : '千川大屏';
+        notify(res.reused ? `已复用已打开的${label}标签页` : `已在后台打开${label}`);
+      } else {
+        notify(res?.error || '打开大屏失败', true);
+      }
+    } catch {
+      notify('打开大屏失败', true);
+    }
+  };
+
+  const handleRefreshLiveAggregatedData = async () => {
+    const targetRoomId = roomStatus.roomId || liveAggregatedData?.roomId || '';
+    try {
+      const res = await sendMessage<{
+        ok?: boolean;
+        data?: LiveAggregatedScreenData | null;
+        error?: string;
+      }>('REFRESH_LIVE_AGGREGATED_DATA', {
+        roomId: targetRoomId,
+        aavid: activeDataPanelConfig.qianchuanAavid,
+      });
+      if (res?.data) {
+        setLiveAggregatedData(res.data);
+        notify('已刷新实时聚合数据');
+      } else if (res && res.ok === false && res.error) {
+        notify(res.error, true);
+      } else {
+        notify('已触发刷新，等待数据回传');
+      }
+    } catch {
+      notify('刷新实时数据失败', true);
+    }
+  };
+
+  const handleManualExplainFromDataPanel = async (linkIndex: number) => {
+    try {
+      const res = await sendMessage<{
+        snapshot?: AutoExplainUiSnapshot;
+        error?: string;
+        ok?: boolean;
+      }>('AUTO_EXPLAIN_COMMAND', { action: 'manual_explain', linkIndex });
+      if (res?.snapshot) {
+        setAutoExplainSnap(res.snapshot);
+        notify(`已触发第 ${linkIndex} 号链接讲解`);
+      } else if (res && res.ok === false && res.error) {
+        notify(res.error, true);
+      }
+    } catch {
+      notify('触发讲解失败', true);
+    }
+  };
 
   const { tagCounts, taggedTotal } = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -1914,13 +2193,29 @@ function SidePanelApp() {
         <div className="sp-row">
           <button
             className="sp-btn"
-            onClick={() => setPage(page === 'topics' ? 'workspace' : 'topics')}
+            onClick={() =>
+              setPage(
+                page === 'topics'
+                  ? isConsoleMode
+                    ? lastConsoleTabRef.current
+                    : 'workspace'
+                  : 'topics',
+              )
+            }
           >
             话术/知识
           </button>
           <button
             className="sp-btn"
-            onClick={() => setPage(page === 'settings' ? 'workspace' : 'settings')}
+            onClick={() =>
+              setPage(
+                page === 'settings'
+                  ? isConsoleMode
+                    ? lastConsoleTabRef.current
+                    : 'workspace'
+                  : 'settings',
+              )
+            }
           >
             设置
           </button>
@@ -1982,10 +2277,21 @@ function SidePanelApp() {
           </span>
         </div>
 
-        {page === 'workspace' ? (
+        {page === 'workspace' || (isConsoleMode && (page === 'data' || page === 'automation')) ? (
           <>
-            {isConsoleMode ? (
-              <div className="sp-console-banner">
+            {isConsoleMode && (
+              <LiveConsoleTopStrip
+                data={liveAggregatedData}
+                autoSnap={liveAutoSnap}
+                activeConsoleTab={activeConsoleTab}
+                onSelectTab={handleSelectConsoleTab}
+                onToggleModule={(mod, next) => void handleToggleAutoModule(mod, next)}
+              />
+            )}
+            {page === 'workspace' && (
+              <>
+                {isConsoleMode ? (
+                  <div className="sp-console-banner">
                 <div className="sp-between">
                   <div className="sp-row wrap" style={{ gap: 4 }}>
                     <span className="sp-console-pill">中控台</span>
@@ -2219,12 +2525,19 @@ function SidePanelApp() {
                   : `静默 ${idleElapsedSec}s / ${threshold}s`}
               </span>
             </div>
+              </>
+            )}
           </>
         ) : (
           <div className="sp-between">
             <strong>{page === 'topics' ? '话题导出、知识库与高频转暖场' : '多平台 AI、防断流与屏蔽设置'}</strong>
-            <button className="sp-btn" onClick={() => setPage('workspace')}>
-              ← 返回工作区
+            <button
+              className="sp-btn"
+              onClick={() =>
+                setPage(isConsoleMode ? lastConsoleTabRef.current : 'workspace')
+              }
+            >
+              {isConsoleMode ? '← 返回中控' : '← 返回工作区'}
             </button>
           </div>
         )}
@@ -2276,7 +2589,43 @@ function SidePanelApp() {
         </div>
       )}
 
-      <div className="sp-body">
+      <div className={`sp-body ${isConsoleMode && page === 'data' ? 'zkb-body-dark' : ''}`}>
+        {isConsoleMode && page === 'data' && (
+          <LiveDataPanel
+            data={liveAggregatedData}
+            products={liveProducts}
+            config={activeDataPanelConfig}
+            roomId={roomStatus.roomId}
+            onUpdateDataPanelConfig={(patch) => void handleUpdateDataPanelConfig(patch)}
+            onOpenScreen={(target) => void handleOpenLiveDataScreen(target)}
+            onRefreshNow={() => void handleRefreshLiveAggregatedData()}
+            onManualExplain={(linkIndex) => void handleManualExplainFromDataPanel(linkIndex)}
+          />
+        )}
+
+        {isConsoleMode && page === 'automation' && (
+          <div className="zkb-placeholder-card">
+            <div className="zkb-placeholder-title">中控自动化面板即将挂载</div>
+            <div className="zkb-placeholder-desc">
+              三页签主框架与顶部快捷开关已就绪；定时自动发评、自动讲解轮播与自动发福袋控制面板将在下一步（Task 7）接入此视图。
+            </div>
+            <div className="zkb-placeholder-list">
+              <div className="zkb-placeholder-chip">
+                <strong>定时发评</strong>
+                <span>{liveAutoSnap?.autoComment.running ? '运行中' : '待接入'}</span>
+              </div>
+              <div className="zkb-placeholder-chip">
+                <strong>自动讲解</strong>
+                <span>{liveAutoSnap?.explainCarousel.running ? '运行中' : '待接入'}</span>
+              </div>
+              <div className="zkb-placeholder-chip">
+                <strong>自动福袋</strong>
+                <span>{liveAutoSnap?.autoLuckyBag.running ? '运行中' : '待接入'}</span>
+              </div>
+            </div>
+          </div>
+        )}
+
         {page === 'workspace' && showAdminPane && consoleSubTab === 'products' && (() => {
           const q = productSearchQuery.trim().toLowerCase();
           const filteredLiveProducts = liveProducts.filter(
@@ -4666,6 +5015,33 @@ function SidePanelApp() {
               </label>
               <div className="sp-muted" style={{ fontSize: 11 }}>
                 默认关闭，避免在直播间同时出现「左侧悬浮窗」与「右侧挤压网页侧边栏」两个插件栏。
+              </div>
+            </div>
+            <div className="sp-card">
+              <div className="sp-between">
+                <strong>中控台默认首屏页签（仅本机）</strong>
+                <span className="sp-tag q">不被云端覆盖</span>
+              </div>
+              <div className="zkb-seg-row" role="group" aria-label="中控台默认首屏页签">
+                {(
+                  [
+                    { key: 'data', label: '实时数据' },
+                    { key: 'automation', label: '中控自动化' },
+                    { key: 'workspace', label: '互动答疑' },
+                  ] as Array<{ key: LiveConsoleTabKey; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    className={`zkb-seg-btn ${activeLocalRuntime.defaultConsoleTab === opt.key ? 'active' : ''}`}
+                    onClick={() => void handleUpdateDefaultConsoleTab(opt.key)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <div className="sp-muted" style={{ fontSize: 11 }}>
+                进入商家中控台时默认打开该页签；纯盯盘电脑可设为「实时数据」，仅保存在当前设备（{activeStoreIdKey}）。
               </div>
             </div>
             <div className="sp-card">
