@@ -1191,11 +1191,10 @@ export class LiveDataAggregator {
                 continue;
               }
               const cleanId = room.roomId.trim();
-              if (this.rooms.has(cleanId)) continue;
               const rawSources: Record<string, unknown> = isRecord(room.sources)
                 ? room.sources
                 : {};
-              this.rooms.set(cleanId, {
+              const restored: RoomAggregateState = {
                 roomId: cleanId,
                 ...(typeof room.roomTitle === 'string' && room.roomTitle
                   ? { roomTitle: room.roomTitle }
@@ -1263,7 +1262,99 @@ export class LiveDataAggregator {
                   ? { lastError: room.lastError }
                   : {}),
                 updatedAt: toFiniteNumber(room.updatedAt) ?? Date.now(),
-              });
+              };
+
+              const existing = this.rooms.get(cleanId);
+              if (!existing) {
+                this.rooms.set(cleanId, restored);
+                continue;
+              }
+
+              if (!existing.roomTitle && restored.roomTitle) {
+                existing.roomTitle = restored.roomTitle;
+              }
+              if (!existing.liveStatus && restored.liveStatus) {
+                existing.liveStatus = restored.liveStatus;
+              }
+              if (!existing.liveStartTime && restored.liveStartTime) {
+                existing.liveStartTime = restored.liveStartTime;
+              }
+              existing.liveControlMetrics = {
+                ...restored.liveControlMetrics,
+                ...existing.liveControlMetrics,
+              };
+              existing.compassMetrics = {
+                ...restored.compassMetrics,
+                ...existing.compassMetrics,
+              };
+              existing.qianchuanMetrics = {
+                ...restored.qianchuanMetrics,
+                ...existing.qianchuanMetrics,
+              };
+              existing.qianchuanFunnelMetrics = {
+                ...restored.qianchuanFunnelMetrics,
+                ...existing.qianchuanFunnelMetrics,
+              };
+              if (existing.qcPayUsersExact === undefined && restored.qcPayUsersExact !== undefined) {
+                existing.qcPayUsersExact = restored.qcPayUsersExact;
+              }
+              if (restored.onlineTrend.length > 0) {
+                if (existing.onlineTrend.length === 0) {
+                  existing.onlineTrend = restored.onlineTrend;
+                } else {
+                  const byTs = new Map<number, LiveDataOnlinePoint>();
+                  for (const pt of restored.onlineTrend) byTs.set(pt.ts, pt);
+                  for (const pt of existing.onlineTrend) byTs.set(pt.ts, pt);
+                  existing.onlineTrend = [...byTs.values()]
+                    .sort((a, b) => a.ts - b.ts)
+                    .slice(-MAX_TREND_POINTS);
+                }
+              }
+              if (restored.qianchuanTrend.length > 0) {
+                if (existing.qianchuanTrend.length === 0) {
+                  existing.qianchuanTrend = restored.qianchuanTrend;
+                } else {
+                  const byTs = new Map<number, LiveDataQianchuanTrendPoint>();
+                  for (const pt of restored.qianchuanTrend) byTs.set(pt.ts, pt);
+                  for (const pt of existing.qianchuanTrend) byTs.set(pt.ts, pt);
+                  existing.qianchuanTrend = [...byTs.values()]
+                    .sort((a, b) => a.ts - b.ts)
+                    .slice(-MAX_QC_TREND_POINTS);
+                }
+              }
+              if (existing.compassChannels.length === 0 && restored.compassChannels.length > 0) {
+                existing.compassChannels = restored.compassChannels;
+                existing.compassChannelsSource = restored.compassChannelsSource;
+              } else if (
+                existing.compassChannelsSource === 'none' &&
+                restored.compassChannelsSource !== 'none'
+              ) {
+                existing.compassChannelsSource = restored.compassChannelsSource;
+              }
+              if (existing.qianchuanChannels.length === 0 && restored.qianchuanChannels.length > 0) {
+                existing.qianchuanChannels = restored.qianchuanChannels;
+              }
+              if (!existing.qianchuanFunnel && restored.qianchuanFunnel) {
+                existing.qianchuanFunnel = restored.qianchuanFunnel;
+              }
+              existing.sources = {
+                ...restored.sources,
+                ...existing.sources,
+                liveControlUpdatedAt:
+                  existing.sources.liveControlUpdatedAt ?? restored.sources.liveControlUpdatedAt,
+                compassUpdatedAt:
+                  existing.sources.compassUpdatedAt ?? restored.sources.compassUpdatedAt,
+                qianchuanUpdatedAt:
+                  existing.sources.qianchuanUpdatedAt ?? restored.sources.qianchuanUpdatedAt,
+                compassTabOpen: Boolean(existing.sources.compassTabOpen),
+                qianchuanConnected: Boolean(
+                  existing.sources.qianchuanConnected || restored.sources.qianchuanConnected,
+                ),
+              };
+              if (!existing.lastError && restored.lastError) {
+                existing.lastError = restored.lastError;
+              }
+              existing.updatedAt = Math.max(existing.updatedAt, restored.updatedAt);
             }
             if (
               typeof saved.activeRoomId === 'string' &&
@@ -1309,6 +1400,9 @@ export class LiveDataAggregator {
       this.sessionPersistTimer = null;
     }
     if (typeof chrome === 'undefined' || !chrome.storage?.session?.set) return;
+    if (!this.sessionHydrated) {
+      await this.hydrateSessionSnapshots();
+    }
     try {
       const sortedRooms = [...this.rooms.values()]
         .sort((a, b) => b.updatedAt - a.updatedAt)

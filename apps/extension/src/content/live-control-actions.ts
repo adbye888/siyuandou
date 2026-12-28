@@ -574,10 +574,18 @@ async function loadImageBitmapFromUrl(
 ): Promise<ImageBitmap | null> {
   if (!url) return null;
   try {
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const blob = await resp.blob();
-    return await createImageBitmap(blob);
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl !== null ? window.setTimeout(() => ctrl.abort(), 5_000) : null;
+    try {
+      const resp = await fetch(url, ctrl ? { signal: ctrl.signal } : undefined);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      return await createImageBitmap(blob);
+    } finally {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    }
   } catch {
     if (!fallbackFetcher) return null;
     try {

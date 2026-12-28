@@ -1372,36 +1372,92 @@ export function parseDraftReplies(rawText: string, maxChars = 60, maxReplies = 3
   const cleaned = (rawText || '').trim();
   if (!cleaned) return [];
 
+  const limit = Math.max(1, maxReplies);
+  const clip = (s: string) => (s.length > maxChars ? s.slice(0, maxChars) : s);
+
   const withoutFence = cleaned
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/```\s*$/i, '')
     .trim();
 
-  // Attempt JSON extraction
+  // Attempt JSON extraction (strict, then trailing-comma repair)
   const jsonStart = withoutFence.indexOf('{');
   const jsonEnd = withoutFence.lastIndexOf('}');
   if (jsonStart !== -1 && jsonEnd > jsonStart) {
-    try {
-      const parsed = JSON.parse(withoutFence.slice(jsonStart, jsonEnd + 1));
-      if (Array.isArray(parsed?.replies)) {
-        const list = parsed.replies
-          .map((item: unknown) => String(item ?? '').trim())
-          .filter(Boolean)
-          .map((s: string) => (s.length > maxChars ? s.slice(0, maxChars) : s));
-        if (list.length > 0) return list.slice(0, Math.max(1, maxReplies));
+    const candidate = withoutFence.slice(jsonStart, jsonEnd + 1);
+    for (const attempt of [candidate, candidate.replace(/,\s*([}\]])/g, '$1')]) {
+      try {
+        const parsed = JSON.parse(attempt);
+        if (Array.isArray(parsed?.replies)) {
+          const list = parsed.replies
+            .map((item: unknown) => String(item ?? '').trim())
+            .filter(Boolean)
+            .map(clip);
+          if (list.length > 0) return list.slice(0, limit);
+        }
+      } catch {
+        // try next recovery strategy
       }
-    } catch {
-      // fallback to line splitting
     }
+  }
+
+  // Lightweight recovery for truncated or malformed JSON containing `"replies": [...]`
+  const repliesMatch = withoutFence.match(/"replies"\s*:\s*\[([\s\S]*)/i);
+  if (repliesMatch) {
+    const arrayBody = repliesMatch[1];
+    const recovered: string[] = [];
+    const strRe = /"((?:[^"\\]|\\.)*)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = strRe.exec(arrayBody)) !== null) {
+      let decoded = m[1];
+      try {
+        decoded = JSON.parse(`"${m[1]}"`) as string;
+      } catch {
+        decoded = m[1].replace(/\\"/g, '"').replace(/\\n/g, ' ').replace(/\\\\/g, '\\');
+      }
+      const trimmed = decoded.trim();
+      if (trimmed) recovered.push(clip(trimmed));
+      if (recovered.length >= limit) break;
+    }
+    if (recovered.length > 0) return recovered;
   }
 
   const lines = withoutFence
     .split(/\r?\n/)
     .map((line) => line.replace(/^\s*(?:\d+[.)、]|[-*•])\s*/, '').trim())
-    .filter((line) => line.length >= 2 && !line.startsWith('{') && !line.startsWith('}'))
-    .map((s) => (s.length > maxChars ? s.slice(0, maxChars) : s));
+    .filter((line) => {
+      if (!line) return false;
+      if (/^[\[\],{}]+$/.test(line)) return false;
+      if (/^"?replies"?\s*:/i.test(line)) return false;
+      if (line.startsWith('{') || line.startsWith('}') || line.startsWith('[') || line.startsWith(']')) {
+        return false;
+      }
+      if (/^"[a-zA-Z0-9_]+"\s*:/.test(line)) return false;
+      return true;
+    })
+    .map((line) => {
+      let s = line.replace(/,\s*$/, '').trim();
+      if (
+        (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+        (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
+      ) {
+        const inner = s.slice(1, -1);
+        if (s.startsWith('"')) {
+          try {
+            s = JSON.parse(s) as string;
+          } catch {
+            s = inner.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+          }
+        } else {
+          s = inner;
+        }
+      }
+      return s.replace(/,\s*$/, '').trim();
+    })
+    .filter((line) => line.length >= 2 && !/^[\[\],{}]+$/.test(line) && !/^"?replies"?\s*:/i.test(line))
+    .map(clip);
 
-  return lines.slice(0, Math.max(1, maxReplies));
+  return lines.slice(0, limit);
 }
 
 const VALID_PERSONA_KEYS = new Set<BuyerJourneyPersonaKey>([
@@ -1711,12 +1767,17 @@ export async function parseSseStream(response: Response, startedAt: number): Pro
 
     const extracted = extractCompletionResponse(parsedJson);
     const completionTokens = extracted.completionTokens ?? 0;
+    const rawError =
+      typeof (parsedJson as { error?: { message?: string } })?.error?.message === 'string'
+        ? (parsedJson as { error?: { message?: string } }).error!.message
+        : undefined;
     return {
       ...extracted,
       streamed: false,
       ttftMs: extracted.content ? latencyMs : undefined,
       latencyMs,
       tokensPerSec: completionTokens > 0 ? Number((completionTokens / Math.max(0.05, latencyMs / 1000)).toFixed(1)) : 0,
+      ...(rawError ? { rawError } : {}),
     };
   }
 

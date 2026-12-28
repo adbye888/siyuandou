@@ -6,6 +6,7 @@ export interface CloudTokenClaims {
   username: string;
   displayName: string;
   role: CloudUserRole;
+  tv?: number;
   iat: number;
   exp: number;
 }

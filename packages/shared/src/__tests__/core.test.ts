@@ -3094,3 +3094,203 @@ describe('LLM headers, presets, and prompt builders', () => {
     expect(dingPayload.body.msgtype).toBe('markdown');
   });
 });
+
+describe('Round-2 shared core fixes (LLM parser, FAQ matcher, KPI idle gaps, bundle providers)', () => {
+  it('recovers replies from truncated/malformed JSON without emitting structural JSON lines', async () => {
+    const truncated = '{\n  "replies": [\n    "亲，这款香槟金现货发出哦~",\n    "2号链接可选奶油白和香槟金",\n    "截断未闭合的一半';
+    const parsed = parseDraftReplies(truncated, 60, 3);
+    expect(parsed).toEqual(['亲，这款香槟金现货发出哦~', '2号链接可选奶油白和香槟金']);
+    expect(parsed.some((r) => /"?replies"?\s*:|[\[\]{}]/.test(r))).toBe(false);
+
+    const trailingComma = '{"replies": ["亲，48小时内发出~", "支持七天无理由退换",]}';
+    expect(parseDraftReplies(trailingComma, 60, 3)).toEqual([
+      '亲，48小时内发出~',
+      '支持七天无理由退换',
+    ]);
+
+    const quotedLines = '{\n"replies": [\n"亲，承重很稳的",\n]\n}';
+    expect(parseDraftReplies(quotedLines, 60, 3)).toEqual(['亲，承重很稳的']);
+
+    const errResp = new Response(
+      JSON.stringify({ error: { message: 'Upstream quota exceeded' } }),
+      { status: 429, headers: { 'Content-Type': 'application/json' } },
+    );
+    const sseParsed = await parseSseStream(errResp, Date.now() - 10);
+    expect(sseParsed.rawError).toBe('Upstream quota exceeded');
+  });
+
+  it('does not false-match 1-3 char strings like "怎么" or "好的" in matchFaqs', () => {
+    const state = createDefaultStateBundle();
+    expect(matchFaqs('怎么', state.faqs)).toEqual([]);
+    expect(matchFaqs('好的', state.faqs)).toEqual([]);
+    expect(matchFaqs('吗', state.faqs)).toEqual([]);
+    // Real full/substantial questions still match accurately
+    const matches = matchFaqs('有金色的杆吗', state.faqs);
+    expect(matches.length).toBeGreaterThan(0);
+    expect(matches[0].faq.id).toBe('faq_color');
+  });
+
+  it('detects >2h continuous slacking while online without penalizing offline breaks', () => {
+    const t0 = 1_700_000_000_000;
+    const events: OperatorActionEvent[] = [];
+    // Continuous online span of 2h30m (heartbeats every 5 min) with only 1 op at start & 1 op at end
+    events.push({
+      id: 'op_start',
+      sessionId: 'sess_long_slack',
+      operatorId: 'emp_1',
+      operatorName: '员工甲',
+      date: '2026-12-18',
+      timestamp: t0,
+      roomId: 'r1',
+      roomTitle: '测试间',
+      roleMode: 'admin',
+      actionType: 'reply_fill',
+    });
+    for (let m = 5; m <= 145; m += 5) {
+      events.push({
+        id: `hb_${m}`,
+        sessionId: 'sess_long_slack',
+        operatorId: 'emp_1',
+        operatorName: '员工甲',
+        date: '2026-12-18',
+        timestamp: t0 + m * 60_000,
+        roomId: 'r1',
+        roomTitle: '测试间',
+        roleMode: 'admin',
+        actionType: 'heartbeat',
+      });
+    }
+    events.push({
+      id: 'op_end',
+      sessionId: 'sess_long_slack',
+      operatorId: 'emp_1',
+      operatorName: '员工甲',
+      date: '2026-12-18',
+      timestamp: t0 + 150 * 60_000,
+      roomId: 'r1',
+      roomTitle: '测试间',
+      roleMode: 'admin',
+      actionType: 'reply_fill',
+    });
+
+    const summary = computeOperatorKpi(events, { slackingIdleMinutes: 10 });
+    expect(summary.rows).toHaveLength(1);
+    expect(summary.rows[0].maxIdleGapMinutes).toBe(150);
+    expect(summary.rows[0].slackingAlertCount).toBeGreaterThanOrEqual(1);
+    expect(summary.rows[0].status).toBe('slacking');
+
+    // Offline gap of 4 hours (no heartbeats at all) between two short active spans should NOT count as slacking
+    const offlineEvents: OperatorActionEvent[] = [
+      {
+        id: 'off_1',
+        sessionId: 'sess_split',
+        operatorId: 'emp_2',
+        operatorName: '员工乙',
+        date: '2026-12-18',
+        timestamp: t0,
+        roomId: 'r1',
+        roomTitle: '测试间',
+        roleMode: 'admin',
+        actionType: 'reply_fill',
+      },
+      {
+        id: 'off_2',
+        sessionId: 'sess_split',
+        operatorId: 'emp_2',
+        operatorName: '员工乙',
+        date: '2026-12-18',
+        timestamp: t0 + 2 * 60_000,
+        roomId: 'r1',
+        roomTitle: '测试间',
+        roleMode: 'admin',
+        actionType: 'reply_fill',
+      },
+      {
+        id: 'off_3',
+        sessionId: 'sess_split',
+        operatorId: 'emp_2',
+        operatorName: '员工乙',
+        date: '2026-12-18',
+        timestamp: t0 + 4 * 3600_000,
+        roomId: 'r1',
+        roomTitle: '测试间',
+        roleMode: 'admin',
+        actionType: 'reply_fill',
+      },
+      {
+        id: 'off_4',
+        sessionId: 'sess_split',
+        operatorId: 'emp_2',
+        operatorName: '员工乙',
+        date: '2026-12-18',
+        timestamp: t0 + 4 * 3600_000 + 2 * 60_000,
+        roomId: 'r1',
+        roomTitle: '测试间',
+        roleMode: 'admin',
+        actionType: 'reply_fill',
+      },
+    ];
+    const offlineSummary = computeOperatorKpi(offlineEvents, { slackingIdleMinutes: 10 });
+    expect(offlineSummary.rows[0].maxIdleGapMinutes).toBe(2);
+    expect(offlineSummary.rows[0].slackingAlertCount).toBe(0);
+  });
+
+  it('keeps multiple custom openai-compatible profiles distinct when merging provider bundles', () => {
+    const base = createDefaultStateBundle();
+    const customA = {
+      ...base.llmProfiles[0],
+      id: 'custom_a',
+      label: '自定义网关A',
+      preset: 'openai-compatible' as const,
+      baseUrl: 'https://gateway-a.example.com/v1',
+      model: 'model-a',
+      apiKey: 'sk-local-a',
+    };
+    const customB = {
+      ...base.llmProfiles[0],
+      id: 'custom_b',
+      label: '自定义网关B',
+      preset: 'openai-compatible' as const,
+      baseUrl: 'https://gateway-b.example.com/v1',
+      model: 'model-b',
+      apiKey: 'sk-remote-b',
+    };
+    const current = {
+      ...base,
+      llmProfiles: [...base.llmProfiles, customA],
+    };
+    const exported = exportConfigBundle(
+      {
+        ...base,
+        llmProfiles: [
+          ...base.llmProfiles,
+          { ...customA, apiKey: '' },
+          customB,
+        ],
+        activeLlmProfileId: 'custom_b',
+        llmConfig: {
+          ...base.llmConfig,
+          preset: 'openai-compatible',
+          baseUrl: customB.baseUrl,
+          model: customB.model,
+          apiKey: customB.apiKey,
+        },
+      },
+      { sections: ['llmProviders'], includeApiKeys: true },
+    );
+
+    const merged = applyConfigBundleImport(current, exported, {
+      mode: 'merge',
+      selectedSections: ['llmProviders'],
+      preserveLocalApiKeys: true,
+    });
+    const profA = merged.nextState.llmProfiles.find((p) => p.id === 'custom_a');
+    const profB = merged.nextState.llmProfiles.find((p) => p.id === 'custom_b');
+    expect(profA).toBeDefined();
+    expect(profB).toBeDefined();
+    expect(profA?.baseUrl).toBe('https://gateway-a.example.com/v1');
+    expect(profA?.apiKey).toBe('sk-local-a');
+    expect(profB?.baseUrl).toBe('https://gateway-b.example.com/v1');
+    expect(profB?.apiKey).toBe('sk-remote-b');
+  });
+});

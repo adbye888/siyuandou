@@ -1145,7 +1145,7 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
       expect(uploadResultA.status).toBe(404);
       expect(uploadResultA.body.ok).toBe(false);
 
-      // 4. (b) Session finished while ASR is in flight -> returns 409 without appending late chunk
+      // 4. (b) Session completed while ASR is in flight (within 30s grace window) -> still appends paid ASR transcript
       const sessBRes = await apiRequest<{ ok: boolean; session: AudioSessionRecord }>(
         `${base}/api/client/audio/sessions`,
         {
@@ -1160,7 +1160,7 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
       const asrEnteredB = new Promise<void>((r) => {
         inFlightArrived = r;
       });
-      const uploadPromiseB = apiRequest<{ ok: boolean; error: string }>(
+      const uploadPromiseB = apiRequest<{ ok: boolean; error?: string }>(
         `${base}/api/client/audio/sessions/${sessBId}/chunks`,
         {
           method: 'POST',
@@ -1186,8 +1186,8 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
       resolveGateRef = null;
 
       const uploadResultB = await uploadPromiseB;
-      expect(uploadResultB.status).toBe(409);
-      expect(uploadResultB.body.ok).toBe(false);
+      expect(uploadResultB.status).toBe(200);
+      expect(uploadResultB.body.ok).toBe(true);
 
       const getBRes = await apiRequest<{ ok: boolean; session: AudioSessionRecord }>(
         `${base}/api/admin/audio/sessions/${sessBId}`,
@@ -1195,9 +1195,10 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
       );
       expect(getBRes.status).toBe(200);
       expect(getBRes.body.session.status).toBe('completed');
-      expect(getBRes.body.session.chunks).toHaveLength(0);
+      expect(getBRes.body.session.chunks).toHaveLength(1);
+      expect(getBRes.body.session.chunkCount).toBe(1);
 
-      // 5. Finished session with >6MB body returns 409 (not 413)
+      // 5. Finished session rejects new uploads with >6MB body as 409 (not 413)
       const finishedHugeRes = await apiRequest(
         `${base}/api/client/audio/sessions/${sessBId}/chunks`,
         { method: 'POST', token: op1Token, body: hugeBody },

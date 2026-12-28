@@ -861,28 +861,11 @@ export function LiveAutomationPanel({
       setDeleteModalOpen(false);
       return;
     }
-    const deletedIdSet = new Set(selectedPendingActivityIds);
-    const deletedEmptyKeys = new Set(
-      selectedTemplateGroups
-        .filter(
-          (g) =>
-            g.runningCount === 0 &&
-            g.pendingActivityIds.every((id) => deletedIdSet.has(id)),
-        )
-        .map((g) => g.templateKey),
-    );
     setDeleteModalOpen(false);
     await onDispatchCmd({
       type: 'batch_delete_lucky_bags',
       activityIds: selectedPendingActivityIds,
     });
-    if (deletedEmptyKeys.size > 0) {
-      const validKeys = new Set(templateGroups.map((g) => g.templateKey));
-      const pruned = selectedBagKeys.filter(
-        (k) => validKeys.has(k) && !deletedEmptyKeys.has(k),
-      );
-      await updateSelectedBagKeys(pruned);
-    }
   };
 
   // --- Bulk line over-limit stats for local editor ---

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   canUserRecordLiveAudio,
+  type AudioExplainingProductMeta,
   type AudioRecordingMode,
   type ClientAudioQuotaSummary,
   type CloudClientStatus,
@@ -147,6 +148,7 @@ export function AudioRecorderCard({
 
   const captureRef = useRef<SidePanelAudioCapture | null>(null);
   const lastExplainingKeyRef = useRef<string>('');
+  const prevExplainingRef = useRef<AudioExplainingProductMeta | undefined>(undefined);
   const prevPhaseRef = useRef(recordingState.phase);
 
   useEffect(() => {
@@ -206,19 +208,26 @@ export function AudioRecorderCard({
       !captureRef.current?.isActive()
     ) {
       lastExplainingKeyRef.current = '';
+      prevExplainingRef.current = undefined;
       return;
     }
     const p = recordingState.explainingProduct;
     const key = p ? `${p.linkNo || ''}|${p.linkIndex ?? 0}|${p.productId || ''}|${p.title || ''}` : '';
     if (!lastExplainingKeyRef.current) {
       lastExplainingKeyRef.current = key;
+      prevExplainingRef.current = p;
       return;
     }
     if (lastExplainingKeyRef.current !== key) {
+      const prevExplaining = prevExplainingRef.current;
       lastExplainingKeyRef.current = key;
+      prevExplainingRef.current = p;
       const chunk = captureRef.current.flushProductSwitch();
       if (chunk) {
-        sendRuntimeEvent('OFFSCREEN_AUDIO_CHUNK', chunk);
+        sendRuntimeEvent('OFFSCREEN_AUDIO_CHUNK', {
+          ...chunk,
+          ...(prevExplaining ? { explainingProduct: prevExplaining } : {}),
+        });
       }
     }
   }, [

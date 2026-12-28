@@ -2471,4 +2471,185 @@ describe('LiveDataAggregator', () => {
       (globalThis as { chrome?: unknown }).chrome = prevChrome;
     }
   });
+
+  it('merges persisted Compass/Qianchuan data underneath liveControlMetrics on cold-wake race and hydrates before flushing', async () => {
+    const sessionStore = new Map<string, unknown>();
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        session: {
+          get: vi.fn(async (key: string) => ({ [key]: sessionStore.get(key) })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(obj)) sessionStore.set(k, v);
+          }),
+        },
+      },
+    };
+
+    try {
+      const agg1 = new LiveDataAggregator();
+      agg1.ingestLiveControl(
+        ROOM_ID,
+        {
+          timestamp: 1000,
+          granularity: 'cumulative',
+          liveStatus: '直播中',
+          cumulativeGmvYuan: 15000,
+          onlineUserCount: 30,
+          watchPayRatePct: 0.5,
+          uvValueYuan: 1.5,
+          newFansCount: 40,
+          avgWatchDurationSec: 90,
+        },
+        [],
+        '冷启动测试直播间',
+      );
+      agg1.ingestCompassPayload(
+        ROOM_ID,
+        {
+          kind: 'core_data',
+          roomId: ROOM_ID,
+          data: {
+            st: 0,
+            data: {
+              pay_amt_all: 2200000,
+              core_data: [
+                {
+                  index_name: 'pay_amt',
+                  value: { unit: 'price', value: 2100000 },
+                },
+              ],
+            },
+          },
+        },
+        77,
+      );
+      agg1.ingestCompassPayload(
+        ROOM_ID,
+        {
+          kind: 'blend_trend_v3',
+          roomId: ROOM_ID,
+          data: {
+            st: 0,
+            data: {
+              intervals: [1735376400, 1735376460],
+              trends: {
+                online_user_cnt: [32, 48],
+                new_pay_amt: [50000, 80000],
+              },
+            },
+          },
+        },
+        77,
+      );
+      agg1.ingestCompassPayload(
+        ROOM_ID,
+        {
+          kind: 'traffic_channels',
+          source: 'api',
+          roomId: ROOM_ID,
+          data: {
+            st: 0,
+            data: {
+              channels: [
+                {
+                  id: 'live_rec',
+                  name: '直播推荐',
+                  watch_cnt: 800,
+                  pay_amt: 1500000,
+                  children: [{ id: 'feed', name: '推荐feed', watch_cnt: 800, pay_amt: 1500000 }],
+                },
+              ],
+            },
+          },
+        },
+        77,
+      );
+      agg1.ingestQianchuanPayload(
+        ROOM_ID,
+        {
+          reqFrom: 'commonMetricCard',
+          aavid: AAVID,
+          roomId: ROOM_ID,
+          data: {
+            code: 0,
+            data: {
+              StatsData: {
+                Totals: {
+                  stat_cost_for_overall_roi2: { Value: 3200 },
+                  total_prepay_and_pay_settle_realtime_overall_roi2_1h: { Value: 6.8 },
+                },
+              },
+            },
+          },
+        },
+        88,
+      );
+      agg1.ingestQianchuanPayload(
+        ROOM_ID,
+        {
+          reqFrom: 'funnelModule',
+          aavid: AAVID,
+          roomId: ROOM_ID,
+          data: {
+            code: 0,
+            data: {
+              StatsData: {
+                Totals: {
+                  total_show_cnt_for_roi2: { Value: 30000 },
+                  total_show_to_watch_rate_for_roi2: { Value: 9.1 },
+                  live_watch_cnt_for_roi2: { Value: 2730 },
+                  live_watch_to_product_click_rate_for_roi2: { Value: 18.2 },
+                  live_product_click_to_pay_rate_for_roi2: { Value: 3.5 },
+                  total_pay_order_count_realtime_for_roi2: { Value: 17 },
+                },
+              },
+            },
+          },
+        },
+        88,
+      );
+      await agg1.flushSessionPersistence();
+
+      // Cold-wake race: brand-new aggregator receives ingestLiveControl BEFORE hydrateSessionSnapshots()
+      const agg2 = new LiveDataAggregator();
+      agg2.ingestLiveControl(
+        ROOM_ID,
+        {
+          timestamp: 2000,
+          granularity: 'cumulative',
+          liveStatus: '直播中',
+          cumulativeGmvYuan: 16200,
+          onlineUserCount: 55,
+          watchPayRatePct: 0.7,
+          uvValueYuan: 1.8,
+          newFansCount: 65,
+          avgWatchDurationSec: 115,
+        },
+        [],
+      );
+
+      // Even if flushSessionPersistence fires before explicit hydrateSessionSnapshots, it hydrates first!
+      await agg2.flushSessionPersistence();
+
+      const merged = agg2.getSnapshot(ROOM_ID);
+      expect(merged).not.toBeNull();
+      // Newer liveControl metrics are preserved where Compass/QC didn't override
+      expect(merged?.metrics.new_fans).toBe(65);
+      expect(merged?.metrics.online_users).toBe(55);
+      // Persisted Compass & Qianchuan metrics/trends/channels/funnel are merged underneath!
+      expect(merged?.metrics.gmv).toBe(22000);
+      expect(merged?.metrics.user_pay_amt).toBe(21000);
+      expect(merged?.metrics.qc_cost).toBe(3200);
+      expect(merged?.metrics.qc_roi_1h).toBe(6.8);
+      expect(merged?.onlineTrend).toHaveLength(2);
+      expect(merged?.channelSource).toBe('compass_full');
+      expect(merged?.trafficChannels[0]?.children).toHaveLength(1);
+      expect(merged?.qianchuanFunnel?.exposureCount).toBe(30000);
+      expect(merged?.roomTitle).toBe('冷启动测试直播间');
+      expect(merged?.detectedQianchuanAavid).toBe(AAVID);
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
+  });
 });

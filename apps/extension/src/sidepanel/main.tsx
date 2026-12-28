@@ -158,6 +158,31 @@ function extractLinkNumber(text: string): string {
   return /^\d+$/.test(s) ? s : '';
 }
 
+function pruneRecordMap<T>(
+  prev: Record<string, T>,
+  keepIds: ReadonlySet<string>,
+  maxEntries = 400,
+  triggerThreshold = 450,
+): Record<string, T> {
+  const keys = Object.keys(prev);
+  if (keys.length <= triggerThreshold) return prev;
+  const next: Record<string, T> = {};
+  let count = 0;
+  for (const k of keys) {
+    if (keepIds.has(k)) {
+      next[k] = prev[k];
+      count += 1;
+    }
+  }
+  for (let i = keys.length - 1; i >= 0 && count < maxEntries; i -= 1) {
+    const k = keys[i];
+    if (k in next) continue;
+    next[k] = prev[k];
+    count += 1;
+  }
+  return next;
+}
+
 function SidePanelApp() {
   const [page, setPage] = useState<PageKey>('workspace');
   const [state, setState] = useState<AssistantStateBundle>(createDefaultStateBundle);
@@ -243,9 +268,55 @@ function SidePanelApp() {
   const autoSendFlagRef = useRef(false);
   const journeyIntervalRef = useRef(15);
   const stateRef = useRef(state);
+  const commentsRef = useRef(comments);
+  commentsRef.current = comments;
+  const llmDraftDirtyRef = useRef(false);
+  const cloudDraftDirtyRef = useRef(false);
   const configSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const configSaveSeqRef = useRef(0);
   const configSaveInFlightRef = useRef(0);
+
+  const getActiveCommentIdSet = () => new Set(commentsRef.current.map((c) => c.id));
+
+  const addSentWarmupNorm = (norm: string) => {
+    if (!norm) return;
+    const set = sentWarmupNormsRef.current;
+    if (set.has(norm)) set.delete(norm);
+    set.add(norm);
+    while (set.size > 500) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  };
+
+  const setCachedVersionsForLinkKey = (
+    key: string,
+    entry: { versions: BuyerJourneyVersion[]; activeIdx: number },
+  ) => {
+    if (!key) return;
+    const map = versionsByLinkKeyRef.current;
+    if (map.has(key)) map.delete(key);
+    map.set(key, entry);
+    while (map.size > 30) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
+
+  const mergeIncomingStateWithDraft = (
+    incoming: AssistantStateBundle,
+    current: AssistantStateBundle,
+  ): AssistantStateBundle => {
+    if (!llmDraftDirtyRef.current) return incoming;
+    return {
+      ...incoming,
+      llmConfig: current.llmConfig,
+      llmProfiles: current.llmProfiles,
+      activeLlmProfileId: current.activeLlmProfileId,
+    };
+  };
   const productHistoryRef = useRef<
     Map<string, Array<{ ts: number; orders: number; gmv: number }>>
   >(new Map());
@@ -641,19 +712,22 @@ function SidePanelApp() {
       }>('GET_INIT_DATA');
       if (disposed) return;
       if (init?.state && configSaveInFlightRef.current === 0) {
-        stateRef.current = init.state;
-        setState(init.state);
+        const merged = mergeIncomingStateWithDraft(init.state, stateRef.current);
+        stateRef.current = merged;
+        setState(merged);
         setWarmupList(
           pickWarmupSuggestions(
-            init.state.warmups,
-            init.state.faqs,
+            merged.warmups,
+            merged.faqs,
             [],
             3,
-            init.state.idleWarmupConfig.activeWarmupGroup,
+            merged.idleWarmupConfig.activeWarmupGroup,
           ),
         );
-        if (init.state.cloudConfig?.serverUrl) setCloudUrlIn(init.state.cloudConfig.serverUrl);
-        if (init.state.cloudConfig?.username) setCloudUserIn(init.state.cloudConfig.username);
+        if (!cloudDraftDirtyRef.current) {
+          if (init.state.cloudConfig?.serverUrl) setCloudUrlIn(init.state.cloudConfig.serverUrl);
+          if (init.state.cloudConfig?.username) setCloudUserIn(init.state.cloudConfig.username);
+        }
       }
       if (init?.cloudStatus) setCloudStatus(init.cloudStatus);
       if (init?.kpiEvents) setKpiEvents(init.kpiEvents);
@@ -677,8 +751,9 @@ function SidePanelApp() {
           if (r.aiDrafts?.length) restoredDrafts[r.id] = r.aiDrafts;
           if (r.filledText) restoredFilled[r.id] = r.filledText;
         }
-        setDraftsByComment(restoredDrafts);
-        setFilledReplies(restoredFilled);
+        const activeIds = new Set((init.recentComments || []).map((c) => c.id));
+        setDraftsByComment(pruneRecordMap(restoredDrafts, activeIds));
+        setFilledReplies(pruneRecordMap(restoredFilled, activeIds));
       }
       if (init?.llmLogs) setLlmLogs(init.llmLogs);
       setBridgeConnected(Boolean(init?.bridgeConnected));
@@ -748,7 +823,8 @@ function SidePanelApp() {
         reconnectAttempt = 0;
         if (msg.type === 'STATE_CHANGED') {
           if (configSaveInFlightRef.current > 0) return;
-          const next = msg.payload as AssistantStateBundle;
+          const incoming = msg.payload as AssistantStateBundle;
+          const next = mergeIncomingStateWithDraft(incoming, stateRef.current);
           stateRef.current = next;
           setState(next);
           setWarmupList(
@@ -811,10 +887,14 @@ function SidePanelApp() {
             );
           }
           if (updated.aiDrafts?.length) {
-            setDraftsByComment((prev) => ({ ...prev, [updated.id]: updated.aiDrafts! }));
+            setDraftsByComment((prev) =>
+              pruneRecordMap({ ...prev, [updated.id]: updated.aiDrafts! }, getActiveCommentIdSet()),
+            );
           }
           if (updated.filledText) {
-            setFilledReplies((prev) => ({ ...prev, [updated.id]: updated.filledText! }));
+            setFilledReplies((prev) =>
+              pruneRecordMap({ ...prev, [updated.id]: updated.filledText! }, getActiveCommentIdSet()),
+            );
           }
         } else if (msg.type === 'INTERACTION_RESET') {
           setLastInteractionAt(Date.now());
@@ -891,7 +971,7 @@ function SidePanelApp() {
             setRecentWarmups((prev) => [firstText, ...prev].slice(0, 120));
             const firstNorm = normalizeWarmupKey(firstText);
             if (!cfg.autoSendAfterPrefill && firstNorm) {
-              sentWarmupNormsRef.current.add(firstNorm);
+              addSentWarmupNorm(firstNorm);
             }
             if (cfg.autoSendAfterPrefill) {
               await new Promise((r) => window.setTimeout(r, 260));
@@ -900,7 +980,7 @@ function SidePanelApp() {
                 { text: firstText },
               );
               if (sendRes?.sent) {
-                if (firstNorm) sentWarmupNormsRef.current.add(firstNorm);
+                if (firstNorm) addSentWarmupNorm(firstNorm);
                 notify(`已自动预填并发送暖场：${firstText}`);
               } else {
                 notify(sendRes?.message || '自动发送未成功，请手动确认', true);
@@ -950,7 +1030,11 @@ function SidePanelApp() {
     );
   }, [explainingLinkNo, followExplainingLink]);
 
-  const persistState = (next: AssistantStateBundle, showMsg?: string): Promise<void> => {
+  const persistState = (
+    next: AssistantStateBundle,
+    showMsg?: string,
+    options?: { clearLlmDraftDirty?: boolean },
+  ): Promise<void> => {
     const seq = ++configSaveSeqRef.current;
     stateRef.current = next;
     setState(next);
@@ -964,9 +1048,17 @@ function SidePanelApp() {
             'SAVE_STATE',
             next,
           );
-          if (resp?.state && seq === configSaveSeqRef.current) {
-            stateRef.current = resp.state;
-            setState(resp.state);
+          if (!resp?.ok) {
+            notify('保存失败，请重试', true);
+            return;
+          }
+          if (options?.clearLlmDraftDirty) {
+            llmDraftDirtyRef.current = false;
+          }
+          if (resp.state && seq === configSaveSeqRef.current) {
+            const merged = mergeIncomingStateWithDraft(resp.state, stateRef.current);
+            stateRef.current = merged;
+            setState(merged);
           }
           if (showMsg) notify(showMsg);
         } finally {
@@ -989,8 +1081,9 @@ function SidePanelApp() {
         try {
           result = await action();
           if (result?.ok && result.state && seq === configSaveSeqRef.current) {
-            stateRef.current = result.state;
-            setState(result.state);
+            const merged = mergeIncomingStateWithDraft(result.state, stateRef.current);
+            stateRef.current = merged;
+            setState(merged);
           }
         } finally {
           configSaveInFlightRef.current = Math.max(0, configSaveInFlightRef.current - 1);
@@ -1001,28 +1094,34 @@ function SidePanelApp() {
   };
 
   const updateLlmDraft = (patch: Partial<AssistantStateBundle['llmConfig']>) => {
+    llmDraftDirtyRef.current = true;
     setState((prev) => {
       const nextLlm = { ...prev.llmConfig, ...patch };
       const syncedProfiles = (prev.llmProfiles || []).map((p) =>
         p.id === prev.activeLlmProfileId ? extractProfileFromConfig(nextLlm, p) : p,
       );
-      return { ...prev, llmConfig: nextLlm, llmProfiles: syncedProfiles };
+      const next = { ...prev, llmConfig: nextLlm, llmProfiles: syncedProfiles };
+      stateRef.current = next;
+      return next;
     });
   };
 
   const switchProfileDraft = (targetId: string) => {
+    llmDraftDirtyRef.current = true;
     setState((prev) => {
       const synced = (prev.llmProfiles || []).map((p) =>
         p.id === prev.activeLlmProfileId ? extractProfileFromConfig(prev.llmConfig, p) : p,
       );
       const target = synced.find((p) => p.id === targetId);
       if (!target) return prev;
-      return {
+      const next = {
         ...prev,
         llmProfiles: synced,
         activeLlmProfileId: target.id,
         llmConfig: applyLlmProfileToConfig(target, prev.llmConfig),
       };
+      stateRef.current = next;
+      return next;
     });
   };
 
@@ -1072,13 +1171,16 @@ function SidePanelApp() {
   };
 
   const handleBindRoom = async () => {
-    const res = await sendMessage<{ ok: boolean; state?: AssistantStateBundle }>(
-      'BIND_CURRENT_ROOM_TO_STORE',
-      { storeId: state.activeStoreId, bindBy: 'both' },
+    const res = await runSerializedStateAction(() =>
+      sendMessage<{ ok: boolean; state?: AssistantStateBundle }>(
+        'BIND_CURRENT_ROOM_TO_STORE',
+        { storeId: stateRef.current.activeStoreId, bindBy: 'both' },
+      ),
     );
     if (res?.ok && res.state) {
-      setState(res.state);
       notify('已将当前直播间绑定到当前店铺');
+    } else if (!res?.ok) {
+      notify('绑定直播间失败，请重试', true);
     }
   };
 
@@ -1119,14 +1221,15 @@ function SidePanelApp() {
   }) => {
     setSavingMemory(true);
     try {
-      const res = await sendMessage<{
-        ok: boolean;
-        cloudSynced?: boolean;
-        error?: string;
-        state?: AssistantStateBundle;
-      }>('SAVE_AI_MEMORY', payload);
+      const res = await runSerializedStateAction(() =>
+        sendMessage<{
+          ok: boolean;
+          cloudSynced?: boolean;
+          error?: string;
+          state?: AssistantStateBundle;
+        }>('SAVE_AI_MEMORY', payload),
+      );
       if (res?.ok) {
-        if (res.state) setState(res.state);
         setMemoryEditState(null);
         setLearnSuggestion(null);
         notify(
@@ -1184,10 +1287,14 @@ function SidePanelApp() {
       setLastInteractionAt(Date.now());
       if (source === 'warmup') {
         const norm = normalizeWarmupKey(text);
-        if (norm) sentWarmupNormsRef.current.add(norm);
+        if (norm) addSentWarmupNorm(norm);
         setRecentWarmups((prev) => [text, ...prev].slice(0, 120));
       }
-      if (commentId) setFilledReplies((prev) => ({ ...prev, [commentId]: text }));
+      if (commentId) {
+        setFilledReplies((prev) =>
+          pruneRecordMap({ ...prev, [commentId]: text }, getActiveCommentIdSet()),
+        );
+      }
       if (
         source === 'composer' &&
         editedAiOrigin &&
@@ -1248,8 +1355,9 @@ function SidePanelApp() {
     const res = await sendMessage<LlmDraftResult>('LLM_DRAFT', { comment, userContext: ctx });
     setLoadingCommentId(null);
     if (res?.ok && res.replies.length > 0) {
-      setDraftsByComment((prev) => ({ ...prev, [comment.id]: res.replies }));
-      setDraftIndexByComment((prev) => ({ ...prev, [comment.id]: 0 }));
+      const activeIds = getActiveCommentIdSet();
+      setDraftsByComment((prev) => pruneRecordMap({ ...prev, [comment.id]: res.replies }, activeIds));
+      setDraftIndexByComment((prev) => pruneRecordMap({ ...prev, [comment.id]: 0 }, activeIds));
       setComposerText(res.replies[0]);
       setActiveCommentId(comment.id);
       notify(
@@ -1330,7 +1438,7 @@ function SidePanelApp() {
 
     if (!allowAutoSend) {
       const norm = normalizeWarmupKey(text);
-      if (norm) sentWarmupNormsRef.current.add(norm);
+      if (norm) addSentWarmupNorm(norm);
       const nextIdx = findNextUnsentStepIdx(
         journeyStepsRef.current,
         journeyStatusesRef.current,
@@ -1361,7 +1469,7 @@ function SidePanelApp() {
 
     setLastInteractionAt(Date.now());
     const norm = normalizeWarmupKey(text);
-    if (norm) sentWarmupNormsRef.current.add(norm);
+    if (norm) addSentWarmupNorm(norm);
     const sentStatus = { status: 'sent' as const, note: '已发出' };
     const nextStatuses = { ...journeyStatusesRef.current, [idx]: sentStatus };
     journeyStatusesRef.current = nextStatuses;
@@ -1464,7 +1572,7 @@ function SidePanelApp() {
     setEditingStepIdx(null);
     setEditingStepText('');
     if (activeJourneyCacheKeyRef.current) {
-      versionsByLinkKeyRef.current.set(activeJourneyCacheKeyRef.current, {
+      setCachedVersionsForLinkKey(activeJourneyCacheKeyRef.current, {
         versions,
         activeIdx: safeIdx,
       });
@@ -1487,7 +1595,7 @@ function SidePanelApp() {
         vIdx === activeVersionIdx ? { ...v, steps: nextSteps } : v,
       );
       if (activeJourneyCacheKeyRef.current) {
-        versionsByLinkKeyRef.current.set(activeJourneyCacheKeyRef.current, {
+        setCachedVersionsForLinkKey(activeJourneyCacheKeyRef.current, {
           versions: updated,
           activeIdx: activeVersionIdx,
         });
@@ -1697,7 +1805,7 @@ function SidePanelApp() {
     setEditingStepText('');
     if (opts?.nextRound) setJourneyRound((r) => r + 1);
 
-    versionsByLinkKeyRef.current.set(cacheKey, {
+    setCachedVersionsForLinkKey(cacheKey, {
       versions: nextVersions,
       activeIdx: picked.versionIdx,
     });
@@ -2148,51 +2256,57 @@ function SidePanelApp() {
 
   const handleSaveLiveAutomationConfigPatch = (patch: Partial<LiveAutomationConfig>): Promise<void> => {
     const seq = ++configSaveSeqRef.current;
-    const latest = stateRef.current;
-    const activeStore = (latest.stores || []).find((s) => s.id === latest.activeStoreId);
-    const currentCfg = normalizeLiveAutomationConfig(
-      latest.liveAutomationConfig || activeStore?.liveAutomationConfig,
-    );
-    const nextCfg = normalizeLiveAutomationConfig({
-      ...currentCfg,
-      ...patch,
-      dataPanel: patch.dataPanel
-        ? { ...currentCfg.dataPanel, ...patch.dataPanel }
-        : currentCfg.dataPanel,
-      autoComment: patch.autoComment
-        ? { ...currentCfg.autoComment, ...patch.autoComment }
-        : currentCfg.autoComment,
-      explainCarousel: patch.explainCarousel
-        ? { ...currentCfg.explainCarousel, ...patch.explainCarousel }
-        : currentCfg.explainCarousel,
-      autoLuckyBag: patch.autoLuckyBag
-        ? { ...currentCfg.autoLuckyBag, ...patch.autoLuckyBag }
-        : currentCfg.autoLuckyBag,
-      commentGroups: patch.commentGroups ?? currentCfg.commentGroups,
-    });
-    const nextStores = (latest.stores || []).map((store) =>
-      store.id === latest.activeStoreId ? { ...store, liveAutomationConfig: nextCfg } : store,
-    );
-    const nextState: AssistantStateBundle = {
-      ...latest,
-      liveAutomationConfig: nextCfg,
-      stores: nextStores,
-    };
-    stateRef.current = nextState;
-    setState(nextState);
     configSaveInFlightRef.current += 1;
 
     const run = configSaveChainRef.current
       .catch(() => undefined)
       .then(async () => {
         try {
+          const latest = stateRef.current;
+          const activeStore = (latest.stores || []).find((s) => s.id === latest.activeStoreId);
+          const currentCfg = normalizeLiveAutomationConfig(
+            latest.liveAutomationConfig || activeStore?.liveAutomationConfig,
+          );
+          const nextCfg = normalizeLiveAutomationConfig({
+            ...currentCfg,
+            ...patch,
+            dataPanel: patch.dataPanel
+              ? { ...currentCfg.dataPanel, ...patch.dataPanel }
+              : currentCfg.dataPanel,
+            autoComment: patch.autoComment
+              ? { ...currentCfg.autoComment, ...patch.autoComment }
+              : currentCfg.autoComment,
+            explainCarousel: patch.explainCarousel
+              ? { ...currentCfg.explainCarousel, ...patch.explainCarousel }
+              : currentCfg.explainCarousel,
+            autoLuckyBag: patch.autoLuckyBag
+              ? { ...currentCfg.autoLuckyBag, ...patch.autoLuckyBag }
+              : currentCfg.autoLuckyBag,
+            commentGroups: patch.commentGroups ?? currentCfg.commentGroups,
+          });
+          const nextStores = (latest.stores || []).map((store) =>
+            store.id === latest.activeStoreId ? { ...store, liveAutomationConfig: nextCfg } : store,
+          );
+          const nextState: AssistantStateBundle = {
+            ...latest,
+            liveAutomationConfig: nextCfg,
+            stores: nextStores,
+          };
+          stateRef.current = nextState;
+          setState(nextState);
+
           const resp = await sendMessage<{ ok?: boolean; state?: AssistantStateBundle }>(
             'SAVE_STATE',
             nextState,
           );
-          if (resp?.state && seq === configSaveSeqRef.current) {
-            stateRef.current = resp.state;
-            setState(resp.state);
+          if (!resp?.ok) {
+            notify('保存失败，请重试', true);
+            return;
+          }
+          if (resp.state && seq === configSaveSeqRef.current) {
+            const merged = mergeIncomingStateWithDraft(resp.state, stateRef.current);
+            stateRef.current = merged;
+            setState(merged);
           }
         } finally {
           configSaveInFlightRef.current = Math.max(0, configSaveInFlightRef.current - 1);
@@ -3657,10 +3771,15 @@ function SidePanelApp() {
                                 type="button"
                                 className="sp-btn xs"
                                 onClick={() =>
-                                  setDraftIndexByComment((prev) => ({
-                                    ...prev,
-                                    [c.id]: (activeDraftIdx + 1) % aiDrafts.length,
-                                  }))
+                                  setDraftIndexByComment((prev) =>
+                                    pruneRecordMap(
+                                      {
+                                        ...prev,
+                                        [c.id]: (activeDraftIdx + 1) % aiDrafts.length,
+                                      },
+                                      getActiveCommentIdSet(),
+                                    ),
+                                  )
                                 }
                                 title="切换模型生成的另一版答复"
                               >
@@ -3708,7 +3827,12 @@ function SidePanelApp() {
                           <div
                             className="sp-faq-collapse-bar"
                             onClick={() =>
-                              setExpandedFaqIds((prev) => ({ ...prev, [c.id]: !faqExpanded }))
+                              setExpandedFaqIds((prev) =>
+                                pruneRecordMap(
+                                  { ...prev, [c.id]: !faqExpanded },
+                                  getActiveCommentIdSet(),
+                                ),
+                              )
                             }
                           >
                             <span>
@@ -5569,14 +5693,20 @@ function SidePanelApp() {
               <input
                 className="sp-input"
                 value={cloudUrlIn}
-                onChange={(e) => setCloudUrlIn(e.target.value)}
+                onChange={(e) => {
+                  cloudDraftDirtyRef.current = true;
+                  setCloudUrlIn(e.target.value);
+                }}
                 placeholder="云端服务器地址 (如 http://IP:3900)"
               />
               <div className="sp-row">
                 <input
                   className="sp-input"
                   value={cloudUserIn}
-                  onChange={(e) => setCloudUserIn(e.target.value)}
+                  onChange={(e) => {
+                    cloudDraftDirtyRef.current = true;
+                    setCloudUserIn(e.target.value);
+                  }}
                   placeholder="员工账号"
                 />
                 <input
@@ -5613,6 +5743,7 @@ function SidePanelApp() {
                     );
                     setCloudBusy(false);
                     if (res?.ok) {
+                      cloudDraftDirtyRef.current = false;
                       if (res.status) setCloudStatus(res.status);
                       setCloudPwdIn('');
                       notify(`已登录并开启自动同步 (${res.status?.user?.displayName || ''})`);
@@ -6088,7 +6219,11 @@ function SidePanelApp() {
               <div className="sp-row wrap">
                 <button
                   className="sp-btn primary"
-                  onClick={() => void persistState(state, 'AI 配置已保存并同步 DNR 规则')}
+                  onClick={() =>
+                    void persistState(state, 'AI 配置已保存并同步 DNR 规则', {
+                      clearLlmDraftDirty: true,
+                    })
+                  }
                 >
                   保存
                 </button>

@@ -17,6 +17,8 @@ import {
   deleteLuckyBagActivities,
 } from './live-control-luckybag-actions.js';
 import {
+  DRAW_CACHE_MAX_SIZE,
+  LUCKY_BAG_MAX_PENDING,
   buildCapturedReplayBody,
   buildCapturedWriteTemplate,
   buildLuckyBagCreatePayloadFromRaw,
@@ -26,6 +28,7 @@ import {
   extractLuckyBagListAndTotal,
   getLuckyBagApiErrorMessage,
   isLuckyBagApiSuccessJson,
+  isLuckyBagSnapshotTruncatedAtCap,
   normalizeLuckyBagRawItem,
 } from './live-control-page-bridge.js';
 
@@ -1775,5 +1778,18 @@ describe('live-control-luckybag-actions honest copy/delete & post-mutation settl
     expect(controller.getSnapshot().status).toBe('paused_offline');
 
     controller.destroy();
+  });
+
+  it('keeps DRAW_CACHE_MAX_SIZE >= 600 above LUCKY_BAG_MAX_PENDING and handles exact-cap truncation boundary', () => {
+    expect(DRAW_CACHE_MAX_SIZE).toBeGreaterThanOrEqual(600);
+    expect(DRAW_CACHE_MAX_SIZE).toBeGreaterThan(LUCKY_BAG_MAX_PENDING);
+
+    // Exact 500 total across 25 full pages of 20 must NOT be misflagged as truncated
+    expect(isLuckyBagSnapshotTruncatedAtCap(500, 500, 20)).toBe(false);
+    // Total strictly greater than pending count IS truncated
+    expect(isLuckyBagSnapshotTruncatedAtCap(500, 501, 20)).toBe(true);
+    // When server omits total, full page implies possible truncation while short page does not
+    expect(isLuckyBagSnapshotTruncatedAtCap(500, undefined, 20)).toBe(true);
+    expect(isLuckyBagSnapshotTruncatedAtCap(500, undefined, 15)).toBe(false);
   });
 });

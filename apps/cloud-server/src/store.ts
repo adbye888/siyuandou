@@ -88,6 +88,7 @@ export const SUPER_ADMIN_ID = 'user_admin';
 
 export interface CloudUserRecord extends CloudUserPublic {
   passwordHash: string;
+  tokenVersion?: number;
 }
 
 interface StoredExtensionPackage extends CloudExtensionPackage {
@@ -391,6 +392,7 @@ export class CloudDataStore {
       this.users = loaded.map((user) => ({
         ...user,
         isSuperAdmin: user.id === SUPER_ADMIN_ID,
+        tokenVersion: typeof user.tokenVersion === 'number' ? user.tokenVersion : 0,
       }));
       return;
     }
@@ -409,6 +411,7 @@ export class CloudDataStore {
         notes: '默认超级管理员账号，首次登录后建议立即修改密码',
         createdAt: Date.now(),
         passwordHash: hashPassword(adminPass),
+        tokenVersion: 0,
       },
     ];
     writeJsonAtomic(this.usersPath, this.users);
@@ -576,6 +579,7 @@ export class CloudDataStore {
       mustChangePassword: false,
       createdAt: Date.now(),
       passwordHash: hashPassword(input.password),
+      tokenVersion: 0,
     };
     this.users.push(record);
     this.saveUsers();
@@ -619,6 +623,12 @@ export class CloudDataStore {
       nextRole,
       isSuper,
     );
+    const passwordChanged = Boolean(patch.password && patch.password.trim().length >= 4);
+    const roleChanged = patch.role !== undefined && nextRole !== current.role;
+    const nextTokenVersion =
+      passwordChanged || roleChanged
+        ? (current.tokenVersion ?? 0) + 1
+        : (current.tokenVersion ?? 0);
     const next: CloudUserRecord = {
       ...current,
       ...(patch.displayName !== undefined ? { displayName: patch.displayName.trim() || current.displayName } : {}),
@@ -636,9 +646,10 @@ export class CloudDataStore {
         : {}),
       ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
       ...(patch.mustChangePassword !== undefined ? { mustChangePassword: patch.mustChangePassword } : {}),
-      ...(patch.password && patch.password.trim().length >= 4
-        ? { passwordHash: hashPassword(patch.password.trim()), mustChangePassword: false }
+      ...(passwordChanged
+        ? { passwordHash: hashPassword(patch.password!.trim()), mustChangePassword: false }
         : {}),
+      tokenVersion: nextTokenVersion,
     };
     this.users[idx] = next;
     this.saveUsers();
@@ -1300,6 +1311,28 @@ export class CloudDataStore {
     return [...byKey.values()].sort((a, b) => b.timestamp - a.timestamp);
   }
 
+  private evictOldDateCaches(keepDays = 7): void {
+    if (this.eventIdsByDate.size > keepDays) {
+      const sortedDates = [...this.eventIdsByDate.keys()].sort((a, b) => b.localeCompare(a));
+      for (const oldDate of sortedDates.slice(keepDays)) {
+        this.eventIdsByDate.delete(oldDate);
+      }
+    }
+    if (this.liveMetricsLoadedDates.size > keepDays) {
+      const sortedDates = [...this.liveMetricsLoadedDates].sort((a, b) => b.localeCompare(a));
+      const evictedDates = sortedDates.slice(keepDays);
+      for (const oldDate of evictedDates) {
+        this.liveMetricsLoadedDates.delete(oldDate);
+        const prefix = `${oldDate}::`;
+        for (const key of [...this.lastLiveMetricByDateScope.keys()]) {
+          if (key.startsWith(prefix)) {
+            this.lastLiveMetricByDateScope.delete(key);
+          }
+        }
+      }
+    }
+  }
+
   // --- Events / KPI JSONL storage ---
   private getKnownIdsForDate(date: string): Set<string> {
     const existing = this.eventIdsByDate.get(date);
@@ -1320,6 +1353,7 @@ export class CloudDataStore {
       }
     }
     this.eventIdsByDate.set(date, ids);
+    this.evictOldDateCaches(7);
     return ids;
   }
 
@@ -1656,6 +1690,7 @@ export class CloudDataStore {
         this.lastLiveMetricByDateScope.set(`${date}::${scopeKey(item)}`, item);
       }
       this.liveMetricsLoadedDates.add(date);
+      this.evictOldDateCaches(7);
     }
 
     const cacheKey = `${date}::${scopeKey(record)}`;

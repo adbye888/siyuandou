@@ -72,6 +72,7 @@ export class AutoExplainController {
   private ticking = false;
   private clickInFlight = false;
   private taskSeq = 0;
+  private visionSeq = 0;
   private verifyingStartedAt: number | null = null;
   private destroyed = false;
   private tickHandle: number | null = null;
@@ -89,6 +90,8 @@ export class AutoExplainController {
 
   destroy(): void {
     this.destroyed = true;
+    this.visionSeq += 1;
+    this.verifyingVision = false;
     this.unsubscribeArbitratorForceResume?.();
     this.unsubscribeArbitratorForceResume = null;
     this.callbacks.arbitrator?.releaseAiOwnership();
@@ -127,6 +130,8 @@ export class AutoExplainController {
     if (this.destroyed || !this.task) return;
     const prevLink = this.task.targetLinkIndex;
     this.taskSeq += 1;
+    this.visionSeq += 1;
+    this.verifyingVision = false;
     this.verifyingStartedAt = null;
     this.pendingConfirmTargetAt = null;
     this.task = null;
@@ -436,6 +441,8 @@ export class AutoExplainController {
       linkIndex: this.task.targetLinkIndex,
     });
     this.taskSeq += 1;
+    this.visionSeq += 1;
+    this.verifyingVision = false;
     this.verifyingStartedAt = null;
     this.pendingConfirmTargetAt = null;
     this.task = null;
@@ -570,7 +577,7 @@ export class AutoExplainController {
     if (!t || t.phase === 'verifying') return;
     const seq = this.taskSeq;
     this.verifyingStartedAt = Date.now();
-    this.task = { ...t, phase: 'verifying' };
+    this.task = { ...t, phase: 'verifying', waitingCameraReturn: false };
     this.emitSnapshot();
 
     try {
@@ -697,12 +704,21 @@ export class AutoExplainController {
     const local = rankVisualRefsLocally(frame.signature, this.getStoreRefs(), {
       products: this.products,
     });
+    const seq = this.taskSeq;
     // When visionVerifyEnabled is ON, require multimodal full-product check so posters/close-ups never prompt!
     if (this.config.visionVerifyEnabled) {
       const verify = await this.evaluateFrame(frame.dataUrl, frame.signature, {
         targetLinkIndex: req.linkIndex,
         forceVision: true,
       });
+      if (
+        this.destroyed ||
+        !this.task ||
+        this.taskSeq !== seq ||
+        this.task.targetLinkIndex !== req.linkIndex
+      ) {
+        return;
+      }
       if (verify.isOccluded || verify.hasFullProduct === false) {
         this.lastOccludedSig = frame.signature;
         this.addLog(
@@ -761,6 +777,8 @@ export class AutoExplainController {
     ) {
       const prevLink = this.task.targetLinkIndex;
       this.taskSeq += 1;
+      this.visionSeq += 1;
+      this.verifyingVision = false;
       this.verifyingStartedAt = null;
       this.pendingConfirmTargetAt = null;
       this.task = null;
@@ -912,7 +930,12 @@ export class AutoExplainController {
 
     const pendingLinks = this.task?.pendingNextLinks || [];
     const suppressPopup = Boolean(this.config.suppressScenePopupDuringTask) && Boolean(this.task);
-    if (suppressPopup && pendingLinks.length === 0) {
+    const needsCameraReturnCheck =
+      Boolean(this.task?.waitingCameraReturn) ||
+      (this.task?.phase === 'holding' &&
+        this.config.autoReturnToDefault &&
+        Boolean(this.task.returnLinkIndex));
+    if (suppressPopup && pendingLinks.length === 0 && !needsCameraReturnCheck) {
       return;
     }
 
@@ -1153,8 +1176,10 @@ export class AutoExplainController {
       return localOnly;
     }
 
+    const vSeq = ++this.visionSeq;
     this.verifyingVision = true;
     this.emitSnapshot();
+    let visionTimer: number | null = null;
     try {
       const priority = [
         ...(options?.pendingLinkIndices || []),
@@ -1167,15 +1192,57 @@ export class AutoExplainController {
         visualNotesByLink: this.config.visualNotesByLink,
         fallbackFetchDataUrl: this.callbacks.fallbackFetchImageDataUrl,
       });
-      const res = await this.callbacks.onVisionVerify({
-        currentFrameDataUrl: frameDataUrl,
-        referenceCollageDataUrl: collage.dataUrl || undefined,
-        targetLinkIndex: options?.targetLinkIndex,
-        pendingLinkIndices: options?.pendingLinkIndices,
-        products: this.products,
-        refCountByLink: this.getRefCountsByLink(),
-        visualNotesByLink: this.config.visualNotesByLink,
+      if (this.destroyed || this.visionSeq !== vSeq) {
+        return {
+          ok: false,
+          detectedLinkIndex: null,
+          confidence: 0,
+          topCandidates: [],
+          ambiguous: true,
+          summary: '多模态核验已取消',
+          usedSource: 'vision',
+          error: 'aborted',
+        };
+      }
+      const timeoutPromise = new Promise<VisionVerifyResult>((resolve) => {
+        visionTimer = window.setTimeout(() => {
+          visionTimer = null;
+          resolve({
+            ok: false,
+            detectedLinkIndex: null,
+            confidence: 0,
+            topCandidates: [],
+            ambiguous: true,
+            summary: '多模态核验超时（30s）',
+            usedSource: 'vision',
+            error: 'vision-timeout',
+          });
+        }, 30_000);
       });
+      const res = await Promise.race([
+        this.callbacks.onVisionVerify({
+          currentFrameDataUrl: frameDataUrl,
+          referenceCollageDataUrl: collage.dataUrl || undefined,
+          targetLinkIndex: options?.targetLinkIndex,
+          pendingLinkIndices: options?.pendingLinkIndices,
+          products: this.products,
+          refCountByLink: this.getRefCountsByLink(),
+          visualNotesByLink: this.config.visualNotesByLink,
+        }),
+        timeoutPromise,
+      ]);
+      if (this.destroyed || this.visionSeq !== vSeq) {
+        return {
+          ok: false,
+          detectedLinkIndex: null,
+          confidence: 0,
+          topCandidates: [],
+          ambiguous: true,
+          summary: '多模态核验已取消',
+          usedSource: 'vision',
+          error: 'aborted',
+        };
+      }
 
       // Merge any missing local candidates so operator always sees full choices
       const mergedCandidates = [...(res.topCandidates || [])];
@@ -1202,8 +1269,14 @@ export class AutoExplainController {
       );
       return enriched;
     } finally {
-      this.verifyingVision = false;
-      this.emitSnapshot();
+      if (visionTimer !== null) {
+        window.clearTimeout(visionTimer);
+        visionTimer = null;
+      }
+      if (this.visionSeq === vSeq) {
+        this.verifyingVision = false;
+        this.emitSnapshot();
+      }
     }
   }
 

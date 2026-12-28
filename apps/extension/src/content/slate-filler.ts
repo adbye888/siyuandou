@@ -35,7 +35,31 @@ function collapseCaretToEnd(editor: HTMLElement): void {
 }
 
 function nextFrame(): Promise<void> {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  const schedule =
+    typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+      ? window.setTimeout.bind(window)
+      : globalThis.setTimeout;
+  const cancel =
+    typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+      ? window.clearTimeout.bind(window)
+      : globalThis.clearTimeout;
+  if (document.hidden || typeof requestAnimationFrame !== 'function') {
+    return new Promise((resolve) => schedule(resolve, 16));
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      if (fallbackTimer !== undefined) {
+        cancel(fallbackTimer);
+      }
+      resolve();
+    };
+    fallbackTimer = schedule(done, 50);
+    requestAnimationFrame(done);
+  });
 }
 
 async function clearEditor(editor: HTMLElement): Promise<void> {

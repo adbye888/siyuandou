@@ -188,9 +188,37 @@ const INITIAL_TIER2_RETRY_COOLDOWN_MS = 8_000;
 function ensureKeepaliveAlarm(): void {
   try {
     if (!chrome.alarms?.create) return;
+    if (typeof chrome.alarms.get === 'function') {
+      void Promise.resolve(chrome.alarms.get(SW_KEEPALIVE_ALARM_NAME))
+        .then((existing) => {
+          if (!existing) {
+            chrome.alarms.create(SW_KEEPALIVE_ALARM_NAME, { periodInMinutes: 1 });
+          }
+        })
+        .catch(() => undefined);
+      return;
+    }
     chrome.alarms.create(SW_KEEPALIVE_ALARM_NAME, { periodInMinutes: 1 });
   } catch {
     // Ignore alarms API errors in restricted environments
+  }
+}
+
+async function hasOpenDouyinRelatedTab(): Promise<boolean> {
+  try {
+    const tabs = await chrome.tabs.query({
+      url: [
+        'https://douyin.com/*',
+        'https://*.douyin.com/*',
+        'https://fxg.jinritemai.com/*',
+        'https://buyin.jinritemai.com/*',
+        'https://compass.jinritemai.com/*',
+        'https://qianchuan.jinritemai.com/*',
+      ],
+    });
+    return tabs.length > 0;
+  } catch {
+    return false;
   }
 }
 
@@ -502,14 +530,14 @@ chrome.sidePanel
   .catch((err) => console.error('setPanelBehavior error:', err));
 
 void (async () => {
+  const hydratePromise = hydrateLiveDataState();
   try {
     await chrome.action.disable();
     await chrome.sidePanel.setOptions({ enabled: false });
   } catch {
     // Per-tab overrides below still protect the extension UI.
   }
-  await syncAllTabsExtensionAvailability();
-  await hydrateLiveDataState();
+  await Promise.all([syncAllTabsExtensionAvailability(), hydratePromise]);
   await liveDataAggregator.syncLiveDataDnrRules().catch(() => undefined);
   ensureKeepaliveAlarm();
 })();
@@ -525,9 +553,15 @@ chrome.alarms?.onAlarm?.addListener((alarm) => {
     activeLiveDataAutoRefreshEnabled = autoRefreshEnabled;
     activeLiveDataPollIntervalMs = intervalMs;
     if (autoRefreshEnabled && Date.now() - lastLiveDataAutoRefreshAt >= intervalMs) {
-      const roomId = await resolveActiveLiveDataRoomId();
-      if (roomId) {
-        scheduleLiveDataRefreshTick();
+      const hasActiveTarget =
+        sidepanelPorts.size > 0 ||
+        hasConnectedLiveControlTab() ||
+        (await hasOpenDouyinRelatedTab());
+      if (hasActiveTarget) {
+        const roomId = await resolveActiveLiveDataRoomId();
+        if (roomId) {
+          scheduleLiveDataRefreshTick();
+        }
       }
     }
   })();
@@ -816,6 +850,7 @@ let lastAutoAiDiagnostic: AutoAiQueueStatus['lastDiagnostic'] = null;
 let lastCommentAt = Date.now();
 const swSessionId = generateId('ext_sess');
 const sidepanelPorts = new Set<chrome.runtime.Port>();
+let sidepanelAudioDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 const pendingSelectRequests = new Map<
   string,
   (res: {
@@ -1061,9 +1096,10 @@ function resolveEffectiveCloudUser(
   st: AssistantStateBundle,
   auth: ExtCloudAuth,
 ): CloudUserPublic | undefined {
-  return st.mode === 'bridge'
-    ? (cachedCloudStatus?.user ?? sessionBridgeCloudUser ?? auth.user)
-    : auth.user;
+  if (st.mode === 'bridge') {
+    return cachedCloudStatus !== null ? cachedCloudStatus.user : sessionBridgeCloudUser;
+  }
+  return auth.user;
 }
 
 async function applySavedStateSideEffects(
@@ -2110,6 +2146,7 @@ async function ensureCloudConnectionInner(stateOverride?: AssistantStateBundle):
         }
         return;
       }
+      sendCloudWs({ type: 'PING', payload: Date.now() });
       void sendExtHeartbeat();
       void flushCloudPendingEvents();
       void flushCloudPendingTopics();
@@ -2571,6 +2608,7 @@ const autoAiQueue = new AutoAiDraftQueue<AutoAiQueuedWorkItem>({
             : undefined) ?? (await getRoomStatus()).pageMode;
       }
 
+      await ensureBridgeCloudUserLoaded();
       const auth = await getCloudAuth();
       const effectiveUser = resolveEffectiveCloudUser(latestState, auth);
       let allowAutoSend =
@@ -2891,66 +2929,68 @@ async function syncDnrRules(state: AssistantStateBundle): Promise<string[]> {
 }
 
 async function syncDnrRulesForConfigs(configs: LlmConfig[]): Promise<string[]> {
-  const uniqueConfigs = new Map<string, LlmConfig>();
-  for (const config of configs) {
-    const url = buildChatCompletionUrl(config);
-    if (!url) continue;
-    const forbiddenHeaders = buildLlmHeaders(config).forbiddenHeaders;
-    if (Object.keys(forbiddenHeaders).length === 0) continue;
-    uniqueConfigs.set(`${url}::${JSON.stringify(forbiddenHeaders)}`, config);
-  }
-
-  const maxRuleId = DNR_RULE_ID + 99;
-  const existingRules = await chrome.declarativeNetRequest
-    .getSessionRules()
-    .catch(() => [] as chrome.declarativeNetRequest.Rule[]);
-  const removeRuleIds = existingRules
-    .map((r) => r.id)
-    .filter((id) => id >= DNR_RULE_ID && id <= maxRuleId);
-  const rules: chrome.declarativeNetRequest.Rule[] = [];
-  let ruleId = DNR_RULE_ID;
-  const movedNonces: string[] = [];
-
-  for (const config of uniqueConfigs.values()) {
-    if (ruleId > maxRuleId) break;
-    const url = buildChatCompletionUrl(config);
-    const forbiddenHeaders = buildLlmHeaders(config).forbiddenHeaders;
-    try {
-      const parsed = new URL(url);
-      const requestHeaders: chrome.declarativeNetRequest.ModifyHeaderInfo[] = Object.entries(
-        forbiddenHeaders,
-      ).map(([header, value]) => ({
-        header: header.toLowerCase(),
-        operation: chrome.declarativeNetRequest.HeaderOperation.SET,
-        value,
-      }));
-      rules.push({
-        id: ruleId,
-        priority: 1,
-        action: {
-          type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
-          requestHeaders,
-        },
-        condition: {
-          urlFilter: `|${parsed.origin}${parsed.pathname}*`,
-          resourceTypes: [
-            chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST,
-            chrome.declarativeNetRequest.ResourceType.OTHER,
-          ],
-        },
-      });
-      movedNonces.push(...Object.keys(forbiddenHeaders));
-      ruleId += 1;
-    } catch {
-      // Ignore malformed custom URLs until the user fixes them.
+  return withStorageLock('dnrRules', async () => {
+    const uniqueConfigs = new Map<string, LlmConfig>();
+    for (const config of configs) {
+      const url = buildChatCompletionUrl(config);
+      if (!url) continue;
+      const forbiddenHeaders = buildLlmHeaders(config).forbiddenHeaders;
+      if (Object.keys(forbiddenHeaders).length === 0) continue;
+      uniqueConfigs.set(`${url}::${JSON.stringify(forbiddenHeaders)}`, config);
     }
-  }
 
-  await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds,
-    addRules: rules,
+    const maxRuleId = DNR_RULE_ID + 99;
+    const existingRules = await chrome.declarativeNetRequest
+      .getSessionRules()
+      .catch(() => [] as chrome.declarativeNetRequest.Rule[]);
+    const removeRuleIds = existingRules
+      .map((r) => r.id)
+      .filter((id) => id >= DNR_RULE_ID && id <= maxRuleId);
+    const rules: chrome.declarativeNetRequest.Rule[] = [];
+    let ruleId = DNR_RULE_ID;
+    const movedNonces: string[] = [];
+
+    for (const config of uniqueConfigs.values()) {
+      if (ruleId > maxRuleId) break;
+      const url = buildChatCompletionUrl(config);
+      const forbiddenHeaders = buildLlmHeaders(config).forbiddenHeaders;
+      try {
+        const parsed = new URL(url);
+        const requestHeaders: chrome.declarativeNetRequest.ModifyHeaderInfo[] = Object.entries(
+          forbiddenHeaders,
+        ).map(([header, value]) => ({
+          header: header.toLowerCase(),
+          operation: chrome.declarativeNetRequest.HeaderOperation.SET,
+          value,
+        }));
+        rules.push({
+          id: ruleId,
+          priority: 1,
+          action: {
+            type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
+            requestHeaders,
+          },
+          condition: {
+            urlFilter: `|${parsed.origin}${parsed.pathname}*`,
+            resourceTypes: [
+              chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST,
+              chrome.declarativeNetRequest.ResourceType.OTHER,
+            ],
+          },
+        });
+        movedNonces.push(...Object.keys(forbiddenHeaders));
+        ruleId += 1;
+      } catch {
+        // Ignore malformed custom URLs until the user fixes them.
+      }
+    }
+
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds,
+      addRules: rules,
+    });
+    return [...new Set(movedNonces)];
   });
-  return [...new Set(movedNonces)];
 }
 
 async function callServerLlm<T>(
@@ -3266,7 +3306,7 @@ async function executeDirectLlmRequest(
 
 async function handleLlmTest(overrideConfig?: LlmConfig): Promise<LlmTestResult> {
   const state = await getState();
-  const config = overrideConfig || state.llmConfig;
+  const config = overrideConfig || resolveEffectiveLlmConfig(state);
 
   if (state.mode === 'bridge') {
     const proxied = await callServerLlm<LlmTestResult>(state, '/api/llm/test', {
@@ -3608,9 +3648,10 @@ async function handleLlmDraft(
 async function handleLlmCacheTest(): Promise<LlmCacheTestResult> {
   await ensureLiveConsoleCachesLoaded();
   const state = await getState();
+  const effectiveLlm = resolveEffectiveLlmConfig(state);
   const catalogMeta = buildLiveDraftCatalog(state.products);
-  const maxProducts = Math.max(1, Math.min(20, Math.round(state.llmConfig.maxProductsInPrompt ?? 5)));
-  const smartEnabled = state.llmConfig.smartProductFilterEnabled !== false;
+  const maxProducts = Math.max(1, Math.min(20, Math.round(effectiveLlm.maxProductsInPrompt ?? 5)));
+  const smartEnabled = effectiveLlm.smartProductFilterEnabled !== false;
 
   const sampleComments: Array<Pick<CommentItem, 'author' | 'text' | 'topics'>> = [
     { author: '缓存测试买家A', text: '1号链接尺寸多大？', topics: ['尺寸规格'] },
@@ -3622,7 +3663,7 @@ async function handleLlmCacheTest(): Promise<LlmCacheTestResult> {
       sample,
       state.faqs,
       catalogMeta.products,
-      state.llmConfig,
+      effectiveLlm,
       [],
       state.knowledgeDocs,
       {
@@ -3678,7 +3719,7 @@ async function handleLlmCacheTest(): Promise<LlmCacheTestResult> {
         faqs: state.faqs,
         products: sel.selected,
         knowledgeDocs: state.knowledgeDocs,
-        llmConfig: state.llmConfig,
+        llmConfig: effectiveLlm,
         llmProfiles: state.llmProfiles,
         userContext: [],
       });
@@ -3698,7 +3739,7 @@ async function handleLlmCacheTest(): Promise<LlmCacheTestResult> {
           cachedPromptTokens: proxied.cachedPromptTokens,
           ttftMs: proxied.ttftMs,
           latencyMs: proxied.latencyMs,
-          model: state.llmConfig.model,
+          model: effectiveLlm.model,
           error: proxied.error,
         };
       }
@@ -3706,7 +3747,7 @@ async function handleLlmCacheTest(): Promise<LlmCacheTestResult> {
 
     const res = await executeDirectLlmRequest(
       'draft',
-      state.llmConfig,
+      effectiveLlm,
       messages,
       state.llmProfiles,
       {
@@ -3848,8 +3889,10 @@ async function handleLlmVerifyFrame(payload: {
 
 async function handleFetchImageDataUrl(url: string): Promise<{ ok: boolean; dataUrl?: string }> {
   if (!url || !/^https?:\/\//i.test(url)) return { ok: false };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5_000);
   try {
-    const resp = await fetch(url);
+    const resp = await fetch(url, { signal: ctrl.signal });
     if (!resp.ok) return { ok: false };
     const blob = await resp.blob();
     const buf = await blob.arrayBuffer();
@@ -3863,6 +3906,8 @@ async function handleFetchImageDataUrl(url: string): Promise<{ ok: boolean; data
     return { ok: true, dataUrl: `data:${mime};base64,${btoa(bin)}` };
   } catch {
     return { ok: false };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -5174,6 +5219,10 @@ chrome.runtime.onConnect.addListener((port) => {
       }
     });
   } else if (port.name === 'sidepanel') {
+    if (sidepanelAudioDisconnectTimer) {
+      clearTimeout(sidepanelAudioDisconnectTimer);
+      sidepanelAudioDisconnectTimer = null;
+    }
     sidepanelPorts.add(port);
     void ensureBridgeSocket();
     if (extensionUpdateInfo?.updateAvailable) {
@@ -5214,6 +5263,21 @@ chrome.runtime.onConnect.addListener((port) => {
     port.onDisconnect.addListener(() => {
       sidepanelPorts.delete(port);
       void syncLiveDataAutoRefreshPolling();
+      if (sidepanelPorts.size === 0) {
+        if (sidepanelAudioDisconnectTimer) {
+          clearTimeout(sidepanelAudioDisconnectTimer);
+        }
+        sidepanelAudioDisconnectTimer = setTimeout(() => {
+          sidepanelAudioDisconnectTimer = null;
+          if (sidepanelPorts.size > 0) return;
+          void audioRecordingController.ensureHydrated().then(() => {
+            const snap = audioRecordingController.getState();
+            if (snap.phase === 'recording' && snap.captureHost === 'sidepanel') {
+              void audioRecordingController.stop('track_ended');
+            }
+          });
+        }, 1500);
+      }
     });
   }
 });
@@ -5223,6 +5287,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return undefined;
   }
   (async () => {
+    try {
     const type = message?.type as string;
     const payload = message?.payload;
 
@@ -5399,7 +5464,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           { skipAutoConnect: true },
         );
         if (updated.cloudConfig?.autoSyncConfig !== false) {
-          await syncFromCloud(false);
+          await syncFromCloud(true);
         }
         const latestState = await getState();
         await ensureCloudConnection(latestState);
@@ -5415,6 +5480,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'CLOUD_LOGOUT') {
+      await audioRecordingController.ensureHydrated();
+      if (audioRecordingController.getState().phase !== 'idle') {
+        await audioRecordingController.stop('manual');
+      }
       const st = await getState();
       if (st.mode === 'bridge') {
         const localBase = (st.serverUrl || 'http://127.0.0.1:3880').trim().replace(/\/+$/, '');
@@ -6398,6 +6467,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     sendResponse({ ok: false, error: `Unknown message type: ${type}` });
+    } catch (err) {
+      try {
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      } catch {
+        // Response channel may already be closed
+      }
+    }
   })();
 
   return true;

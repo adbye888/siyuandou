@@ -14,6 +14,7 @@ import {
 import { cloudAdminApi, getStoredToken } from '../api';
 
 interface ExtensionCenterViewProps {
+  currentUser?: CloudUserPublic;
   users: CloudUserPublic[];
   stores: StoreProfile[];
   onlineOperators?: CloudOnlineOperator[];
@@ -22,12 +23,18 @@ interface ExtensionCenterViewProps {
 }
 
 export function ExtensionCenterView({
+  currentUser,
   users,
   stores,
   onlineOperators = [],
   latestExtension: initialLatestExtension,
   onNotify,
 }: ExtensionCenterViewProps) {
+  const isSuperAdmin = Boolean(currentUser?.isSuperAdmin);
+  const isAdminBoundUser = useCallback(
+    (uid: string) => users.find((u) => u.id === uid)?.role === 'admin',
+    [users],
+  );
   const [packages, setPackages] = useState<CloudExtensionPackage[]>([]);
   const [extensionReady, setExtensionReady] = useState(true);
   const [extensionDistDir, setExtensionDistDir] = useState('');
@@ -192,12 +199,25 @@ export function ExtensionCenterView({
               onChange={(e) => setUserId(e.target.value)}
             >
               <option value="">请选择员工</option>
-              {users.map((u) => (
-                <option key={u.id} value={u.id} disabled={!u.enabled || u.isSuperAdmin}>
-                  {u.displayName} ({u.username})
-                  {u.isSuperAdmin ? ' · 超级管理员不可打包' : !u.enabled ? ' · 已停用' : ''}
-                </option>
-              ))}
+              {users.map((u) => {
+                const blockedForAdmin = u.role === 'admin' && !isSuperAdmin;
+                return (
+                  <option
+                    key={u.id}
+                    value={u.id}
+                    disabled={!u.enabled || u.isSuperAdmin || blockedForAdmin}
+                  >
+                    {u.displayName} ({u.username})
+                    {u.isSuperAdmin
+                      ? ' · 超级管理员不可打包'
+                      : blockedForAdmin
+                        ? ' · 仅超管可打包'
+                        : !u.enabled
+                          ? ' · 已停用'
+                          : ''}
+                  </option>
+                );
+              })}
             </select>
           </div>
           <div style={{ minWidth: 190 }}>
@@ -366,6 +386,7 @@ export function ExtensionCenterView({
                   latestBuildId: latestExtension?.buildId,
                 });
                 const matchedPkg = packages.find((pkg) => pkg.userId === op.userId && pkg.enabled);
+                const adminBoundBlocked = isAdminBoundUser(op.userId) && !isSuperAdmin;
                 return (
                   <tr key={`${op.userId}_${op.clientType}`}>
                     <td>
@@ -411,7 +432,9 @@ export function ExtensionCenterView({
                     </td>
                     <td>
                       <div className="row wrap">
-                        {op.clientType === 'extension' && matchedPkg ? (
+                        {adminBoundBlocked ? (
+                          <span className="muted">仅超管可操作</span>
+                        ) : op.clientType === 'extension' && matchedPkg ? (
                           <button
                             className="btn primary"
                             onClick={() => downloadPackage(matchedPkg)}
@@ -528,43 +551,49 @@ export function ExtensionCenterView({
                   <div>{new Date(pkg.createdAt).toLocaleString('zh-CN')}</div>
                 </td>
                 <td>
-                  <div className="row wrap">
-                    <button
-                      className="btn primary"
-                      disabled={!pkg.enabled}
-                      onClick={() => downloadPackage(pkg)}
-                    >
-                      下载 ZIP
-                    </button>
-                    <button
-                      className="btn"
-                      onClick={async () => {
-                        const res = await cloudAdminApi.updateExtensionPackage(pkg.id, {
-                          enabled: !pkg.enabled,
-                        });
-                        if (res.ok) {
-                          await loadPackages();
-                          onNotify(pkg.enabled ? '已停用该插件包' : '已重新启用该插件包');
-                        }
-                      }}
-                    >
-                      {pkg.enabled ? '停用' : '启用'}
-                    </button>
-                    <button
-                      className="btn danger"
-                      onClick={async () => {
-                        const res = await cloudAdminApi.deleteExtensionPackage(pkg.id);
-                        if (res.ok) {
-                          await loadPackages();
-                          onNotify('已删除该插件包，激活码立即失效');
-                        } else {
-                          onNotify(res.error || '删除失败', true);
-                        }
-                      }}
-                    >
-                      删除
-                    </button>
-                  </div>
+                  {isAdminBoundUser(pkg.userId) && !isSuperAdmin ? (
+                    <span className="muted">仅超管可操作</span>
+                  ) : (
+                    <div className="row wrap">
+                      <button
+                        className="btn primary"
+                        disabled={!pkg.enabled}
+                        onClick={() => downloadPackage(pkg)}
+                      >
+                        下载 ZIP
+                      </button>
+                      <button
+                        className="btn"
+                        onClick={async () => {
+                          const res = await cloudAdminApi.updateExtensionPackage(pkg.id, {
+                            enabled: !pkg.enabled,
+                          });
+                          if (res.ok) {
+                            await loadPackages();
+                            onNotify(pkg.enabled ? '已停用该插件包' : '已重新启用该插件包');
+                          } else {
+                            onNotify(res.error || '操作失败', true);
+                          }
+                        }}
+                      >
+                        {pkg.enabled ? '停用' : '启用'}
+                      </button>
+                      <button
+                        className="btn danger"
+                        onClick={async () => {
+                          const res = await cloudAdminApi.deleteExtensionPackage(pkg.id);
+                          if (res.ok) {
+                            await loadPackages();
+                            onNotify('已删除该插件包，激活码立即失效');
+                          } else {
+                            onNotify(res.error || '删除失败', true);
+                          }
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  )}
                 </td>
               </tr>
             ))}

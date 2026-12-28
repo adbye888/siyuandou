@@ -2103,6 +2103,8 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
   it('defaults push mode to incremental merge, supports disabling low-impact warmups, 10s quick-fill product, and webhook test notify', async () => {
     const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-v1120-test-'));
     cleanupDirs.push(tempRoot);
+    // Capture Feishu/DingTalk/WeCom webhook payload via mock fetcher (passing SSRF public HTTPS check)
+    const receivedWebhookBodies: Array<Record<string, unknown>> = [];
     const app = createCloudServer({
       host: '127.0.0.1',
       port: 0,
@@ -2111,30 +2113,19 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       extensionDistDir: resolve(tempRoot, 'ext-dist'),
       jwtSecret: 'test-secret-that-is-long-enough-v1120',
       adminPassword: 'admin-test-pass',
+      dnsLookup: async () => [{ address: '110.242.68.66', family: 4 }],
+      webhookFetcher: async (_url, init) => {
+        if (typeof init.body === 'string') {
+          receivedWebhookBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+        }
+        return new Response(JSON.stringify({ code: 0, msg: 'ok' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
     });
     const { port } = await app.start();
     const base = `http://127.0.0.1:${port}`;
-
-    // Local mock webhook server to capture Feishu/DingTalk/WeCom payload
-    const receivedWebhookBodies: Array<Record<string, unknown>> = [];
-    const webhookServer = createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-      req.on('end', () => {
-        try {
-          receivedWebhookBodies.push(
-            JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
-          );
-        } catch {
-          // ignore
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ code: 0, msg: 'ok' }));
-      });
-    });
-    await new Promise<void>((resolveListen) => webhookServer.listen(0, '127.0.0.1', resolveListen));
-    const webhookAddr = webhookServer.address();
-    const webhookPort = typeof webhookAddr === 'object' && webhookAddr ? webhookAddr.port : 0;
 
     try {
       const login = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
@@ -2267,7 +2258,7 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       const refreshedStore = fillRes.digest?.stores.find((s) => s.storeId === store.id);
       expect(refreshedStore?.missingProductGaps?.some((g) => g.linkIndex === 18)).toBe(false);
 
-      // 4. Test webhook notify delivers formatted payload to webhook URL
+      // 4. Test webhook notify delivers formatted payload to public HTTPS webhook URL
       const notifyRes = await jsonRequest<{
         ok: boolean;
         platform: string;
@@ -2277,7 +2268,7 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
         token,
         body: JSON.stringify({
           date: today,
-          webhookUrl: `http://127.0.0.1:${webhookPort}/hook`,
+          webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-v1120',
           webhookType: 'feishu',
           adminBaseUrl: 'http://42.194.206.191:3900',
         }),
@@ -2287,7 +2278,6 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
       expect(notifyRes.config.lastNotifyError || '').toBe('');
       expect(receivedWebhookBodies[0]?.msg_type).toBe('interactive');
     } finally {
-      webhookServer.close();
       await app.close();
     }
   });
@@ -3188,6 +3178,265 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
         token: superToken,
       });
       expect(await adminClosed).toBe(4003);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('enforces Round-2 security guards: super-admin-only backup & admin-bound packages, tokenVersion revocation, SSRF rejection, and input caps', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-round2-sec-'));
+    cleanupDirs.push(tempRoot);
+    const adminDistDir = resolve(tempRoot, 'admin-dist');
+    const extensionDistDir = resolve(tempRoot, 'ext-dist');
+    mkdirSync(resolve(adminDistDir, 'subdir'), { recursive: true });
+    writeFileSync(resolve(adminDistDir, 'index.html'), '<html><body>ok</body></html>');
+    mkdirSync(extensionDistDir, { recursive: true });
+    writeFileSync(
+      resolve(extensionDistDir, 'manifest.json'),
+      JSON.stringify({ manifest_version: 3, name: 'ext', version: '1.0.0' }),
+    );
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'data'),
+      adminDistDir,
+      extensionDistDir,
+      jwtSecret: 'round2-security-test-secret-123456',
+      adminPassword: 'super-admin-password',
+      dnsLookup: async (host) => {
+        if (host === 'rebind.example.com') {
+          return [{ address: '169.254.169.254', family: 4 }];
+        }
+        return [{ address: '110.242.68.66', family: 4 }];
+      },
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    const wsBase = `ws://127.0.0.1:${port}`;
+
+    try {
+      const superLogin = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'super-admin-password' }),
+      });
+      const superToken = superLogin.token;
+
+      // Create two sub-admins: subA and subB
+      const subA = await jsonRequest<{ ok: boolean; user: { id: string } }>(`${base}/api/admin/users`, {
+        method: 'POST',
+        token: superToken,
+        body: JSON.stringify({
+          username: 'sub_admin_a',
+          password: 'sub-pass-a',
+          displayName: '普通管理员A',
+          role: 'admin',
+        }),
+      });
+      const subB = await jsonRequest<{ ok: boolean; user: { id: string } }>(`${base}/api/admin/users`, {
+        method: 'POST',
+        token: superToken,
+        body: JSON.stringify({
+          username: 'sub_admin_b',
+          password: 'sub-pass-b',
+          displayName: '普通管理员B',
+          role: 'admin',
+        }),
+      });
+      expect(subA.ok && subB.ok).toBe(true);
+
+      const subALogin = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'sub_admin_a', password: 'sub-pass-a' }),
+      });
+      const subAToken = subALogin.token;
+
+      // 1. C-P0-1: Non-super admin blocked (403) on /api/admin/backup/summary & /download
+      const subBackupSummary = await fetch(`${base}/api/admin/backup/summary`, {
+        headers: { Authorization: `Bearer ${subAToken}` },
+      });
+      expect(subBackupSummary.status).toBe(403);
+      const subBackupDownload = await fetch(
+        `${base}/api/admin/backup/download?token=${encodeURIComponent(subAToken)}`,
+      );
+      expect(subBackupDownload.status).toBe(403);
+      const superBackupSummary = await fetch(`${base}/api/admin/backup/summary`, {
+        headers: { Authorization: `Bearer ${superToken}` },
+      });
+      expect(superBackupSummary.status).toBe(200);
+
+      // 2. C-P0-2: Admin-bound extension package hidden and 403 on download/PUT/DELETE for non-super admin
+      const adminPkg = await jsonRequest<{ ok: boolean; package: { id: string } }>(
+        `${base}/api/admin/extension-packages`,
+        {
+          method: 'POST',
+          token: superToken,
+          body: JSON.stringify({ userId: subB.user.id, name: '管理员B插件包' }),
+        },
+      );
+      expect(adminPkg.ok).toBe(true);
+      const pkgId = adminPkg.package.id;
+
+      const subListPkgs = await jsonRequest<{
+        ok: boolean;
+        packages: Array<{ id: string }>;
+      }>(`${base}/api/admin/extension-packages`, { token: subAToken });
+      expect(subListPkgs.ok).toBe(true);
+      expect(subListPkgs.packages.some((p) => p.id === pkgId)).toBe(false);
+
+      const subDownloadPkg = await fetch(
+        `${base}/api/admin/extension-packages/${encodeURIComponent(pkgId)}/download?token=${encodeURIComponent(subAToken)}`,
+      );
+      expect(subDownloadPkg.status).toBe(403);
+
+      const subPutPkg = await fetch(
+        `${base}/api/admin/extension-packages/${encodeURIComponent(pkgId)}`,
+        {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${subAToken}`,
+          },
+          body: JSON.stringify({ enabled: false }),
+        },
+      );
+      expect(subPutPkg.status).toBe(403);
+
+      const subDeletePkg = await fetch(
+        `${base}/api/admin/extension-packages/${encodeURIComponent(pkgId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${subAToken}` },
+        },
+      );
+      expect(subDeletePkg.status).toBe(403);
+
+      // 3. C-P1-6: SSRF private IP / loopback / http / DNS-to-private webhook rejected with 400
+      for (const badUrl of [
+        'http://open.feishu.cn/open-apis/bot/v2/hook/abc',
+        'https://127.0.0.1/hook',
+        'https://localhost/hook',
+        'https://10.0.0.1/hook',
+        'https://169.254.169.254/latest/meta-data/',
+        'https://192.168.1.5/hook',
+        'https://[::1]/hook',
+        'https://printer.local/hook',
+        'https://rebind.example.com/hook',
+      ]) {
+        const cfgResp = await fetch(`${base}/api/admin/daily-digests/config`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${superToken}`,
+          },
+          body: JSON.stringify({ notifyWebhookUrl: badUrl }),
+        });
+        expect(cfgResp.status, `config should reject ${badUrl}`).toBe(400);
+
+        const testResp = await fetch(`${base}/api/admin/daily-digests/test-notify`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${superToken}`,
+          },
+          body: JSON.stringify({ webhookUrl: badUrl, webhookType: 'feishu' }),
+        });
+        expect(testResp.status, `test-notify should reject ${badUrl}`).toBe(400);
+      }
+
+      // 4. C-P1-7: Role downgrade & password reset invalidate old JWT (401) and disconnect WS (4003)
+      const subBLogin = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'sub_admin_b', password: 'sub-pass-b' }),
+      });
+      const subBWs = new WebSocket(
+        `${wsBase}/ws/admin?token=${encodeURIComponent(subBLogin.token)}`,
+      );
+      await new Promise<void>((res, rej) => {
+        subBWs.once('open', () => res());
+        subBWs.once('error', rej);
+      });
+      const subBClosedOnRole = new Promise<number>((res) => {
+        subBWs.once('close', (code) => res(code));
+      });
+      await jsonRequest(`${base}/api/admin/users/${encodeURIComponent(subB.user.id)}`, {
+        method: 'PUT',
+        token: superToken,
+        body: JSON.stringify({ role: 'operator' }),
+      });
+      expect(await subBClosedOnRole).toBe(4003);
+      const staleRoleResp = await fetch(`${base}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${subBLogin.token}` },
+      });
+      expect(staleRoleResp.status).toBe(401);
+
+      // Re-login as operator, connect WS, then reset password -> disconnects WS (4003) & invalidates token (401)
+      const subBOpLogin = await jsonRequest<{ ok: boolean; token: string }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'sub_admin_b', password: 'sub-pass-b' }),
+        },
+      );
+      const opWs = new WebSocket(
+        `${wsBase}/ws/cloud?clientType=extension&token=${encodeURIComponent(subBOpLogin.token)}`,
+      );
+      await new Promise<void>((res, rej) => {
+        opWs.once('open', () => res());
+        opWs.once('error', rej);
+      });
+      const opClosedOnPwd = new Promise<number>((res) => {
+        opWs.once('close', (code) => res(code));
+      });
+      await jsonRequest(`${base}/api/admin/users/${encodeURIComponent(subB.user.id)}`, {
+        method: 'PUT',
+        token: superToken,
+        body: JSON.stringify({ password: 'new-reset-pass-123' }),
+      });
+      expect(await opClosedOnPwd).toBe(4003);
+      const stalePwdResp = await fetch(`${base}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${subBOpLogin.token}` },
+      });
+      expect(stalePwdResp.status).toBe(401);
+
+      // 5. C-P2-1 / C-P2-2: Directory static request falls back to index.html (not 500), malformed JSON -> 400
+      const dirStaticResp = await fetch(`${base}/subdir`);
+      expect(dirStaticResp.status).toBe(200);
+      expect(await dirStaticResp.text()).toContain('ok');
+
+      const badJsonResp = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{invalid-json',
+      });
+      expect(badJsonResp.status).toBe(400);
+
+      // 6. C-P1-8: POST /api/client/events caps batch to 500 and truncates oversized textPreview
+      const hugeEvents = Array.from({ length: 520 }, (_, i) => ({
+        id: `cap_ev_${i}`,
+        sessionId: 'sess_cap',
+        date: formatDateKey(),
+        timestamp: Date.now() - i * 1000,
+        roomId: 'r_cap',
+        roomTitle: 'R'.repeat(700),
+        roleMode: 'admin',
+        actionType: 'reply_fill',
+        textPreview: 'X'.repeat(800),
+      }));
+      const evResp = await jsonRequest<{ ok: boolean; acceptedCount: number }>(
+        `${base}/api/client/events`,
+        {
+          method: 'POST',
+          token: superToken,
+          body: JSON.stringify({ events: hugeEvents }),
+        },
+      );
+      expect(evResp.ok).toBe(true);
+      expect(evResp.acceptedCount).toBe(500);
+      const storedEvents = app.store.queryEvents({ date: formatDateKey() });
+      const sample = storedEvents.find((e) => e.id === 'cap_ev_0');
+      expect(sample?.textPreview?.length).toBe(500);
+      expect(sample?.roomTitle?.length).toBe(500);
     } finally {
       await app.close();
     }

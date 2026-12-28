@@ -106,23 +106,39 @@ function computeIdleGaps(
     return { maxIdleGapMinutes: 0, slackingAlertCount: 0 };
   }
   const thresholdMs = Math.max(2, slackingIdleMinutes) * 60_000;
-  const startTs = sortedEvents[0].timestamp;
-  const endTs = sortedEvents[sortedEvents.length - 1].timestamp;
+  const SPAN_SPLIT_GAP_MS = 15 * 60_000;
 
-  const activeTs = sortedEvents
-    .filter((e) => isActiveOperatorAction(e.actionType))
-    .map((e) => e.timestamp);
+  const spans: OperatorActionEvent[][] = [];
+  let currentSpan: OperatorActionEvent[] = [sortedEvents[0]];
+  for (let i = 1; i < sortedEvents.length; i += 1) {
+    const gap = sortedEvents[i].timestamp - sortedEvents[i - 1].timestamp;
+    if (gap > SPAN_SPLIT_GAP_MS) {
+      spans.push(currentSpan);
+      currentSpan = [sortedEvents[i]];
+    } else {
+      currentSpan.push(sortedEvents[i]);
+    }
+  }
+  spans.push(currentSpan);
 
-  const boundaries = [startTs, ...activeTs, endTs];
   let maxGapMs = 0;
   let slackingAlertCount = 0;
 
-  for (let i = 1; i < boundaries.length; i += 1) {
-    const gap = boundaries[i] - boundaries[i - 1];
-    // Ignore unrealistically huge gaps across days inside same session ID (> 2h)
-    if (gap > 0 && gap <= 2 * 3600_000) {
-      if (gap > maxGapMs) maxGapMs = gap;
-      if (gap >= thresholdMs) slackingAlertCount += 1;
+  for (const span of spans) {
+    if (span.length <= 1) continue;
+    const startTs = span[0].timestamp;
+    const endTs = span[span.length - 1].timestamp;
+    const activeTs = span
+      .filter((e) => isActiveOperatorAction(e.actionType))
+      .map((e) => e.timestamp);
+
+    const boundaries = [startTs, ...activeTs, endTs];
+    for (let i = 1; i < boundaries.length; i += 1) {
+      const gap = boundaries[i] - boundaries[i - 1];
+      if (gap > 0) {
+        if (gap > maxGapMs) maxGapMs = gap;
+        if (gap >= thresholdMs) slackingAlertCount += 1;
+      }
     }
   }
 

@@ -362,7 +362,12 @@ async function handleClientAudioRoutes(ctx: AudioRoutesContext): Promise<boolean
         sendJson(res, 404, { ok: false, error: '录音会话不存在或已被删除' });
         return true;
       }
-      if (latestSession.status !== 'recording') {
+      const finishedAtTs = latestSession.endedAt ?? latestSession.updatedAt;
+      const withinCompletionGraceWindow =
+        latestSession.status === 'completed' &&
+        typeof finishedAtTs === 'number' &&
+        Date.now() - finishedAtTs <= 30_000;
+      if (latestSession.status !== 'recording' && !withinCompletionGraceWindow) {
         sendJson(res, 409, { ok: false, error: '录音会话已结束，无法追加切片' });
         return true;
       }

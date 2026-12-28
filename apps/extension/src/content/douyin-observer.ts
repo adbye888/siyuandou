@@ -154,6 +154,7 @@ export class DouyinChatObserver {
   private recentDedup = new Map<string, number>();
   private lastUrl = '';
   private lastTitle = '';
+  private roomId = '';
 
   constructor(selectors: SelectorConfig | undefined, callbacks: ObserverCallbacks) {
     this.selectors = { ...DEFAULT_DOUYIN_SELECTORS, ...(selectors || {}) };
@@ -169,13 +170,19 @@ export class DouyinChatObserver {
   start(): void {
     this.lastUrl = location.href;
     this.lastTitle = document.title;
+    this.roomId = this.getRoomMeta().roomId;
     this.attachIfReady(true);
     this.pollTimer = window.setInterval(() => {
       if (location.href !== this.lastUrl) {
         this.lastUrl = location.href;
         this.lastTitle = document.title;
+        const nextMeta = this.getRoomMeta();
+        if (nextMeta.roomId !== this.roomId) {
+          this.roomId = nextMeta.roomId;
+          this.recentDedup.clear();
+        }
         this.detachObserver();
-        this.callbacks.onRoomChange?.(this.getRoomMeta());
+        this.callbacks.onRoomChange?.(nextMeta);
       } else if (document.title && document.title !== this.lastTitle) {
         this.lastTitle = document.title;
         this.callbacks.onRoomChange?.(this.getRoomMeta());
@@ -256,25 +263,33 @@ export class DouyinChatObserver {
 
   private processElement(el: Element, timestamp: number): void {
     if (this.seenElements.has(el)) return;
-    this.seenElements.add(el);
 
     const cls = typeof el.className === 'string' ? el.className : '';
     const isBottomBanner =
       Boolean(this.selectors.bottomMessageClass) && cls.includes(this.selectors.bottomMessageClass);
-    if (isBottomBanner) return;
+    if (isBottomBanner) {
+      this.seenElements.add(el);
+      return;
+    }
 
     const isAnchor = this.detectAnchorMessage(el);
     const parsed = this.extractAuthorAndText(el);
     if (!parsed || !parsed.text) return;
 
-    const dedupKey = `${normalizeText(parsed.author)}::${normalizeText(parsed.text)}`;
+    this.seenElements.add(el);
+
+    const { roomId, roomTitle } = this.getRoomMeta();
+    if (roomId !== this.roomId) {
+      this.roomId = roomId;
+      this.recentDedup.clear();
+    }
+    const dedupKey = `${this.roomId}::${parsed.authorKey || normalizeText(parsed.author)}::${normalizeText(parsed.text)}`;
     const prevTs = this.recentDedup.get(dedupKey);
     if (prevTs !== undefined && Math.abs(timestamp - prevTs) < 25_000) return;
 
     this.recentDedup.set(dedupKey, timestamp);
     if (this.recentDedup.size > 500) this.pruneDedup();
 
-    const { roomId, roomTitle } = this.getRoomMeta();
     const isQuestion = !parsed.isSystem && !isAnchor && detectQuestion(parsed.text);
     const topics = parsed.isSystem ? ['系统动态'] : classifyTopics(parsed.text);
 

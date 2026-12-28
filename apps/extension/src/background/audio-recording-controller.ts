@@ -48,6 +48,7 @@ export interface OffscreenAudioChunkPayload {
   endOffsetSec: number;
   durationSec: number;
   wavBase64: string;
+  explainingProduct?: AudioExplainingProductMeta;
 }
 
 export interface OffscreenAudioLevelPayload {
@@ -238,6 +239,7 @@ export class AudioRecordingController {
               needsReconcile = true;
             } else if (
               loaded.phase === 'recording' &&
+              loaded.captureHost !== 'sidepanel' &&
               typeof this.deps.offscreen.hasDocument === 'function'
             ) {
               const hasDoc = await this.deps.offscreen.hasDocument().catch(() => true);
@@ -1184,7 +1186,7 @@ export class AudioRecordingController {
     await this.ensureHydrated();
     const explainingSnapshot =
       this.state.mode === 'own_review'
-        ? this.state.explainingProduct || this.latestExplainingProduct
+        ? payload.explainingProduct ?? this.state.explainingProduct ?? this.latestExplainingProduct
         : undefined;
     this.enqueueChunkUpload(payload, explainingSnapshot);
     await this.uploadQueue;

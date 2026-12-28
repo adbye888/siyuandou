@@ -278,6 +278,7 @@ export class AssistantDrawer {
     { status: 'pending' | 'prefilling' | 'prefilled' | 'sending' | 'sent' | 'failed'; note?: string }
   > = {};
   private journeyAutoRunning = false;
+  private journeyQueueEpoch = 0;
   private journeyIntervalSec = 15;
   private journeyTimerId: number | null = null;
   private warmupBannerVisible = false;
@@ -358,6 +359,7 @@ export class AssistantDrawer {
   private consoleMetricsExpanded = false;
 
   destroy(): void {
+    this.stopJourneyAutoQueue();
     if (this.timerHandle !== null) {
       window.clearInterval(this.timerHandle);
       this.timerHandle = null;
@@ -415,6 +417,11 @@ export class AssistantDrawer {
 
   showInvalidatedNotice(): void {
     this.invalidatedNotice = true;
+    this.stopJourneyAutoQueue();
+    if (this.timerHandle !== null) {
+      window.clearInterval(this.timerHandle);
+      this.timerHandle = null;
+    }
     this.showToast('扩展已更新或重载，请刷新当前直播间页面恢复连接', true);
   }
 
@@ -545,7 +552,7 @@ export class AssistantDrawer {
   }
 
   private playHighIntentChime(): void {
-    if (!this.highIntentSound) return;
+    if (!this.hostVisible || !this.highIntentSound) return;
     const now = Date.now();
     if (now - this.lastHighIntentChimeAt < 8_000) return;
     this.lastHighIntentChimeAt = now;
@@ -555,6 +562,16 @@ export class AssistantDrawer {
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtor) return;
       const ctx = new AudioCtor();
+      if (ctx.state === 'suspended') {
+        void ctx.close().catch(() => {});
+        return;
+      }
+      let closed = false;
+      const closeCtx = () => {
+        if (closed) return;
+        closed = true;
+        void ctx.close().catch(() => {});
+      };
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = 'sine';
@@ -565,9 +582,10 @@ export class AssistantDrawer {
       gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.24);
       osc.connect(gain);
       gain.connect(ctx.destination);
+      osc.addEventListener('ended', closeCtx, { once: true });
       osc.start();
       osc.stop(ctx.currentTime + 0.25);
-      window.setTimeout(() => void ctx.close().catch(() => {}), 350);
+      window.setTimeout(closeCtx, 500);
     } catch {
       // autoplay restriction or unsupported AudioContext
     }
@@ -741,8 +759,23 @@ export class AssistantDrawer {
     }
     this.shadow.appendChild(overlay);
 
+    if (!this.hostVisible) return;
     try {
-      const audioCtx = new AudioContext();
+      const AudioCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtor) return;
+      const audioCtx = new AudioCtor();
+      if (audioCtx.state === 'suspended') {
+        void audioCtx.close().catch(() => {});
+        return;
+      }
+      let closed = false;
+      const closeCtx = () => {
+        if (closed) return;
+        closed = true;
+        void audioCtx.close().catch(() => {});
+      };
       const oscillator = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
       oscillator.type = 'sine';
@@ -751,9 +784,10 @@ export class AssistantDrawer {
       gain.gain.exponentialRampToValueAtTime(0.08, audioCtx.currentTime + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.35);
       oscillator.connect(gain).connect(audioCtx.destination);
+      oscillator.addEventListener('ended', closeCtx, { once: true });
       oscillator.start();
       oscillator.stop(audioCtx.currentTime + 0.36);
-      oscillator.addEventListener('ended', () => void audioCtx.close());
+      window.setTimeout(closeCtx, 600);
     } catch {
       // Browser may block audio until the user interacts with the page.
     }
@@ -1566,6 +1600,7 @@ export class AssistantDrawer {
 
   private stopJourneyAutoQueue(): void {
     this.journeyAutoRunning = false;
+    this.journeyQueueEpoch += 1;
     if (this.journeyTimerId !== null) {
       window.clearTimeout(this.journeyTimerId);
       this.journeyTimerId = null;
@@ -1576,17 +1611,22 @@ export class AssistantDrawer {
     idx: number,
     allowAutoSend: boolean,
   ): Promise<boolean> {
+    if (this.invalidatedNotice) return false;
     const step = this.journeySteps[idx];
     if (!step) return false;
     const text = step.item.text.trim();
     if (!text) return false;
 
+    const queueEpoch = this.journeyQueueEpoch;
     this.journeyStatuses[idx] = { status: 'prefilling' };
     this.renderPage();
 
     const fillRes = await this.callbacks.onFill(text, undefined, 'warmup', true, {
       autoSend: false,
     });
+    if (this.invalidatedNotice || this.journeyQueueEpoch !== queueEpoch) {
+      return false;
+    }
     const prefillOk =
       Boolean(fillRes.ok) &&
       fillRes.method !== 'clipboard-fallback' &&
@@ -1620,6 +1660,9 @@ export class AssistantDrawer {
     }
 
     await new Promise((resolve) => window.setTimeout(resolve, 260));
+    if (this.invalidatedNotice || this.journeyQueueEpoch !== queueEpoch) {
+      return false;
+    }
     this.journeyStatuses[idx] = { status: 'sending' };
     this.renderPage();
 

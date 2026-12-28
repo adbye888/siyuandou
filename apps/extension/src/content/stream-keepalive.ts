@@ -23,7 +23,10 @@ export interface StreamKeepaliveCallbacks {
 
 const RELOAD_STORAGE_KEY = '__douyin_assistant_last_reload_at';
 const EXCLUDED_HOST_SELECTOR = '#douyin-assistant-root, #douyin-live-assistant-host';
+const IGNORED_CONTROL_MUTATION_SELECTOR =
+  '#input-comment-block-id, [class*="commentList"], [class*="goodsList"]';
 const PROMPT_RECOVERY_COOLDOWN_MS = 12_000;
+const ERROR_RECOVERY_COOLDOWN_MS = 15_000;
 
 function describeElementSelector(el: Element): string {
   const tag = el.tagName.toLowerCase();
@@ -58,6 +61,8 @@ export class DouyinStreamKeepalive {
   private hadActiveCommentsBeforePause = false;
   private lastSampleAt = 0;
   private lastPromptRecoverAt = 0;
+  private lastErrorRecoverAt = 0;
+  private stopped = false;
   private pulseInProgress = false;
   private recovering = false;
   private recordingPauseSuppress = false;
@@ -67,7 +72,7 @@ export class DouyinStreamKeepalive {
   private pausedStateBeforeError: 'playing' | 'paused' | 'stalled' | 'unknown' = 'unknown';
 
   private readonly onVisibilityChange = () => {
-    if (!document.hidden && this.config.enabled) {
+    if (!this.stopped && !document.hidden && this.config.enabled) {
       void this.tick();
     }
   };
@@ -100,6 +105,17 @@ export class DouyinStreamKeepalive {
   };
 
   private readonly onVideoError = () => {
+    if (
+      this.stopped ||
+      this.recovering ||
+      this.pulseInProgress ||
+      this.recordingPauseSuppress
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastErrorRecoverAt < ERROR_RECOVERY_COOLDOWN_MS) return;
+    this.lastErrorRecoverAt = now;
     this.pausedStateBeforeError = 'stalled';
     const pausedSec = this.getPausedDurationSec();
     this.recordSample('video-error', pausedSec, '播放器异常(error/stalled)', 'player-error');
@@ -146,6 +162,7 @@ export class DouyinStreamKeepalive {
 
   start(): void {
     if (this.timer !== null) return;
+    this.stopped = false;
     if (this.pageMode !== 'live_control') {
       this.attachVideoIfNeeded();
     }
@@ -154,12 +171,30 @@ export class DouyinStreamKeepalive {
       window.addEventListener('pointerdown', this.onUserActivity, { passive: true, capture: true });
       window.addEventListener('keydown', this.onUserActivity, { passive: true, capture: true });
       if (typeof MutationObserver === 'function' && document.body) {
-        this.mutationObserver = new MutationObserver(() => {
-          if (!this.config.enabled || this.recovering || this.mutationScanTimer !== null) return;
+        this.mutationObserver = new MutationObserver((mutations) => {
+          if (
+            this.stopped ||
+            !this.config.enabled ||
+            this.recovering ||
+            this.mutationScanTimer !== null
+          ) {
+            return;
+          }
+          const hasRelevantMutation = mutations.some((m) => {
+            const target = m.target instanceof Element ? m.target : m.target.parentElement;
+            if (!target) return false;
+            return (
+              !target.closest(EXCLUDED_HOST_SELECTOR) &&
+              !target.closest(IGNORED_CONTROL_MUTATION_SELECTOR)
+            );
+          });
+          if (!hasRelevantMutation) return;
           this.mutationScanTimer = window.setTimeout(() => {
             this.mutationScanTimer = null;
-            if (this.config.enabled && !this.recovering && this.findBottomLeftPrompt()) {
-              void this.tick();
+            if (this.stopped || !this.config.enabled || this.recovering) return;
+            const prompt = this.findBottomLeftPrompt();
+            if (prompt) {
+              void this.handleConsolePrompt(prompt);
             }
           }, 350);
         });
@@ -167,8 +202,11 @@ export class DouyinStreamKeepalive {
       }
     }
     this.emitStatus();
-    if (this.pageMode === 'live_control' && this.config.enabled && this.findBottomLeftPrompt()) {
-      void this.tick();
+    if (this.pageMode === 'live_control' && this.config.enabled) {
+      const initialPrompt = this.findBottomLeftPrompt();
+      if (initialPrompt) {
+        void this.handleConsolePrompt(initialPrompt);
+      }
     }
     this.timer = window.setInterval(() => {
       void this.tick();
@@ -176,6 +214,7 @@ export class DouyinStreamKeepalive {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer !== null) {
       window.clearInterval(this.timer);
       this.timer = null;
@@ -424,6 +463,14 @@ export class DouyinStreamKeepalive {
     const pushCandidate = (node: HTMLElement, forceInsidePauseCard = false) => {
       if (seenNodes.has(node)) return;
       seenNodes.add(node);
+      if (node.children.length > 4) return;
+      const rawText = normalizePromptText(node.textContent || '');
+      const ariaText = normalizePromptText(
+        node.getAttribute('aria-label') || node.getAttribute('title') || '',
+      );
+      const hasValidShortText = rawText.length >= 2 && rawText.length <= 40;
+      const hasValidShortAria = ariaText.length >= 2 && ariaText.length <= 40;
+      if (!hasValidShortText && !hasValidShortAria) return;
       if (this.isExcludedElement(node)) return;
       const rect = this.isVisibleElement(node);
       if (!rect) return;
@@ -610,40 +657,52 @@ export class DouyinStreamKeepalive {
     this.lastActionAt = this.lastConsoleKeepaliveAt;
   }
 
+  private async handleConsolePrompt(prompt: {
+    element: HTMLElement;
+    text: string;
+    selector: string;
+  }): Promise<boolean> {
+    if (this.stopped) return false;
+    const sinceCommentSec = Math.max(0, Math.round((Date.now() - this.lastCommentAt) / 1000));
+    this.lastPromptText = prompt.text;
+    if (this.config.measureOnlyMode) {
+      this.recordSample(
+        'console-idle-modal',
+        sinceCommentSec,
+        `仅测算模式：捕获中控台保护弹窗「${prompt.text}」未点击`,
+        prompt.text,
+        prompt.selector,
+        false,
+      );
+      this.lastAction = `测算捕获中控台弹窗「${prompt.text}」`;
+      this.lastActionAt = Date.now();
+      this.emitStatus();
+      return true;
+    }
+
+    if (
+      this.config.autoClickBottomLeftPrompt &&
+      !this.recovering &&
+      Date.now() - this.lastPromptRecoverAt >= PROMPT_RECOVERY_COOLDOWN_MS
+    ) {
+      await this.recoverFromPrompt(prompt, sinceCommentSec);
+      return true;
+    }
+    return false;
+  }
+
   private async tick(): Promise<void> {
+    if (this.stopped) return;
     if (this.pageMode === 'live_control') {
       if (!this.config.enabled) {
         this.emitStatus();
         return;
       }
 
-      const sinceCommentSec = Math.max(0, Math.round((Date.now() - this.lastCommentAt) / 1000));
       const prompt = this.findBottomLeftPrompt();
       if (prompt) {
-        this.lastPromptText = prompt.text;
-        if (this.config.measureOnlyMode) {
-          this.recordSample(
-            'console-idle-modal',
-            sinceCommentSec,
-            `仅测算模式：捕获中控台保护弹窗「${prompt.text}」未点击`,
-            prompt.text,
-            prompt.selector,
-            false,
-          );
-          this.lastAction = `测算捕获中控台弹窗「${prompt.text}」`;
-          this.lastActionAt = Date.now();
-          this.emitStatus();
-          return;
-        }
-
-        if (
-          this.config.autoClickBottomLeftPrompt &&
-          !this.recovering &&
-          Date.now() - this.lastPromptRecoverAt >= PROMPT_RECOVERY_COOLDOWN_MS
-        ) {
-          await this.recoverFromPrompt(prompt, sinceCommentSec);
-          return;
-        }
+        const handled = await this.handleConsolePrompt(prompt);
+        if (handled || this.stopped) return;
       }
 
       if (this.config.periodicPulseEnabled && !this.config.measureOnlyMode && !this.recovering) {
@@ -742,6 +801,7 @@ export class DouyinStreamKeepalive {
     prompt: { element: HTMLElement; text: string; selector: string },
     pausedSec: number,
   ): Promise<void> {
+    if (this.stopped || this.recovering) return;
     const isConsole = this.pageMode === 'live_control';
     this.recovering = true;
     this.lastPromptRecoverAt = Date.now();
@@ -754,6 +814,7 @@ export class DouyinStreamKeepalive {
       this.emitStatus();
 
       await new Promise((r) => setTimeout(r, isConsole ? 1500 : 1800));
+      if (this.stopped) return;
       let video = isConsole ? null : this.attachVideoIfNeeded();
       let promptStillVisible = Boolean(this.findBottomLeftPrompt());
       let recovered = isConsole ? !promptStillVisible : !promptStillVisible && (!video || !video.paused);
@@ -770,11 +831,13 @@ export class DouyinStreamKeepalive {
         this.lastActionAt = Date.now();
         this.emitStatus();
         await new Promise((r) => setTimeout(r, isConsole ? 2200 : 2500));
+        if (this.stopped) return;
         video = isConsole ? null : this.attachVideoIfNeeded();
         promptStillVisible = Boolean(this.findBottomLeftPrompt());
         recovered = isConsole ? !promptStillVisible : !promptStillVisible && (!video || !video.paused);
       }
 
+      if (this.stopped) return;
       if (!recovered && this.config.allowPageReloadFallback) {
         const prevReload = Number(sessionStorage.getItem(RELOAD_STORAGE_KEY) || '0');
         if (Date.now() - prevReload >= 180_000) {
@@ -818,6 +881,7 @@ export class DouyinStreamKeepalive {
   }
 
   async triggerRecoverNow(): Promise<void> {
+    if (this.stopped) return;
     const pausedSec =
       this.pageMode === 'live_control'
         ? Math.max(0, Math.round((Date.now() - this.lastCommentAt) / 1000))
@@ -848,6 +912,7 @@ export class DouyinStreamKeepalive {
   }
 
   async triggerPulseNow(): Promise<void> {
+    if (this.stopped) return;
     if (this.pageMode === 'live_control') {
       const prompt = this.findBottomLeftPrompt();
       if (prompt) {
@@ -873,7 +938,7 @@ export class DouyinStreamKeepalive {
   }
 
   private async runKeepalivePulse(shouldRepauseAfter: boolean, manual = false): Promise<void> {
-    if (this.recordingPauseSuppress) return;
+    if (this.stopped || this.recordingPauseSuppress) return;
     const video = this.attachVideoIfNeeded();
     if (!video || this.pulseInProgress) return;
     this.pulseInProgress = true;
@@ -894,7 +959,9 @@ export class DouyinStreamKeepalive {
       } catch {
         // Fallback click on xgplayer play button
       }
+      if (this.stopped) return;
       await new Promise((r) => setTimeout(r, 350));
+      if (this.stopped) return;
       if (video.paused) {
         const playBtn = document.querySelector('.xgplayer-play, [class*="xgplayer-play"]');
         if (playBtn instanceof HTMLElement && !this.isExcludedElement(playBtn)) {
@@ -903,10 +970,12 @@ export class DouyinStreamKeepalive {
       }
 
       await new Promise((r) => setTimeout(r, playSec * 1000));
+      if (this.stopped) return;
 
       if (shouldRepauseAfter && !this.recordingPauseSuppress) {
         video.pause();
         await new Promise((r) => setTimeout(r, 200));
+        if (this.stopped) return;
         if (!video.paused) {
           const pauseBtn = document.querySelector('.xgplayer-pause, [class*="xgplayer-pause"]');
           if (pauseBtn instanceof HTMLElement && !this.isExcludedElement(pauseBtn)) {
@@ -921,6 +990,7 @@ export class DouyinStreamKeepalive {
       }
 
       await new Promise((r) => setTimeout(r, 150));
+      if (this.stopped) return;
       video.muted = prevMuted;
 
       const msg = shouldRepauseAfter
@@ -939,6 +1009,7 @@ export class DouyinStreamKeepalive {
   }
 
   private emitStatus(): void {
+    if (this.stopped) return;
     const video = this.pageMode === 'live_control' ? null : this.attachedVideo;
     const pausedDurationSec = this.pageMode === 'live_control' ? 0 : this.getPausedDurationSec();
     const intervalSec = Math.max(1, Math.min(10, this.config.pulseIntervalMinutes || 4)) * 60;

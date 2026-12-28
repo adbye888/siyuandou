@@ -1,6 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { lookup } from 'node:dns/promises';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { dirname, extname, resolve } from 'node:path';
+import { isIP } from 'node:net';
+import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
@@ -158,6 +160,88 @@ function extractBearerToken(req: IncomingMessage, urlToken?: string | null): str
   return (urlToken || '').trim();
 }
 
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 127) return true; // 127.0.0.0/8
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a >= 224) return true; // multicast / reserved / broadcast
+  return false;
+}
+
+function parseIpv6Groups(ip: string): number[] | null {
+  const clean = ip.split('%')[0].trim().toLowerCase();
+  let normalized = clean;
+  const lastColon = normalized.lastIndexOf(':');
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
+    const v4Part = normalized.slice(lastColon + 1);
+    const octets = v4Part.split('.').map((p) => Number(p));
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const full = [...left, ...Array.from({ length: missing }, () => '0'), ...right];
+  if (full.length !== 8) return null;
+  const nums: number[] = [];
+  for (const part of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    nums.push(parseInt(part, 16));
+  }
+  return nums;
+}
+
+function isPrivateOrReservedIp(rawIp: string): boolean {
+  const clean = rawIp.replace(/^\[|\]$/g, '').split('%')[0].trim().toLowerCase();
+  const ver = isIP(clean);
+  if (ver === 4) return isPrivateOrReservedIpv4(clean);
+  if (ver === 6) {
+    const groups = parseIpv6Groups(clean);
+    if (!groups) return true;
+    const isZero = groups.every((g) => g === 0);
+    if (isZero) return true; // ::
+    const isLoopback = groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
+    if (isLoopback) return true; // ::1
+    const isV4Mapped =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0xffff;
+    if (isV4Mapped) {
+      const v4 = `${(groups[6] >> 8) & 0xff}.${groups[6] & 0xff}.${(groups[7] >> 8) & 0xff}.${groups[7] & 0xff}`;
+      return isPrivateOrReservedIpv4(v4);
+    }
+    if ((groups[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((groups[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    return false;
+  }
+  return true;
+}
+
+function clipEventText(value: unknown, maxLen = 500): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  return value.length > maxLen ? value.slice(0, maxLen) : value;
+}
+
 export interface CloudServerOptions {
   host?: string;
   port?: number;
@@ -173,6 +257,8 @@ export interface CloudServerOptions {
   asrExecutor?: AsrExecutorFn;
   audioChatExecutor?: typeof executeCloudChatCompletion;
   buyerJourneyChatExecutor?: typeof executeCloudChatCompletion;
+  webhookFetcher?: (url: string, init: RequestInit) => Promise<Response>;
+  dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 }
 
 interface ConnectedOperatorClient {
@@ -442,6 +528,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
   const pendingInspectRequests = new Map<
     string,
     {
+      targetUserId: string;
       resolve: (res: OperatorInspectResult) => void;
       reject: (err: Error) => void;
       timer: ReturnType<typeof setTimeout>;
@@ -610,6 +697,56 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     return pushedSockets;
   };
 
+  const validatePublicWebhookUrl = async (
+    rawUrl: string,
+  ): Promise<{ ok: true; url: string } | { ok: false; error: string }> => {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) {
+      return { ok: false, error: '请填写以 https:// 开头的公网飞书 / 企业微信 / 钉钉机器人 Webhook 地址' };
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { ok: false, error: 'Webhook 地址格式无效，仅允许合法的 https:// 公网地址' };
+    }
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, error: '出于安全限制，Webhook 地址必须使用 https:// 协议' };
+    }
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal')
+    ) {
+      return { ok: false, error: '不允许向本机或内网域名推送 Webhook' };
+    }
+    if (isIP(host) !== 0) {
+      if (isPrivateOrReservedIp(host)) {
+        return { ok: false, error: '不允许向私网、回环或保留 IP 地址推送 Webhook' };
+      }
+      return { ok: true, url: parsed.toString() };
+    }
+    try {
+      const resolved = options.dnsLookup
+        ? await options.dnsLookup(host)
+        : await lookup(host, { all: true });
+      if (!Array.isArray(resolved) || resolved.length === 0) {
+        return { ok: false, error: 'Webhook 域名解析失败，未返回有效 IP 地址' };
+      }
+      for (const entry of resolved) {
+        if (!entry?.address || isPrivateOrReservedIp(entry.address)) {
+          return { ok: false, error: 'Webhook 域名解析到内网或保留 IP，已拦截（SSRF 防护）' };
+        }
+      }
+    } catch {
+      return { ok: false, error: 'Webhook 域名 DNS 解析失败，请确认公网域名可访问' };
+    }
+    return { ok: true, url: parsed.toString() };
+  };
+
   const sendDailyDigestWebhook = async (
     report: DailyDigestReport,
     config: DailyDigestConfig,
@@ -618,25 +755,30 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     ok: boolean;
     platform: DailyDigestWebhookType;
     status: number;
+    validationError?: boolean;
     error?: string;
   }> => {
-    const url = String(config.notifyWebhookUrl || '').trim();
-    if (!/^https?:\/\/\S+$/i.test(url)) {
+    const checked = await validatePublicWebhookUrl(config.notifyWebhookUrl || '');
+    if (!checked.ok) {
       return {
         ok: false,
         platform: config.notifyWebhookType || 'auto',
-        status: 0,
-        error: '请填写以 http:// 或 https:// 开头的飞书 / 企业微信 / 钉钉机器人 Webhook 地址',
+        status: 400,
+        validationError: true,
+        error: checked.error,
       };
     }
+    const url = checked.url;
     const { platform, body: webhookBody } = buildDailyDigestWebhookPayload(report, config);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
+    const fetcher = options.webhookFetcher || fetch;
     try {
-      const resp = await fetch(url, {
+      const resp = await fetcher(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
         body: JSON.stringify(webhookBody),
+        redirect: 'error',
         signal: controller.signal,
       });
       const rawText = await resp.text().catch(() => '');
@@ -696,6 +838,10 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       sendJson(res, 403, { ok: false, error: '账号已被停用或不存在' });
       return null;
     }
+    if ((user.tokenVersion ?? 0) !== (verified.claims.tv ?? 0)) {
+      sendJson(res, 401, { ok: false, error: '登录凭证已失效，请重新登录' });
+      return null;
+    }
     if (requireAdmin && user.role !== 'admin') {
       sendJson(res, 403, { ok: false, error: '需要管理员权限才能操作' });
       return null;
@@ -707,6 +853,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             username: user.username,
             displayName: user.displayName,
             role: user.role,
+            tv: user.tokenVersion ?? 0,
           },
           store.jwtSecret,
         )
@@ -830,6 +977,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             username: pub.username,
             displayName: pub.displayName,
             role: pub.role,
+            tv: user.tokenVersion ?? 0,
           },
           store.jwtSecret,
         );
@@ -871,6 +1019,22 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           password: body.newPassword.trim(),
           mustChangePassword: false,
         });
+        if (updated.ok) {
+          disconnectUserSockets(user.id, 'Password changed');
+          const refreshed = store.findUserById(user.id);
+          const freshToken = signToken(
+            {
+              sub: updated.user.id,
+              username: updated.user.username,
+              displayName: updated.user.displayName,
+              role: updated.user.role,
+              tv: refreshed?.tokenVersion ?? 0,
+            },
+            store.jwtSecret,
+          );
+          sendJson(res, 200, { ...updated, token: freshToken });
+          return;
+        }
         sendJson(res, 200, updated);
         return;
       }
@@ -925,6 +1089,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             username: pub.username,
             displayName: pub.displayName,
             role: pub.role,
+            tv: user.tokenVersion ?? 0,
           },
           store.jwtSecret,
         );
@@ -1470,14 +1635,19 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           return;
         }
         const body = await readJsonBody<{ events?: OperatorActionEvent[] }>(req);
-        const rawList = Array.isArray(body.events) ? body.events : [];
-        // Bind server-authenticated operator identity cleanly
+        const rawList = Array.isArray(body.events) ? body.events.slice(0, 500) : [];
+        // Bind server-authenticated operator identity cleanly and bound oversized string fields
         const normalizedEvents: OperatorActionEvent[] = rawList.map((ev) => ({
           ...ev,
           id: ev.id || generateId('kpi'),
           date: ev.date || formatDateKey(ev.timestamp || Date.now()),
           operatorId: user.id,
           operatorName: user.displayName,
+          roomTitle: clipEventText(ev.roomTitle, 500) ?? '',
+          ...(ev.storeName !== undefined ? { storeName: clipEventText(ev.storeName, 500) } : {}),
+          ...(ev.textPreview !== undefined ? { textPreview: clipEventText(ev.textPreview, 500) } : {}),
+          ...(ev.commentText !== undefined ? { commentText: clipEventText(ev.commentText, 500) } : {}),
+          ...(ev.commentAuthor !== undefined ? { commentAuthor: clipEventText(ev.commentAuthor, 500) } : {}),
         }));
         const result = store.appendEvents(normalizedEvents);
         for (const ev of result.accepted) {
@@ -1618,10 +1788,15 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           });
           return;
         }
+        const prevRole = targetUser?.role;
         const updated = store.updateUser(userId, body);
         if (updated.ok) {
+          const passwordReset = Boolean(body.password && body.password.trim().length >= 4);
+          const roleChanged = Boolean(prevRole && updated.user.role !== prevRole);
           if (body.enabled === false || !updated.user.enabled) {
             disconnectUserSockets(userId, 'Account disabled');
+          } else if (roleChanged || passwordReset) {
+            disconnectUserSockets(userId, roleChanged ? 'Role changed' : 'Password reset');
           } else {
             pushUserPermissionsToConnectedUser(updated.user);
           }
@@ -2075,6 +2250,13 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
         const body = await readJsonBody<Partial<DailyDigestConfig>>(req);
+        if (typeof body.notifyWebhookUrl === 'string' && body.notifyWebhookUrl.trim()) {
+          const checked = await validatePublicWebhookUrl(body.notifyWebhookUrl);
+          if (!checked.ok) {
+            sendJson(res, 400, { ok: false, error: checked.error });
+            return;
+          }
+        }
         const config = store.updateDailyDigestConfig(
           body,
           auth.claims.displayName || auth.claims.username,
@@ -2233,7 +2415,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           ...(body.adminBaseUrl !== undefined ? { notifyAdminBaseUrl: body.adminBaseUrl } : {}),
         };
         const sent = await sendDailyDigestWebhook(report, mergedCfg, true);
-        sendJson(res, sent.ok ? 200 : 502, {
+        const statusCode = sent.ok ? 200 : sent.validationError ? 400 : 502;
+        sendJson(res, statusCode, {
           ...sent,
           date: report.date,
           config: store.getDailyDigestConfig(),
@@ -2446,9 +2629,14 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
         const latestExtension = getLatestExtensionInfo();
+        const allPackages = store.listExtensionPackages();
+        const packages =
+          auth.claims.sub === SUPER_ADMIN_ID
+            ? allPackages
+            : allPackages.filter((pkg) => store.findUserById(pkg.userId)?.role !== 'admin');
         sendJson(res, 200, {
           ok: true,
-          packages: store.listExtensionPackages(),
+          packages,
           extensionReady: existsSync(resolve(extensionDistDir, 'manifest.json')),
           extensionDistDir,
           publicServerUrl: publicServerUrl || undefined,
@@ -2513,6 +2701,11 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           sendJson(res, 404, { ok: false, error: '插件包不存在' });
           return;
         }
+        const targetUser = store.findUserById(pkg.userId);
+        if (targetUser?.role === 'admin' && auth.claims.sub !== SUPER_ADMIN_ID) {
+          sendJson(res, 403, { ok: false, error: '仅超级管理员可下载管理员账号绑定的预配置插件包' });
+          return;
+        }
         if (!pkg.enabled) {
           sendJson(res, 410, { ok: false, error: '插件包已停用，请重新生成' });
           return;
@@ -2529,24 +2722,41 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       if (extensionPackageMatch && req.method === 'PUT') {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
+        const pkgId = decodeURIComponent(extensionPackageMatch[1]);
+        const existingPkg = store.findExtensionPackageById(pkgId);
+        if (!existingPkg) {
+          sendJson(res, 404, { ok: false, error: '插件包不存在' });
+          return;
+        }
+        const targetUser = store.findUserById(existingPkg.userId);
+        if (targetUser?.role === 'admin' && auth.claims.sub !== SUPER_ADMIN_ID) {
+          sendJson(res, 403, { ok: false, error: '仅超级管理员可修改管理员账号绑定的预配置插件包' });
+          return;
+        }
         const body = await readJsonBody<{
           enabled?: boolean;
           name?: string;
           expiresAt?: number | null;
         }>(req);
-        const updated = store.updateExtensionPackage(
-          decodeURIComponent(extensionPackageMatch[1]),
-          body,
-        );
+        const updated = store.updateExtensionPackage(pkgId, body);
         sendJson(res, updated.ok ? 200 : 404, updated);
         return;
       }
       if (extensionPackageMatch && req.method === 'DELETE') {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
-        const deleted = store.deleteExtensionPackage(
-          decodeURIComponent(extensionPackageMatch[1]),
-        );
+        const pkgId = decodeURIComponent(extensionPackageMatch[1]);
+        const existingPkg = store.findExtensionPackageById(pkgId);
+        if (!existingPkg) {
+          sendJson(res, 404, { ok: false, error: '插件包不存在' });
+          return;
+        }
+        const targetUser = store.findUserById(existingPkg.userId);
+        if (targetUser?.role === 'admin' && auth.claims.sub !== SUPER_ADMIN_ID) {
+          sendJson(res, 403, { ok: false, error: '仅超级管理员可删除管理员账号绑定的预配置插件包' });
+          return;
+        }
+        const deleted = store.deleteExtensionPackage(pkgId);
         sendJson(res, deleted.ok ? 200 : 404, deleted);
         return;
       }
@@ -2566,6 +2776,10 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       if (pathname === '/api/admin/backup/summary' && req.method === 'GET') {
         const auth = authenticateRequest(req, res, true);
         if (!auth) return;
+        if (auth.claims.sub !== SUPER_ADMIN_ID) {
+          sendJson(res, 403, { ok: false, error: '仅超级管理员可查看或下载全量备份' });
+          return;
+        }
         sendJson(res, 200, {
           ok: true,
           summary: store.getStorageSummary(),
@@ -2577,6 +2791,10 @@ export function createCloudServer(options: CloudServerOptions = {}) {
         const urlToken = reqUrl.searchParams.get('token');
         const auth = authenticateRequest(req, res, true, urlToken);
         if (!auth) return;
+        if (auth.claims.sub !== SUPER_ADMIN_ID) {
+          sendJson(res, 403, { ok: false, error: '仅超级管理员可查看或下载全量备份' });
+          return;
+        }
         const { buffer, filename } = store.buildDataBackupZip();
         res.writeHead(200, {
           'Content-Type': 'application/zip',
@@ -2978,6 +3196,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
               );
             }, 12_000);
             pendingInspectRequests.set(requestId, {
+              targetUserId: targetClient!.userId,
               resolve: resolveInspect,
               reject: rejectInspect,
               timer,
@@ -3070,14 +3289,15 @@ export function createCloudServer(options: CloudServerOptions = {}) {
       // --- Static Cloud Admin Web UI ---
       if (req.method === 'GET' && !pathname.startsWith('/api/') && !pathname.startsWith('/ws/')) {
         const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-        const resolved = resolve(adminDistDir, relPath);
-        if (!resolved.startsWith(resolve(adminDistDir))) {
-          res.writeHead(403);
-          res.end('Forbidden');
+        const baseDir = resolve(adminDistDir);
+        const resolved = resolve(baseDir, relPath);
+        if (resolved !== baseDir && !resolved.startsWith(baseDir + sep)) {
+          sendJson(res, 403, { ok: false, error: 'Forbidden' });
           return;
         }
-        const fileToServe = existsSync(resolved) ? resolved : resolve(adminDistDir, 'index.html');
-        if (!existsSync(fileToServe)) {
+        const isTargetFile = existsSync(resolved) && statSync(resolved).isFile();
+        const fileToServe = isTargetFile ? resolved : resolve(baseDir, 'index.html');
+        if (!existsSync(fileToServe) || !statSync(fileToServe).isFile()) {
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end(
             '<html><body><h3>老板运营管理后台尚未构建</h3><p>请运行 <code>pnpm build:cloud-admin</code> 后刷新页面。</p></body></html>',
@@ -3092,6 +3312,20 @@ export function createCloudServer(options: CloudServerOptions = {}) {
 
       sendJson(res, 404, { ok: false, error: 'Not Found' });
     } catch (err) {
+      if (err instanceof PayloadTooLargeError || (err as { status?: number })?.status === 413) {
+        sendJson(res, 413, {
+          ok: false,
+          error: err instanceof Error ? err.message : '请求体过大',
+        });
+        return;
+      }
+      if (err instanceof SyntaxError || err instanceof URIError) {
+        sendJson(res, 400, {
+          ok: false,
+          error: err instanceof URIError ? '请求路径编码无效' : '请求体不是合法 JSON',
+        });
+        return;
+      }
       sendJson(res, 500, {
         ok: false,
         error: err instanceof Error ? err.message : 'Internal Server Error',
@@ -3182,6 +3416,10 @@ export function createCloudServer(options: CloudServerOptions = {}) {
     const user = store.findUserById(verified.claims.sub);
     if (!user || !user.enabled) {
       socket.close(4003, 'Forbidden');
+      return;
+    }
+    if ((user.tokenVersion ?? 0) !== (verified.claims.tv ?? 0)) {
+      socket.close(4001, 'Token revoked');
       return;
     }
 
@@ -3341,6 +3579,19 @@ export function createCloudServer(options: CloudServerOptions = {}) {
             date: msg.payload.date || formatDateKey(msg.payload.timestamp || Date.now()),
             operatorId: user.id,
             operatorName: user.displayName,
+            roomTitle: clipEventText(msg.payload.roomTitle, 500) ?? '',
+            ...(msg.payload.storeName !== undefined
+              ? { storeName: clipEventText(msg.payload.storeName, 500) }
+              : {}),
+            ...(msg.payload.textPreview !== undefined
+              ? { textPreview: clipEventText(msg.payload.textPreview, 500) }
+              : {}),
+            ...(msg.payload.commentText !== undefined
+              ? { commentText: clipEventText(msg.payload.commentText, 500) }
+              : {}),
+            ...(msg.payload.commentAuthor !== undefined
+              ? { commentAuthor: clipEventText(msg.payload.commentAuthor, 500) }
+              : {}),
           };
           const { accepted } = store.appendEvents([ev]);
           if (accepted.length > 0) {
@@ -3366,7 +3617,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           broadcastOnlineSnapshot();
         } else if (msg.type === 'CLIENT_INSPECT_RESULT') {
           const pending = pendingInspectRequests.get(msg.payload.requestId);
-          if (pending) {
+          if (pending && pending.targetUserId === clientInfo.userId) {
             clearTimeout(pending.timer);
             pendingInspectRequests.delete(msg.payload.requestId);
             pending.resolve(msg.payload);

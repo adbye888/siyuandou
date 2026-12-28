@@ -1742,4 +1742,139 @@ describe('AudioRecordingController', () => {
     expect(state.uploadedChunks).toBe(1);
     expect(state.recentTranscripts[0]?.text).toBe('通用429重试成功');
   });
+
+  it('ensureHydrated() preserves active captureHost: sidepanel recording when offscreen.hasDocument() returns false', async () => {
+    const storageMap = new Map<string, unknown>([
+      [
+        AUDIO_RECORDING_STATE_STORAGE_KEY,
+        {
+          phase: 'recording',
+          captureHost: 'sidepanel',
+          mode: 'own_review',
+          sessionId: 'sidepanel_sess_1',
+          targetTabId: 404,
+          elapsedSec: 75,
+          chunkCount: 2,
+          uploadedChunks: 2,
+          mutedMonitor: false,
+          rmsLevel: 0.15,
+          silenceWarning: false,
+          recentTranscripts: [],
+          updatedAt: 1000,
+        },
+      ],
+    ]);
+    const hasDocumentSpy = vi.fn(async () => false);
+    const setSpy = vi.fn(async (items: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(items)) storageMap.set(k, v);
+    });
+
+    const controller = new AudioRecordingController({
+      sessionStorage: {
+        get: async (keys) => {
+          const list = Array.isArray(keys) ? keys : [keys];
+          const out: Record<string, unknown> = {};
+          for (const k of list) {
+            if (storageMap.has(k)) out[k] = storageMap.get(k);
+          }
+          return out;
+        },
+        set: setSpy,
+      },
+      tabCapture: { getMediaStreamId: vi.fn(async () => 's1') },
+      desktopCapture: { chooseDesktopMedia: vi.fn() },
+      offscreen: {
+        ensureCreated: vi.fn(async () => undefined),
+        hasDocument: hasDocumentSpy,
+        sendCommand: vi.fn(async () => ({ ok: true })) as unknown as AudioRecordingControllerDeps['offscreen']['sendCommand'],
+      },
+      tabs: { queryActive: vi.fn(async () => null) },
+      fetch: vi.fn() as unknown as typeof fetch,
+      getAuth: vi.fn(async () => ({ serverUrl: '', token: '', user: makeUser(true) })),
+      retryDelaysMs: [0, 0],
+    });
+
+    const hydrated = await controller.ensureHydrated();
+    expect(hydrated.phase).toBe('recording');
+    expect(hydrated.captureHost).toBe('sidepanel');
+    expect(hydrated.sessionId).toBe('sidepanel_sess_1');
+    expect(hasDocumentSpy).not.toHaveBeenCalled();
+    expect(setSpy).not.toHaveBeenCalled();
+  });
+
+  it('handleChunkFromOffscreen prefers explicit payload.explainingProduct over mutated state.explainingProduct', async () => {
+    const chunkBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: { id: 'sess_sp_prod', startedAt: 1000 },
+            quotaSummary: {
+              status: 'available',
+              monthKey: '2026-12',
+              totalRemainingSec: 18000,
+              flashRemainingSec: 18000,
+              recFileRemainingSec: 36000,
+              activeAccountCount: 1,
+              maxSessionDurationMin: 180,
+              autoStopSilenceMin: 10,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/chunks')) {
+        chunkBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            chunk: {
+              chunkIndex: 0,
+              transcriptText: '产品A尾段话术',
+              asrAccountName: '主账号',
+              asrEngine: 'flash',
+              status: 'transcribed',
+              createdAt: 2000,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const h = createHarness({ fetchImpl: fetchSpy });
+    const started = await h.controller.start({ mode: 'own_review', captureHost: 'sidepanel' });
+    expect(started.ok).toBe(true);
+
+    // State advances to Product B before Product A's flushed sidepanel chunk arrives
+    await h.controller.notifyExplainingProductChanged({
+      linkIndex: 2,
+      linkNo: '2号链接',
+      title: '商品B',
+    });
+    expect(h.controller.getState().explainingProduct?.title).toBe('商品B');
+
+    await h.controller.handleChunkFromOffscreen({
+      chunkIndex: 0,
+      startOffsetSec: 0,
+      endOffsetSec: 18,
+      durationSec: 18,
+      wavBase64: 'UklGRg==',
+      explainingProduct: {
+        linkIndex: 1,
+        linkNo: '1号链接',
+        title: '商品A',
+      },
+    });
+
+    expect(chunkBodies).toHaveLength(1);
+    expect(chunkBodies[0]?.explainingProduct).toEqual({
+      linkIndex: 1,
+      linkNo: '1号链接',
+      title: '商品A',
+    });
+  });
 });

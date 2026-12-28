@@ -13,6 +13,7 @@ import {
   type UserFeaturePermissions,
 } from '@douyin-assistant/shared';
 import { cloudAdminApi } from '../api';
+import { ConfirmActionModal, type ConfirmActionRequest } from './ConfirmActionModal';
 
 interface UsersViewProps {
   currentUser: CloudUserPublic;
@@ -58,6 +59,8 @@ export function UsersView({
     updatedBy: 'system',
   });
   const [savingPolicy, setSavingPolicy] = useState(false);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmActionRequest | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const [editing, setEditing] = useState<{
     id: string;
@@ -715,14 +718,33 @@ export function UsersView({
                         </button>
                         <button
                           className="btn danger"
-                          onClick={async () => {
-                            const res = await cloudAdminApi.deleteUser(u.id);
-                            if (res.ok) {
-                              await onRefresh();
-                              onNotify(`已删除账号 ${u.displayName}`);
-                            } else {
-                              onNotify(res.error || '删除失败', true);
-                            }
+                          onClick={() => {
+                            setConfirmRequest({
+                              title: `确认删除账号「${u.displayName}」？`,
+                              subtitle: '高风险操作 · 删除后不可恢复',
+                              warning: `即将永久删除登录账号「${u.username}」（${u.displayName}），该账号将立即被强制下线且无法继续登录。`,
+                              details: [
+                                `账号角色：${u.role === 'admin' ? '管理员' : '中控员工'}`,
+                                '该账号的远程独立覆盖配置也会一并清除',
+                                '如仅临时停用，建议优先在「编辑」中取消勾选“启用”',
+                              ],
+                              ackLabel: `我已确认要永久删除账号 ${u.displayName} (${u.username})`,
+                              confirmLabel: '确认删除账号',
+                              onConfirm: async () => {
+                                setConfirmBusy(true);
+                                try {
+                                  const res = await cloudAdminApi.deleteUser(u.id);
+                                  if (res.ok) {
+                                    await onRefresh();
+                                    onNotify(`已删除账号 ${u.displayName}`);
+                                  } else {
+                                    onNotify(res.error || '删除失败', true);
+                                  }
+                                } finally {
+                                  setConfirmBusy(false);
+                                }
+                              },
+                            });
                           }}
                         >
                           删除
@@ -737,6 +759,11 @@ export function UsersView({
         </table>
         </div>
       </div>
+      <ConfirmActionModal
+        request={confirmRequest}
+        busy={confirmBusy}
+        onClose={() => setConfirmRequest(null)}
+      />
     </div>
   );
 }

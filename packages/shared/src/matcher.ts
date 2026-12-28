@@ -141,7 +141,14 @@ export function matchFaqs(text: string, faqs: FaqItem[], limit = 3): FaqMatchRes
 
     const normQ = normalizeText(faq.question);
     const sim = diceSimilarity(normInput, normQ);
-    if (normQ && (normInput.includes(normQ) || normQ.includes(normInput))) {
+    const inputContainsQuestion = Boolean(normQ && normInput.includes(normQ));
+    const questionContainsSubstantialInput = Boolean(
+      normQ &&
+        normInput.length >= 4 &&
+        normInput.length / normQ.length >= 0.35 &&
+        normQ.includes(normInput),
+    );
+    if (inputContainsQuestion || questionContainsSubstantialInput) {
       score += 0.5;
     } else {
       score += sim * 0.65;

@@ -1788,4 +1788,173 @@ describe('ExplainCarouselController & ExplainArbitrator', () => {
     frameSpy.mockRestore();
     collageSpy.mockRestore();
   });
+
+  it('15. AutoExplainController 30s onVisionVerify timeout releases ticking & verifyingVision and discards stale confirm proposal after cancelTask', async () => {
+    const storeMem: Record<string, unknown> = {
+      jjzl_auto_explain_config: {
+        ...DEFAULT_AUTO_EXPLAIN_CONFIG,
+        configVersion: 4,
+        enabled: true,
+        actionMode: 'auto',
+        countdownSeconds: 0,
+        holdSeconds: 15,
+        cooldownSeconds: 2,
+        autoReturnToDefault: true,
+        waitForCameraReturn: false,
+        defaultMainLinkIndex: 1,
+        visionVerifyEnabled: true,
+        sceneChangeWatchEnabled: false,
+        autoCaptureHistoryRefs: false,
+      },
+    };
+    const videoEl = { readyState: 4, videoWidth: 720, videoHeight: 1280, paused: false };
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async () => ({ ...storeMem })),
+          set: vi.fn(async (patch: Record<string, unknown>) => {
+            Object.assign(storeMem, patch);
+          }),
+        },
+      },
+    });
+    vi.stubGlobal('document', {
+      querySelector: (s: string) => (s === 'video' ? videoEl : null),
+      querySelectorAll: () => [],
+    });
+    vi.stubGlobal('window', {
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    });
+
+    const frameSpy = vi.spyOn(liveControlActions, 'captureLiveVideoFrame').mockReturnValue({
+      dataUrl: 'data:image/jpeg;base64,FRAME',
+      width: 480,
+      height: 640,
+      signature: Array.from({ length: 96 }, () => 120),
+    });
+    const collageSpy = vi
+      .spyOn(liveControlActions, 'buildProductReferenceCollage')
+      .mockResolvedValue({ dataUrl: '', includedLinkIndices: [] });
+    const clickSpy = vi
+      .spyOn(liveControlActions, 'clickLiveControlExplainButton')
+      .mockResolvedValue({ ok: true, verified: true, message: 'ok' });
+
+    const arbitrator = new ExplainArbitrator();
+    const pendingVisionResolvers: Array<(v: {
+      ok: boolean;
+      detectedLinkIndex: number | null;
+      confidence: number;
+      topCandidates: Array<{ linkIndex: number; score: number }>;
+      ambiguous: boolean;
+      hasFullProduct: boolean;
+      isOccluded: boolean;
+      summary: string;
+      usedSource: 'vision';
+    }) => void> = [];
+
+    const aiCtrl = new AutoExplainController({
+      getStoreKey: () => 'store_timeout',
+      arbitrator,
+      onSnapshot: () => {},
+      onVisionVerify: () =>
+        new Promise((resolve) => {
+          pendingVisionResolvers.push(resolve);
+        }),
+    });
+    await flushMicrotasks();
+    aiCtrl.setProducts([1, 2, 4].map((i) => makeLiveProduct(i, { isExplaining: i === 1 })));
+
+    // Part A: tryOpenDanmakuTargetConfirm discards stale proposal if task is canceled mid-await
+    aiCtrl.handleComment({
+      id: 'c_cancel_confirm',
+      roomId: 'r1',
+      roomTitle: 'room',
+      author: '买家庚',
+      text: '看一下2号',
+      isAnchor: false,
+      isSystem: false,
+      isQuestion: true,
+      topics: ['看货展示'],
+      timestamp: Date.now(),
+    });
+    await flushMicrotasks();
+    expect(clickSpy).toHaveBeenCalledWith(2, 'pid_2', '商品2号标题');
+
+    // After 3s tick, tryOpenDanmakuTargetConfirm enters onVisionVerify
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flushMicrotasks();
+    expect(pendingVisionResolvers).toHaveLength(1);
+    expect(aiCtrl.getSnapshot().verifyingVision).toBe(true);
+
+    // Operator cancels task while onVisionVerify is still pending
+    aiCtrl.cancelTask();
+    expect(aiCtrl.getSnapshot().task).toBeNull();
+    expect(aiCtrl.getSnapshot().verifyingVision).toBe(false);
+
+    // Late resolution must NOT create a stale proposal or re-flip verifyingVision
+    pendingVisionResolvers.shift()!({
+      ok: true,
+      detectedLinkIndex: 2,
+      confidence: 0.95,
+      topCandidates: [{ linkIndex: 2, score: 0.95 }],
+      ambiguous: false,
+      hasFullProduct: true,
+      isOccluded: false,
+      summary: 'late confirm',
+      usedSource: 'vision',
+    });
+    await flushMicrotasks();
+    expect(aiCtrl.getSnapshot().proposal).toBeNull();
+    expect(aiCtrl.getSnapshot().verifyingVision).toBe(false);
+
+    // Part B: 30s onVisionVerify timeout releases ticking & verifyingVision cleanly
+    await vi.advanceTimersByTimeAsync(3_000);
+    aiCtrl.handleComment({
+      id: 'c_timeout_verify',
+      roomId: 'r1',
+      roomTitle: 'room',
+      author: '买家辛',
+      text: '讲一下4号',
+      isAnchor: false,
+      isSystem: false,
+      isQuestion: true,
+      topics: ['看货展示'],
+      timestamp: Date.now(),
+    });
+    await flushMicrotasks();
+
+    // After 3s tick, tryOpenDanmakuTargetConfirm hangs inside onVisionVerify (never resolves)
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flushMicrotasks();
+    expect(pendingVisionResolvers).toHaveLength(1);
+    expect(aiCtrl.getSnapshot().verifyingVision).toBe(true);
+
+    // Advance 30s -> evaluateFrame 30s timeout resolves, releasing verifyingVision & onTick()'s ticking lock
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushMicrotasks();
+    expect(aiCtrl.getSnapshot().verifyingVision).toBe(false);
+
+    // Subsequent tick must be able to run (proving ticking was released) and enter verifying/return
+    clickSpy.mockClear();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    // Hold already expired during the 30s wait -> next tick enters performReturnToDefault -> triggers a 2nd onVisionVerify
+    expect(pendingVisionResolvers).toHaveLength(2);
+
+    // Advance another 30s -> 2nd verify times out -> falls back to clicking return link 1 and completes task
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushMicrotasks();
+    expect(clickSpy).toHaveBeenCalledWith(1, 'pid_1', '商品1号标题');
+    expect(aiCtrl.getSnapshot().verifyingVision).toBe(false);
+    expect(aiCtrl.getSnapshot().task).toBeNull();
+    expect(arbitrator.isAiOwning()).toBe(false);
+
+    aiCtrl.destroy();
+    arbitrator.destroy();
+    frameSpy.mockRestore();
+    collageSpy.mockRestore();
+  });
 });

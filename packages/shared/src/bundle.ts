@@ -629,10 +629,26 @@ function mergeProvidersPayload(
   let addedCount = 0;
   let updatedCount = 0;
 
+  const incomingPresetCounts = new Map<string, number>();
+  for (const p of incomingProfiles) {
+    if (p.preset) {
+      incomingPresetCounts.set(p.preset, (incomingPresetCounts.get(p.preset) || 0) + 1);
+    }
+  }
+  const canMatchByPreset = (p: LlmProfile, pool: LlmProfile[]): boolean => {
+    if (!p.preset) return false;
+    if ((incomingPresetCounts.get(p.preset) || 0) > 1) return false;
+    return pool.filter((e) => e.preset === p.preset).length === 1;
+  };
+
   let nextProfiles: LlmProfile[];
   if (mode === 'overwrite' && incomingProfiles.length > 0) {
     nextProfiles = incomingProfiles.map((p) => {
-      const localMatch = existingProfiles.find((e) => e.id === p.id || e.preset === p.preset);
+      const localMatch =
+        existingProfiles.find((e) => e.id === p.id) ||
+        (canMatchByPreset(p, existingProfiles)
+          ? existingProfiles.find((e) => e.preset === p.preset)
+          : undefined);
       const keepKey =
         preserveLocalApiKeys && !(p.apiKey || '').trim() && Boolean(localMatch?.apiKey?.trim());
       return {
@@ -645,7 +661,10 @@ function mergeProvidersPayload(
   } else {
     nextProfiles = existingProfiles;
     for (const p of incomingProfiles) {
-      const idx = nextProfiles.findIndex((e) => e.id === p.id || e.preset === p.preset);
+      let idx = nextProfiles.findIndex((e) => e.id === p.id);
+      if (idx === -1 && canMatchByPreset(p, nextProfiles)) {
+        idx = nextProfiles.findIndex((e) => e.preset === p.preset);
+      }
       if (idx !== -1) {
         const local = nextProfiles[idx];
         const keepKey =

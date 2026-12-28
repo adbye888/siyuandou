@@ -74,9 +74,24 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers || {}),
     },
   });
-  const data = (await resp.json()) as T & { ok?: boolean; error?: string };
+  const rawText = await resp.text();
+  let data: T & { ok?: boolean; error?: string };
+  try {
+    data = (rawText ? JSON.parse(rawText) : { ok: resp.ok }) as T & {
+      ok?: boolean;
+      error?: string;
+    };
+  } catch {
+    data = { ok: false, error: `HTTP ${resp.status}` } as T & {
+      ok?: boolean;
+      error?: string;
+    };
+  }
   if (resp.status === 401) {
     setStoredToken('');
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('jjzl-auth-expired'));
+    }
   }
   return data;
 }
@@ -97,7 +112,7 @@ export const cloudAdminApi = {
     ),
 
   changePassword: (oldPassword: string, newPassword: string) =>
-    apiFetch<{ ok: boolean; error?: string }>('/api/auth/change-password', {
+    apiFetch<{ ok: boolean; token?: string; error?: string }>('/api/auth/change-password', {
       method: 'POST',
       body: JSON.stringify({ oldPassword, newPassword }),
     }),

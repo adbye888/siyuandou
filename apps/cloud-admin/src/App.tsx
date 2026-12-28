@@ -385,6 +385,16 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    const handleAuthExpired = () => {
+      setUser(null);
+      setWsConnected(false);
+      setPwdModalOpen(false);
+    };
+    window.addEventListener('jjzl-auth-expired', handleAuthExpired);
+    return () => window.removeEventListener('jjzl-auth-expired', handleAuthExpired);
+  }, []);
+
+  useEffect(() => {
     const token = getStoredToken();
     if (!token) {
       setCheckingAuth(false);
@@ -594,7 +604,7 @@ export function App() {
             <div className="avatar">{user.displayName.slice(0, 1)}</div>
             <div className="sidebar-user-meta">
               <strong>{user.displayName}</strong>
-              <span>超级管理员</span>
+              <span>{user.isSuperAdmin ? '超级管理员' : '管理员'}</span>
             </div>
             <button
               type="button"
@@ -784,6 +794,7 @@ export function App() {
 
           {tab === 'plugins' && (
             <ExtensionCenterView
+              currentUser={user}
               users={users}
               stores={stores}
               onlineOperators={onlineOperators}
@@ -968,6 +979,7 @@ export function App() {
                 onClick={async () => {
                   const res = await cloudAdminApi.changePassword(oldPwd, newPwd);
                   if (res.ok) {
+                    if (res.token) setStoredToken(res.token);
                     setPwdModalOpen(false);
                     setOldPwd('');
                     setNewPwd('');

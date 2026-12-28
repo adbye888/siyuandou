@@ -499,4 +499,63 @@ describe('findDouyinSendButton and auto-send guardrails', () => {
     expect(svgClickEvents).toHaveLength(1);
     expect((svgClickEvents[0] as { type?: string }).type).toBe('click');
   });
+
+  it('resolves fillDouyinChatInput promptly via timer when document.hidden is true without waiting for rAF', async () => {
+    vi.useFakeTimers();
+    try {
+      let editor!: FakeEl;
+      editor = makeEl('div', {
+        attrs: { 'data-slate-editor': 'true', contenteditable: 'true' },
+        onDispatch: (ev) => {
+          const e = ev as { type?: string; clipboardData?: { getData: (k: string) => string } };
+          if (e.type === 'paste' && e.clipboardData) {
+            editor.textContent = e.clipboardData.getData('text/plain');
+          }
+        },
+      });
+      const container = makeEl('div', {
+        className: 'webcast-chatroom___input-container',
+        children: [makeEl('div', { id: 'chatInput', children: [editor] })],
+      });
+      installFakeDom(container, editor);
+      (globalThis.document as unknown as Record<string, unknown>).hidden = true;
+      const neverFiringRaf = vi.fn(() => 999);
+      (globalThis as Record<string, unknown>).requestAnimationFrame = neverFiringRaf;
+
+      let settled = false;
+      const fillPromise = fillDouyinChatInput('后台标签页预填文案', {
+        onlyIfEmpty: true,
+        autoSend: false,
+      }).then((res) => {
+        settled = true;
+        return res;
+      });
+
+      await vi.advanceTimersByTimeAsync(20);
+      expect(settled).toBe(true);
+      const res = await fillPromise;
+      expect(res.ok).toBe(true);
+      expect(res.method).toBe('paste');
+      expect(neverFiringRaf).not.toHaveBeenCalled();
+
+      // Also verify visible-but-occluded tab falls back within 50ms when rAF never fires
+      (globalThis.document as unknown as Record<string, unknown>).hidden = false;
+      editor.textContent = '';
+      let occludedSettled = false;
+      const occludedPromise = fillDouyinChatInput('遮挡窗口预填文案', {
+        onlyIfEmpty: true,
+        autoSend: false,
+      }).then((r) => {
+        occludedSettled = true;
+        return r;
+      });
+      await vi.advanceTimersByTimeAsync(55);
+      expect(occludedSettled).toBe(true);
+      const occludedRes = await occludedPromise;
+      expect(occludedRes.ok).toBe(true);
+      expect(neverFiringRaf).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

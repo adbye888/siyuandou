@@ -579,7 +579,52 @@ async function handleLiveAutoCommand(
       break;
     }
     case 'batch_delete_lucky_bags': {
-      void autoLuckyBagController.batchDelete(cmd.activityIds);
+      const targetController = autoLuckyBagController;
+      void targetController
+        .batchDelete(cmd.activityIds)
+        .then(async () => {
+          if (isStaleStoreContext() || autoLuckyBagController !== targetController) {
+            return;
+          }
+          const snap = targetController.getSnapshot();
+          if (snap.lastPollAt === undefined) {
+            return;
+          }
+          const activeTemplateKeys = new Set(
+            snap.templateGroups
+              .filter((g) => g.remainingCount > 0 || g.runningCount > 0)
+              .map((g) => g.templateKey),
+          );
+          let pruned = false;
+          const updated = await persistLiveAutoRuntimePatch((cur) => {
+            const prevKeys = cur.sessionOverrides.selectedLuckyBagTemplateKeys || [];
+            const nextKeys = prevKeys.filter((key) => activeTemplateKeys.has(key));
+            if (nextKeys.length === prevKeys.length) {
+              return cur;
+            }
+            pruned = true;
+            return {
+              ...cur,
+              sessionOverrides: {
+                ...cur.sessionOverrides,
+                selectedLuckyBagTemplateKeys: nextKeys,
+              },
+            };
+          });
+          if (
+            pruned &&
+            !isStaleStoreContext() &&
+            autoLuckyBagController === targetController
+          ) {
+            const latestCfg = getEffectiveLiveAutomationConfig();
+            targetController.updateConfig(
+              latestCfg.autoLuckyBag,
+              updated.sessionOverrides.selectedLuckyBagTemplateKeys,
+            );
+            emitLiveAutoSnapshot();
+          }
+        })
+        .catch(() => undefined);
       break;
     }
     case 'manual_explain': {

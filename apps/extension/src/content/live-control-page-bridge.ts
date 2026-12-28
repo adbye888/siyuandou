@@ -765,6 +765,20 @@ export function buildLuckyBagCreatePayloadFromRaw(
   return payload;
 }
 
+export const LUCKY_BAG_PAGE_SIZE = 20;
+export const LUCKY_BAG_MAX_PAGES = 25;
+export const LUCKY_BAG_MAX_PENDING = 500;
+export const DRAW_CACHE_MAX_SIZE = 600;
+
+export function isLuckyBagSnapshotTruncatedAtCap(
+  pendingCount: number,
+  lastTotal: number | undefined,
+  pageListLength: number,
+  pageSize: number = LUCKY_BAG_PAGE_SIZE,
+): boolean {
+  return lastTotal !== undefined ? pendingCount < lastTotal : pageListLength >= pageSize;
+}
+
 (() => {
   if (typeof window === 'undefined') return;
   const FLAG = '__jjzlLiveControlPageBridgeInstalled';
@@ -777,9 +791,6 @@ export function buildLuckyBagCreatePayloadFromRaw(
   const ACTION_SNAPSHOT_LUCKY_BAGS = 'SNAPSHOT_LUCKY_BAGS';
   const ACTION_EXEC_LUCKY_BAG = 'EXEC_LUCKY_BAG_ACTION';
   const LUCKY_BAG_PLATFORM_HEADER = 'fxg|live';
-  const LUCKY_BAG_PAGE_SIZE = 20;
-  const LUCKY_BAG_MAX_PAGES = 25;
-  const LUCKY_BAG_MAX_PENDING = 500;
 
   interface BridgeRawItem {
     index?: number | string;
@@ -807,7 +818,6 @@ export function buildLuckyBagCreatePayloadFromRaw(
   const capturedWriteTemplates = new Map<LuckyBagWriteAction, CapturedWriteTemplate>();
   const rawDrawCache = new Map<string, Record<string, unknown>>();
   const drawDetailCache = new Map<string, Record<string, unknown>>();
-  const DRAW_CACHE_MAX_SIZE = 300;
   let suppressCaptureDepth = 0;
 
   function putBoundedDrawCache(
@@ -1061,10 +1071,7 @@ export function buildLuckyBagCreatePayloadFromRaw(
         putBoundedDrawCache(rawDrawCache, normalized.activityId, raw);
         pending.push(normalized);
         if (pending.length >= LUCKY_BAG_MAX_PENDING) {
-          if (
-            (lastTotal !== undefined && pending.length < lastTotal) ||
-            list.length >= LUCKY_BAG_PAGE_SIZE
-          ) {
+          if (isLuckyBagSnapshotTruncatedAtCap(pending.length, lastTotal, list.length)) {
             truncated = true;
           }
           break;
