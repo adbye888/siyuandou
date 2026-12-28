@@ -174,6 +174,8 @@ export interface BridgeRawProductInput {
   pay_order_num?: number;
   stock_num?: number;
   in_prompt?: boolean;
+  elastic_title?: string;
+  has_prompt?: boolean;
   funnel_detail_info?: {
     exposure_ucnt_in_live?: number;
     click_ucnt_in_live?: number;
@@ -221,6 +223,11 @@ export function normalizeLiveControlProductFromRaw(
     Boolean(raw.in_prompt) ||
     Boolean(livingPromotionId && promotionId && livingPromotionId === promotionId) ||
     Boolean(livingPromotionId && productId && livingPromotionId === productId);
+  const sellingPointNote =
+    typeof raw.elastic_title === 'string' && raw.elastic_title.trim()
+      ? raw.elastic_title.trim()
+      : undefined;
+  const hasPrompt = raw.has_prompt !== undefined ? Boolean(raw.has_prompt) : undefined;
 
   return {
     linkIndex,
@@ -241,6 +248,8 @@ export function normalizeLiveControlProductFromRaw(
     payUcnt,
     conversionRatePct,
     isExplaining,
+    hasPrompt,
+    sellingPointNote,
     updatedAt: now,
   };
 }
@@ -923,7 +932,7 @@ export class LiveControlObserver {
     const sig = products
       .map(
         (p) =>
-          `${p.linkIndex}:${p.productId}:${p.minPriceYuan}:${p.payOrderGmvYuan}:${p.payOrderNum}:${p.stockNum ?? ''}:${p.isExplaining ? 1 : 0}`,
+          `${p.linkIndex}:${p.productId}:${p.minPriceYuan}:${p.payOrderGmvYuan}:${p.payOrderNum}:${p.stockNum ?? ''}:${p.isExplaining ? 1 : 0}:${p.hasPrompt ? 1 : 0}:${p.sellingPointNote ?? ''}`,
       )
       .join('|');
 

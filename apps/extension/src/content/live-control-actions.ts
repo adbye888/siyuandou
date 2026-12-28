@@ -65,7 +65,10 @@ function findGoodsSearchInput(): HTMLInputElement | null {
 
 function setReactInputValue(inp: HTMLInputElement, nextValue: string): void {
   const prev = inp.value;
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  const setter =
+    typeof HTMLInputElement !== 'undefined'
+      ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+      : undefined;
   if (setter) {
     setter.call(inp, nextValue);
   } else {
@@ -79,6 +82,39 @@ function setReactInputValue(inp: HTMLInputElement, nextValue: string): void {
   }
   inp.dispatchEvent(new Event('input', { bubbles: true }));
   inp.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function setReactTextareaValue(ta: HTMLTextAreaElement, nextValue: string): boolean {
+  const prev = ta.value;
+  const setter =
+    typeof HTMLTextAreaElement !== 'undefined'
+      ? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+      : undefined;
+  if (setter) {
+    setter.call(ta, nextValue);
+  } else {
+    ta.value = nextValue;
+  }
+  const tracker = (
+    ta as HTMLTextAreaElement & { _valueTracker?: { setValue: (v: string) => void } }
+  )._valueTracker;
+  if (tracker && typeof tracker.setValue === 'function') {
+    tracker.setValue(prev === nextValue ? '' : prev);
+  }
+  try {
+    ta.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertText',
+        data: nextValue,
+      }),
+    );
+  } catch {
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  ta.dispatchEvent(new Event('change', { bubbles: true }));
+  return ta.value === nextValue;
 }
 
 function flashRowOutline(row: HTMLElement, color = '#22c55e'): void {
@@ -98,15 +134,76 @@ function flashRowOutline(row: HTMLElement, color = '#22c55e'): void {
 function getRowExplainState(row: HTMLElement): {
   isExplaining: boolean;
   startBtn: HTMLButtonElement | null;
+  cancelBtn: HTMLButtonElement | null;
 } {
   const btns = [...row.querySelectorAll<HTMLButtonElement>('button')];
-  const cancelBtn = btns.find(
-    (b) => (b.textContent || '').replace(/\s+/g, '').trim() === '取消讲解',
-  );
+  const cancelBtn =
+    btns.find((b) => (b.textContent || '').replace(/\s+/g, '').trim() === '取消讲解') || null;
   const startBtn =
     btns.find((b) => (b.textContent || '').replace(/\s+/g, '').trim() === '讲解') || null;
   const isExplaining = Boolean(cancelBtn) || (row.textContent || '').includes('讲解中');
-  return { isExplaining, startBtn };
+  return { isExplaining, startBtn, cancelBtn };
+}
+
+function isButtonDisabled(el: HTMLElement): boolean {
+  const btn = el as HTMLButtonElement;
+  const cls = typeof el.className === 'string' ? el.className : el.getAttribute('class') || '';
+  return (
+    Boolean(btn.disabled) ||
+    el.getAttribute('aria-disabled') === 'true' ||
+    cls.includes('isDisabled-') ||
+    /\bdisabled\b/i.test(cls)
+  );
+}
+
+async function runWithGoodsRowLookup<T>(
+  matcher: (row: HTMLElement) => boolean,
+  searchKeyword: string | undefined,
+  action: (targetRow: HTMLElement | null, findInDom: () => HTMLElement | null) => Promise<T>,
+): Promise<T> {
+  const findInDom = (): HTMLElement | null => {
+    const rows = [...document.querySelectorAll<HTMLElement>('.rpa_lc__live-goods__goods-item')];
+    return rows.find(matcher) || null;
+  };
+
+  let targetRow = findInDom();
+  const scrollEl = findGoodsScrollContainer();
+  const origScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+  let usedSearch = false;
+  const searchInp = findGoodsSearchInput();
+  const origSearchVal = searchInp?.value || '';
+
+  try {
+    if (!targetRow && scrollEl) {
+      const step = Math.max(260, Math.floor(scrollEl.clientHeight * 0.7));
+      for (let pos = 0; pos <= scrollEl.scrollHeight + step; pos += step) {
+        scrollEl.scrollTop = Math.min(pos, scrollEl.scrollHeight);
+        await sleepMs(160);
+        targetRow = findInDom();
+        if (targetRow) break;
+        if (pos >= scrollEl.scrollHeight) break;
+      }
+    }
+
+    if (!targetRow && searchInp && searchKeyword) {
+      usedSearch = true;
+      setReactInputValue(searchInp, searchKeyword);
+      searchInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await sleepMs(450);
+      targetRow = findInDom();
+    }
+
+    return await action(targetRow, findInDom);
+  } finally {
+    if (usedSearch && searchInp) {
+      setReactInputValue(searchInp, origSearchVal);
+      searchInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await sleepMs(120);
+    }
+    if (scrollEl && !targetRow) {
+      scrollEl.scrollTop = origScrollTop;
+    }
+  }
 }
 
 export interface ClickExplainResult {
@@ -124,111 +221,242 @@ export async function clickLiveControlExplainButton(
   productId?: string,
   title?: string,
 ): Promise<ClickExplainResult> {
-  const findInDom = (): HTMLElement | null => {
-    const rows = [...document.querySelectorAll<HTMLElement>('.rpa_lc__live-goods__goods-item')];
-    return rows.find((r) => rowMatchesTarget(r, linkIndex, productId, title)) || null;
-  };
+  const keyword = (productId || title || '').trim().slice(0, productId ? 30 : 8) || undefined;
+  return runWithGoodsRowLookup(
+    (r) => rowMatchesTarget(r, linkIndex, productId, title),
+    keyword,
+    async (targetRow, findInDom) => {
+      if (!targetRow) {
+        return {
+          ok: false,
+          message: `未在中控台商品列表中找到 ${linkIndex}号${productId ? `（ID:${productId.slice(-6)}）` : ''}`,
+        };
+      }
 
-  let targetRow = findInDom();
-  const scrollEl = findGoodsScrollContainer();
-  const origScrollTop = scrollEl ? scrollEl.scrollTop : 0;
-  let usedSearch = false;
-  const searchInp = findGoodsSearchInput();
-  const origSearchVal = searchInp?.value || '';
+      const { isExplaining, startBtn } = getRowExplainState(targetRow);
+      if (isExplaining) {
+        flashRowOutline(targetRow, '#3b82f6');
+        return {
+          ok: true,
+          alreadyExplaining: true,
+          verified: true,
+          message: `${linkIndex}号 当前已在讲解中，已跳过重复点击`,
+        };
+      }
 
-  try {
-    // 1. Virtual list scroll scan
-    if (!targetRow && scrollEl) {
-      const step = Math.max(260, Math.floor(scrollEl.clientHeight * 0.7));
-      for (let pos = 0; pos <= scrollEl.scrollHeight + step; pos += step) {
-        scrollEl.scrollTop = Math.min(pos, scrollEl.scrollHeight);
+      if (!startBtn) {
+        return {
+          ok: false,
+          message: `已找到 ${linkIndex}号，但未检测到可点击的「讲解」按钮`,
+        };
+      }
+      if (isButtonDisabled(startBtn)) {
+        return {
+          ok: false,
+          message: `${linkIndex}号「讲解」按钮当前为禁用状态`,
+        };
+      }
+
+      try {
+        targetRow.scrollIntoView({ block: 'center', behavior: 'auto' });
+      } catch {
+        targetRow.scrollIntoView();
+      }
+      await sleepMs(80);
+      startBtn.click();
+      flashRowOutline(targetRow, '#22c55e');
+
+      let verified = false;
+      for (let i = 0; i < 10; i += 1) {
         await sleepMs(160);
-        targetRow = findInDom();
-        if (targetRow) break;
-        if (pos >= scrollEl.scrollHeight) break;
+        const refreshedRow = findInDom() || targetRow;
+        if (getRowExplainState(refreshedRow).isExplaining) {
+          verified = true;
+          break;
+        }
       }
-    }
 
-    // 2. Search box fallback (by productId or short title keyword)
-    if (!targetRow && searchInp) {
-      const keyword = (productId || title || '').trim().slice(0, productId ? 30 : 8);
-      if (keyword) {
-        usedSearch = true;
-        setReactInputValue(searchInp, keyword);
-        searchInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-        await sleepMs(450);
-        targetRow = findInDom();
-      }
-    }
-
-    if (!targetRow) {
-      return {
-        ok: false,
-        message: `未在中控台商品列表中找到 ${linkIndex}号${productId ? `（ID:${productId.slice(-6)}）` : ''}`,
-      };
-    }
-
-    const { isExplaining, startBtn } = getRowExplainState(targetRow);
-    if (isExplaining) {
-      flashRowOutline(targetRow, '#3b82f6');
       return {
         ok: true,
-        alreadyExplaining: true,
-        verified: true,
-        message: `${linkIndex}号 当前已在讲解中，已跳过重复点击`,
+        verified,
+        message: verified
+          ? `已成功点击并确认切换至 ${linkIndex}号 讲解`
+          : `已点击 ${linkIndex}号「讲解」按钮（等待中控台状态回写）`,
       };
-    }
+    },
+  );
+}
 
-    if (!startBtn) {
-      return {
-        ok: false,
-        message: `已找到 ${linkIndex}号，但未检测到可点击的「讲解」按钮`,
-      };
-    }
-    if (startBtn.disabled || startBtn.getAttribute('aria-disabled') === 'true') {
-      return {
-        ok: false,
-        message: `${linkIndex}号「讲解」按钮当前为禁用状态`,
-      };
-    }
+/**
+ * 在中控台定位指定商品（或未传目标时定位当前「讲解中」商品），仅点击「取消讲解」并校验状态回落，绝不误点「讲解」。
+ */
+export async function clickLiveControlCancelExplainButton(
+  linkIndex?: number,
+  productId?: string,
+  title?: string,
+): Promise<ClickExplainResult> {
+  const safeIndex = typeof linkIndex === 'number' && linkIndex > 0 ? linkIndex : 0;
+  const hasExplicitTarget = safeIndex > 0 || Boolean(productId) || Boolean(title);
+  const targetLabel = safeIndex > 0
+    ? `${safeIndex}号`
+    : productId
+      ? `ID:${productId.slice(-6)}`
+      : title
+        ? title.slice(0, 10)
+        : '当前讲解商品';
+  const keyword = hasExplicitTarget
+    ? (productId || title || '').trim().slice(0, productId ? 30 : 8) || undefined
+    : undefined;
 
-    try {
-      targetRow.scrollIntoView({ block: 'center', behavior: 'auto' });
-    } catch {
-      targetRow.scrollIntoView();
-    }
-    await sleepMs(80);
-    startBtn.click();
-    flashRowOutline(targetRow, '#22c55e');
-
-    // Poll up to 1.6s to confirm UI flipped to 讲解中 / 取消讲解
-    let verified = false;
-    for (let i = 0; i < 10; i += 1) {
-      await sleepMs(160);
-      const refreshedRow = findInDom() || targetRow;
-      if (getRowExplainState(refreshedRow).isExplaining) {
-        verified = true;
-        break;
+  return runWithGoodsRowLookup(
+    (r) =>
+      hasExplicitTarget
+        ? rowMatchesTarget(r, safeIndex, productId, title)
+        : getRowExplainState(r).isExplaining,
+    keyword,
+    async (targetRow, findInDom) => {
+      if (!targetRow) {
+        if (!hasExplicitTarget) {
+          return {
+            ok: true,
+            verified: true,
+            message: '当前无正在讲解的商品',
+          };
+        }
+        return {
+          ok: false,
+          message: `未在中控台商品列表中找到 ${targetLabel}${productId && safeIndex > 0 ? `（ID:${productId.slice(-6)}）` : ''}`,
+        };
       }
-    }
 
-    return {
-      ok: true,
-      verified,
-      message: verified
-        ? `已成功点击并确认切换至 ${linkIndex}号 讲解`
-        : `已点击 ${linkIndex}号「讲解」按钮（等待中控台状态回写）`,
-    };
-  } finally {
-    if (usedSearch && searchInp) {
-      setReactInputValue(searchInp, origSearchVal);
-      searchInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-      await sleepMs(120);
+      const { isExplaining, cancelBtn } = getRowExplainState(targetRow);
+      if (!isExplaining) {
+        return {
+          ok: true,
+          verified: true,
+          message: `${targetLabel} 当前未在讲解中，已跳过取消点击`,
+        };
+      }
+
+      if (!cancelBtn) {
+        return {
+          ok: false,
+          message: `已找到 ${targetLabel}，但未检测到可点击的「取消讲解」按钮`,
+        };
+      }
+      if (isButtonDisabled(cancelBtn)) {
+        return {
+          ok: false,
+          message: `${targetLabel}「取消讲解」按钮当前为禁用状态`,
+        };
+      }
+
+      try {
+        targetRow.scrollIntoView({ block: 'center', behavior: 'auto' });
+      } catch {
+        targetRow.scrollIntoView();
+      }
+      await sleepMs(80);
+      cancelBtn.click();
+      flashRowOutline(targetRow, '#f59e0b');
+
+      let verified = false;
+      for (let i = 0; i < 10; i += 1) {
+        await sleepMs(160);
+        const refreshedRow = hasExplicitTarget
+          ? findInDom() || targetRow
+          : targetRow.isConnected
+            ? targetRow
+            : findInDom();
+        if (!refreshedRow || !getRowExplainState(refreshedRow).isExplaining) {
+          verified = true;
+          break;
+        }
+      }
+
+      return {
+        ok: true,
+        verified,
+        message: verified
+          ? `已取消 ${targetLabel} 讲解`
+          : `已点击 ${targetLabel}「取消讲解」（等待中控台状态回写）`,
+      };
+    },
+  );
+}
+
+/**
+ * 向中控台左侧「主播提词看板」输入框写入提示语并点击 `.sendButton-dbb74e` 发送，严格排除观众评论框。
+ */
+export async function sendLiveControlAnchorPromptBoard(
+  text: string,
+): Promise<{ ok: boolean; message: string }> {
+  const clean = String(text || '').replace(/\r?\n/g, ' ').trim();
+  if (!clean) {
+    return { ok: false, message: '提词内容为空' };
+  }
+
+  const textareas = [...document.querySelectorAll<HTMLTextAreaElement>('textarea')];
+  const promptTa =
+    textareas.find((ta) => {
+      if (ta.closest('#input-comment-block-id')) return false;
+      const ph = String(ta.placeholder || '');
+      const cls = typeof ta.className === 'string' ? ta.className : ta.getAttribute('class') || '';
+      if (ph.includes('回复观众') || ph.includes('直接发评')) return false;
+      return cls.includes('messageInput') || ph.includes('主播看板');
+    }) || null;
+
+  if (!promptTa) {
+    return { ok: false, message: '未定位到主播提词看板输入框' };
+  }
+
+  let sendBtn: HTMLElement | null = null;
+  let anc: HTMLElement | null = promptTa.parentElement;
+  for (let depth = 0; depth < 4 && anc; depth += 1) {
+    const candidate = anc.querySelector<HTMLElement>(
+      '.sendButton-dbb74e, [class*="sendButton-"]',
+    );
+    if (candidate && !candidate.closest('#input-comment-block-id')) {
+      sendBtn = candidate;
+      break;
     }
-    if (scrollEl && !targetRow) {
-      scrollEl.scrollTop = origScrollTop;
+    anc = anc.parentElement;
+  }
+  if (!sendBtn) {
+    const fallback = document.querySelector<HTMLElement>(
+      '.sendButton-dbb74e, [class*="sendButton-"]',
+    );
+    if (fallback && !fallback.closest('#input-comment-block-id')) {
+      sendBtn = fallback;
     }
   }
+  if (!sendBtn) {
+    return { ok: false, message: '未定位到主播提词看板发送按钮' };
+  }
+
+  const written = setReactTextareaValue(promptTa, clean);
+  if (!written) {
+    return { ok: false, message: '主播提词看板写入失败' };
+  }
+
+  for (let i = 0; i < 5 && isButtonDisabled(sendBtn); i += 1) {
+    await sleepMs(40);
+  }
+  if (isButtonDisabled(sendBtn)) {
+    return { ok: false, message: '主播提词看板发送按钮当前为禁用状态' };
+  }
+
+  sendBtn.click();
+
+  let cleared = String(promptTa.value || '').trim().length === 0;
+  for (let i = 0; i < 8 && !cleared; i += 1) {
+    await sleepMs(100);
+    cleared = String(promptTa.value || '').trim().length === 0;
+  }
+
+  return cleared
+    ? { ok: true, message: '已发送至主播提词看板' }
+    : { ok: false, message: '已点击提词发送按钮，但未确认输入框清空' };
 }
 
 export interface CapturedVideoFrame {

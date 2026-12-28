@@ -24,6 +24,8 @@
     pay_order_num?: number;
     stock_num?: number;
     in_prompt?: boolean;
+    elastic_title?: string;
+    has_prompt?: boolean;
     funnel_detail_info?: {
       exposure_ucnt_in_live?: number;
       click_ucnt_in_live?: number;
@@ -119,6 +121,8 @@
         stock_num:
           raw?.stock_num !== undefined ? Number(raw.stock_num) : undefined,
         in_prompt: Boolean(raw?.in_prompt),
+        elastic_title: typeof raw?.elastic_title === 'string' ? raw.elastic_title : undefined,
+        has_prompt: raw?.has_prompt !== undefined ? Boolean(raw.has_prompt) : undefined,
         funnel_detail_info: raw?.funnel_detail_info
           ? {
               exposure_ucnt_in_live: Number(raw.funnel_detail_info.exposure_ucnt_in_live || 0),

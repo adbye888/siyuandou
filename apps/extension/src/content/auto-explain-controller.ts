@@ -23,12 +23,17 @@ import {
   clickLiveControlExplainButton,
   isLiveVideoReady,
 } from './live-control-actions.js';
+import type {
+  ExplainArbitrator,
+  ExplainArbitratorForceResumeReason,
+} from './explain-arbitrator.js';
 
 const STORAGE_CONFIG_KEY = 'jjzl_auto_explain_config';
 const STORAGE_REFS_KEY = 'jjzl_product_visual_refs';
 
 export interface AutoExplainControllerCallbacks {
   getStoreKey: () => string;
+  arbitrator?: ExplainArbitrator;
   onSnapshot: (snap: AutoExplainUiSnapshot) => void;
   onToast?: (msg: string, err?: boolean) => void;
   onVisionVerify: (payload: {
@@ -67,18 +72,66 @@ export class AutoExplainController {
   private ticking = false;
   private destroyed = false;
   private tickHandle: number | null = null;
+  private unsubscribeArbitratorForceResume: (() => void) | null = null;
 
   constructor(private readonly callbacks: AutoExplainControllerCallbacks) {
+    if (callbacks.arbitrator) {
+      this.unsubscribeArbitratorForceResume = callbacks.arbitrator.onForceResume((reason) => {
+        this.handleArbitratorForceResume(reason);
+      });
+    }
     void this.loadPersisted();
     this.tickHandle = window.setInterval(() => void this.onTick(), 1000);
   }
 
   destroy(): void {
     this.destroyed = true;
+    this.unsubscribeArbitratorForceResume?.();
+    this.unsubscribeArbitratorForceResume = null;
+    this.callbacks.arbitrator?.releaseAiOwnership();
     if (this.tickHandle !== null) {
       window.clearInterval(this.tickHandle);
       this.tickHandle = null;
     }
+  }
+
+  private syncArbitratorOwnership(): void {
+    const arb = this.callbacks.arbitrator;
+    if (!arb) return;
+    const t = this.task;
+    if (!t) {
+      arb.releaseAiOwnership();
+      return;
+    }
+    const isActiveExecution =
+      t.phase === 'holding' ||
+      t.phase === 'verifying' ||
+      t.phase === 'returning' ||
+      (t.phase === 'countdown' && this.config.actionMode !== 'manual_only');
+    if (!isActiveExecution) {
+      arb.releaseAiOwnership();
+      return;
+    }
+    arb.claimAiOwnership({
+      linkIndex: t.targetLinkIndex,
+      reason: `${t.buyerAuthor} 求讲 ${t.targetLinkIndex}号`,
+      waitingCameraReturn: Boolean(t.waitingCameraReturn),
+    });
+  }
+
+  private handleArbitratorForceResume(reason: ExplainArbitratorForceResumeReason): void {
+    if (this.destroyed || !this.task) return;
+    const prevLink = this.task.targetLinkIndex;
+    this.pendingConfirmTargetAt = null;
+    this.task = null;
+    this.addLog(
+      'returned_default',
+      reason === 'cap_expired'
+        ? `等待镜头返回超时（180s），已结束 ${prevLink}号 占用并交回自动讲解轮播`
+        : `已手动恢复自动讲解轮播，已结束 ${prevLink}号 占用`,
+      { linkIndex: prevLink },
+    );
+    this.emitSnapshot();
   }
 
   private async loadPersisted(): Promise<void> {
@@ -213,6 +266,7 @@ export class AutoExplainController {
 
   private emitSnapshot(): void {
     if (this.destroyed) return;
+    this.syncArbitratorOwnership();
     this.callbacks.onSnapshot(this.getSnapshot());
   }
 
@@ -400,6 +454,7 @@ export class AutoExplainController {
       t.targetProductId || prod?.productId,
       t.targetTitle || prod?.title,
     );
+    if (this.destroyed || !this.task) return;
     const now = Date.now();
     if (!res.ok) {
       this.addLog('explain_failed', res.message, { linkIndex: t.targetLinkIndex });
@@ -435,6 +490,7 @@ export class AutoExplainController {
     if (!t) return;
     const prod = this.getProductByLink(linkIndex);
     const res = await clickLiveControlExplainButton(linkIndex, prod?.productId, prod?.title);
+    if (this.destroyed || !this.task) return;
     const now = Date.now();
     if (!res.ok) {
       this.addLog('explain_failed', `跟切 ${linkIndex}号 失败：${res.message}`, { linkIndex });
@@ -479,6 +535,7 @@ export class AutoExplainController {
     // 1. Optional multimodal double-check before blindly switching back
     if (this.config.visionVerifyEnabled && isLiveVideoReady()) {
       const check = await this.runVisionOrLocalCheck(t.returnLinkIndex, t.pendingNextLinks);
+      if (this.destroyed || !this.task) return;
       if (check.ok && !check.ambiguous && check.detectedLinkIndex) {
         const det = check.detectedLinkIndex;
         if (
@@ -513,6 +570,18 @@ export class AutoExplainController {
 
     const fallbackLink = this.config.defaultMainLinkIndex ?? t.returnLinkIndex;
     if (!this.config.autoReturnToDefault || !fallbackLink || fallbackLink === t.targetLinkIndex) {
+      this.task = null;
+      this.emitSnapshot();
+      return;
+    }
+
+    if (this.callbacks.arbitrator?.shouldSuppressAiAutoReturn()) {
+      this.pendingConfirmTargetAt = null;
+      this.addLog(
+        'returned_default',
+        `自动讲解轮播运行中，已跳过切回默认款 ${fallbackLink}号并交回轮播`,
+        { linkIndex: t.targetLinkIndex },
+      );
       this.task = null;
       this.emitSnapshot();
       return;
