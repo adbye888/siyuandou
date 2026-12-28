@@ -50,6 +50,7 @@ import {
   wrapAiRepliesAsBuyerJourney,
   type AssistantStateBundle,
   type AutoAiQueueStatus,
+  type AutoCommentGroup,
   type AutoDraftMode,
   type AutoExplainUiSnapshot,
   type BlockMatchMode,
@@ -68,6 +69,7 @@ import {
   type LiveAggregatedScreenData,
   type LiveAutoCommand,
   type LiveAutoUiSnapshot,
+  type LiveAutomationConfig,
   type LiveAutomationLocalRuntime,
   type LiveConsoleMetricsSnapshot,
   type LiveConsoleProductItem,
@@ -103,6 +105,7 @@ import {
   type LiveConsoleTabKey,
 } from './LiveConsoleTopStrip.js';
 import { LiveDataPanel } from './LiveDataPanel.js';
+import { LiveAutomationPanel } from './LiveAutomationPanel.js';
 import {
   buildStepStatusesFromSent,
   findNextUnsentStepIdx,
@@ -300,6 +303,7 @@ function SidePanelApp() {
   const [localRuntimeLoaded, setLocalRuntimeLoaded] = useState(false);
   const consoleAutoLandedRef = useRef(false);
   const lastConsoleTabRef = useRef<LiveConsoleTabKey>('workspace');
+  const localRuntimeWriteChainRef = useRef<Promise<void>>(Promise.resolve());
   const [autoExplainSnap, setAutoExplainSnap] = useState<AutoExplainUiSnapshot | null>(null);
   const [audioRecState, setAudioRecState] = useState<ExtensionAudioRecordingState>(() =>
     createDefaultRecordingState(),
@@ -1808,13 +1812,25 @@ function SidePanelApp() {
       normalizeLiveAutomationLocalRuntime(null),
     [localAutoRuntimeMap, activeStoreIdKey],
   );
-  const activeDataPanelConfig = useMemo<LiveDataPanelDefaults>(() => {
+  const activeLiveAutomationConfig = useMemo<LiveAutomationConfig>(() => {
     const activeStore = (state.stores || []).find((s) => s.id === state.activeStoreId);
-    const cfg = normalizeLiveAutomationConfig(
+    return normalizeLiveAutomationConfig(
       state.liveAutomationConfig || activeStore?.liveAutomationConfig,
     );
-    return cfg.dataPanel;
   }, [state.liveAutomationConfig, state.stores, state.activeStoreId]);
+
+  const activeDataPanelConfig = activeLiveAutomationConfig.dataPanel;
+
+  useEffect(() => {
+    if (!isConsoleMode || page !== 'automation') return;
+    void sendMessage<{ ok?: boolean; snapshot?: LiveAutoUiSnapshot | null }>(
+      'GET_LIVE_AUTO_SNAPSHOT',
+    )
+      .then((res) => {
+        if (res?.ok && res.snapshot) setLiveAutoSnap(res.snapshot);
+      })
+      .catch(() => undefined);
+  }, [isConsoleMode, page]);
 
   useEffect(() => {
     if (!initLoaded || !localRuntimeLoaded) return;
@@ -1847,26 +1863,42 @@ function SidePanelApp() {
     setPage(tab);
   };
 
-  const handleUpdateDefaultConsoleTab = async (tab: LiveConsoleTabKey) => {
+  const mergeLocalRuntimeForActiveStore = (
+    mutator: (existing: LiveAutomationLocalRuntime) => LiveAutomationLocalRuntime,
+  ): Promise<LiveAutomationLocalRuntime> => {
     const storeKey = stateRef.current.activeStoreId || 'default';
+    let result = normalizeLiveAutomationLocalRuntime(null);
+    const task = localRuntimeWriteChainRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        const rawRes = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_KEY);
+        const rawMap =
+          rawRes?.[LIVE_AUTOMATION_RUNTIME_KEY] &&
+          typeof rawRes[LIVE_AUTOMATION_RUNTIME_KEY] === 'object'
+            ? {
+                ...(rawRes[LIVE_AUTOMATION_RUNTIME_KEY] as Record<
+                  string,
+                  Partial<LiveAutomationLocalRuntime> | undefined
+                >),
+              }
+            : {};
+        const existing = normalizeLiveAutomationLocalRuntime(rawMap[storeKey] ?? null);
+        const updated = normalizeLiveAutomationLocalRuntime(mutator(existing));
+        rawMap[storeKey] = updated;
+        await chrome.storage.local.set({ [LIVE_AUTOMATION_RUNTIME_KEY]: rawMap });
+        setLocalAutoRuntimeMap((prev) => ({ ...prev, [storeKey]: updated }));
+        result = updated;
+      });
+    localRuntimeWriteChainRef.current = task.catch(() => undefined);
+    return task.then(() => result);
+  };
+
+  const handleUpdateDefaultConsoleTab = async (tab: LiveConsoleTabKey) => {
     try {
-      const rawRes = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_KEY);
-      const rawMap =
-        rawRes?.[LIVE_AUTOMATION_RUNTIME_KEY] &&
-        typeof rawRes[LIVE_AUTOMATION_RUNTIME_KEY] === 'object'
-          ? (rawRes[LIVE_AUTOMATION_RUNTIME_KEY] as Record<
-              string,
-              Partial<LiveAutomationLocalRuntime> | undefined
-            >)
-          : {};
-      const existing = normalizeLiveAutomationLocalRuntime(rawMap[storeKey] ?? null);
-      const updated = normalizeLiveAutomationLocalRuntime({
+      await mergeLocalRuntimeForActiveStore((existing) => ({
         ...existing,
         defaultConsoleTab: tab,
-      });
-      const nextMap = { ...rawMap, [storeKey]: updated };
-      await chrome.storage.local.set({ [LIVE_AUTOMATION_RUNTIME_KEY]: nextMap });
-      setLocalAutoRuntimeMap((prev) => ({ ...prev, [storeKey]: updated }));
+      }));
       const label =
         tab === 'data' ? '实时数据' : tab === 'automation' ? '中控自动化' : '互动答疑';
       notify(`本机中控台默认首屏已设为「${label}」`);
@@ -1875,14 +1907,8 @@ function SidePanelApp() {
     }
   };
 
-  const handleToggleAutoModule = async (mod: LiveAutoModuleKey, next: boolean) => {
-    const labelMap: Record<LiveAutoModuleKey, string> = {
-      autoComment: '自动发评',
-      explainCarousel: '自动讲解',
-      autoLuckyBag: '自动发福袋',
-    };
+  const handleDispatchLiveAutoCmd = async (cmd: LiveAutoCommand) => {
     try {
-      const cmd: LiveAutoCommand = { type: 'toggle_module', module: mod, running: next };
       const res = await sendMessage<{
         ok?: boolean;
         snapshot?: LiveAutoUiSnapshot;
@@ -1890,18 +1916,49 @@ function SidePanelApp() {
       }>('LIVE_AUTO_CMD', cmd);
       if (res?.snapshot) {
         setLiveAutoSnap(res.snapshot);
-        notify(`${labelMap[mod]}已${next ? '开启' : '暂停'}`);
-      } else if (res?.ok) {
-        notify(`${labelMap[mod]}已${next ? '开启' : '暂停'}`);
-      } else {
-        notify(res?.error || `中控自动化通道暂未就绪（${labelMap[mod]}）`, true);
+      }
+      if (res?.ok === false) {
+        if (cmd.type === 'update_session_overrides') {
+          try {
+            await mergeLocalRuntimeForActiveStore((existing) => ({
+              ...existing,
+              sessionOverrides: {
+                ...existing.sessionOverrides,
+                ...cmd.patch,
+              },
+            }));
+          } catch {
+            notify('保存本机现场选项失败', true);
+          }
+          return;
+        }
+        notify(res.error || '中控自动化指令执行失败', true);
+        return;
+      }
+      if (cmd.type === 'toggle_module') {
+        const labelMap: Record<LiveAutoModuleKey, string> = {
+          autoComment: '自动发评',
+          explainCarousel: '自动讲解',
+          autoLuckyBag: '自动发福袋',
+        };
+        notify(`${labelMap[cmd.module]}已${cmd.running ? '开启' : '暂停'}`);
+      } else if (cmd.type === 'restart_carousel') {
+        notify('已重置轮播游标并重新开始');
+      } else if (cmd.type === 'resume_carousel_now') {
+        notify('已请求立即恢复自动讲解轮播');
+      } else if (cmd.type === 'abort_batch_copy_lucky_bags') {
+        notify('已发送中止批量复制指令');
       }
     } catch {
-      notify(`中控自动化通道暂未就绪（${labelMap[mod]}）`, true);
+      notify('中控自动化通道暂未就绪', true);
     }
   };
 
-  const handleUpdateDataPanelConfig = async (patch: Partial<LiveDataPanelDefaults>) => {
+  const handleToggleAutoModule = async (mod: LiveAutoModuleKey, next: boolean) => {
+    await handleDispatchLiveAutoCmd({ type: 'toggle_module', module: mod, running: next });
+  };
+
+  const handleSaveLiveAutomationConfigPatch = async (patch: Partial<LiveAutomationConfig>) => {
     const latest = stateRef.current;
     const activeStore = (latest.stores || []).find((s) => s.id === latest.activeStoreId);
     const currentCfg = normalizeLiveAutomationConfig(
@@ -1909,17 +1966,98 @@ function SidePanelApp() {
     );
     const nextCfg = normalizeLiveAutomationConfig({
       ...currentCfg,
-      dataPanel: {
-        ...currentCfg.dataPanel,
-        ...patch,
-      },
+      ...patch,
+      dataPanel: patch.dataPanel
+        ? { ...currentCfg.dataPanel, ...patch.dataPanel }
+        : currentCfg.dataPanel,
+      autoComment: patch.autoComment
+        ? { ...currentCfg.autoComment, ...patch.autoComment }
+        : currentCfg.autoComment,
+      explainCarousel: patch.explainCarousel
+        ? { ...currentCfg.explainCarousel, ...patch.explainCarousel }
+        : currentCfg.explainCarousel,
+      autoLuckyBag: patch.autoLuckyBag
+        ? { ...currentCfg.autoLuckyBag, ...patch.autoLuckyBag }
+        : currentCfg.autoLuckyBag,
+      commentGroups: patch.commentGroups ?? currentCfg.commentGroups,
     });
+    const nextStores = (latest.stores || []).map((store) =>
+      store.id === latest.activeStoreId ? { ...store, liveAutomationConfig: nextCfg } : store,
+    );
     const nextState: AssistantStateBundle = {
       ...latest,
       liveAutomationConfig: nextCfg,
+      stores: nextStores,
     };
     stateRef.current = nextState;
     await persistState(nextState);
+  };
+
+  const handleSaveLocalCommentGroups = async (groups: AutoCommentGroup[] | null) => {
+    const baseCloudVersion = stateRef.current.cloudConfig?.appliedConfigVersion ?? 0;
+    try {
+      await mergeLocalRuntimeForActiveStore((existing) => {
+        if (groups === null) {
+          const { localCommentGroupsOverride: _removed, ...rest } = existing;
+          return rest;
+        }
+        return {
+          ...existing,
+          localCommentGroupsOverride: {
+            baseCloudVersion,
+            groups,
+          },
+        };
+      });
+
+      try {
+        const res = await sendMessage<{
+          ok?: boolean;
+          snapshot?: LiveAutoUiSnapshot;
+        }>('LIVE_AUTO_CMD', {
+          type: 'update_local_comment_groups',
+          groups,
+          baseCloudVersion,
+        } satisfies LiveAutoCommand);
+        if (res?.snapshot) setLiveAutoSnap(res.snapshot);
+      } catch {
+        // storage.onChanged will sync whenever live_control tab connects
+      }
+
+      notify(groups === null ? '已恢复云端默认发评话术组' : '已保存本机临时发评话术组');
+    } catch {
+      notify('保存本机发评话术组失败', true);
+    }
+  };
+
+  const handleOpenCloudAdminAutomation = () => {
+    const baseUrl = (cloudStatus?.serverUrl || stateRef.current.cloudConfig?.serverUrl || '')
+      .trim()
+      .replace(/\/+$/, '');
+    if (cloudStatus?.loggedIn && baseUrl) {
+      const url = `${baseUrl}/#library?tab=liveAutomation`;
+      try {
+        void chrome.tabs.create({ url });
+      } catch {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+      return;
+    }
+    notify('当前未登录云端，已打开本机临时发评组编辑器');
+  };
+
+  const handleUpdateDataPanelConfig = async (patch: Partial<LiveDataPanelDefaults>) => {
+    const latest = stateRef.current;
+    const activeStore = (latest.stores || []).find((s) => s.id === latest.activeStoreId);
+    const currentDataPanel = normalizeLiveAutomationConfig(
+      latest.liveAutomationConfig || activeStore?.liveAutomationConfig,
+    ).dataPanel;
+    await handleSaveLiveAutomationConfigPatch({
+      dataPanel: {
+        ...currentDataPanel,
+        ...patch,
+      },
+    });
   };
 
   const handleOpenLiveDataScreen = async (target: 'compass' | 'qianchuan') => {
@@ -2591,7 +2729,11 @@ function SidePanelApp() {
         </div>
       )}
 
-      <div className={`sp-body ${isConsoleMode && page === 'data' ? 'zkb-body-dark' : ''}`}>
+      <div
+        className={`sp-body ${
+          isConsoleMode && (page === 'data' || page === 'automation') ? 'zkb-body-dark' : ''
+        }`}
+      >
         {isConsoleMode && page === 'data' && (
           <LiveDataPanel
             data={liveAggregatedData}
@@ -2606,26 +2748,17 @@ function SidePanelApp() {
         )}
 
         {isConsoleMode && page === 'automation' && (
-          <div className="zkb-placeholder-card">
-            <div className="zkb-placeholder-title">中控自动化面板即将挂载</div>
-            <div className="zkb-placeholder-desc">
-              三页签主框架与顶部快捷开关已就绪；定时自动发评、自动讲解轮播与自动发福袋控制面板将在下一步（Task 7）接入此视图。
-            </div>
-            <div className="zkb-placeholder-list">
-              <div className="zkb-placeholder-chip">
-                <strong>定时发评</strong>
-                <span>{liveAutoSnap?.autoComment.running ? '运行中' : '待接入'}</span>
-              </div>
-              <div className="zkb-placeholder-chip">
-                <strong>自动讲解</strong>
-                <span>{liveAutoSnap?.explainCarousel.running ? '运行中' : '待接入'}</span>
-              </div>
-              <div className="zkb-placeholder-chip">
-                <strong>自动福袋</strong>
-                <span>{liveAutoSnap?.autoLuckyBag.running ? '运行中' : '待接入'}</span>
-              </div>
-            </div>
-          </div>
+          <LiveAutomationPanel
+            config={activeLiveAutomationConfig}
+            runtime={activeLocalRuntime}
+            snap={liveAutoSnap}
+            products={liveProducts}
+            cloudStatus={cloudStatus}
+            onDispatchCmd={handleDispatchLiveAutoCmd}
+            onSaveConfigPatch={handleSaveLiveAutomationConfigPatch}
+            onSaveLocalCommentGroups={handleSaveLocalCommentGroups}
+            onOpenCloudAdminAutomation={handleOpenCloudAdminAutomation}
+          />
         )}
 
         {page === 'workspace' && showAdminPane && consoleSubTab === 'products' && (() => {
