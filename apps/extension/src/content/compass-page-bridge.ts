@@ -1,0 +1,192 @@
+/**
+ * 运行在 MAIN world 的罗盘大屏只读监听桥（compass.jinritemai.com/screen/live/*）。
+ * 严禁伪造 a_bogus / msToken / verifyFp；仅非侵入式镜像页面自身响应，
+ * 并每 10s 通过页面原生 window.fetch（由页面 secsdk/mssdk 自动签名）补拉核心指标与在线趋势。
+ */
+(() => {
+  const FLAG = '__jjzlCompassPageBridgeInstalled';
+  if ((window as unknown as Record<string, unknown>)[FLAG]) return;
+  (window as unknown as Record<string, unknown>)[FLAG] = true;
+
+  const MSG_SOURCE = 'jjzl-compass-bridge';
+  const REQ_SOURCE = 'jjzl-compass-bridge-req';
+  const REFRESH_INTERVAL_MS = 10_000;
+
+  type CompassKind =
+    | 'core_data'
+    | 'blend_trend_v3'
+    | 'live_base_info'
+    | 'product'
+    | 'traffic_channels';
+
+  function getRoomIdFromUrl(urlStr?: string): string {
+    try {
+      const target = new URL(urlStr || location.href, location.origin);
+      return (
+        target.searchParams.get('live_room_id') ||
+        target.searchParams.get('room_id') ||
+        new URLSearchParams(location.search).get('live_room_id') ||
+        new URLSearchParams(location.search).get('room_id') ||
+        ''
+      ).trim();
+    } catch {
+      return '';
+    }
+  }
+
+  function classifyCompassUrl(urlStr: string): CompassKind | null {
+    if (!urlStr) return null;
+    if (urlStr.includes('/live_screen/core_data')) return 'core_data';
+    if (urlStr.includes('/live_screen/blend_trend_v3')) return 'blend_trend_v3';
+    if (urlStr.includes('/live_screen/live_base_info')) return 'live_base_info';
+    if (urlStr.includes('/live_screen/product')) return 'product';
+    if (
+      urlStr.includes('/compass_api/') &&
+      /(flow|channel|source|traffic|entrance|composition|structure)/i.test(urlStr)
+    ) {
+      return 'traffic_channels';
+    }
+    return null;
+  }
+
+  function emitPayload(kind: CompassKind, url: string, data: unknown): void {
+    try {
+      window.postMessage(
+        {
+          source: MSG_SOURCE,
+          payload: {
+            kind,
+            url,
+            roomId: getRoomIdFromUrl(url) || undefined,
+            data,
+            capturedAt: Date.now(),
+          },
+        },
+        '*',
+      );
+    } catch {
+      // Ignore postMessage serialization failures
+    }
+  }
+
+  // Non-invasive window.fetch wrapper
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function wrappedCompassFetch(
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> {
+      const urlStr =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input?.url || '';
+      const kind = classifyCompassUrl(urlStr);
+      const promise = origFetch.call(this, input, init);
+      if (kind) {
+        promise
+          .then((resp) => {
+            if (!resp || !resp.ok) return;
+            const contentType = resp.headers.get('content-type') || '';
+            if (contentType && !contentType.includes('json') && !contentType.includes('text')) {
+              return;
+            }
+            resp
+              .clone()
+              .json()
+              .then((json) => emitPayload(kind, urlStr, json))
+              .catch(() => undefined);
+          })
+          .catch(() => undefined);
+      }
+      return promise;
+    };
+  }
+
+  // Non-invasive XMLHttpRequest wrapper
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSend = XMLHttpRequest.prototype.send;
+  const xhrMetaMap = new WeakMap<XMLHttpRequest, { url: string; kind: CompassKind | null }>();
+
+  XMLHttpRequest.prototype.open = function wrappedCompassOpen(
+    this: XMLHttpRequest,
+    method: string,
+    url: string | URL,
+    ...rest: unknown[]
+  ): void {
+    const urlStr = typeof url === 'string' ? url : url?.toString?.() || '';
+    xhrMetaMap.set(this, { url: urlStr, kind: classifyCompassUrl(urlStr) });
+    return (origOpen as unknown as (...args: unknown[]) => void).call(
+      this,
+      method,
+      url,
+      ...rest,
+    );
+  };
+
+  XMLHttpRequest.prototype.send = function wrappedCompassSend(
+    this: XMLHttpRequest,
+    body?: Document | XMLHttpRequestBodyInit | null,
+  ): void {
+    const meta = xhrMetaMap.get(this);
+    if (meta?.kind) {
+      const { kind, url } = meta;
+      this.addEventListener(
+        'load',
+        () => {
+          if (this.status < 200 || this.status >= 300) return;
+          try {
+            if (this.responseType === 'json' && this.response) {
+              emitPayload(kind, url, this.response);
+            } else if (
+              (this.responseType === '' || this.responseType === 'text') &&
+              this.responseText
+            ) {
+              const json = JSON.parse(this.responseText) as unknown;
+              emitPayload(kind, url, json);
+            }
+          } catch {
+            // Ignore non-JSON payloads
+          }
+        },
+        { once: true },
+      );
+    }
+    return origSend.call(this, body);
+  };
+
+  // Call runtime window.fetch so page secsdk/mssdk signs core_data transparently
+  let refreshing = false;
+  async function refreshSignedMetrics(): Promise<void> {
+    if (refreshing) return;
+    const roomId = getRoomIdFromUrl();
+    if (!roomId) return;
+    refreshing = true;
+    try {
+      const encodedRoom = encodeURIComponent(roomId);
+      const coreUrl = `/compass_api/shop/live/live_screen/core_data?room_id=${encodedRoom}&index_selected=pay_amt,watch_pay_ucnt_ratio,live_online_ucnt,avg_watch_duration,live_follow_ucnt,pay_ucnt,gpm&version=qc`;
+      const trendUrl = `/compass_api/content_live/shop/live_screen/blend_trend_v3?date_type=16&room_id=${encodedRoom}&index_selected=online_user_cnt,new_pay_amt&vertical_order=anchor,warn,record,bless,product,ad&version=qc`;
+      await Promise.allSettled([
+        window.fetch(coreUrl, { credentials: 'include' }),
+        window.fetch(trendUrl, { credentials: 'include' }),
+      ]);
+    } catch {
+      // Errors stay silent; passive listener handles valid responses
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  window.addEventListener('message', (event: MessageEvent) => {
+    if (event.source !== window) return;
+    const data = event.data as { source?: string; type?: string } | null;
+    if (data?.source === REQ_SOURCE && data.type === 'REFRESH_NOW') {
+      void refreshSignedMetrics();
+    }
+  });
+
+  window.setInterval(() => {
+    void refreshSignedMetrics();
+  }, REFRESH_INTERVAL_MS);
+})();

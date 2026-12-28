@@ -1,0 +1,1399 @@
+import {
+  normalizeLiveAutomationLocalRuntime,
+  reconcileLocalRuntimeWithCloudPush,
+  type ConfigBundleImportMode,
+  type LiveAggregatedScreenData,
+  type LiveAutomationLocalRuntime,
+  type LiveConsoleMetricsSnapshot,
+  type LiveConsoleProductItem,
+  type LiveDataMetricKey,
+  type LiveDataOnlinePoint,
+  type LiveDataQianchuanFunnel,
+  type LiveDataTrafficChannel,
+} from '@douyin-assistant/shared';
+
+export const QC_STAT_TEMPLATES_STORAGE_KEY = 'jjzl_qc_stat_templates_v1';
+export const LIVE_AUTOMATION_RUNTIME_STORAGE_KEY = 'jjzl_live_automation_runtime_v1';
+export const LIVE_DATA_DNR_RULE_COMPASS_ID = 2001;
+export const LIVE_DATA_DNR_RULE_QIANCHUAN_ID = 2002;
+
+const MAX_TREND_POINTS = 240;
+const QC_DIRECT_REQ_FROMS = ['commonMetricCard', 'sourceChannel', 'funnelModule'] as const;
+const CHANNEL_COLORS = ['#7c5cff', '#3b82f6', '#10b981', '#f59e0b', '#ec4899', '#06b6d4', '#8b5cf6'];
+
+const COMPASS_METRIC_MAP: Record<string, LiveDataMetricKey> = {
+  pay_amt: 'user_pay_amt',
+  pay_amt_all: 'gmv',
+  total_pay_amt: 'gmv',
+  live_pay_amt: 'gmv',
+  watch_pay_ucnt_ratio: 'watch_pay_rate',
+  click_pay_ucnt_ratio: 'click_pay_rate',
+  product_click_pay_ucnt_ratio: 'click_pay_rate',
+  show_watch_ucnt_ratio: 'exposure_watch_rate',
+  exposure_watch_ratio: 'exposure_watch_rate',
+  avg_watch_duration: 'avg_watch_duration',
+  live_follow_ucnt: 'new_fans',
+  incr_fans_cnt: 'new_fans',
+  new_fans_cnt: 'new_fans',
+  pay_ucnt: 'pay_users',
+  gpm: 'gpm',
+  live_gpm: 'gpm',
+  live_online_ucnt: 'online_users',
+  online_user_cnt: 'online_users',
+};
+
+const QC_ENTRANCE_NAME_FALLBACK: Record<string, string> = {
+  '1': '直播推荐',
+  '2': '关注tab',
+  '3': '搜索',
+  '4': '商城',
+  '5': '短视频引流',
+  '6': '主页',
+  '7': '千川付费',
+  '8': '其他',
+};
+
+export interface CompassBridgePayload {
+  kind: 'core_data' | 'blend_trend_v3' | 'live_base_info' | 'product' | 'traffic_channels' | 'unknown';
+  url?: string;
+  roomId?: string;
+  data: unknown;
+  capturedAt?: number;
+}
+
+export interface QianchuanBridgePayload {
+  reqFrom: string;
+  url?: string;
+  aavid?: string;
+  roomId?: string;
+  requestBody?: unknown;
+  data: unknown;
+  capturedAt?: number;
+}
+
+interface StoredQcTemplate {
+  body: Record<string, unknown>;
+  capturedRoomId?: string;
+  capturedAavid?: string;
+  capturedAt: number;
+}
+
+interface RoomAggregateState {
+  roomId: string;
+  roomTitle?: string;
+  liveStatus?: string;
+  liveControlMetrics: Partial<Record<LiveDataMetricKey, number>>;
+  qianchuanMetrics: Partial<Record<LiveDataMetricKey, number>>;
+  compassMetrics: Partial<Record<LiveDataMetricKey, number>>;
+  onlineTrend: LiveDataOnlinePoint[];
+  compassChannels: LiveDataTrafficChannel[];
+  qianchuanChannels: LiveDataTrafficChannel[];
+  qianchuanFunnel?: LiveDataQianchuanFunnel;
+  sources: LiveAggregatedScreenData['sources'];
+  compassTabId?: number;
+  qianchuanTabId?: number;
+  lastError?: string;
+  updatedAt: number;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function round2(value: number): number {
+  return Number(value.toFixed(2));
+}
+
+function toFiniteNumber(raw: unknown): number | undefined {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : undefined;
+  }
+  if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/[,¥￥%\s]/g, '');
+    if (!cleaned) return undefined;
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+function parseCompassTypedValue(raw: unknown): { num: number; unit: string } | null {
+  if (isRecord(raw) && 'value' in raw) {
+    const num = toFiniteNumber(raw.value);
+    if (num === undefined) return null;
+    const unit = typeof raw.unit === 'string' ? raw.unit.trim().toLowerCase() : '';
+    return { num, unit };
+  }
+  const num = toFiniteNumber(raw);
+  if (num === undefined) return null;
+  return { num, unit: '' };
+}
+
+function convertCompassValue(metricKey: LiveDataMetricKey, raw: unknown): number | undefined {
+  const parsed = parseCompassTypedValue(raw);
+  if (!parsed) return undefined;
+  const { num, unit } = parsed;
+
+  if (unit === 'price' || unit === 'fen') {
+    return round2(num / 100);
+  }
+  if (unit === 'ratio' || unit === 'rate') {
+    return round2(num * 100);
+  }
+  if (unit === 'time' || unit === 'second' || unit === 'seconds') {
+    return Math.round(num);
+  }
+  if (unit === 'yuan' || unit === 'percent' || unit === 'pct') {
+    return round2(num);
+  }
+
+  // Fallback by semantic metric when API omits explicit `unit`
+  if (metricKey === 'gmv' || metricKey === 'user_pay_amt' || metricKey === 'gpm') {
+    return round2(num / 100);
+  }
+  if (
+    metricKey === 'watch_pay_rate' ||
+    metricKey === 'click_pay_rate' ||
+    metricKey === 'exposure_watch_rate'
+  ) {
+    return num > 0 && num <= 1 ? round2(num * 100) : round2(num);
+  }
+  if (metricKey === 'avg_watch_duration') {
+    return Math.round(num);
+  }
+  return Math.round(num * 100) / 100;
+}
+
+function formatTrendLabel(tsMs: number): string {
+  const date = new Date(tsMs);
+  if (Number.isNaN(date.getTime())) return '';
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function normalizeTimestampMs(raw: unknown, fallbackMs: number): number {
+  const num = toFiniteNumber(raw);
+  if (num === undefined || num <= 0) return fallbackMs;
+  return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+}
+
+function normalizeRatioValue(raw: unknown): number | undefined {
+  const parsed = parseCompassTypedValue(raw);
+  if (!parsed) return undefined;
+  if (parsed.unit === 'percent' || parsed.unit === 'pct') {
+    return round2(Math.max(0, parsed.num));
+  }
+  if (parsed.num > 0 && parsed.num <= 1) {
+    return round2(parsed.num * 100);
+  }
+  return round2(Math.max(0, parsed.num));
+}
+
+function normalizeRatiosTo100(values: number[]): number[] {
+  const clean = values.map((v) => (Number.isFinite(v) && v > 0 ? v : 0));
+  const total = clean.reduce((sum, v) => sum + v, 0);
+  if (total <= 0) return clean.map(() => 0);
+
+  const rounded = clean.map((v) => round2((v / total) * 100));
+  const diff = round2(100 - rounded.reduce((sum, v) => sum + v, 0));
+  if (diff !== 0) {
+    let adjustIdx = -1;
+    let maxVal = -1;
+    for (let i = 0; i < clean.length; i += 1) {
+      if (clean[i] > maxVal) {
+        maxVal = clean[i];
+        adjustIdx = i;
+      }
+    }
+    if (adjustIdx >= 0) {
+      rounded[adjustIdx] = round2(Math.max(0, rounded[adjustIdx] + diff));
+    }
+  }
+  return rounded;
+}
+
+function extractQcNumber(obj: Record<string, unknown>, keys: string[]): number | undefined {
+  for (const key of keys) {
+    if (!(key in obj)) continue;
+    const raw = obj[key];
+    if (isRecord(raw)) {
+      const fromVal = toFiniteNumber(raw.Value ?? raw.value);
+      if (fromVal !== undefined) return fromVal;
+      const fromStr = toFiniteNumber(raw.ValueStr ?? raw.value_str ?? raw.label);
+      if (fromStr !== undefined) return fromStr;
+    } else {
+      const direct = toFiniteNumber(raw);
+      if (direct !== undefined) return direct;
+    }
+  }
+  return undefined;
+}
+
+function extractQcString(obj: Record<string, unknown>, keys: string[]): string | undefined {
+  for (const key of keys) {
+    if (!(key in obj)) continue;
+    const raw = obj[key];
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+    if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+    if (isRecord(raw)) {
+      for (const field of ['ValueStr', 'value_str', 'label', 'name', 'Value', 'value']) {
+        const inner = raw[field];
+        if (typeof inner === 'string' && inner.trim()) return inner.trim();
+        if (typeof inner === 'number' && Number.isFinite(inner)) return String(inner);
+      }
+    }
+  }
+  return undefined;
+}
+
+function hasApiError(raw: unknown): string | null {
+  if (!isRecord(raw)) return null;
+  if ('st' in raw) {
+    const st = raw.st;
+    if (st !== 0 && st !== '0' && st !== undefined && st !== null) {
+      const msg = typeof raw.msg === 'string' ? raw.msg : typeof raw.message === 'string' ? raw.message : '';
+      return msg ? `${String(st)}: ${msg}` : String(st);
+    }
+  }
+  if ('code' in raw) {
+    const code = raw.code;
+    if (code !== 0 && code !== '0' && code !== undefined && code !== null) {
+      const msg =
+        typeof raw.message === 'string'
+          ? raw.message
+          : typeof raw.msg === 'string'
+            ? raw.msg
+            : '';
+      return msg ? `${String(code)}: ${msg}` : String(code);
+    }
+  }
+  if ('status_code' in raw) {
+    const sc = raw.status_code;
+    if (sc !== 0 && sc !== '0' && sc !== undefined && sc !== null) {
+      return String(sc);
+    }
+  }
+  return null;
+}
+
+function mapCompassLiveStatus(rawStatus: unknown): string | undefined {
+  const num = toFiniteNumber(rawStatus);
+  if (num === 2) return '直播中';
+  if (num === 4 || num === 3) return '已下播';
+  if (num === 1) return '未开播';
+  if (typeof rawStatus === 'string' && rawStatus.trim()) return rawStatus.trim();
+  return undefined;
+}
+
+function replaceTemplateIdentifiers(
+  node: unknown,
+  roomId: string,
+  aavid: string,
+  oldRoomId?: string,
+  oldAavid?: string,
+): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => replaceTemplateIdentifiers(item, roomId, aavid, oldRoomId, oldAavid));
+  }
+  if (isRecord(node)) {
+    const out: Record<string, unknown> = {};
+    const fieldName = typeof node.Field === 'string' ? node.Field : '';
+    const isRoomField = /room_id/i.test(fieldName);
+    const isAavidField = /aavid|advertiser_id/i.test(fieldName);
+
+    for (const [k, v] of Object.entries(node)) {
+      if (k === 'Values' && Array.isArray(v)) {
+        if (isRoomField && roomId) {
+          out[k] = [roomId];
+          continue;
+        }
+        if (isAavidField && aavid) {
+          out[k] = [aavid];
+          continue;
+        }
+      }
+      if (/^(live_room_id|room_id|roomId)$/i.test(k) && roomId) {
+        out[k] = roomId;
+        continue;
+      }
+      if (/^(aavid|advertiser_id)$/i.test(k) && aavid) {
+        out[k] = aavid;
+        continue;
+      }
+      out[k] = replaceTemplateIdentifiers(v, roomId, aavid, oldRoomId, oldAavid);
+    }
+    return out;
+  }
+  if (typeof node === 'string') {
+    if (oldRoomId && roomId && node === oldRoomId) return roomId;
+    if (oldAavid && aavid && node === oldAavid) return aavid;
+  }
+  return node;
+}
+
+export function buildLiveDataScreenUrl(
+  target: 'compass' | 'qianchuan',
+  roomId: string,
+  aavid?: string,
+): string {
+  const cleanRoomId = encodeURIComponent(String(roomId ?? '').trim());
+  if (target === 'compass') {
+    return `https://compass.jinritemai.com/screen/live/shop?live_room_id=${cleanRoomId}&source=dd#data`;
+  }
+  const cleanAavid = String(aavid ?? '').trim();
+  const aavidQuery = cleanAavid ? `&aavid=${encodeURIComponent(cleanAavid)}` : '';
+  return `https://qianchuan.jinritemai.com/board-next?live_room_id=${cleanRoomId}${aavidQuery}&ad_origin=1&fromScene=luopan`;
+}
+
+export function preserveLocalAutomationOnCloudConfig(
+  runtimeMap: Record<string, Partial<LiveAutomationLocalRuntime> | undefined> | undefined | null,
+  incomingCloudVersion: number,
+  pushMode: ConfigBundleImportMode,
+  includesLiveAutomation: boolean,
+): {
+  nextRuntimeMap: Record<string, LiveAutomationLocalRuntime>;
+  clearedStoreIds: string[];
+} {
+  const nextRuntimeMap: Record<string, LiveAutomationLocalRuntime> = {};
+  const clearedStoreIds: string[] = [];
+  if (!runtimeMap || typeof runtimeMap !== 'object') {
+    return { nextRuntimeMap, clearedStoreIds };
+  }
+
+  for (const [storeId, rawRuntime] of Object.entries(runtimeMap)) {
+    const normalized = normalizeLiveAutomationLocalRuntime(rawRuntime);
+    const reconciled = reconcileLocalRuntimeWithCloudPush(
+      normalized,
+      incomingCloudVersion,
+      pushMode,
+      includesLiveAutomation,
+    );
+    nextRuntimeMap[storeId] = reconciled.runtime;
+    if (reconciled.clearedLocalGroupsOverride) {
+      clearedStoreIds.push(storeId);
+    }
+  }
+
+  return { nextRuntimeMap, clearedStoreIds };
+}
+
+export class LiveDataAggregator {
+  private readonly rooms = new Map<string, RoomAggregateState>();
+  private readonly qcTemplates: Record<string, StoredQcTemplate> = {};
+  private activeRoomId = '';
+  private detectedQianchuanAavid?: string;
+  private detectedQianchuanRoomId?: string;
+  private templatesHydrated = false;
+
+  private getOrCreateRoom(roomId: string): RoomAggregateState {
+    const clean = String(roomId ?? '').trim();
+    let state = this.rooms.get(clean);
+    if (!state) {
+      state = {
+        roomId: clean,
+        liveControlMetrics: {},
+        qianchuanMetrics: {},
+        compassMetrics: {},
+        onlineTrend: [],
+        compassChannels: [],
+        qianchuanChannels: [],
+        sources: {
+          compassTabOpen: false,
+          qianchuanConnected: false,
+        },
+        updatedAt: Date.now(),
+      };
+      this.rooms.set(clean, state);
+    }
+    this.activeRoomId = clean;
+    return state;
+  }
+
+  private buildSnapshot(state: RoomAggregateState): LiveAggregatedScreenData {
+    // Priority: Tier 3 Compass > Tier 2 Qianchuan > Tier 1 Live Control.
+    // Qianchuan-specific keys (qc_*) are only emitted by Qianchuan parser so they remain preserved.
+    const metrics: Partial<Record<LiveDataMetricKey, number>> = {
+      ...state.liveControlMetrics,
+      ...state.qianchuanMetrics,
+      ...state.compassMetrics,
+    };
+
+    let trafficChannels: LiveDataTrafficChannel[] = [];
+    let channelSource: LiveAggregatedScreenData['channelSource'] = 'none';
+    if (state.compassChannels.length > 0) {
+      trafficChannels = state.compassChannels;
+      channelSource = 'compass_full';
+    } else if (state.qianchuanChannels.length > 0) {
+      trafficChannels = state.qianchuanChannels;
+      channelSource = 'qianchuan_primary';
+    }
+
+    return {
+      roomId: state.roomId,
+      ...(state.roomTitle ? { roomTitle: state.roomTitle } : {}),
+      ...(state.liveStatus ? { liveStatus: state.liveStatus } : {}),
+      metrics,
+      onlineTrend: state.onlineTrend,
+      trafficChannels,
+      channelSource,
+      ...(state.qianchuanFunnel ? { qianchuanFunnel: state.qianchuanFunnel } : {}),
+      sources: { ...state.sources },
+      ...(this.detectedQianchuanAavid ? { detectedQianchuanAavid: this.detectedQianchuanAavid } : {}),
+      ...(this.detectedQianchuanRoomId ? { detectedQianchuanRoomId: this.detectedQianchuanRoomId } : {}),
+      ...(state.lastError ? { lastError: state.lastError } : {}),
+      updatedAt: state.updatedAt,
+    };
+  }
+
+  async hydrateTemplates(): Promise<void> {
+    if (this.templatesHydrated) return;
+    this.templatesHydrated = true;
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) return;
+    try {
+      const raw = await chrome.storage.local.get(QC_STAT_TEMPLATES_STORAGE_KEY);
+      const saved = raw?.[QC_STAT_TEMPLATES_STORAGE_KEY];
+      if (!isRecord(saved)) return;
+      for (const [reqFrom, entry] of Object.entries(saved)) {
+        if (isRecord(entry) && isRecord(entry.body)) {
+          this.qcTemplates[reqFrom] = {
+            body: entry.body,
+            capturedRoomId:
+              typeof entry.capturedRoomId === 'string' ? entry.capturedRoomId : undefined,
+            capturedAavid:
+              typeof entry.capturedAavid === 'string' ? entry.capturedAavid : undefined,
+            capturedAt: toFiniteNumber(entry.capturedAt) ?? Date.now(),
+          };
+        }
+      }
+      if (!this.detectedQianchuanAavid) {
+        const latestAavid = Object.values(this.qcTemplates).find((t) => t.capturedAavid)?.capturedAavid;
+        if (latestAavid) this.detectedQianchuanAavid = latestAavid;
+      }
+    } catch {
+      // Ignore storage failures during startup
+    }
+  }
+
+  private async persistTemplates(): Promise<void> {
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) return;
+    try {
+      await chrome.storage.local.set({ [QC_STAT_TEMPLATES_STORAGE_KEY]: this.qcTemplates });
+    } catch {
+      // Ignore quota/storage errors
+    }
+  }
+
+  parseCompassCoreData(raw: unknown): Partial<Record<LiveDataMetricKey, number>> {
+    if (!isRecord(raw) || hasApiError(raw)) return {};
+    const data = isRecord(raw.data) ? raw.data : raw;
+    const metrics: Partial<Record<LiveDataMetricKey, number>> = {};
+
+    const coreList = Array.isArray(data.core_data) ? data.core_data : [];
+    for (const item of coreList) {
+      if (!isRecord(item)) continue;
+      const indexName = typeof item.index_name === 'string' ? item.index_name.trim() : '';
+      const targetKey = COMPASS_METRIC_MAP[indexName];
+      if (!targetKey) continue;
+      const converted = convertCompassValue(targetKey, item.value);
+      if (converted !== undefined) {
+        metrics[targetKey] = converted;
+      }
+    }
+
+    if (metrics.gmv === undefined && 'pay_amt_all' in data) {
+      const gmv = convertCompassValue('gmv', data.pay_amt_all);
+      if (gmv !== undefined) metrics.gmv = gmv;
+    }
+    if (metrics.user_pay_amt === undefined && 'pay_amt' in data) {
+      const payAmt = convertCompassValue('user_pay_amt', data.pay_amt);
+      if (payAmt !== undefined) metrics.user_pay_amt = payAmt;
+    }
+    if (metrics.user_pay_amt === undefined && 'real_pay_amt' in data) {
+      const realPayAmt = convertCompassValue('user_pay_amt', data.real_pay_amt);
+      if (realPayAmt !== undefined) metrics.user_pay_amt = realPayAmt;
+    }
+
+    return metrics;
+  }
+
+  parseCompassTrendSeries(raw: unknown): LiveDataOnlinePoint[] {
+    if (!isRecord(raw) || hasApiError(raw)) return [];
+    const data = isRecord(raw.data) ? raw.data : raw;
+    const intervals = Array.isArray(data.intervals) ? data.intervals : [];
+    const trends = data.trends;
+    const nowMs = Date.now();
+    const points: LiveDataOnlinePoint[] = [];
+
+    if (Array.isArray(trends)) {
+      // Shape A: array of point objects
+      if (trends.length > 0 && isRecord(trends[0]) && !Array.isArray(trends[0].values) && !Array.isArray(trends[0].data)) {
+        trends.forEach((entry, idx) => {
+          if (!isRecord(entry)) return;
+          const onlineRaw = entry.online_user_cnt ?? entry.online_users ?? entry.live_online_ucnt;
+          const online = toFiniteNumber(onlineRaw);
+          if (online === undefined) return;
+          const ts = normalizeTimestampMs(
+            entry.ts ?? entry.timestamp ?? entry.time ?? intervals[idx],
+            nowMs - (trends.length - idx) * 60_000,
+          );
+          const label =
+            typeof entry.label === 'string' && entry.label.trim()
+              ? entry.label.trim()
+              : formatTrendLabel(ts);
+          const newPayRaw = entry.new_pay_amt;
+          const newPayParsed = parseCompassTypedValue(newPayRaw);
+          const newPayAmtYuan =
+            newPayParsed !== null
+              ? newPayParsed.unit === 'yuan'
+                ? round2(newPayParsed.num)
+                : round2(newPayParsed.num / 100)
+              : undefined;
+          points.push({
+            ts,
+            label,
+            onlineUsers: Math.round(online),
+            ...(newPayAmtYuan !== undefined ? { newPayAmtYuan } : {}),
+          });
+        });
+      } else {
+        // Shape B: array of series objects ({ index_name, values/data })
+        const seriesMap = new Map<string, unknown[]>();
+        for (const s of trends) {
+          if (!isRecord(s)) continue;
+          const name = typeof s.index_name === 'string' ? s.index_name : typeof s.name === 'string' ? s.name : '';
+          const arr = Array.isArray(s.values) ? s.values : Array.isArray(s.data) ? s.data : null;
+          if (name && arr) seriesMap.set(name, arr);
+        }
+        const onlineArr = seriesMap.get('online_user_cnt') ?? seriesMap.get('online_users') ?? [];
+        const payArr = seriesMap.get('new_pay_amt') ?? [];
+        const len = Math.max(onlineArr.length, intervals.length);
+        for (let i = 0; i < len; i += 1) {
+          const online = toFiniteNumber(onlineArr[i]);
+          if (online === undefined) continue;
+          const ts = normalizeTimestampMs(intervals[i], nowMs - (len - i) * 60_000);
+          const payParsed = parseCompassTypedValue(payArr[i]);
+          const newPayAmtYuan =
+            payParsed !== null
+              ? payParsed.unit === 'yuan'
+                ? round2(payParsed.num)
+                : round2(payParsed.num / 100)
+              : undefined;
+          points.push({
+            ts,
+            label: formatTrendLabel(ts),
+            onlineUsers: Math.round(online),
+            ...(newPayAmtYuan !== undefined ? { newPayAmtYuan } : {}),
+          });
+        }
+      }
+    } else if (isRecord(trends)) {
+      // Shape C: { online_user_cnt: [...], new_pay_amt: [...] }
+      const onlineArr = Array.isArray(trends.online_user_cnt)
+        ? trends.online_user_cnt
+        : Array.isArray(trends.online_users)
+          ? trends.online_users
+          : [];
+      const payArr = Array.isArray(trends.new_pay_amt) ? trends.new_pay_amt : [];
+      const len = Math.max(onlineArr.length, intervals.length);
+      for (let i = 0; i < len; i += 1) {
+        const online = toFiniteNumber(onlineArr[i]);
+        if (online === undefined) continue;
+        const ts = normalizeTimestampMs(intervals[i], nowMs - (len - i) * 60_000);
+        const payParsed = parseCompassTypedValue(payArr[i]);
+        const newPayAmtYuan =
+          payParsed !== null
+            ? payParsed.unit === 'yuan'
+              ? round2(payParsed.num)
+              : round2(payParsed.num / 100)
+            : undefined;
+        points.push({
+          ts,
+          label: formatTrendLabel(ts),
+          onlineUsers: Math.round(online),
+          ...(newPayAmtYuan !== undefined ? { newPayAmtYuan } : {}),
+        });
+      }
+    }
+
+    return points.sort((a, b) => a.ts - b.ts).slice(-MAX_TREND_POINTS);
+  }
+
+  private parseCompassChannelList(items: unknown[]): LiveDataTrafficChannel[] {
+    const draft: Array<{
+      id: string;
+      name: string;
+      color?: string;
+      trafficCount: number;
+      trafficRatioPct?: number;
+      gmvYuan: number;
+      gmvRatioPct?: number;
+      children?: LiveDataTrafficChannel[];
+    }> = [];
+
+    items.forEach((entry, idx) => {
+      if (!isRecord(entry)) return;
+      const name = String(
+        entry.name ??
+          entry.label ??
+          entry.entrance_name ??
+          entry.channel_name ??
+          entry.index_display ??
+          entry.title ??
+          '',
+      ).trim();
+      if (!name) return;
+      const id =
+        String(
+          entry.id ??
+            entry.code ??
+            entry.entrance_code ??
+            entry.first_entrance_code ??
+            entry.key ??
+            name,
+        ).trim() || `ch_${idx}`;
+      const trafficRaw =
+        entry.watch_cnt ??
+        entry.traffic_cnt ??
+        entry.flow_cnt ??
+        entry.trafficCount ??
+        entry.uv ??
+        entry.pv ??
+        entry.watch_ucnt ??
+        entry.value;
+      const trafficParsed = parseCompassTypedValue(trafficRaw);
+      const trafficCount = trafficParsed ? Math.max(0, Math.round(trafficParsed.num)) : 0;
+
+      let gmvYuan = 0;
+      if ('gmvYuan' in entry) {
+        gmvYuan = round2(Math.max(0, toFiniteNumber(entry.gmvYuan) ?? 0));
+      } else {
+        const gmvRaw = entry.pay_amt ?? entry.gmv ?? entry.pay_amt_all ?? entry.trade_amt;
+        const gmvParsed = parseCompassTypedValue(gmvRaw);
+        if (gmvParsed) {
+          gmvYuan =
+            gmvParsed.unit === 'yuan'
+              ? round2(Math.max(0, gmvParsed.num))
+              : round2(Math.max(0, gmvParsed.num / 100));
+        }
+      }
+
+      const rawTrafficRatio =
+        entry.traffic_ratio ?? entry.watch_ratio ?? entry.flow_ratio ?? entry.ratio ?? entry.trafficRatioPct;
+      const rawGmvRatio =
+        entry.gmv_ratio ?? entry.pay_amt_ratio ?? entry.pay_ratio ?? entry.gmvRatioPct;
+
+      const trafficRatioPct =
+        'trafficRatioPct' in entry
+          ? toFiniteNumber(entry.trafficRatioPct)
+          : normalizeRatioValue(rawTrafficRatio);
+      const gmvRatioPct =
+        'gmvRatioPct' in entry
+          ? toFiniteNumber(entry.gmvRatioPct)
+          : normalizeRatioValue(rawGmvRatio);
+
+      const childArray =
+        entry.children ??
+        entry.sub_channels ??
+        entry.sub_list ??
+        entry.second_list ??
+        entry.detail_list;
+      const children = Array.isArray(childArray)
+        ? this.parseCompassChannelList(childArray)
+        : undefined;
+
+      draft.push({
+        id,
+        name,
+        color:
+          typeof entry.color === 'string' && entry.color.trim()
+            ? entry.color.trim()
+            : CHANNEL_COLORS[idx % CHANNEL_COLORS.length],
+        trafficCount,
+        trafficRatioPct,
+        gmvYuan,
+        gmvRatioPct,
+        ...(children && children.length > 0 ? { children } : {}),
+      });
+    });
+
+    if (draft.length === 0) return [];
+
+    const needTrafficRatios = draft.every((d) => d.trafficRatioPct === undefined || d.trafficRatioPct === 0);
+    const needGmvRatios = draft.every((d) => d.gmvRatioPct === undefined || d.gmvRatioPct === 0);
+    const computedTrafficRatios = needTrafficRatios
+      ? normalizeRatiosTo100(draft.map((d) => d.trafficCount))
+      : [];
+    const computedGmvRatios = needGmvRatios
+      ? normalizeRatiosTo100(draft.map((d) => d.gmvYuan))
+      : [];
+
+    return draft.map((d, idx) => ({
+      id: d.id,
+      name: d.name,
+      color: d.color,
+      trafficCount: d.trafficCount,
+      trafficRatioPct: needTrafficRatios ? computedTrafficRatios[idx] : round2(d.trafficRatioPct ?? 0),
+      gmvYuan: d.gmvYuan,
+      gmvRatioPct: needGmvRatios ? computedGmvRatios[idx] : round2(d.gmvRatioPct ?? 0),
+      ...(d.children ? { children: d.children } : {}),
+    }));
+  }
+
+  parseCompassTrafficChannels(raw: unknown): LiveDataTrafficChannel[] {
+    if (Array.isArray(raw)) {
+      return this.parseCompassChannelList(raw);
+    }
+    if (!isRecord(raw) || hasApiError(raw)) return [];
+    const data = isRecord(raw.data) ? raw.data : raw;
+    if (Array.isArray(data)) {
+      return this.parseCompassChannelList(data);
+    }
+    for (const key of [
+      'channels',
+      'list',
+      'flow_source',
+      'entrance_list',
+      'source_list',
+      'items',
+      'data',
+    ]) {
+      if (Array.isArray(data[key])) {
+        return this.parseCompassChannelList(data[key] as unknown[]);
+      }
+    }
+    return [];
+  }
+
+  parseQianchuanStatQuery(
+    reqFrom: string,
+    raw: unknown,
+  ): {
+    metrics?: Partial<Record<LiveDataMetricKey, number>>;
+    channels?: LiveDataTrafficChannel[];
+    funnel?: LiveDataQianchuanFunnel;
+  } {
+    if (!isRecord(raw) || hasApiError(raw)) return {};
+    const data = isRecord(raw.data) ? raw.data : raw;
+    const statsData = isRecord(data.StatsData) ? data.StatsData : isRecord(data.stats_data) ? data.stats_data : data;
+
+    const rows = Array.isArray(statsData.Rows)
+      ? statsData.Rows
+      : Array.isArray(statsData.rows)
+        ? statsData.rows
+        : Array.isArray(data.list)
+          ? data.list
+          : [];
+    const totals = isRecord(statsData.Totals)
+      ? statsData.Totals
+      : isRecord(statsData.totals)
+        ? statsData.totals
+        : isRecord(data.total)
+          ? data.total
+          : isRecord(rows[0]) && isRecord((rows[0] as Record<string, unknown>).Metrics)
+            ? ((rows[0] as Record<string, unknown>).Metrics as Record<string, unknown>)
+            : data;
+
+    const normalizedReq = String(reqFrom ?? '').trim();
+
+    if (normalizedReq === 'sourceChannel' || normalizedReq === 'board_roi2_source') {
+      const parsedRows: Array<{
+        id: string;
+        name: string;
+        trafficCount: number;
+        gmvYuan: number;
+      }> = [];
+      rows.forEach((row, idx) => {
+        if (!isRecord(row)) return;
+        const dims = isRecord(row.Dimensions) ? row.Dimensions : row;
+        const mets = isRecord(row.Metrics) ? row.Metrics : row;
+        const rawCode = extractQcString(dims, ['combined_first_compass_entrance_code', 'entrance_code', 'id']);
+        const rawName = isRecord(dims.combined_first_compass_entrance_code)
+          ? extractQcString(dims.combined_first_compass_entrance_code, ['ValueStr', 'label', 'name'])
+          : undefined;
+        const name =
+          rawName ||
+          (rawCode && QC_ENTRANCE_NAME_FALLBACK[rawCode]) ||
+          extractQcString(dims, ['entrance_name', 'channel_name', 'name']) ||
+          rawCode ||
+          `渠道${idx + 1}`;
+        const id = rawCode || name;
+        const trafficCount = Math.max(
+          0,
+          Math.round(
+            extractQcNumber(mets, ['total_live_watch_cnt_for_roi2', 'live_watch_cnt_for_roi2', 'watch_cnt']) ?? 0,
+          ),
+        );
+        const gmvYuan = round2(
+          Math.max(
+            0,
+            extractQcNumber(mets, ['total_live_pay_amt_for_roi2', 'live_pay_amt_for_roi2', 'pay_amt']) ?? 0,
+          ),
+        );
+        parsedRows.push({ id, name, trafficCount, gmvYuan });
+      });
+
+      if (parsedRows.length === 0) return {};
+      const trafficRatios = normalizeRatiosTo100(parsedRows.map((r) => r.trafficCount));
+      const gmvRatios = normalizeRatiosTo100(parsedRows.map((r) => r.gmvYuan));
+
+      const channels: LiveDataTrafficChannel[] = parsedRows.map((row, idx) => ({
+        id: row.id,
+        name: row.name,
+        color: CHANNEL_COLORS[idx % CHANNEL_COLORS.length],
+        trafficCount: row.trafficCount,
+        trafficRatioPct: trafficRatios[idx],
+        gmvYuan: row.gmvYuan,
+        gmvRatioPct: gmvRatios[idx],
+      }));
+      return { channels };
+    }
+
+    if (normalizedReq === 'funnelModule' || normalizedReq === 'board_roi2_funnel_core') {
+      const exposureCount = Math.round(
+        extractQcNumber(totals, [
+          'total_show_cnt_for_roi2',
+          'total_live_show_cnt_for_roi2',
+          'live_show_cnt_for_roi2',
+          'exposure_count',
+          'show_cnt',
+        ]) ?? 0,
+      );
+      const watchCount = Math.round(
+        extractQcNumber(totals, [
+          'live_watch_cnt_for_roi2',
+          'total_live_watch_cnt_for_roi2',
+          'live_watch_ucount_for_roi2',
+          'watch_count',
+        ]) ?? 0,
+      );
+      const rawExposureWatchRate = extractQcNumber(totals, [
+        'total_show_to_watch_rate_for_roi2',
+        'exposure_watch_rate',
+        'show_to_watch_rate',
+      ]);
+      const exposureWatchRatePct =
+        rawExposureWatchRate !== undefined
+          ? round2(rawExposureWatchRate)
+          : exposureCount > 0
+            ? round2((watchCount / exposureCount) * 100)
+            : 0;
+      const productClickRatePct = extractQcNumber(totals, [
+        'live_watch_to_product_click_rate_for_roi2',
+        'product_click_rate',
+        'click_rate',
+      ]);
+      const clickPayRatePct = extractQcNumber(totals, [
+        'live_product_click_to_pay_rate_for_roi2',
+        'click_to_pay_rate_for_roi2',
+        'click_pay_rate',
+      ]);
+      const payOrderCount = Math.round(
+        extractQcNumber(totals, [
+          'total_pay_order_count_realtime_for_roi2',
+          'total_pay_order_cnt_for_roi2',
+          'pay_order_count',
+        ]) ?? 0,
+      );
+
+      const funnel: LiveDataQianchuanFunnel = {
+        exposureCount,
+        exposureWatchRatePct,
+        watchCount,
+        ...(productClickRatePct !== undefined ? { productClickRatePct: round2(productClickRatePct) } : {}),
+        ...(clickPayRatePct !== undefined ? { clickPayRatePct: round2(clickPayRatePct) } : {}),
+        payOrderCount,
+      };
+      const metrics: Partial<Record<LiveDataMetricKey, number>> = {};
+      if (exposureWatchRatePct > 0) metrics.exposure_watch_rate = exposureWatchRatePct;
+      if (clickPayRatePct !== undefined) metrics.click_pay_rate = round2(clickPayRatePct);
+      return {
+        funnel,
+        ...(Object.keys(metrics).length > 0 ? { metrics } : {}),
+      };
+    }
+
+    // Default / commonMetricCard (`board_roi2_overview_conf_next`)
+    const metrics: Partial<Record<LiveDataMetricKey, number>> = {};
+    const assignments: Array<[LiveDataMetricKey, string[], 'round2' | 'int']> = [
+      ['qc_cost', ['stat_cost_for_overall_roi2', 'stat_cost'], 'round2'],
+      [
+        'qc_order_cost',
+        ['total_cost_per_pay_order_realtime_for_roi2', 'cost_per_pay_order'],
+        'round2',
+      ],
+      [
+        'gpm',
+        ['total_live_pay_order_gpm_realtime_for_roi2', 'live_pay_order_gpm'],
+        'round2',
+      ],
+      ['watch_pay_rate', ['live_watch_to_pay_rate_for_roi2'], 'round2'],
+      ['online_users', ['room_pack_online_user_count', 'live_online_ucnt'], 'int'],
+      ['exposure_watch_rate', ['total_show_to_watch_rate_for_roi2'], 'round2'],
+      [
+        'click_pay_rate',
+        ['live_product_click_to_pay_rate_for_roi2', 'click_to_pay_rate_for_roi2'],
+        'round2',
+      ],
+      [
+        'qc_roi_1h',
+        [
+          'total_prepay_and_pay_order_roi2_1h',
+          'net_roi_1h',
+          'overall_roi_1h',
+          'roi2_1h',
+          'total_pay_order_roi_1h',
+        ],
+        'round2',
+      ],
+      [
+        'qc_pay_amt_1h',
+        [
+          'total_prepay_and_pay_order_gmv_1h',
+          'live_watch_pay_amt_1h',
+          'total_pay_order_gmv_for_roi2_1h',
+          'net_pay_amt_1h',
+        ],
+        'round2',
+      ],
+      [
+        'gmv',
+        ['total_pay_order_gmv_realtime_for_roi2', 'total_live_pay_amt_for_roi2'],
+        'round2',
+      ],
+      ['pay_users', ['total_live_pay_ucount_for_roi2', 'pay_ucount'], 'int'],
+    ];
+
+    for (const [metricKey, keys, mode] of assignments) {
+      const value = extractQcNumber(totals, keys);
+      if (value !== undefined) {
+        metrics[metricKey] = mode === 'int' ? Math.round(value) : round2(value);
+      }
+    }
+
+    return Object.keys(metrics).length > 0 ? { metrics } : {};
+  }
+
+  ingestLiveControl(
+    roomId: string,
+    metrics: LiveConsoleMetricsSnapshot | null,
+    _products: LiveConsoleProductItem[],
+    roomTitle?: string,
+  ): LiveAggregatedScreenData {
+    const state = this.getOrCreateRoom(roomId);
+    const now = Date.now();
+    if (roomTitle) state.roomTitle = roomTitle;
+
+    if (metrics) {
+      if (metrics.liveStatus) {
+        state.liveStatus = metrics.liveStatus;
+      }
+      if (Number.isFinite(metrics.cumulativeGmvYuan)) {
+        state.liveControlMetrics.gmv = round2(metrics.cumulativeGmvYuan);
+      }
+      if (Number.isFinite(metrics.onlineUserCount)) {
+        state.liveControlMetrics.online_users = Math.round(metrics.onlineUserCount);
+      }
+      if (Number.isFinite(metrics.watchPayRatePct)) {
+        state.liveControlMetrics.watch_pay_rate = round2(metrics.watchPayRatePct);
+      }
+      if (Number.isFinite(metrics.newFansCount)) {
+        state.liveControlMetrics.new_fans = Math.round(metrics.newFansCount);
+      }
+      if (Number.isFinite(metrics.avgWatchDurationSec)) {
+        state.liveControlMetrics.avg_watch_duration = Math.round(metrics.avgWatchDurationSec);
+      }
+    }
+
+    state.sources.liveControlUpdatedAt = now;
+    state.updatedAt = now;
+    return this.buildSnapshot(state);
+  }
+
+  ingestCompassPayload(
+    roomId: string,
+    payload: CompassBridgePayload,
+    tabId?: number,
+  ): LiveAggregatedScreenData {
+    const effectiveRoomId = String(payload.roomId || roomId || this.activeRoomId).trim();
+    const state = this.getOrCreateRoom(effectiveRoomId);
+    const now = payload.capturedAt ?? Date.now();
+
+    if (typeof tabId === 'number') {
+      state.compassTabId = tabId;
+      state.sources.compassTabOpen = true;
+    }
+
+    const apiErr = hasApiError(payload.data);
+    if (apiErr) {
+      state.lastError = `compass(${payload.kind}): ${apiErr}`;
+      state.updatedAt = now;
+      return this.buildSnapshot(state);
+    }
+
+    if (payload.kind === 'core_data') {
+      const parsed = this.parseCompassCoreData(payload.data);
+      if (Object.keys(parsed).length > 0) {
+        state.compassMetrics = { ...state.compassMetrics, ...parsed };
+        state.sources.compassUpdatedAt = now;
+        state.lastError = undefined;
+      }
+    } else if (payload.kind === 'blend_trend_v3') {
+      const points = this.parseCompassTrendSeries(payload.data);
+      if (points.length > 0) {
+        state.onlineTrend = points;
+        state.sources.compassUpdatedAt = now;
+        state.lastError = undefined;
+      }
+    } else if (payload.kind === 'live_base_info') {
+      if (isRecord(payload.data)) {
+        const inner = isRecord(payload.data.data) ? payload.data.data : payload.data;
+        const statusText = mapCompassLiveStatus(inner.live_status);
+        if (statusText) state.liveStatus = statusText;
+        if (typeof inner.nickname === 'string' && inner.nickname.trim() && !state.roomTitle) {
+          state.roomTitle = inner.nickname.trim();
+        }
+        state.sources.compassUpdatedAt = now;
+        state.lastError = undefined;
+      }
+    } else if (payload.kind === 'traffic_channels') {
+      const channels = this.parseCompassTrafficChannels(payload.data);
+      if (channels.length > 0) {
+        state.compassChannels = channels;
+        state.sources.compassUpdatedAt = now;
+        state.lastError = undefined;
+      }
+    }
+
+    state.updatedAt = now;
+    return this.buildSnapshot(state);
+  }
+
+  ingestQianchuanPayload(
+    roomId: string,
+    payload: QianchuanBridgePayload,
+    tabId?: number,
+  ): LiveAggregatedScreenData {
+    const cleanAavid = String(payload.aavid || '').trim();
+    const cleanRoomId = String(payload.roomId || roomId || this.activeRoomId).trim();
+    if (cleanAavid) this.detectedQianchuanAavid = cleanAavid;
+    if (cleanRoomId) this.detectedQianchuanRoomId = cleanRoomId;
+
+    const state = this.getOrCreateRoom(cleanRoomId || this.activeRoomId || 'default');
+    const now = payload.capturedAt ?? Date.now();
+
+    if (typeof tabId === 'number') {
+      state.qianchuanTabId = tabId;
+      state.sources.qianchuanConnected = true;
+    }
+
+    if (payload.reqFrom && isRecord(payload.requestBody)) {
+      this.qcTemplates[payload.reqFrom] = {
+        body: payload.requestBody,
+        capturedRoomId: cleanRoomId || undefined,
+        capturedAavid: cleanAavid || undefined,
+        capturedAt: now,
+      };
+      void this.persistTemplates();
+    }
+
+    if (payload.reqFrom === 'meta' || payload.data === null || payload.data === undefined) {
+      state.updatedAt = now;
+      return this.buildSnapshot(state);
+    }
+
+    const apiErr = hasApiError(payload.data);
+    if (apiErr) {
+      state.lastError = `qianchuan(${payload.reqFrom}): ${apiErr}`;
+      state.updatedAt = now;
+      return this.buildSnapshot(state);
+    }
+
+    const parsed = this.parseQianchuanStatQuery(payload.reqFrom, payload.data);
+    let updatedAny = false;
+    if (parsed.metrics && Object.keys(parsed.metrics).length > 0) {
+      state.qianchuanMetrics = { ...state.qianchuanMetrics, ...parsed.metrics };
+      updatedAny = true;
+    }
+    if (parsed.channels && parsed.channels.length > 0) {
+      state.qianchuanChannels = parsed.channels;
+      updatedAny = true;
+    }
+    if (parsed.funnel) {
+      state.qianchuanFunnel = {
+        ...parsed.funnel,
+        ...(state.qianchuanMetrics.qc_cost !== undefined ? { costYuan: state.qianchuanMetrics.qc_cost } : {}),
+        ...(state.qianchuanMetrics.qc_roi_1h !== undefined ? { roi1h: state.qianchuanMetrics.qc_roi_1h } : {}),
+        ...(state.qianchuanMetrics.qc_pay_amt_1h !== undefined
+          ? { payAmt1hYuan: state.qianchuanMetrics.qc_pay_amt_1h }
+          : {}),
+        ...(state.qianchuanMetrics.qc_order_cost !== undefined
+          ? { orderCostYuan: state.qianchuanMetrics.qc_order_cost }
+          : {}),
+      };
+      updatedAny = true;
+    } else if (state.qianchuanFunnel && parsed.metrics) {
+      state.qianchuanFunnel = {
+        ...state.qianchuanFunnel,
+        ...(state.qianchuanMetrics.qc_cost !== undefined ? { costYuan: state.qianchuanMetrics.qc_cost } : {}),
+        ...(state.qianchuanMetrics.qc_roi_1h !== undefined ? { roi1h: state.qianchuanMetrics.qc_roi_1h } : {}),
+        ...(state.qianchuanMetrics.qc_pay_amt_1h !== undefined
+          ? { payAmt1hYuan: state.qianchuanMetrics.qc_pay_amt_1h }
+          : {}),
+        ...(state.qianchuanMetrics.qc_order_cost !== undefined
+          ? { orderCostYuan: state.qianchuanMetrics.qc_order_cost }
+          : {}),
+      };
+    }
+
+    if (updatedAny) {
+      state.sources.qianchuanUpdatedAt = now;
+      state.sources.qianchuanConnected = true;
+      state.lastError = undefined;
+    }
+    state.updatedAt = now;
+    return this.buildSnapshot(state);
+  }
+
+  async refreshDirectTier2(
+    roomId: string,
+    aavid?: string,
+    fetcher: typeof fetch = fetch,
+  ): Promise<LiveAggregatedScreenData | null> {
+    const cleanRoomId = String(roomId ?? '').trim();
+    if (!cleanRoomId) return null;
+
+    await this.hydrateTemplates();
+    const effectiveAavid = String(aavid || this.detectedQianchuanAavid || '').trim();
+    const hadExisting = this.rooms.has(cleanRoomId);
+    const errors: string[] = [];
+    let anySucceeded = false;
+
+    const tasks: Array<Promise<void>> = [];
+
+    // 1. Compass live_base_info (no signature required)
+    tasks.push(
+      (async () => {
+        const url = `https://compass.jinritemai.com/compass_api/shop/live/live_screen/live_base_info?room_id=${encodeURIComponent(cleanRoomId)}`;
+        try {
+          const resp = await fetcher(url, { credentials: 'include' });
+          if (!resp.ok) {
+            errors.push(`live_base_info HTTP ${resp.status}`);
+            return;
+          }
+          const json = (await resp.json()) as unknown;
+          const apiErr = hasApiError(json);
+          if (apiErr) {
+            errors.push(`live_base_info ${apiErr}`);
+            return;
+          }
+          this.ingestCompassPayload(cleanRoomId, {
+            kind: 'live_base_info',
+            url,
+            roomId: cleanRoomId,
+            data: json,
+          });
+          anySucceeded = true;
+        } catch (err) {
+          errors.push(`live_base_info ${err instanceof Error ? err.message : String(err)}`);
+        }
+      })(),
+    );
+
+    // 2. Compass blend_trend_v3 (no signature required)
+    tasks.push(
+      (async () => {
+        const url = `https://compass.jinritemai.com/compass_api/content_live/shop/live_screen/blend_trend_v3?date_type=16&room_id=${encodeURIComponent(cleanRoomId)}&index_selected=online_user_cnt,new_pay_amt&vertical_order=anchor,warn,record,bless,product,ad&version=qc`;
+        try {
+          const resp = await fetcher(url, { credentials: 'include' });
+          if (!resp.ok) {
+            errors.push(`blend_trend_v3 HTTP ${resp.status}`);
+            return;
+          }
+          const json = (await resp.json()) as unknown;
+          const apiErr = hasApiError(json);
+          if (apiErr) {
+            errors.push(`blend_trend_v3 ${apiErr}`);
+            return;
+          }
+          this.ingestCompassPayload(cleanRoomId, {
+            kind: 'blend_trend_v3',
+            url,
+            roomId: cleanRoomId,
+            data: json,
+          });
+          anySucceeded = true;
+        } catch (err) {
+          errors.push(`blend_trend_v3 ${err instanceof Error ? err.message : String(err)}`);
+        }
+      })(),
+    );
+
+    // 3. Qianchuan statQuery (uses captured request template + aavid + room_id)
+    if (effectiveAavid) {
+      for (const reqFrom of QC_DIRECT_REQ_FROMS) {
+        const tpl = this.qcTemplates[reqFrom];
+        if (!tpl) continue;
+        tasks.push(
+          (async () => {
+            const url = `https://qianchuan.jinritemai.com/ad/api/data/v1/common/statQuery?reqFrom=${encodeURIComponent(reqFrom)}&aavid=${encodeURIComponent(effectiveAavid)}&gfversion=1.0.0.435`;
+            const body = replaceTemplateIdentifiers(
+              tpl.body,
+              cleanRoomId,
+              effectiveAavid,
+              tpl.capturedRoomId,
+              tpl.capturedAavid,
+            );
+            try {
+              const resp = await fetcher(url, {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              });
+              if (!resp.ok) {
+                errors.push(`${reqFrom} HTTP ${resp.status}`);
+                return;
+              }
+              const json = (await resp.json()) as unknown;
+              const apiErr = hasApiError(json);
+              if (apiErr) {
+                errors.push(`${reqFrom} ${apiErr}`);
+                return;
+              }
+              this.ingestQianchuanPayload(cleanRoomId, {
+                reqFrom,
+                url,
+                aavid: effectiveAavid,
+                roomId: cleanRoomId,
+                data: json,
+              });
+              anySucceeded = true;
+            } catch (err) {
+              errors.push(`${reqFrom} ${err instanceof Error ? err.message : String(err)}`);
+            }
+          })(),
+        );
+      }
+    }
+
+    await Promise.all(tasks);
+
+    if (!anySucceeded && !hadExisting) {
+      return null;
+    }
+
+    const state = this.getOrCreateRoom(cleanRoomId);
+    if (errors.length > 0) {
+      state.lastError = errors.join('; ');
+    } else if (anySucceeded) {
+      state.lastError = undefined;
+    }
+    state.updatedAt = Date.now();
+    return this.buildSnapshot(state);
+  }
+
+  handleTabClosed(tabId: number): LiveAggregatedScreenData | null {
+    let updated: LiveAggregatedScreenData | null = null;
+    for (const state of this.rooms.values()) {
+      let changed = false;
+      if (state.compassTabId === tabId) {
+        state.compassTabId = undefined;
+        state.sources.compassTabOpen = false;
+        changed = true;
+      }
+      if (state.qianchuanTabId === tabId) {
+        state.qianchuanTabId = undefined;
+        const recentDirect =
+          typeof state.sources.qianchuanUpdatedAt === 'number' &&
+          Date.now() - state.sources.qianchuanUpdatedAt < 120_000;
+        if (!recentDirect) {
+          state.sources.qianchuanConnected = false;
+        }
+        changed = true;
+      }
+      if (changed) {
+        state.updatedAt = Date.now();
+        updated = this.buildSnapshot(state);
+      }
+    }
+    return updated;
+  }
+
+  getSnapshot(roomId?: string): LiveAggregatedScreenData | null {
+    const key = String(roomId || this.activeRoomId || '').trim();
+    if (!key) return null;
+    const state = this.rooms.get(key);
+    return state ? this.buildSnapshot(state) : null;
+  }
+
+  getDetectedQianchuanInfo(): { aavid?: string; roomId?: string } {
+    return {
+      ...(this.detectedQianchuanAavid ? { aavid: this.detectedQianchuanAavid } : {}),
+      ...(this.detectedQianchuanRoomId ? { roomId: this.detectedQianchuanRoomId } : {}),
+    };
+  }
+
+  async syncLiveDataDnrRules(): Promise<void> {
+    if (typeof chrome === 'undefined' || !chrome.declarativeNetRequest?.updateSessionRules) {
+      return;
+    }
+    const rules: chrome.declarativeNetRequest.Rule[] = [
+      {
+        id: LIVE_DATA_DNR_RULE_COMPASS_ID,
+        priority: 1,
+        action: {
+          type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
+          requestHeaders: [
+            {
+              header: 'referer',
+              operation: chrome.declarativeNetRequest.HeaderOperation.SET,
+              value: 'https://compass.jinritemai.com/screen/live/shop',
+            },
+            {
+              header: 'origin',
+              operation: chrome.declarativeNetRequest.HeaderOperation.REMOVE,
+            },
+          ],
+        },
+        condition: {
+          urlFilter: '|https://compass.jinritemai.com/*',
+          resourceTypes: [
+            chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST,
+            chrome.declarativeNetRequest.ResourceType.OTHER,
+          ],
+        },
+      },
+      {
+        id: LIVE_DATA_DNR_RULE_QIANCHUAN_ID,
+        priority: 1,
+        action: {
+          type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
+          requestHeaders: [
+            {
+              header: 'referer',
+              operation: chrome.declarativeNetRequest.HeaderOperation.SET,
+              value: 'https://qianchuan.jinritemai.com/board-next',
+            },
+            {
+              header: 'origin',
+              operation: chrome.declarativeNetRequest.HeaderOperation.REMOVE,
+            },
+          ],
+        },
+        condition: {
+          urlFilter: '|https://qianchuan.jinritemai.com/*',
+          resourceTypes: [
+            chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST,
+            chrome.declarativeNetRequest.ResourceType.OTHER,
+          ],
+        },
+      },
+    ];
+
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [LIVE_DATA_DNR_RULE_COMPASS_ID, LIVE_DATA_DNR_RULE_QIANCHUAN_ID],
+      addRules: rules,
+    });
+  }
+}

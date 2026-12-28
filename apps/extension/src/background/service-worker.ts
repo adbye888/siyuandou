@@ -72,6 +72,8 @@ import {
   type ExtensionUpdateInfo,
   type FillResult,
   type KpiTargetsConfig,
+  type LiveAggregatedScreenData,
+  type LiveAutomationLocalRuntime,
   type LiveConsoleMetricsSnapshot,
   type LiveConsoleProductItem,
   type LlmCacheTestResult,
@@ -108,6 +110,14 @@ import {
   type OffscreenAudioChunkPayload,
   type OffscreenAudioLevelPayload,
 } from './audio-recording-controller.js';
+import {
+  LIVE_AUTOMATION_RUNTIME_STORAGE_KEY,
+  LiveDataAggregator,
+  buildLiveDataScreenUrl,
+  preserveLocalAutomationOnCloudConfig,
+  type CompassBridgePayload,
+  type QianchuanBridgePayload,
+} from './live-data-aggregator.js';
 import type { DouyinEcomSnapshot } from '../content/douyin-ecom-observer.js';
 
 const STORAGE_KEYS = {
@@ -126,6 +136,67 @@ const SESSION_LIVE_METRICS_KEY = 'douyin_live_metrics_cache_v1';
 const SESSION_CACHE_TTL_MS = 12 * 3600_000;
 
 const DNR_RULE_ID = 9001;
+const liveDataAggregator = new LiveDataAggregator();
+let liveDataTier2PollTimer: ReturnType<typeof setInterval> | null = null;
+
+function broadcastLiveAggregatedData(data: LiveAggregatedScreenData): void {
+  broadcastToUi({
+    type: 'LIVE_AGGREGATED_DATA_UPDATE',
+    payload: data,
+  });
+}
+
+function hasConnectedLiveControlTab(): boolean {
+  for (const meta of liveTabMeta.values()) {
+    if (meta.pageMode === 'live_control') return true;
+  }
+  return false;
+}
+
+async function refreshLiveDataTier2ForRoom(
+  explicitRoomId?: string,
+  explicitAavid?: string,
+): Promise<LiveAggregatedScreenData | null> {
+  const [state, room] = await Promise.all([getState(), getRoomStatus()]);
+  const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
+  const roomId = String(
+    explicitRoomId || liveControlMeta?.roomId || liveMetricsCache?.roomId || room.roomId || '',
+  ).trim();
+  if (!roomId) return null;
+  const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
+  const aavid = String(
+    explicitAavid ||
+      activeStore?.liveAutomationConfig?.dataPanel.qianchuanAavid ||
+      state.liveAutomationConfig?.dataPanel.qianchuanAavid ||
+      liveDataAggregator.getDetectedQianchuanInfo().aavid ||
+      '',
+  ).trim();
+  const updated = await liveDataAggregator.refreshDirectTier2(roomId, aavid || undefined);
+  if (updated) {
+    broadcastLiveAggregatedData(updated);
+  }
+  return updated;
+}
+
+function syncLiveDataTier2Polling(): void {
+  if (hasConnectedLiveControlTab()) {
+    if (!liveDataTier2PollTimer) {
+      liveDataTier2PollTimer = setInterval(() => {
+        if (!hasConnectedLiveControlTab()) {
+          if (liveDataTier2PollTimer) {
+            clearInterval(liveDataTier2PollTimer);
+            liveDataTier2PollTimer = null;
+          }
+          return;
+        }
+        void refreshLiveDataTier2ForRoom();
+      }, 10_000);
+    }
+  } else if (liveDataTier2PollTimer) {
+    clearInterval(liveDataTier2PollTimer);
+    liveDataTier2PollTimer = null;
+  }
+}
 
 async function syncTabExtensionAvailability(tabId: number, url?: string): Promise<void> {
   const allowed = isSupportedExtensionUrl(url);
@@ -172,6 +243,8 @@ void (async () => {
     // Per-tab overrides below still protect the extension UI.
   }
   await syncAllTabsExtensionAvailability();
+  await liveDataAggregator.hydrateTemplates();
+  await liveDataAggregator.syncLiveDataDnrRules().catch(() => undefined);
 })();
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
@@ -198,12 +271,21 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
     .catch(() => undefined);
 });
 
+chrome.tabs.onRemoved.addListener((tabId) => {
+  const updated = liveDataAggregator.handleTabClosed(tabId);
+  if (updated) {
+    broadcastLiveAggregatedData(updated);
+  }
+});
+
 chrome.runtime.onInstalled.addListener(() => {
   void syncAllTabsExtensionAvailability();
+  void liveDataAggregator.syncLiveDataDnrRules().catch(() => undefined);
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void syncAllTabsExtensionAvailability();
+  void liveDataAggregator.syncLiveDataDnrRules().catch(() => undefined);
 });
 
 let activeLiveTabPort: chrome.runtime.Port | null = null;
@@ -752,6 +834,7 @@ async function applyRemoteCloudConfig(payload: {
 }): Promise<AssistantStateBundle> {
   let cur = await getState();
   const includesStores = (payload.bundle.sections || []).includes('stores');
+  const includesLiveAutomation = (payload.bundle.sections || []).includes('liveAutomation');
   if (
     !includesStores &&
     payload.assignedStoreId &&
@@ -789,6 +872,29 @@ async function applyRemoteCloudConfig(payload: {
     },
   };
   let saved = await saveState(next);
+  let clearedLocalCommentGroupsOverride = false;
+  try {
+    const rawRuntime = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_STORAGE_KEY);
+    const existingRuntimeMap = rawRuntime?.[LIVE_AUTOMATION_RUNTIME_STORAGE_KEY] as
+      | Record<string, Partial<LiveAutomationLocalRuntime> | undefined>
+      | undefined;
+    if (existingRuntimeMap && typeof existingRuntimeMap === 'object') {
+      const reconciled = preserveLocalAutomationOnCloudConfig(
+        existingRuntimeMap,
+        payload.configVersion,
+        payload.mode || 'overwrite',
+        includesLiveAutomation,
+      );
+      if (reconciled.clearedStoreIds.length > 0) {
+        clearedLocalCommentGroupsOverride = true;
+        await chrome.storage.local.set({
+          [LIVE_AUTOMATION_RUNTIME_STORAGE_KEY]: reconciled.nextRuntimeMap,
+        });
+      }
+    }
+  } catch {
+    // Ignore local runtime reconciliation storage errors
+  }
   if (!payload.assignedStoreId) {
     saved = await ensureActiveStoreMatchesRoom(await getRoomStatus(), saved);
   }
@@ -809,6 +915,17 @@ async function applyRemoteCloudConfig(payload: {
       timestamp: Date.now(),
       displayMode: 'toast',
       autoCloseSeconds: 8,
+    });
+  }
+  if (clearedLocalCommentGroupsOverride) {
+    broadcastCloudNotice({
+      id: generateId('notice'),
+      message: '已同步云端最新发评话术组',
+      level: 'info',
+      from: payload.pushedBy || '云端配置',
+      timestamp: Date.now(),
+      displayMode: 'toast',
+      autoCloseSeconds: 6,
     });
   }
   broadcastCloudStatus(await computeExtCloudStatus(saved));
@@ -1407,6 +1524,7 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
     ]);
     const latest = await ensureActiveStoreMatchesRoom(room, initialState);
     const store = latest.stores.find((s) => s.id === latest.activeStoreId);
+    const detectedQc = liveDataAggregator.getDetectedQianchuanInfo();
     sendCloudWs({
       type: 'CLIENT_HEARTBEAT',
       payload: {
@@ -1424,6 +1542,8 @@ async function ensureCloudConnection(stateOverride?: AssistantStateBundle): Prom
         lastActionText: extLastActionText,
         appVersion: buildInfo?.appVersion || chrome.runtime.getManifest?.().version || APP_SEMVER,
         buildId: buildInfo?.buildId || 'dev',
+        ...(detectedQc.aavid ? { detectedQianchuanAavid: detectedQc.aavid } : {}),
+        ...(detectedQc.roomId ? { detectedQianchuanRoomId: detectedQc.roomId } : {}),
       },
     });
   };
@@ -3884,8 +4004,11 @@ chrome.runtime.onConnect.addListener((port) => {
           roomStatusPayload.roomTitle,
         );
         const matchedState = await ensureActiveStoreMatchesRoom(roomStatusPayload);
+        syncLiveDataTier2Polling();
         if (roomStatusPayload.pageMode !== 'live_control') {
           void syncLiveProductsFromCloudIfNeeded(matchedState);
+        } else {
+          void refreshLiveDataTier2ForRoom(roomStatusPayload.roomId);
         }
       } else if (msg.type === 'LIVE_PRODUCTS_SYNC') {
         const syncPayload = msg.payload as {
@@ -3905,6 +4028,14 @@ chrome.runtime.onConnect.addListener((port) => {
             type: 'LIVE_PRODUCTS_UPDATED',
             payload: liveProductsCache.products,
           });
+          broadcastLiveAggregatedData(
+            liveDataAggregator.ingestLiveControl(
+              syncPayload.roomId,
+              liveMetricsCache?.roomId === syncPayload.roomId ? liveMetricsCache.snapshot : null,
+              syncPayload.products,
+              syncPayload.roomTitle,
+            ),
+          );
           void uploadLiveProductsToCloud(syncPayload);
 
           const explainingProd = syncPayload.products.find((p) => p.isExplaining);
@@ -3952,6 +4083,15 @@ chrome.runtime.onConnect.addListener((port) => {
             type: 'LIVE_METRICS_UPDATED',
             payload: liveMetricsCache.snapshot,
           });
+          broadcastLiveAggregatedData(
+            liveDataAggregator.ingestLiveControl(
+              snapPayload.roomId,
+              snapPayload.snapshot,
+              liveProductsCache?.roomId === snapPayload.roomId ? liveProductsCache.products : [],
+              snapPayload.roomTitle,
+            ),
+          );
+          syncLiveDataTier2Polling();
           void uploadLiveMetricsToCloud(snapPayload);
 
           const metricLinkRaw = String(snapPayload.snapshot.explainingLinkNo || '').trim();
@@ -4176,6 +4316,7 @@ chrome.runtime.onConnect.addListener((port) => {
         liveTabPorts.delete(senderTabId);
         liveTabMeta.delete(senderTabId);
       }
+      syncLiveDataTier2Polling();
       if (activeLiveTabPort === port) {
         const nextEntry = [...liveTabPorts.entries()][0];
         if (nextEntry) {
@@ -4234,6 +4375,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'GET_INIT_DATA') {
       await ensureLiveConsoleCachesLoaded();
+      await liveDataAggregator.hydrateTemplates();
       const [state, roomStatus, recentComments, topicRecords, llmLogs, kpiEvents, audioRecordingState] =
         await Promise.all([
           getState(),
@@ -4245,6 +4387,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           audioRecordingController.ensureHydrated(),
         ]);
       void syncDnrRules(state);
+      void liveDataAggregator.syncLiveDataDnrRules().catch(() => undefined);
       void bootstrapPreconfiguredExtension();
       void checkExtensionUpdate(false);
       if (state.mode === 'bridge') {
@@ -4268,6 +4411,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         autoAiQueueStatus: getAutoAiQueueStatusWithDiag(),
         liveProducts: liveProductsCache?.products || [],
         liveMetrics: liveMetricsCache?.snapshot || null,
+        liveAggregatedData: liveDataAggregator.getSnapshot(roomStatus.roomId || undefined),
         explainingDetection: explainingSignalStore.fused,
         autoExplainSnapshot: latestAutoExplainSnapshot,
         audioRecordingState,
@@ -5111,6 +5255,118 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       );
       sendResponse({ ok: true });
       return;
+    }
+
+    if (type === 'COMPASS_SCREEN_DATA') {
+      const compassPayload = (payload || {}) as CompassBridgePayload;
+      const fallbackRoomId =
+        compassPayload.roomId ||
+        liveMetricsCache?.roomId ||
+        (await getRoomStatus()).roomId ||
+        '';
+      if (!fallbackRoomId) {
+        sendResponse({ ok: false, error: 'missing roomId' });
+        return;
+      }
+      const data = liveDataAggregator.ingestCompassPayload(
+        fallbackRoomId,
+        compassPayload,
+        sender.tab?.id,
+      );
+      broadcastLiveAggregatedData(data);
+      sendResponse({ ok: true, data });
+      return;
+    }
+
+    if (type === 'QIANCHUAN_SCREEN_DATA') {
+      const qcPayload = (payload || {}) as QianchuanBridgePayload;
+      const fallbackRoomId =
+        qcPayload.roomId ||
+        liveMetricsCache?.roomId ||
+        (await getRoomStatus()).roomId ||
+        '';
+      const data = liveDataAggregator.ingestQianchuanPayload(
+        fallbackRoomId,
+        qcPayload,
+        sender.tab?.id,
+      );
+      broadcastLiveAggregatedData(data);
+      sendResponse({ ok: true, data });
+      return;
+    }
+
+    if (type === 'GET_LIVE_AGGREGATED_DATA') {
+      await liveDataAggregator.hydrateTemplates();
+      const reqRoomId = String((payload as { roomId?: string } | undefined)?.roomId || '').trim();
+      sendResponse({
+        ok: true,
+        data: liveDataAggregator.getSnapshot(reqRoomId || undefined),
+      });
+      return;
+    }
+
+    if (type === 'REFRESH_LIVE_AGGREGATED_DATA') {
+      const req = (payload || {}) as { roomId?: string; aavid?: string };
+      const data = await refreshLiveDataTier2ForRoom(req.roomId, req.aavid);
+      sendResponse({ ok: true, data });
+      return;
+    }
+
+    if (type === 'OPEN_LIVE_DATA_SCREEN') {
+      const req = (payload || {}) as {
+        target?: 'compass' | 'qianchuan';
+        roomId?: string;
+        aavid?: string;
+      };
+      const target = req.target === 'qianchuan' ? 'qianchuan' : req.target === 'compass' ? 'compass' : null;
+      const liveControlMeta = [...liveTabMeta.values()].find((m) => m.pageMode === 'live_control');
+      const cleanRoomId = String(
+        req.roomId || liveControlMeta?.roomId || liveMetricsCache?.roomId || (await getRoomStatus()).roomId || '',
+      ).trim();
+      if (!target || !cleanRoomId) {
+        sendResponse({ ok: false, error: '缺少 target 或 roomId' });
+        return;
+      }
+      const state = await getState();
+      const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
+      const aavid = String(
+        req.aavid ||
+          activeStore?.liveAutomationConfig?.dataPanel.qianchuanAavid ||
+          state.liveAutomationConfig?.dataPanel.qianchuanAavid ||
+          liveDataAggregator.getDetectedQianchuanInfo().aavid ||
+          '',
+      ).trim();
+      const url = buildLiveDataScreenUrl(target, cleanRoomId, aavid || undefined);
+      const expectedHost =
+        target === 'compass' ? 'compass.jinritemai.com' : 'qianchuan.jinritemai.com';
+      try {
+        const existingTabs = await chrome.tabs.query({});
+        const match = existingTabs.find((t) => {
+          if (!t.url || typeof t.id !== 'number') return false;
+          try {
+            const parsed = new URL(t.url);
+            if (parsed.hostname !== expectedHost) return false;
+            const tabRoomId =
+              parsed.searchParams.get('live_room_id') || parsed.searchParams.get('room_id') || '';
+            return tabRoomId === cleanRoomId;
+          } catch {
+            return false;
+          }
+        });
+        if (match && typeof match.id === 'number') {
+          sendResponse({ ok: true, tabId: match.id, reused: true, url: match.url || url });
+          return;
+        }
+        const created = await chrome.tabs.create({ url, active: false });
+        sendResponse({ ok: true, tabId: created.id, reused: false, url });
+        return;
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
     }
 
     if (type === 'OPEN_SIDEPANEL') {

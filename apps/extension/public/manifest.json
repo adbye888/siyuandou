@@ -39,6 +39,8 @@
     "https://*.douyin.com/*",
     "https://fxg.jinritemai.com/*",
     "https://buyin.jinritemai.com/*",
+    "https://compass.jinritemai.com/*",
+    "https://qianchuan.jinritemai.com/*",
     "https://opencode.ai/*",
     "https://api.deepseek.com/*",
     "https://api.siliconflow.cn/*",
@@ -84,6 +86,44 @@
       ],
       "run_at": "document_idle",
       "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://compass.jinritemai.com/screen/live/*"
+      ],
+      "js": [
+        "compass-page-bridge.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://compass.jinritemai.com/screen/live/*"
+      ],
+      "js": [
+        "compass-content.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://qianchuan.jinritemai.com/board-next*"
+      ],
+      "js": [
+        "qianchuan-page-bridge.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://qianchuan.jinritemai.com/board-next*"
+      ],
+      "js": [
+        "qianchuan-content.js"
+      ],
+      "run_at": "document_start"
     }
   ]
 }

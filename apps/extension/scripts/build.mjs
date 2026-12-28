@@ -92,6 +92,25 @@ async function main() {
     minify: false,
   });
 
+  // 2d. Bundle Compass & Qianchuan live data bridges & content scripts
+  for (const scriptName of [
+    'compass-page-bridge',
+    'compass-content',
+    'qianchuan-page-bridge',
+    'qianchuan-content',
+  ]) {
+    await esbuild({
+      entryPoints: [resolve(rootDir, `src/content/${scriptName}.ts`)],
+      bundle: true,
+      format: 'iife',
+      platform: 'browser',
+      target: 'chrome120',
+      outfile: resolve(distDir, `${scriptName}.js`),
+      sourcemap: false,
+      minify: false,
+    });
+  }
+
   // 3. Bundle Background Service Worker as ESM
   await esbuild({
     entryPoints: [resolve(rootDir, 'src/background/service-worker.ts')],
