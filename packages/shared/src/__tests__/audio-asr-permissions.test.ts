@@ -11,6 +11,7 @@ import {
   createDefaultLlmConfig,
   createDefaultStateBundle,
   createStoreProfile,
+  evaluateAutoSendReplySafety,
   exportConfigBundle,
   formatChinaMonthKey,
   normalizeAdminPermissions,
@@ -144,6 +145,112 @@ describe('audio/ASR permissions and defaults', () => {
     }).nextState;
     expect(imported.llmConfig.autoSendAiReply).toBe(true);
     expect(imported.stores.find((s) => s.id === 'store_2')?.llmOverride.autoSendAiReply).toBe(false);
+  });
+
+  it('defaults autoSendGuardMode to faq_and_safe, preserves across stores/bundles, and enforces safety guard rules', () => {
+    expect(createDefaultLlmConfig().autoSendGuardMode).toBe('faq_and_safe');
+
+    const base = createDefaultStateBundle();
+    expect(base.llmConfig.autoSendGuardMode).toBe('faq_and_safe');
+    expect(base.stores[0].llmOverride.autoSendGuardMode).toBe('faq_and_safe');
+
+    const store2 = createStoreProfile({
+      id: 'store_2',
+      name: '二号店铺',
+      cloneFrom: base,
+    });
+    const withTwoStores = normalizeStateBundle({
+      ...base,
+      llmConfig: { ...base.llmConfig, autoSendGuardMode: 'all_eligible' },
+      stores: [base.stores[0], store2],
+    });
+    expect(withTwoStores.llmConfig.autoSendGuardMode).toBe('all_eligible');
+    expect(withTwoStores.stores[0].llmOverride.autoSendGuardMode).toBe('all_eligible');
+    expect(withTwoStores.stores[1].llmOverride.autoSendGuardMode).toBe('faq_and_safe');
+
+    const switched = applyStoreToState(syncActiveStoreFromState(withTwoStores), 'store_2');
+    expect(switched.llmConfig.autoSendGuardMode).toBe('faq_and_safe');
+
+    const exported = exportConfigBundle(withTwoStores, { sections: ['llmPrompts', 'stores'] });
+    expect(exported.data.llmPrompts?.autoSendGuardMode).toBe('all_eligible');
+    const imported = applyConfigBundleImport(createDefaultStateBundle(), exported, {
+      mode: 'overwrite',
+    }).nextState;
+    expect(imported.llmConfig.autoSendGuardMode).toBe('all_eligible');
+    expect(imported.stores.find((s) => s.id === 'store_2')?.llmOverride.autoSendGuardMode).toBe(
+      'faq_and_safe',
+    );
+
+    // Risky comment blocked under default faq_and_safe
+    expect(
+      evaluateAutoSendReplySafety({
+        commentText: '这个衣帽架可以定制加长尺寸吗？',
+        replyText: '亲，这款支持常规尺寸选购哦',
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: '涉及定制/议价/售后等高风险咨询，已转人工确认',
+    });
+
+    expect(
+      evaluateAutoSendReplySafety({
+        commentText: '收到有破损怎么退款售后',
+        replyText: '亲放心，我们都有质保',
+        guardMode: 'faq_and_safe',
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: '涉及定制/议价/售后等高风险咨询，已转人工确认',
+    });
+
+    // Uncertain / escalate-to-support reply blocked under faq_and_safe
+    expect(
+      evaluateAutoSendReplySafety({
+        commentText: '今天下单几天发货',
+        replyText: '亲这个问题不太清楚，建议联系客服核实一下哦',
+        guardMode: 'faq_and_safe',
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: 'AI 回复含不确定或转客服表述，已转人工确认',
+    });
+
+    expect(
+      evaluateAutoSendReplySafety({
+        commentText: '有运费险吗',
+        replyText: '亲请以商品详情页为准哦',
+        guardMode: 'faq_and_safe',
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: 'AI 回复含不确定或转客服表述，已转人工确认',
+    });
+
+    // Safe routine Q&A allowed under faq_and_safe
+    expect(
+      evaluateAutoSendReplySafety({
+        commentText: '承重多少斤，稳不稳呀',
+        replyText: '亲，加厚碳钢框架承重200斤以上，非常稳固不摇晃，可直接拍1号链接哦',
+        faqScore: 0.9,
+        guardMode: 'faq_and_safe',
+      }),
+    ).toEqual({ allowed: true });
+
+    // all_eligible permits risky/uncertain non-empty replies, still blocks empty
+    expect(
+      evaluateAutoSendReplySafety({
+        commentText: '可以定制尺寸吗，便宜点行不行',
+        replyText: '亲建议联系客服帮您确认哦',
+        guardMode: 'all_eligible',
+      }),
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateAutoSendReplySafety({
+        commentText: '你好',
+        replyText: '   ',
+        guardMode: 'all_eligible',
+      }).allowed,
+    ).toBe(false);
   });
 
   it('computes Asia/Shanghai month key and spec-pinned ASR defaults', () => {

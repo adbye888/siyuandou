@@ -4,6 +4,7 @@ import type {
   AsrAccountQuotas,
   AsrRoutingConfig,
   AssistantStateBundle,
+  AutoSendGuardMode,
   BlockRule,
   BuyerJourneyPersonaKey,
   BuyerJourneyStageKey,
@@ -650,6 +651,7 @@ export function createDefaultLlmConfig(preset: LlmPresetId = 'opencode-go'): Llm
     autoDraftUnmatched: true,
     autoPrefillAiReply: false,
     autoSendAiReply: false,
+    autoSendGuardMode: 'faq_and_safe',
     contextWindowSize: 5,
     autoDraftCooldownMs: 1500,
     fallbackEnabled: false,
@@ -752,6 +754,7 @@ export function createStoreLlmOverride(
     autoDraftUnmatched: config.autoDraftUnmatched,
     autoPrefillAiReply: config.autoPrefillAiReply,
     autoSendAiReply: Boolean(config.autoSendAiReply),
+    autoSendGuardMode: normalizeAutoSendGuardMode(config.autoSendGuardMode),
     contextWindowSize: config.contextWindowSize,
     autoDraftCooldownMs: config.autoDraftCooldownMs,
   };
@@ -940,6 +943,9 @@ export function applyStoreToState(
     autoDraftUnmatched: target.llmOverride.autoDraftUnmatched,
     autoPrefillAiReply: target.llmOverride.autoPrefillAiReply,
     autoSendAiReply: Boolean(target.llmOverride.autoSendAiReply),
+    autoSendGuardMode: normalizeAutoSendGuardMode(
+      target.llmOverride.autoSendGuardMode ?? baseLlm.autoSendGuardMode,
+    ),
     contextWindowSize: target.llmOverride.contextWindowSize,
     autoDraftCooldownMs: target.llmOverride.autoDraftCooldownMs,
   };
@@ -1625,6 +1631,7 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
         ? rawLlm.autoDraftMode
         : defaultLlm.autoDraftMode,
     autoSendAiReply: Boolean(rawLlm.autoSendAiReply),
+    autoSendGuardMode: normalizeAutoSendGuardMode(rawLlm.autoSendGuardMode),
     autoDraftCooldownMs:
       typeof rawLlm.autoDraftCooldownMs === 'number' && Number.isFinite(rawLlm.autoDraftCooldownMs)
         ? Math.max(400, Math.min(15_000, Math.round(rawLlm.autoDraftCooldownMs)))
@@ -1891,6 +1898,7 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
               ? Math.max(1, Math.min(20, Math.round(s.llmOverride.maxProductsInPrompt)))
               : 5,
           autoSendAiReply: Boolean(s.llmOverride?.autoSendAiReply),
+          autoSendGuardMode: normalizeAutoSendGuardMode(s.llmOverride?.autoSendGuardMode),
         },
       };
     });
@@ -1929,4 +1937,43 @@ export function normalizeStateBundle(raw?: Partial<AssistantStateBundle> | null)
   );
 
   return baseNormalized;
+}
+
+export function normalizeAutoSendGuardMode(raw: unknown): AutoSendGuardMode {
+  return raw === 'all_eligible' ? 'all_eligible' : 'faq_and_safe';
+}
+
+const AUTO_SEND_RISKY_COMMENT_RE =
+  /定制|改尺寸|异形|加长|加宽|砍价|便宜点|少点|最低价|售后|退货|退款|换货|破损|磕碰|开裂|发错|投诉|举报|差评|发票|补差|赔付|赔偿|质量问题|假货/;
+
+const AUTO_SEND_UNCERTAIN_REPLY_RE =
+  /联系客服|咨询客服|问客服|核实一下|无法确定|不太清楚|不确定|请以.*为准|暂无法|抱歉.*无法/;
+
+export function evaluateAutoSendReplySafety(params: {
+  commentText: string;
+  replyText: string;
+  faqScore?: number;
+  guardMode?: AutoSendGuardMode;
+}): { allowed: boolean; reason?: string } {
+  const reply = String(params.replyText ?? '').trim();
+  if (!reply) {
+    return { allowed: false, reason: '回复内容为空' };
+  }
+  if (params.guardMode === 'all_eligible') {
+    return { allowed: true };
+  }
+  const comment = String(params.commentText ?? '').trim();
+  if (AUTO_SEND_RISKY_COMMENT_RE.test(comment)) {
+    return {
+      allowed: false,
+      reason: '涉及定制/议价/售后等高风险咨询，已转人工确认',
+    };
+  }
+  if (AUTO_SEND_UNCERTAIN_REPLY_RE.test(reply)) {
+    return {
+      allowed: false,
+      reason: 'AI 回复含不确定或转客服表述，已转人工确认',
+    };
+  }
+  return { allowed: true };
 }

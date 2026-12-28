@@ -277,6 +277,7 @@ export interface LlmConfig {
   autoDraftUnmatched: boolean;
   autoPrefillAiReply: boolean;
   autoSendAiReply?: boolean;
+  autoSendGuardMode?: AutoSendGuardMode;
   contextWindowSize: number;
   autoDraftCooldownMs: number;
   fallbackEnabled: boolean;
@@ -284,6 +285,8 @@ export interface LlmConfig {
   retryCount: number;
   retryDelayMs: number;
 }
+
+export type AutoSendGuardMode = 'faq_and_safe' | 'all_eligible';
 
 export type BlockMatchMode = 'exact' | 'broad' | 'core';
 
@@ -344,6 +347,7 @@ export interface StoreLlmOverride {
   autoDraftUnmatched: boolean;
   autoPrefillAiReply: boolean;
   autoSendAiReply?: boolean;
+  autoSendGuardMode?: AutoSendGuardMode;
   contextWindowSize: number;
   autoDraftCooldownMs: number;
 }
@@ -471,6 +475,7 @@ export interface ConfigBundleLlmPromptsPayload {
   autoDraftUnmatched: boolean;
   autoPrefillAiReply: boolean;
   autoSendAiReply?: boolean;
+  autoSendGuardMode?: AutoSendGuardMode;
   contextWindowSize: number;
   autoDraftCooldownMs: number;
 }
@@ -2356,7 +2361,29 @@ export type LiveDataMetricKey =
   | 'qc_cost'
   | 'qc_roi_1h'
   | 'qc_pay_amt_1h'
-  | 'qc_order_cost';
+  | 'qc_order_cost'
+  | 'refund_amt'
+  | 'refund_rate'
+  | 'pay_items'
+  | 'avg_order_value'
+  | 'old_fans_pay_ratio'
+  | 'coupon_pay_amt';
+
+export interface LiveDataAlertConfig {
+  enabled: boolean;
+  soundEnabled: boolean;
+  minRoi1h: number;
+  minOnlineUsers: number;
+  minLuckyBagRemaining: number;
+  maxQcCostYuan: number;
+}
+
+export interface LiveDataAlertItem {
+  id: 'low_roi' | 'low_online' | 'low_lucky_bag' | 'high_qc_cost';
+  severity: 'warning' | 'danger';
+  title: string;
+  detail: string;
+}
 
 export interface LiveDataPanelDefaults {
   primaryMetric: LiveDataMetricKey;
@@ -2365,6 +2392,7 @@ export interface LiveDataPanelDefaults {
   qianchuanAavid?: string;
   autoRefreshEnabled?: boolean;
   refreshIntervalSec: number;
+  alerts?: LiveDataAlertConfig;
 }
 
 export interface AutoCommentGroup {
@@ -2463,6 +2491,13 @@ export interface LiveDataOnlinePoint {
   newPayAmtYuan?: number;
 }
 
+export interface LiveDataQianchuanTrendPoint {
+  ts: number;
+  label: string;
+  payAmt1hYuan: number;
+  roi1h: number;
+}
+
 export interface LiveDataQianchuanFunnel {
   exposureCount: number;
   exposureWatchRatePct: number;
@@ -2483,6 +2518,7 @@ export interface LiveAggregatedScreenData {
   liveStatus?: string;
   metrics: Partial<Record<LiveDataMetricKey, number>>;
   onlineTrend: LiveDataOnlinePoint[];
+  qianchuanTrend?: LiveDataQianchuanTrendPoint[];
   trafficChannels: LiveDataTrafficChannel[];
   channelSource: 'compass_full' | 'qianchuan_primary' | 'none';
   qianchuanFunnel?: LiveDataQianchuanFunnel;
@@ -2492,6 +2528,7 @@ export interface LiveAggregatedScreenData {
     qianchuanUpdatedAt?: number;
     compassTabOpen: boolean;
     qianchuanConnected: boolean;
+    payUsersSource?: 'compass' | 'qianchuan_exact' | 'qianchuan_est';
   };
   detectedQianchuanAavid?: string;
   detectedQianchuanRoomId?: string;

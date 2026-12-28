@@ -8,7 +8,9 @@ import {
   createDefaultLiveAutomationLocalRuntime,
   createDefaultStateBundle,
   createStoreProfile,
+  evaluateLiveDataAlerts,
   exportConfigBundle,
+  findSimilarLuckyBagTemplateDiffs,
   formatLiveDataMetricValue,
   groupLuckyBagsByTemplate,
   isPlaceholderRoomId,
@@ -20,6 +22,7 @@ import {
   resolveEffectiveCommentGroups,
   resolveExplainCarouselTargets,
   selectNextLuckyBagToLaunch,
+  type LiveAggregatedScreenData,
   type LiveConsoleProductItem,
   type LuckyBagActivityRaw,
 } from '../index.js';
@@ -224,7 +227,7 @@ describe('live automation schema & normalization', () => {
   });
 
   it('formats all LiveDataMetricKey entries cleanly', () => {
-    expect(Object.keys(LIVE_DATA_METRIC_META)).toHaveLength(14);
+    expect(Object.keys(LIVE_DATA_METRIC_META)).toHaveLength(20);
     expect(formatLiveDataMetricValue('gmv', 19801)).toBe('¥19,801');
     expect(formatLiveDataMetricValue('user_pay_amt', 17719.01)).toBe('¥17,719.01');
     expect(formatLiveDataMetricValue('avg_watch_duration', 139)).toBe('2分19秒');
@@ -232,8 +235,206 @@ describe('live automation schema & normalization', () => {
     expect(formatLiveDataMetricValue('new_fans', 1234)).toBe('1,234');
     expect(formatLiveDataMetricValue('watch_pay_rate', 0.6757)).toBe('0.68%');
     expect(formatLiveDataMetricValue('qc_roi_1h', 4.567)).toBe('4.57');
+    expect(formatLiveDataMetricValue('refund_amt', 1234.5)).toBe('¥1,234.50');
+    expect(formatLiveDataMetricValue('refund_rate', 8.456)).toBe('8.46%');
+    expect(formatLiveDataMetricValue('pay_items', 38.4)).toBe('38');
+    expect(formatLiveDataMetricValue('avg_order_value', 1688.88)).toBe('¥1,688.88');
+    expect(formatLiveDataMetricValue('old_fans_pay_ratio', 32.1)).toBe('32.10%');
+    expect(formatLiveDataMetricValue('coupon_pay_amt', 5600)).toBe('¥5,600');
     expect(formatLiveDataMetricValue('gmv', null)).toBe('--');
     expect(formatLiveDataMetricValue('gmv', Number.NaN)).toBe('--');
+  });
+
+  it('normalizes dataPanel.alerts defaults and bounds cleanly', () => {
+    const defaults = createDefaultLiveAutomationConfig();
+    expect(defaults.dataPanel.alerts).toEqual({
+      enabled: true,
+      soundEnabled: false,
+      minRoi1h: 0,
+      minOnlineUsers: 0,
+      minLuckyBagRemaining: 5,
+      maxQcCostYuan: 0,
+    });
+
+    const clamped = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: ['refund_amt', 'refund_rate', 'pay_items', 'avg_order_value', 'old_fans_pay_ratio', 'coupon_pay_amt'],
+        defaultDetailTab: 'traffic',
+        refreshIntervalSec: 30,
+        alerts: {
+          enabled: false,
+          soundEnabled: true,
+          minRoi1h: 123.456,
+          minOnlineUsers: -10,
+          minLuckyBagRemaining: 999,
+          maxQcCostYuan: 5432.189,
+        },
+      },
+    });
+    expect(clamped.dataPanel.secondaryMetrics).toEqual([
+      'refund_amt',
+      'refund_rate',
+      'pay_items',
+      'avg_order_value',
+      'old_fans_pay_ratio',
+      'coupon_pay_amt',
+    ]);
+    expect(clamped.dataPanel.alerts).toEqual({
+      enabled: false,
+      soundEnabled: true,
+      minRoi1h: 100,
+      minOnlineUsers: 0,
+      minLuckyBagRemaining: 500,
+      maxQcCostYuan: 5432.19,
+    });
+
+    const precision = normalizeLiveAutomationConfig({
+      dataPanel: {
+        primaryMetric: 'gmv',
+        secondaryMetrics: [],
+        defaultDetailTab: 'traffic',
+        refreshIntervalSec: 30,
+        alerts: {
+          enabled: true,
+          soundEnabled: false,
+          minRoi1h: 5.456,
+          minOnlineUsers: 120000,
+          minLuckyBagRemaining: 3.6,
+          maxQcCostYuan: 2000000,
+        },
+      },
+    });
+    expect(precision.dataPanel.alerts).toEqual({
+      enabled: true,
+      soundEnabled: false,
+      minRoi1h: 5.46,
+      minOnlineUsers: 100000,
+      minLuckyBagRemaining: 4,
+      maxQcCostYuan: 1000000,
+    });
+  });
+
+  it('evaluates live data alerts accurately across ROI, online users, lucky bags, and Qianchuan cost', () => {
+    const baseData: LiveAggregatedScreenData = {
+      roomId: 'room_1',
+      liveStatus: '直播中',
+      metrics: {
+        qc_roi_1h: 5.2,
+        qc_cost: 3500,
+        online_users: 18,
+      },
+      onlineTrend: [],
+      trafficChannels: [],
+      channelSource: 'none',
+      sources: { compassTabOpen: false, qianchuanConnected: true },
+      updatedAt: 1000,
+    };
+
+    const cfg = {
+      enabled: true,
+      soundEnabled: false,
+      minRoi1h: 6,
+      minOnlineUsers: 30,
+      minLuckyBagRemaining: 5,
+      maxQcCostYuan: 3000,
+    };
+
+    // Disabled config yields empty
+    expect(evaluateLiveDataAlerts({ data: baseData, luckyBagRemaining: 2, config: { ...cfg, enabled: false } })).toEqual([]);
+    expect(evaluateLiveDataAlerts({ data: baseData, luckyBagRemaining: 2, config: null })).toEqual([]);
+
+    // All 4 alerts triggered
+    const all = evaluateLiveDataAlerts({ data: baseData, luckyBagRemaining: 2, config: cfg });
+    expect(all.map((a) => a.id)).toEqual(['low_roi', 'low_online', 'low_lucky_bag', 'high_qc_cost']);
+    expect(all[0]).toMatchObject({ id: 'low_roi', severity: 'danger', title: '1h ROI 低于预警线' });
+    expect(all[0].detail).toContain('5.20');
+    expect(all[0].detail).toContain('6.00');
+    expect(all[1]).toMatchObject({ id: 'low_online', severity: 'warning', title: '实时在线人数偏低' });
+    expect(all[2]).toMatchObject({ id: 'low_lucky_bag', severity: 'warning', title: '待发福袋库存告急' });
+    expect(all[3]).toMatchObject({ id: 'high_qc_cost', severity: 'warning', title: '千川消耗触达上限' });
+
+    // 0 remaining lucky bags escalates severity to danger
+    const zeroBag = evaluateLiveDataAlerts({ data: baseData, luckyBagRemaining: 0, config: cfg });
+    expect(zeroBag.find((a) => a.id === 'low_lucky_bag')?.severity).toBe('danger');
+
+    // Off-air status suppresses low_online; zero qc_cost suppresses low_roi
+    const offAir = evaluateLiveDataAlerts({
+      data: {
+        ...baseData,
+        liveStatus: '已下播',
+        metrics: { ...baseData.metrics, qc_cost: 0 },
+      },
+      luckyBagRemaining: 10,
+      config: cfg,
+    });
+    expect(offAir).toEqual([]);
+  });
+
+  it('detects near-duplicate lucky bag condition typos (e.g. 返场 vs 返厂) within the same prizeName', () => {
+    const groups = groupLuckyBagsByTemplate(
+      [
+        makeLuckyBag({ activityId: 'a1', prizeName: '10元店铺红包', conditionText: '关注主播发返场福利' }),
+        makeLuckyBag({ activityId: 'a2', prizeName: '10元店铺红包', conditionText: '关注主播发返厂福利' }),
+        makeLuckyBag({ activityId: 'b1', prizeName: '20元无门槛券', conditionText: '关注主播发返场福利' }),
+        makeLuckyBag({ activityId: 'c1', prizeName: '5元券', conditionText: '短口令1' }),
+        makeLuckyBag({ activityId: 'c2', prizeName: '5元券', conditionText: '短口令2' }),
+      ],
+      [],
+    );
+
+    const diffs = findSimilarLuckyBagTemplateDiffs(groups);
+    const keyA1 = buildLuckyBagTemplateKey({
+      prizeName: '10元店铺红包',
+      conditionText: '关注主播发返场福利',
+      drawDurationMin: 5,
+      prizeValueYuan: 10,
+      prizeCount: 1,
+    });
+    const keyA2 = buildLuckyBagTemplateKey({
+      prizeName: '10元店铺红包',
+      conditionText: '关注主播发返厂福利',
+      drawDurationMin: 5,
+      prizeValueYuan: 10,
+      prizeCount: 1,
+    });
+    const keyB1 = buildLuckyBagTemplateKey({
+      prizeName: '20元无门槛券',
+      conditionText: '关注主播发返场福利',
+      drawDurationMin: 5,
+      prizeValueYuan: 10,
+      prizeCount: 1,
+    });
+
+    expect(diffs[keyA1]).toEqual({
+      peerTemplateKey: keyA2,
+      diffIndices: [6],
+      diffCount: 1,
+      summary: '与同奖品另一组口令仅差 1 字（疑似错字）',
+    });
+    expect(diffs[keyA2]).toEqual({
+      peerTemplateKey: keyA1,
+      diffIndices: [6],
+      diffCount: 1,
+      summary: '与同奖品另一组口令仅差 1 字（疑似错字）',
+    });
+    // Different prizeName or short condition (<6 chars) must not be flagged
+    expect(diffs[keyB1]).toBeUndefined();
+    expect(Object.keys(diffs)).toHaveLength(2);
+
+    // Length difference of 1-2 chars is also detected
+    const lenDiffGroups = groupLuckyBagsByTemplate(
+      [
+        makeLuckyBag({ activityId: 'd1', prizeName: '30元券', conditionText: '关注主播发送返场大吉' }),
+        makeLuckyBag({ activityId: 'd2', prizeName: '30元券', conditionText: '关注主播发送返场大' }),
+      ],
+      [],
+    );
+    const lenDiffs = findSimilarLuckyBagTemplateDiffs(lenDiffGroups);
+    expect(Object.keys(lenDiffs)).toHaveLength(2);
+    const d1Info = Object.values(lenDiffs).find((v) => v.diffIndices.length === 1);
+    expect(d1Info?.diffCount).toBe(1);
+    expect(d1Info?.diffIndices).toEqual([9]);
   });
 });
 

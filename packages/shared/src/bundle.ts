@@ -6,6 +6,7 @@ import {
   DEFAULT_PROMPT_VARIABLES,
   generateId,
   mergeKeepalivePromptKeywords,
+  normalizeAutoSendGuardMode,
   normalizeStateBundle,
   sanitizeAiMemories,
   sanitizeBuyerJourneyScripts,
@@ -173,6 +174,7 @@ export function extractPromptsPayload(llmConfig: LlmConfig): ConfigBundleLlmProm
     autoDraftUnmatched: llmConfig.autoDraftUnmatched,
     autoPrefillAiReply: llmConfig.autoPrefillAiReply,
     autoSendAiReply: Boolean(llmConfig.autoSendAiReply),
+    autoSendGuardMode: normalizeAutoSendGuardMode(llmConfig.autoSendGuardMode),
     contextWindowSize: llmConfig.contextWindowSize,
     autoDraftCooldownMs: llmConfig.autoDraftCooldownMs,
   };
@@ -767,6 +769,10 @@ function mergeStoreLlmOverride(
       typeof incoming.autoSendAiReply === 'boolean'
         ? incoming.autoSendAiReply
         : Boolean(existing.autoSendAiReply),
+    autoSendGuardMode:
+      incoming.autoSendGuardMode === 'faq_and_safe' || incoming.autoSendGuardMode === 'all_eligible'
+        ? incoming.autoSendGuardMode
+        : normalizeAutoSendGuardMode(existing.autoSendGuardMode),
   };
 }
 
@@ -1486,6 +1492,10 @@ export function applyConfigBundleImport(
               typeof inc.autoSendAiReply === 'boolean'
                 ? inc.autoSendAiReply
                 : Boolean(base.llmConfig.autoSendAiReply),
+            autoSendGuardMode:
+              inc.autoSendGuardMode === 'faq_and_safe' || inc.autoSendGuardMode === 'all_eligible'
+                ? inc.autoSendGuardMode
+                : normalizeAutoSendGuardMode(base.llmConfig.autoSendGuardMode),
           };
           previews.push({
             section,
@@ -1783,6 +1793,9 @@ export function applyConfigBundleImport(
               autoDraftUnmatched: activeStore.llmOverride.autoDraftUnmatched,
               autoPrefillAiReply: activeStore.llmOverride.autoPrefillAiReply,
               autoSendAiReply: Boolean(activeStore.llmOverride.autoSendAiReply),
+              autoSendGuardMode: normalizeAutoSendGuardMode(
+                activeStore.llmOverride.autoSendGuardMode,
+              ),
               contextWindowSize: activeStore.llmOverride.contextWindowSize,
               autoDraftCooldownMs: activeStore.llmOverride.autoDraftCooldownMs,
             };

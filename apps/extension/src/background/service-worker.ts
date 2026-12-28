@@ -22,6 +22,7 @@ import {
   convertLiveProductToKnowledgeItem,
   detectQuestion,
   detectWarmupAccountNicknameFromMessage,
+  evaluateAutoSendReplySafety,
   evaluateCommentFilter,
   exportConfigBundle,
   extractExplainingLinkFromSpeech,
@@ -150,6 +151,8 @@ let activeLiveDataPollIntervalMs = 30_000;
 let activeLiveDataAutoRefreshEnabled = true;
 let liveDataPollConfigHydrated = false;
 let liveDataPollSyncSeq = 0;
+const lastTier2InitialAttemptByRoom = new Map<string, number>();
+const INITIAL_TIER2_RETRY_COOLDOWN_MS = 8_000;
 
 function broadcastLiveAggregatedData(data: LiveAggregatedScreenData): void {
   broadcastToUi({
@@ -320,9 +323,30 @@ async function runLiveDataRefresh(
 ): Promise<LiveAggregatedScreenData | null> {
   const roomId = await resolveActiveLiveDataRoomId(explicitRoomId);
   if (!roomId) return null;
-  lastLiveDataAutoRefreshAt = Date.now();
+  const now = Date.now();
+  lastLiveDataAutoRefreshAt = now;
+  lastTier2InitialAttemptByRoom.set(roomId, now);
   void pingCompassTabForRoom(roomId);
   return refreshLiveDataTier2ForRoom(roomId, explicitAavid);
+}
+
+function maybeTriggerInitialLiveDataRefresh(roomId?: string, force = false): void {
+  const cleanRoomId = String(roomId || '').trim();
+  if (!cleanRoomId || isPlaceholderRoomId(cleanRoomId)) return;
+  const now = Date.now();
+  if (!liveDataAggregator.hasCompletedTier2Sync(cleanRoomId)) {
+    const lastAttemptAt = lastTier2InitialAttemptByRoom.get(cleanRoomId) || 0;
+    if (force || now - lastAttemptAt >= INITIAL_TIER2_RETRY_COOLDOWN_MS) {
+      void runLiveDataRefresh(cleanRoomId);
+    }
+    return;
+  }
+  if (
+    activeLiveDataAutoRefreshEnabled &&
+    now - lastLiveDataAutoRefreshAt >= activeLiveDataPollIntervalMs
+  ) {
+    void runLiveDataRefresh(cleanRoomId);
+  }
 }
 
 function scheduleLiveDataRefreshTick(): void {
@@ -2194,13 +2218,27 @@ const autoAiQueue = new AutoAiDraftQueue<AutoAiQueuedWorkItem>({
       }
 
       const auth = await getCloudAuth();
-      const allowAutoSend = shouldAutoSendAiReply({
+      let allowAutoSend = shouldAutoSendAiReply({
         autoSendAiReply: effectiveLlm.autoSendAiReply,
         user: auth.user,
         pageMode: targetPageMode,
         isBackfill: item.isBackfill,
         commentTimestamp: item.comment.timestamp,
       });
+
+      if (allowAutoSend) {
+        const faqMatches = matchFaqs(item.comment.text, state.faqs);
+        const topFaqScore = faqMatches[0]?.score ?? 0;
+        const safety = evaluateAutoSendReplySafety({
+          commentText: item.comment.text,
+          replyText: res.replies[0],
+          faqScore: topFaqScore,
+          guardMode: effectiveLlm.autoSendGuardMode,
+        });
+        if (!safety.allowed) {
+          allowAutoSend = false;
+        }
+      }
 
       if (targetPort && (effectiveLlm.autoPrefillAiReply || allowAutoSend)) {
         try {
@@ -4361,6 +4399,7 @@ chrome.runtime.onConnect.addListener((port) => {
               syncPayload.roomTitle,
             ),
           );
+          maybeTriggerInitialLiveDataRefresh(syncPayload.roomId);
           void uploadLiveProductsToCloud(syncPayload);
 
           const explainingProd = syncPayload.products.find((p) => p.isExplaining);
@@ -4416,6 +4455,7 @@ chrome.runtime.onConnect.addListener((port) => {
               snapPayload.roomTitle,
             ),
           );
+          maybeTriggerInitialLiveDataRefresh(snapPayload.roomId);
           void syncLiveDataAutoRefreshPolling();
           void uploadLiveMetricsToCloud(snapPayload);
 
@@ -4725,12 +4765,14 @@ chrome.runtime.onConnect.addListener((port) => {
       }
     }
     void syncLiveDataAutoRefreshPolling().then(async () => {
-      if (
-        activeLiveDataAutoRefreshEnabled &&
-        Date.now() - lastLiveDataAutoRefreshAt >= activeLiveDataPollIntervalMs
-      ) {
-        const roomId = await resolveActiveLiveDataRoomId();
-        if (roomId) {
+      const roomId = await resolveActiveLiveDataRoomId();
+      if (roomId) {
+        if (!liveDataAggregator.hasCompletedTier2Sync(roomId)) {
+          maybeTriggerInitialLiveDataRefresh(roomId, true);
+        } else if (
+          activeLiveDataAutoRefreshEnabled &&
+          Date.now() - lastLiveDataAutoRefreshAt >= activeLiveDataPollIntervalMs
+        ) {
           scheduleLiveDataRefreshTick();
         }
       }
@@ -5750,9 +5792,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (type === 'GET_LIVE_AGGREGATED_DATA') {
       await liveDataAggregator.hydrateTemplates();
       const reqRoomId = String((payload as { roomId?: string } | undefined)?.roomId || '').trim();
+      const targetRoomId = await resolveActiveLiveDataRoomId(reqRoomId || undefined);
+      if (targetRoomId && !liveDataAggregator.hasCompletedTier2Sync(targetRoomId)) {
+        void runLiveDataRefresh(targetRoomId);
+      }
       sendResponse({
         ok: true,
-        data: liveDataAggregator.getSnapshot(reqRoomId || undefined),
+        data: liveDataAggregator.getSnapshot(reqRoomId || targetRoomId || undefined),
       });
       return;
     }

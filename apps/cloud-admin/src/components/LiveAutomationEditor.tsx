@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   createDefaultLiveAutomationConfig,
+  DEFAULT_LIVE_DATA_ALERT_CONFIG,
   generateId,
   LIVE_DATA_METRIC_META,
   normalizeLiveAutomationConfig,
@@ -10,6 +11,7 @@ import {
   type ConfigBundleImportMode,
   type ConfigBundleSectionKey,
   type LiveAutomationConfig,
+  type LiveDataAlertConfig,
   type LiveDataMetricKey,
 } from '@douyin-assistant/shared';
 import {
@@ -58,6 +60,22 @@ function safeClampInt(rawValue: string, min: number, max: number, fallback: numb
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.min(max, Math.max(min, Math.round(parsed)));
+}
+
+function safeClampNumber(
+  rawValue: string,
+  min: number,
+  max: number,
+  fallback: number,
+  decimals = 0,
+): number {
+  if (decimals <= 0) return safeClampInt(rawValue, min, max, fallback);
+  const trimmed = rawValue.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return fallback;
+  const clamped = Math.min(max, Math.max(min, parsed));
+  return Number(clamped.toFixed(decimals));
 }
 
 function parsePositiveIndicesText(raw: string, maxVal?: number): number[] {
@@ -121,6 +139,8 @@ interface NumericFieldProps {
   value: number;
   min: number;
   max: number;
+  decimals?: number;
+  step?: number;
   onChangeValue: (next: number) => void;
   style?: React.CSSProperties;
   ariaLabel?: string;
@@ -130,6 +150,8 @@ function NumericField({
   value,
   min,
   max,
+  decimals = 0,
+  step,
   onChangeValue,
   style,
   ariaLabel,
@@ -146,6 +168,7 @@ function NumericField({
       className="input"
       min={min}
       max={max}
+      step={step}
       value={draft}
       aria-label={ariaLabel}
       style={style}
@@ -156,11 +179,11 @@ function NumericField({
         if (!trimmed) return;
         const parsed = Number(trimmed);
         if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
-          onChangeValue(Math.round(parsed));
+          onChangeValue(decimals > 0 ? Number(parsed.toFixed(decimals)) : Math.round(parsed));
         }
       }}
       onBlur={() => {
-        const clamped = safeClampInt(draft, min, max, value);
+        const clamped = safeClampNumber(draft, min, max, value, decimals);
         setDraft(String(clamped));
         if (clamped !== value) {
           onChangeValue(clamped);
@@ -1659,6 +1682,105 @@ export function LiveAutomationEditor({
                 ))}
               </div>
             </div>
+
+            {(() => {
+              const currentAlerts: LiveDataAlertConfig = {
+                ...DEFAULT_LIVE_DATA_ALERT_CONFIG,
+                ...(config.dataPanel.alerts || {}),
+              };
+              const updateAlerts = (patch: Partial<LiveDataAlertConfig>) => {
+                updateConfig((prev) => ({
+                  ...prev,
+                  dataPanel: {
+                    ...prev.dataPanel,
+                    alerts: {
+                      ...DEFAULT_LIVE_DATA_ALERT_CONFIG,
+                      ...(prev.dataPanel.alerts || {}),
+                      ...patch,
+                    },
+                  },
+                }));
+              };
+              return (
+                <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 8 }}>
+                    异常预警阈值预设（填 0 表示关闭该项预警）
+                  </div>
+                  <div className="row wrap" style={{ gap: 16, marginBottom: 10 }}>
+                    <label className="la-checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={currentAlerts.enabled}
+                        onChange={(e) => updateAlerts({ enabled: e.target.checked })}
+                      />
+                      <span>启用异常预警条</span>
+                    </label>
+                    <label className="la-checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={currentAlerts.soundEnabled}
+                        onChange={(e) => updateAlerts({ soundEnabled: e.target.checked })}
+                      />
+                      <span>预警触发时播放提示音</span>
+                    </label>
+                  </div>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                      gap: 10,
+                    }}
+                  >
+                    <label className="la-field">
+                      <span>1h ROI 下限</span>
+                      <NumericField
+                        value={currentAlerts.minRoi1h}
+                        min={0}
+                        max={100}
+                        decimals={2}
+                        step={0.1}
+                        ariaLabel="1h ROI 下限预警阈值"
+                        onChangeValue={(minRoi1h) => updateAlerts({ minRoi1h })}
+                      />
+                    </label>
+                    <label className="la-field">
+                      <span>在线人数下限</span>
+                      <NumericField
+                        value={currentAlerts.minOnlineUsers}
+                        min={0}
+                        max={100000}
+                        ariaLabel="实时在线人数下限预警阈值"
+                        onChangeValue={(minOnlineUsers) => updateAlerts({ minOnlineUsers })}
+                      />
+                    </label>
+                    <label className="la-field">
+                      <span>福袋余量下限</span>
+                      <NumericField
+                        value={currentAlerts.minLuckyBagRemaining}
+                        min={0}
+                        max={500}
+                        ariaLabel="待发福袋余量下限预警阈值"
+                        onChangeValue={(minLuckyBagRemaining) =>
+                          updateAlerts({ minLuckyBagRemaining })
+                        }
+                      />
+                    </label>
+                    <label className="la-field">
+                      <span>千川消耗上限（¥）</span>
+                      <NumericField
+                        value={currentAlerts.maxQcCostYuan}
+                        min={0}
+                        max={1000000}
+                        decimals={2}
+                        step={100}
+                        ariaLabel="千川消耗上限预警阈值"
+                        onChangeValue={(maxQcCostYuan) => updateAlerts({ maxQcCostYuan })}
+                      />
+                    </label>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
 

@@ -1403,6 +1403,7 @@ describe('LiveDataAggregator', () => {
       'commonMetricCard',
       'funnelModule',
       'sourceChannel',
+      'totalTrend',
     ]);
 
     // If init fails on a brand-new room, downstream built-in queries still run gracefully
@@ -1679,8 +1680,8 @@ describe('LiveDataAggregator', () => {
 
     const failedSnap = await aggregator.refreshDirectTier2(ROOM_ID, AAVID, allFailFetch);
     expect(failedSnap).not.toBeNull();
-    // All 6 requests (live_base_info, blend_trend_v3, init, commonMetricCard, sourceChannel, funnelModule) must use cache: 'no-store'
-    expect(seenCaches.length).toBe(6);
+    // All 7 requests (live_base_info, blend_trend_v3, init, commonMetricCard, sourceChannel, funnelModule, totalTrend) must use cache: 'no-store'
+    expect(seenCaches.length).toBe(7);
     for (const entry of seenCaches) {
       expect(entry.cache).toBe('no-store');
     }
@@ -1688,5 +1689,276 @@ describe('LiveDataAggregator', () => {
     expect(failedSnap?.updatedAt).toBe(1_700_000_000_000);
     expect(failedSnap?.metrics.qc_cost).toBe(1200);
     expect(failedSnap?.lastError).toMatch(/502/);
+  });
+
+  it('protects real activeRoomId from placeholder live-control rooms, migrates placeholder metrics, and reports hasCompletedTier2Sync', () => {
+    const placeholder = 'live-control:振林家具旗舰店';
+    const liveMetrics: LiveConsoleMetricsSnapshot = {
+      timestamp: 1000,
+      granularity: 'cumulative',
+      liveStatus: '直播中',
+      cumulativeGmvYuan: 6600,
+      onlineUserCount: 28,
+      watchPayRatePct: 0.72,
+      uvValueYuan: 2.1,
+      newFansCount: 42,
+      avgWatchDurationSec: 105,
+    };
+
+    // Start on placeholder -> not yet Tier 2 synced
+    aggregator.ingestLiveControl(placeholder, liveMetrics, [], '振林家具旗舰店');
+    expect(aggregator.getActiveRoomId()).toBe(placeholder);
+    expect(aggregator.hasCompletedTier2Sync(placeholder)).toBe(false);
+
+    // Transition placeholder -> real roomId migrates liveControlMetrics cleanly
+    const afterReal = aggregator.ingestLiveControl(ROOM_ID, null, [], '振林家具旗舰店');
+    expect(aggregator.getActiveRoomId()).toBe(ROOM_ID);
+    expect(afterReal.roomId).toBe(ROOM_ID);
+    expect(afterReal.metrics.gmv).toBe(6600);
+    expect(afterReal.metrics.online_users).toBe(28);
+    expect(afterReal.metrics.new_fans).toBe(42);
+    expect(aggregator.hasCompletedTier2Sync(ROOM_ID)).toBe(false);
+
+    // Tier 2 Qianchuan data arrives -> hasCompletedTier2Sync becomes true
+    aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: {
+        code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              stat_cost_for_overall_roi2: { Value: 1800 },
+              total_prepay_and_pay_settle_realtime_overall_roi2_1h: { Value: 6.4 },
+            },
+          },
+        },
+      },
+    });
+    expect(aggregator.hasCompletedTier2Sync(ROOM_ID)).toBe(true);
+
+    // Subsequent placeholder live-control push must NOT overwrite activeRoomId or wipe Qianchuan metrics
+    const afterStalePlaceholder = aggregator.ingestLiveControl(
+      placeholder,
+      { ...liveMetrics, onlineUserCount: 33 },
+      [],
+      '振林家具旗舰店',
+    );
+    expect(aggregator.getActiveRoomId()).toBe(ROOM_ID);
+    expect(afterStalePlaceholder.roomId).toBe(ROOM_ID);
+    expect(afterStalePlaceholder.metrics.qc_cost).toBe(1800);
+    expect(afterStalePlaceholder.metrics.qc_roi_1h).toBe(6.4);
+    expect(afterStalePlaceholder.metrics.online_users).toBe(33);
+  });
+
+  it('parses totalTrend (board_roi2_total_trend_next) and refreshes StartTime/EndTime dynamically', async () => {
+    const trendRaw = {
+      status_code: 0,
+      data: {
+        StatsData: {
+          Rows: [
+            {
+              Dimensions: {
+                stat_time_5_minute: { Value: '2026-12-28 20:15:00', ValueStr: '2026-12-28 20:15:00' },
+              },
+              Metrics: {
+                total_order_settle_amount_realtime_for_roi2_1h: { Value: 12450.5 },
+                real_total_prepay_and_pay_settle_realtime_overall_roi2_1h: { Value: 6.85 },
+              },
+            },
+            {
+              Dimensions: {
+                stat_time_5_minute: { Value: '2026-12-28 20:10:00', ValueStr: '2026-12-28 20:10:00' },
+              },
+              Metrics: {
+                total_order_settle_amount_realtime_for_roi2_1h: { Value: 9800.25 },
+                real_total_prepay_and_pay_settle_realtime_overall_roi2_1h: { Value: 5.92 },
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    const parsed = aggregator.parseQianchuanStatQuery('totalTrend', trendRaw);
+    expect(parsed.qianchuanTrend).toHaveLength(2);
+    expect(parsed.qianchuanTrend?.[0]).toMatchObject({
+      label: '20:10',
+      payAmt1hYuan: 9800.25,
+      roi1h: 5.92,
+    });
+    expect(parsed.qianchuanTrend?.[1]).toMatchObject({
+      label: '20:15',
+      payAmt1hYuan: 12450.5,
+      roi1h: 6.85,
+    });
+    expect((parsed.qianchuanTrend?.[0].ts ?? 0) < (parsed.qianchuanTrend?.[1].ts ?? 0)).toBe(true);
+
+    // Seed live_start_time via live_base_info, then verify refreshDirectTier2 builds built-in totalTrend with StartTime=liveStartTime
+    aggregator.ingestCompassPayload(ROOM_ID, {
+      kind: 'live_base_info',
+      roomId: ROOM_ID,
+      data: {
+        st: 0,
+        data: { live_status: 2, live_start_time: '2026-12-28 19:30:00' },
+      },
+    });
+
+    const seenBodies: Record<string, Record<string, unknown>> = {};
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('live_base_info')) {
+        return new Response(
+          JSON.stringify({ st: 0, data: { live_status: 2, live_start_time: '2026-12-28 19:30:00' } }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('blend_trend_v3')) {
+        return new Response(JSON.stringify({ st: 0, data: { trends: [] } }), { status: 200 });
+      }
+      const reqFrom = new URL(url).searchParams.get('reqFrom') || '';
+      if (init?.body) {
+        seenBodies[reqFrom] = JSON.parse(String(init.body)) as Record<string, unknown>;
+      }
+      if (reqFrom === 'totalTrend') {
+        return new Response(JSON.stringify(trendRaw), { status: 200 });
+      }
+      return new Response(JSON.stringify({ status_code: 0, data: {} }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const snap = await aggregator.refreshDirectTier2(ROOM_ID, AAVID, mockFetch);
+    expect(snap?.qianchuanTrend).toHaveLength(2);
+    expect(seenBodies.totalTrend?.DataSetKey).toBe('board_roi2_total_trend_next');
+    expect(seenBodies.totalTrend?.StartTime).toBe('2026-12-28 19:30:00');
+    expect(String(seenBodies.totalTrend?.EndTime || '')).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+    expect(seenBodies.totalTrend?.Dimensions).toEqual(['stat_time_5_minute']);
+
+    // Captured stale totalTrend template from another room must refresh StartTime and EndTime
+    aggregator.ingestQianchuanPayload('old_room', {
+      reqFrom: 'totalTrend',
+      aavid: AAVID,
+      roomId: 'old_room',
+      requestBody: {
+        DataSetKey: 'board_roi2_total_trend_next',
+        StartTime: '2025-01-01 00:00:00',
+        EndTime: '2025-01-01 01:00:00',
+        Metrics: [
+          'total_order_settle_amount_realtime_for_roi2_1h',
+          'real_total_prepay_and_pay_settle_realtime_overall_roi2_1h',
+        ],
+        Dimensions: ['stat_time_5_minute'],
+        Filters: {
+          ConditionRelationshipType: 1,
+          Conditions: [
+            { Field: 'advertiser_id', Operator: 7, Values: [AAVID] },
+            { Field: 'room_id', Operator: 7, Values: ['old_room'] },
+          ],
+        },
+      },
+      data: trendRaw,
+    });
+    await aggregator.refreshDirectTier2(ROOM_ID, AAVID, mockFetch);
+    expect(seenBodies.totalTrend?.StartTime).toBe('2026-12-28 19:30:00');
+    expect(seenBodies.totalTrend?.EndTime).not.toBe('2025-01-01 01:00:00');
+  });
+
+  it('parses the 5 new Compass metrics, auto-derives avg_order_value, and tracks payUsersSource accurately', () => {
+    // 1. Estimated pay_users from Qianchuan watch_ucount * watch_pay_rate
+    const afterQcEst = aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              total_pay_order_gmv_realtime_for_roi2: { Value: 24000 },
+              live_watch_ucount_for_roi2: { Value: 1706 },
+              live_watch_to_pay_rate_for_roi2: { Value: 0.7 },
+            },
+          },
+        },
+      },
+    });
+    expect(afterQcEst.metrics.pay_users).toBe(12);
+    expect(afterQcEst.metrics.avg_order_value).toBe(2000);
+    expect(afterQcEst.sources.payUsersSource).toBe('qianchuan_est');
+
+    // 2. Direct Qianchuan pay_users upgrades payUsersSource to qianchuan_exact
+    const afterQcExact = aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              total_pay_order_gmv_realtime_for_roi2: { Value: 24000 },
+              live_pay_ucount_for_roi2: { Value: 15 },
+            },
+          },
+        },
+      },
+    });
+    expect(afterQcExact.metrics.pay_users).toBe(15);
+    expect(afterQcExact.metrics.avg_order_value).toBe(1600);
+    expect(afterQcExact.sources.payUsersSource).toBe('qianchuan_exact');
+
+    // 3. Tier-3 Compass provides 5 new metrics + exact pay_ucnt -> payUsersSource becomes 'compass'
+    const afterCompass = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'core_data',
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            pay_amt: 3000000,
+            core_data: [
+              { index_name: 'pay_ucnt', value: { unit: 'count', value: 20 } },
+              { index_name: 'real_refund_amt', value: { unit: 'price', value: 250000 } },
+              { index_name: 'real_refund_amt_ratio', value: { unit: 'ratio', value: 0.0833 } },
+              { index_name: 'pay_combo_cnt', value: { unit: 'count', value: 24 } },
+              { index_name: 'old_fans_pay_ucnt_ratio', value: { unit: 'ratio', value: 0.352 } },
+              { index_name: 'use_coupon_pay_amt', value: { unit: 'price', value: 1280000 } },
+            ],
+          },
+        },
+      },
+      42,
+    );
+    expect(afterCompass.metrics).toMatchObject({
+      user_pay_amt: 30000,
+      pay_users: 20,
+      avg_order_value: 1500,
+      refund_amt: 2500,
+      refund_rate: 8.33,
+      pay_items: 24,
+      old_fans_pay_ratio: 35.2,
+      coupon_pay_amt: 12800,
+    });
+    expect(afterCompass.sources.payUsersSource).toBe('compass');
+
+    // Unit-less fallback conversion for refund_amt / coupon_pay_amt (fen->yuan) & refund_rate / old_fans_pay_ratio (ratio->pct)
+    const fallbackParsed = aggregator.parseCompassCoreData({
+      st: 0,
+      data: {
+        core_data: [
+          { index_name: 'real_refund_amt', value: 150000 },
+          { index_name: 'real_refund_amt_ratio', value: 0.05 },
+          { index_name: 'old_fans_pay_ucnt_ratio', value: 0.4 },
+          { index_name: 'use_coupon_pay_amt', value: 890000 },
+        ],
+      },
+    });
+    expect(fallbackParsed).toMatchObject({
+      refund_amt: 1500,
+      refund_rate: 5,
+      old_fans_pay_ratio: 40,
+      coupon_pay_amt: 8900,
+    });
   });
 });

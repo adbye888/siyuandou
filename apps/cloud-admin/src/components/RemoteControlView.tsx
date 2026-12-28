@@ -197,6 +197,7 @@ export function RemoteControlView({
             autoDraftUnmatched: nextLlm.autoDraftUnmatched,
             autoPrefillAiReply: nextLlm.autoPrefillAiReply,
             autoSendAiReply: Boolean(nextLlm.autoSendAiReply),
+            autoSendGuardMode: nextLlm.autoSendGuardMode ?? 'faq_and_safe',
             contextWindowSize: nextLlm.contextWindowSize,
             autoDraftCooldownMs: nextLlm.autoDraftCooldownMs,
           },

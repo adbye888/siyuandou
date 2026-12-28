@@ -4,9 +4,12 @@ import type {
   AutoCommentGroup,
   AutoLuckyBagTemplateConfig,
   ExplainCarouselTemplateConfig,
+  LiveAggregatedScreenData,
   LiveAutomationConfig,
   LiveAutomationLocalRuntime,
   LiveConsoleProductItem,
+  LiveDataAlertConfig,
+  LiveDataAlertItem,
   LiveDataMetricKey,
   LuckyBagActivityRaw,
   LuckyBagTemplateGroup,
@@ -34,6 +37,12 @@ export const LIVE_DATA_METRIC_META: Record<
   qc_roi_1h: { label: '1h净成交ROI', shortLabel: '1h ROI', format: 'decimal2' },
   qc_pay_amt_1h: { label: '1h净成交金额', shortLabel: '1h净成交', format: 'currency' },
   qc_order_cost: { label: '成交订单成本', shortLabel: '订单成本', format: 'currency' },
+  refund_amt: { label: '退款金额', shortLabel: '退款', format: 'currency' },
+  refund_rate: { label: '退款占比', shortLabel: '退款率', format: 'percent' },
+  pay_items: { label: '成交件数', shortLabel: '件数', format: 'integer' },
+  avg_order_value: { label: '客单价', shortLabel: '客单价', format: 'currency' },
+  old_fans_pay_ratio: { label: '老粉成交占比', shortLabel: '老粉占比', format: 'percent' },
+  coupon_pay_amt: { label: '消费券引导成交', shortLabel: '消费券', format: 'currency' },
 };
 
 const VALID_METRIC_KEYS = new Set<string>(Object.keys(LIVE_DATA_METRIC_META));
@@ -55,6 +64,15 @@ const DEFAULT_SECONDARY_METRICS: Array<LiveDataMetricKey | null> = [
   'qc_roi_1h',
 ];
 
+export const DEFAULT_LIVE_DATA_ALERT_CONFIG: LiveDataAlertConfig = {
+  enabled: true,
+  soundEnabled: false,
+  minRoi1h: 0,
+  minOnlineUsers: 0,
+  minLuckyBagRemaining: 5,
+  maxQcCostYuan: 0,
+};
+
 export const DEFAULT_LIVE_AUTOMATION_CONFIG: LiveAutomationConfig = {
   dataPanel: {
     primaryMetric: 'gmv',
@@ -62,6 +80,7 @@ export const DEFAULT_LIVE_AUTOMATION_CONFIG: LiveAutomationConfig = {
     defaultDetailTab: 'traffic',
     autoRefreshEnabled: true,
     refreshIntervalSec: 30,
+    alerts: { ...DEFAULT_LIVE_DATA_ALERT_CONFIG },
   },
   commentGroups: [],
   autoComment: {
@@ -100,6 +119,13 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function clampDecimal2(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.min(max, Math.max(min, n));
+  return Number(clamped.toFixed(2));
 }
 
 function isMetricKey(value: unknown): value is LiveDataMetricKey {
@@ -162,6 +188,7 @@ export function createDefaultLiveAutomationConfig(): LiveAutomationConfig {
     dataPanel: {
       ...DEFAULT_LIVE_AUTOMATION_CONFIG.dataPanel,
       secondaryMetrics: [...DEFAULT_LIVE_AUTOMATION_CONFIG.dataPanel.secondaryMetrics],
+      alerts: { ...DEFAULT_LIVE_DATA_ALERT_CONFIG },
     },
     commentGroups: [],
     autoComment: {
@@ -209,6 +236,8 @@ export function normalizeLiveAutomationConfig(
 
   const rawExplain = raw.explainCarousel;
   const rawBag = raw.autoLuckyBag;
+  const rawAlerts = rawData?.alerts;
+  const defaultAlerts = defaults.dataPanel.alerts ?? DEFAULT_LIVE_DATA_ALERT_CONFIG;
 
   return {
     dataPanel: {
@@ -230,6 +259,24 @@ export function normalizeLiveAutomationConfig(
         120,
         defaults.dataPanel.refreshIntervalSec,
       ),
+      alerts: {
+        enabled: rawAlerts?.enabled !== false,
+        soundEnabled: Boolean(rawAlerts?.soundEnabled),
+        minRoi1h: clampDecimal2(rawAlerts?.minRoi1h, 0, 100, defaultAlerts.minRoi1h),
+        minOnlineUsers: clampInt(rawAlerts?.minOnlineUsers, 0, 100000, defaultAlerts.minOnlineUsers),
+        minLuckyBagRemaining: clampInt(
+          rawAlerts?.minLuckyBagRemaining,
+          0,
+          500,
+          defaultAlerts.minLuckyBagRemaining,
+        ),
+        maxQcCostYuan: clampDecimal2(
+          rawAlerts?.maxQcCostYuan,
+          0,
+          1000000,
+          defaultAlerts.maxQcCostYuan,
+        ),
+      },
     },
     commentGroups,
     autoComment: {
@@ -751,4 +798,202 @@ export function formatLiveDataMetricValue(
     case 'decimal2':
       return value.toFixed(2);
   }
+}
+
+export function evaluateLiveDataAlerts(params: {
+  data: LiveAggregatedScreenData | null;
+  luckyBagRemaining?: number | null;
+  config?: LiveDataAlertConfig | null;
+}): LiveDataAlertItem[] {
+  const config = params.config;
+  if (!config?.enabled) return [];
+
+  const alerts: LiveDataAlertItem[] = [];
+  const metrics = params.data?.metrics;
+
+  if (
+    config.minRoi1h > 0 &&
+    metrics &&
+    typeof metrics.qc_roi_1h === 'number' &&
+    Number.isFinite(metrics.qc_roi_1h) &&
+    typeof metrics.qc_cost === 'number' &&
+    Number.isFinite(metrics.qc_cost) &&
+    metrics.qc_cost > 0 &&
+    metrics.qc_roi_1h < config.minRoi1h
+  ) {
+    alerts.push({
+      id: 'low_roi',
+      severity: 'danger',
+      title: '1h ROI 低于预警线',
+      detail: `当前 ${metrics.qc_roi_1h.toFixed(2)} < 预警 ${config.minRoi1h.toFixed(2)}`,
+    });
+  }
+
+  const liveStatus = String(params.data?.liveStatus ?? '').trim();
+  const isOffAir = liveStatus === '已下播' || liveStatus === '未开播';
+  if (
+    config.minOnlineUsers > 0 &&
+    !isOffAir &&
+    metrics &&
+    typeof metrics.online_users === 'number' &&
+    Number.isFinite(metrics.online_users) &&
+    metrics.online_users < config.minOnlineUsers
+  ) {
+    const online = Math.round(metrics.online_users);
+    const min = Math.round(config.minOnlineUsers);
+    alerts.push({
+      id: 'low_online',
+      severity: 'warning',
+      title: '实时在线人数偏低',
+      detail: `当前 ${online}人 < 预警 ${min}人`,
+    });
+  }
+
+  if (
+    config.minLuckyBagRemaining > 0 &&
+    typeof params.luckyBagRemaining === 'number' &&
+    Number.isFinite(params.luckyBagRemaining) &&
+    params.luckyBagRemaining >= 0 &&
+    params.luckyBagRemaining < config.minLuckyBagRemaining
+  ) {
+    const rem = Math.round(params.luckyBagRemaining);
+    const min = Math.round(config.minLuckyBagRemaining);
+    alerts.push({
+      id: 'low_lucky_bag',
+      severity: rem === 0 ? 'danger' : 'warning',
+      title: '待发福袋库存告急',
+      detail: `剩余 ${rem} 个 < 预警 ${min} 个`,
+    });
+  }
+
+  if (
+    config.maxQcCostYuan > 0 &&
+    metrics &&
+    typeof metrics.qc_cost === 'number' &&
+    Number.isFinite(metrics.qc_cost) &&
+    metrics.qc_cost >= config.maxQcCostYuan
+  ) {
+    alerts.push({
+      id: 'high_qc_cost',
+      severity: 'warning',
+      title: '千川消耗触达上限',
+      detail: `当前 ¥${metrics.qc_cost.toFixed(0)} ≥ 预警 ¥${config.maxQcCostYuan.toFixed(0)}`,
+    });
+  }
+
+  return alerts;
+}
+
+export interface LuckyBagTemplateDiffInfo {
+  peerTemplateKey: string;
+  diffIndices: number[];
+  diffCount: number;
+  summary: string;
+}
+
+function computeConditionCharDiff(
+  charsA: string[],
+  charsB: string[],
+): { diffIndicesA: number[]; diffIndicesB: number[]; diffCount: number } {
+  if (charsA.length === charsB.length) {
+    const diffIndices: number[] = [];
+    for (let i = 0; i < charsA.length; i += 1) {
+      if (charsA[i] !== charsB[i]) {
+        diffIndices.push(i);
+      }
+    }
+    return {
+      diffIndicesA: diffIndices,
+      diffIndicesB: [...diffIndices],
+      diffCount: diffIndices.length,
+    };
+  }
+
+  const minLen = Math.min(charsA.length, charsB.length);
+  let prefix = 0;
+  while (prefix < minLen && charsA[prefix] === charsB[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    charsA[charsA.length - 1 - suffix] === charsB[charsB.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const diffIndicesA: number[] = [];
+  for (let i = prefix; i < charsA.length - suffix; i += 1) {
+    diffIndicesA.push(i);
+  }
+  const diffIndicesB: number[] = [];
+  for (let i = prefix; i < charsB.length - suffix; i += 1) {
+    diffIndicesB.push(i);
+  }
+
+  return {
+    diffIndicesA,
+    diffIndicesB,
+    diffCount: Math.max(diffIndicesA.length, diffIndicesB.length),
+  };
+}
+
+export function findSimilarLuckyBagTemplateDiffs(
+  groups: LuckyBagTemplateGroup[],
+): Record<string, LuckyBagTemplateDiffInfo> {
+  const byPrize = new Map<string, LuckyBagTemplateGroup[]>();
+  for (const group of groups) {
+    const prizeKey = normalizeText(String(group.prizeName ?? ''));
+    if (!prizeKey) continue;
+    const bucket = byPrize.get(prizeKey);
+    if (bucket) {
+      bucket.push(group);
+    } else {
+      byPrize.set(prizeKey, [group]);
+    }
+  }
+
+  const result: Record<string, LuckyBagTemplateDiffInfo> = {};
+
+  for (const bucket of byPrize.values()) {
+    if (bucket.length < 2) continue;
+    for (let i = 0; i < bucket.length; i += 1) {
+      const a = bucket[i];
+      const charsA = Array.from(String(a.conditionText ?? ''));
+      if (charsA.length < 6) continue;
+
+      for (let j = i + 1; j < bucket.length; j += 1) {
+        const b = bucket[j];
+        if (a.templateKey === b.templateKey) continue;
+        const charsB = Array.from(String(b.conditionText ?? ''));
+        if (charsB.length < 6) continue;
+        if (Math.abs(charsA.length - charsB.length) > 2) continue;
+
+        const { diffIndicesA, diffIndicesB, diffCount } = computeConditionCharDiff(charsA, charsB);
+        if (diffCount < 1 || diffCount > 4) continue;
+
+        const summary = `与同奖品另一组口令仅差 ${diffCount} 字（疑似错字）`;
+        const prevA = result[a.templateKey];
+        if (!prevA || diffCount < prevA.diffCount) {
+          result[a.templateKey] = {
+            peerTemplateKey: b.templateKey,
+            diffIndices: diffIndicesA,
+            diffCount,
+            summary,
+          };
+        }
+        const prevB = result[b.templateKey];
+        if (!prevB || diffCount < prevB.diffCount) {
+          result[b.templateKey] = {
+            peerTemplateKey: a.templateKey,
+            diffIndices: diffIndicesB,
+            diffCount,
+            summary,
+          };
+        }
+      }
+    }
+  }
+
+  return result;
 }
