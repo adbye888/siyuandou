@@ -1085,4 +1085,250 @@ describe('ExplainCarouselController & ExplainArbitrator', () => {
     expect(capRunning).toHaveBeenCalledWith(false, 'captcha');
     capCtrl.destroy();
   });
+
+  it('6. checkSceneChange suppresses clicking returnLink and yields cleanly when arbitrator.shouldSuppressAiAutoReturn() is true', async () => {
+    const storeMem: Record<string, unknown> = {
+      jjzl_auto_explain_config: {
+        ...DEFAULT_AUTO_EXPLAIN_CONFIG,
+        configVersion: 4,
+        enabled: true,
+        actionMode: 'countdown_5s',
+        countdownSeconds: 5,
+        holdSeconds: 60,
+        cooldownSeconds: 5,
+        autoReturnToDefault: true,
+        waitForCameraReturn: true,
+        defaultMainLinkIndex: 1,
+        visionVerifyEnabled: true,
+        sceneChangeWatchEnabled: true,
+        sceneChangeThreshold: 30,
+        sceneSettleThreshold: 10,
+        minVisionConfidence: 0.78,
+        autoCaptureHistoryRefs: false,
+      },
+    };
+    const videoEl = { readyState: 4, videoWidth: 720, videoHeight: 1280, paused: false };
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async () => ({ ...storeMem })),
+          set: vi.fn(async (patch: Record<string, unknown>) => {
+            Object.assign(storeMem, patch);
+          }),
+        },
+      },
+    });
+    vi.stubGlobal('document', {
+      querySelector: (s: string) => (s === 'video' ? videoEl : null),
+      querySelectorAll: () => [],
+    });
+    vi.stubGlobal('window', {
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    });
+
+    const sigProduct8 = Array.from({ length: 96 }, (_, i) => (i % 2 === 0 ? 40 : 90));
+    const sigProduct1 = Array.from({ length: 96 }, (_, i) => (i % 2 === 0 ? 140 : 200));
+    let currentSig: number[] = sigProduct8;
+    const frameSpy = vi.spyOn(liveControlActions, 'captureLiveVideoFrame').mockImplementation(() => ({
+      dataUrl: 'data:image/jpeg;base64,FRAME',
+      width: 480,
+      height: 640,
+      signature: currentSig,
+    }));
+    const collageSpy = vi
+      .spyOn(liveControlActions, 'buildProductReferenceCollage')
+      .mockResolvedValue({ dataUrl: '', includedLinkIndices: [] });
+    const clickSpy = vi
+      .spyOn(liveControlActions, 'clickLiveControlExplainButton')
+      .mockResolvedValue({ ok: true, verified: true, message: 'ok' });
+
+    const arbitrator = new ExplainArbitrator();
+    arbitrator.setInterleaveEnabled(true);
+    arbitrator.setCarouselActive(true);
+    expect(arbitrator.shouldSuppressAiAutoReturn()).toBe(true);
+
+    const aiCtrl = new AutoExplainController({
+      getStoreKey: () => 'store_scene',
+      arbitrator,
+      onSnapshot: () => {},
+      onVisionVerify: async () => ({
+        ok: true,
+        detectedLinkIndex: 1,
+        confidence: 0.92,
+        topCandidates: [{ linkIndex: 1, score: 0.92 }],
+        ambiguous: false,
+        hasFullProduct: true,
+        isOccluded: false,
+        summary: 'camera back on 1',
+        usedSource: 'vision',
+      }),
+    });
+    await flushMicrotasks();
+    const products = [1, 8].map((i) => makeLiveProduct(i, { isExplaining: i === 1 }));
+    aiCtrl.setProducts(products);
+
+    // Tick 1 establishes baseline signature for product 8
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flushMicrotasks();
+
+    // Buyer asks for link 8 -> countdown -> holding (returnLinkIndex = 1)
+    aiCtrl.handleComment({
+      id: 'c_scene',
+      roomId: 'r1',
+      roomTitle: 'room',
+      author: '买家丁',
+      text: '讲一下8号',
+      isAnchor: false,
+      isSystem: false,
+      isQuestion: true,
+      topics: ['看货展示'],
+      timestamp: Date.now(),
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(clickSpy).toHaveBeenLastCalledWith(8, 'pid_8', '商品8号标题');
+    expect(arbitrator.isAiOwning()).toBe(true);
+
+    // Establish baseline signature for product 8 after executeTaskClick resets baseline
+    clickSpy.mockClear();
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flushMicrotasks();
+
+    // Camera returns to product 1 and settles across two scene checks
+    currentSig = sigProduct1;
+    await vi.advanceTimersByTimeAsync(6_000);
+    await flushMicrotasks();
+
+    expect(clickSpy).not.toHaveBeenCalled();
+    expect(aiCtrl.getSnapshot().task).toBeNull();
+    expect(arbitrator.isAiOwning()).toBe(false);
+    expect(aiCtrl.getSnapshot().logs.some((l) => l.message.includes('跳过自动切回'))).toBe(true);
+
+    aiCtrl.destroy();
+    arbitrator.destroy();
+    frameSpy.mockRestore();
+    collageSpy.mockRestore();
+  });
+
+  it('7. does not let setProducts() hijack single-product lock during the 3s post-AI-yield grace window', async () => {
+    const arbitrator = new ExplainArbitrator();
+    const startExplain = vi.fn(async () => ({ ok: true, verified: true, message: 'ok' }));
+    const cancelExplain = vi.fn(async () => ({ ok: true, verified: true, message: 'ok' }));
+
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'continuous',
+        interleaveWithAiExplain: true,
+      }),
+      initialLiveStatus: '直播中',
+      arbitrator,
+      startExplain,
+      cancelExplain,
+      detectCaptcha: () => null,
+    });
+
+    // Lock initially onto link 1
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: true }),
+      makeLiveProduct(8, { isExplaining: false }),
+    ]);
+    ctrl.setRunning(true);
+    await flushMicrotasks();
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(1);
+
+    // AI claims link 8 then releases into the 3s grace window while DOM still shows link 8 explaining
+    arbitrator.claimAiOwnership({ linkIndex: 8, reason: '买家求讲 8号' });
+    expect(ctrl.getSnapshot().status).toBe('yielded_to_ai');
+
+    startExplain.mockClear();
+    arbitrator.releaseAiOwnership();
+
+    // During 3s grace window, stale DOM update arrives showing AI's link 8 still explaining
+    await vi.advanceTimersByTimeAsync(1_000);
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: false }),
+      makeLiveProduct(8, { isExplaining: true }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(1);
+
+    // After grace window completes, carousel resumes link 1 (NOT hijacked link 8!)
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushMicrotasks();
+    expect(startExplain).toHaveBeenCalledTimes(1);
+    expect(startExplain).toHaveBeenCalledWith(1, 'pid_1', '商品1号标题');
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(1);
+
+    // Once carousel resumed and confirmed link 1, a genuine manual switch to link 3 still updates lock
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: false }),
+      makeLiveProduct(3, { isExplaining: true }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(3);
+
+    ctrl.destroy();
+    arbitrator.destroy();
+  });
+
+  it('8. trips the 3-failure circuit breaker on 3 consecutive cancelExplain failures in periodic mode', async () => {
+    const startExplain = vi.fn(async () => ({
+      ok: true,
+      alreadyExplaining: true,
+      verified: true,
+      message: 'already explaining',
+    }));
+    const cancelExplain = vi.fn(async () => ({
+      ok: false,
+      message: 'cancel button missing',
+    }));
+    const onRunningChange = vi.fn();
+
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        singleMode: 'periodic',
+        durationSec: 9,
+        intervalSec: 5,
+        multiEnabled: false,
+      }),
+      initialSingleLinkIndex: 1,
+      initialLiveStatus: '直播中',
+      startExplain,
+      cancelExplain,
+      detectCaptcha: () => null,
+      onRunningChange,
+    });
+    ctrl.setProducts([makeLiveProduct(1, { isExplaining: true })]);
+    ctrl.setRunning(true);
+    await flushMicrotasks();
+    expect(startExplain).toHaveBeenCalledTimes(1);
+
+    // Failure 1 after 9s hold
+    await vi.advanceTimersByTimeAsync(9_000);
+    await flushMicrotasks();
+    expect(cancelExplain).toHaveBeenCalledTimes(1);
+    expect(ctrl.getSnapshot().consecutiveFailures).toBe(1);
+
+    // Failure 2 retries cancelExplain directly after 5s interval (NOT startExplain!)
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(cancelExplain).toHaveBeenCalledTimes(2);
+    expect(startExplain).toHaveBeenCalledTimes(1);
+    expect(ctrl.getSnapshot().consecutiveFailures).toBe(2);
+
+    // Failure 3 trips circuit breaker cleanly
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(cancelExplain).toHaveBeenCalledTimes(3);
+    expect(startExplain).toHaveBeenCalledTimes(1);
+    expect(ctrl.getSnapshot().consecutiveFailures).toBe(3);
+    expect(ctrl.getSnapshot().status).toBe('error_paused');
+    expect(ctrl.getSnapshot().running).toBe(false);
+    expect(onRunningChange).toHaveBeenCalledWith(false, 'circuit_breaker');
+
+    ctrl.destroy();
+  });
 });

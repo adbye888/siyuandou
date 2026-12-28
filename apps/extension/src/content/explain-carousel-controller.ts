@@ -176,6 +176,7 @@ export class ExplainCarouselController {
   private resumeGraceTimerHandle: unknown = null;
   private inFlight = false;
   private pendingResume = false;
+  private awaitingPostYieldStart = false;
   private selfCancelling = false;
   private inFlightStartTargetLinkIndex: number | null = null;
   private epoch = 0;
@@ -341,6 +342,7 @@ export class ExplainCarouselController {
   private tripCircuitBreaker(message: string, reason: string): void {
     this.epoch += 1;
     this.pendingResume = false;
+    this.awaitingPostYieldStart = false;
     this.clearAllTimers();
     this.running = false;
     this.status = 'error_paused';
@@ -357,6 +359,7 @@ export class ExplainCarouselController {
   private enterYieldedState(state: ExplainArbitratorState): void {
     this.epoch += 1;
     this.pendingResume = false;
+    this.awaitingPostYieldStart = true;
     this.clearAllTimers();
     this.selfCancelling = false;
     this.inFlightStartTargetLinkIndex = null;
@@ -520,7 +523,7 @@ export class ExplainCarouselController {
     }
   }
 
-  private handleActionFailure(message: string): void {
+  private handleActionFailure(message: string, retryCallback?: () => void): void {
     this.consecutiveFailures += 1;
     this.lastError = message;
     const captchaReason = this.detectCaptcha();
@@ -543,7 +546,11 @@ export class ExplainCarouselController {
       ? EXPLAIN_CAROUSEL_CONTINUOUS_PATROL_MS
       : this.config.intervalSec * 1000;
     this.schedulePhase(retryMs, 'waiting', 'waiting', () => {
-      this.startFromCurrentCursor();
+      if (retryCallback) {
+        retryCallback();
+      } else {
+        this.startFromCurrentCursor();
+      }
     });
   }
 
@@ -604,6 +611,7 @@ export class ExplainCarouselController {
 
     if (this.config.singleMode === 'continuous') {
       if (single.isExplaining && this.status !== 'waiting') {
+        this.awaitingPostYieldStart = false;
         this.runSideEffectsIfAllowed(single, this.epoch);
         this.schedulePhase(
           EXPLAIN_CAROUSEL_CONTINUOUS_PATROL_MS,
@@ -728,8 +736,11 @@ export class ExplainCarouselController {
       return;
     }
 
-    this.consecutiveFailures = 0;
-    this.lastError = undefined;
+    if (!(res.alreadyExplaining && this.config.singleMode === 'periodic')) {
+      this.consecutiveFailures = 0;
+      this.lastError = undefined;
+    }
+    this.awaitingPostYieldStart = false;
     this.runSideEffectsIfAllowed(target, currentEpoch);
 
     if (this.config.singleMode === 'continuous' && !isMulti) {
@@ -807,7 +818,9 @@ export class ExplainCarouselController {
     }
 
     if (!res.ok) {
-      this.handleActionFailure(res.message || `取消 ${cancelLink}号 讲解失败`);
+      this.handleActionFailure(res.message || `取消 ${cancelLink}号 讲解失败`, () => {
+        void this.runCancelStep(target, isMulti);
+      });
       return;
     }
 
@@ -864,6 +877,7 @@ export class ExplainCarouselController {
     if (!running) {
       this.epoch += 1;
       this.pendingResume = false;
+      this.awaitingPostYieldStart = false;
       this.clearAllTimers();
       this.selfCancelling = false;
       this.inFlightStartTargetLinkIndex = null;
@@ -980,6 +994,8 @@ export class ExplainCarouselController {
       !this.config.multiEnabled &&
       !isOfflineStatus(this.liveStatus) &&
       !this.isYieldedActive() &&
+      this.resumeGraceTimerHandle === null &&
+      !this.awaitingPostYieldStart &&
       !this.selfCancelling &&
       this.inFlightStartTargetLinkIndex === null
     ) {
@@ -1091,6 +1107,7 @@ export class ExplainCarouselController {
     this.destroyed = true;
     this.epoch += 1;
     this.pendingResume = false;
+    this.awaitingPostYieldStart = false;
     this.clearAllTimers();
     this.running = false;
     this.unsubscribeArbitrator?.();

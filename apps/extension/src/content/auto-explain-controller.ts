@@ -860,8 +860,23 @@ export class AutoExplainController {
       res.detectedLinkIndex === returnLink &&
       res.confidence >= (res.usedSource === 'local' ? this.config.localFastMatchThreshold : this.config.minVisionConfidence)
     ) {
+      if (this.callbacks.arbitrator?.shouldSuppressAiAutoReturn()) {
+        this.stableBaselineSig = frame.signature;
+        this.candidateChangeSig = null;
+        this.pendingConfirmTargetAt = null;
+        this.addLog(
+          'returned_default',
+          `摄像头已移回 ${returnLink}号，轮播运行中已跳过自动切回并交回轮播`,
+          { linkIndex: returnLink, confidence: res.confidence },
+        );
+        this.task = null;
+        this.emitSnapshot();
+        return;
+      }
+
       const prod = this.getProductByLink(returnLink);
       const sw = await clickLiveControlExplainButton(returnLink, prod?.productId, prod?.title);
+      if (this.destroyed || !this.task) return;
       if (sw.ok) {
         this.lastSwitchClickAt = Date.now();
         this.stableBaselineSig = frame.signature;
