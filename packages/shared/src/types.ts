@@ -2462,6 +2462,7 @@ export interface LiveDataQianchuanFunnel {
   exposureCount: number;
   exposureWatchRatePct: number;
   watchCount: number;
+  productClickCount?: number;
   productClickRatePct?: number;
   clickPayRatePct?: number;
   payOrderCount: number;

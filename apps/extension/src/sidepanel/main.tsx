@@ -293,12 +293,32 @@ function SidePanelApp() {
   const [modeGateOpen, setModeGateOpen] = useState(true);
   const [initLoaded, setInitLoaded] = useState(false);
   const [extensionUpdate, setExtensionUpdate] = useState<ExtensionUpdateInfo | null>(null);
+  const [dismissedUpdateKey, setDismissedUpdateKey] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [liveProducts, setLiveProducts] = useState<LiveConsoleProductItem[]>([]);
   const [liveMetrics, setLiveMetrics] = useState<LiveConsoleMetricsSnapshot | null>(null);
   const [liveAggregatedData, setLiveAggregatedData] = useState<LiveAggregatedScreenData | null>(
     null,
   );
+  const [liveDataRefreshing, setLiveDataRefreshing] = useState(false);
+  const [topMenuExpanded, setTopMenuExpanded] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('jjzl_sp_top_menu_expanded_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleTopMenuExpanded = () => {
+    setTopMenuExpanded((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('jjzl_sp_top_menu_expanded_v1', next ? '1' : '0');
+      } catch {
+        // ignore storage failures
+      }
+      return next;
+    });
+  };
   const [liveAutoSnap, setLiveAutoSnap] = useState<LiveAutoUiSnapshot | null>(null);
   const [localAutoRuntimeMap, setLocalAutoRuntimeMap] = useState<
     Record<string, LiveAutomationLocalRuntime>
@@ -2135,6 +2155,7 @@ function SidePanelApp() {
 
   const handleRefreshLiveAggregatedData = async () => {
     const targetRoomId = roomStatus.roomId || liveAggregatedData?.roomId || '';
+    setLiveDataRefreshing(true);
     try {
       const res = await sendMessage<{
         ok?: boolean;
@@ -2146,7 +2167,11 @@ function SidePanelApp() {
       });
       if (res?.data) {
         setLiveAggregatedData(res.data);
-        notify('已刷新实时聚合数据');
+        notify(
+          res.data.updatedAt
+            ? `已同步最新实时数据（${formatClock(res.data.updatedAt)}）`
+            : '已刷新实时聚合数据',
+        );
       } else if (res && res.ok === false && res.error) {
         notify(res.error, true);
       } else {
@@ -2154,6 +2179,8 @@ function SidePanelApp() {
       }
     } catch {
       notify('刷新实时数据失败', true);
+    } finally {
+      setLiveDataRefreshing(false);
     }
   };
 
@@ -2362,107 +2389,136 @@ function SidePanelApp() {
     );
   }
 
+  const activeStoreName =
+    (state.stores || []).find((s) => s.id === state.activeStoreId)?.name || '默认店铺';
+  const updateKey = extensionUpdate?.updateAvailable
+    ? `${extensionUpdate.appVersion}:${extensionUpdate.latestBuildId || ''}`
+    : '';
+  const hasPendingUpdate = Boolean(
+    extensionUpdate?.updateAvailable && updateKey && dismissedUpdateKey !== updateKey,
+  );
+  const isConsolePrimaryPage =
+    page === 'data' || page === 'automation' || page === 'workspace';
+  const showCompactConsoleChrome =
+    isConsoleMode && !topMenuExpanded && isConsolePrimaryPage;
+
   return (
     <div className="sp-shell">
-      <div className="sp-header">
-        <span
-          className="sp-title"
-          style={{
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
-            maxWidth: 210,
-          }}
-          title={APP_FULL_TITLE}
-        >
-          {APP_FULL_TITLE}
-        </span>
-        <div className="sp-row">
-          <button
-            className="sp-btn"
-            onClick={() =>
-              setPage(
-                page === 'topics'
-                  ? isConsoleMode
-                    ? lastConsoleTabRef.current
-                    : 'workspace'
-                  : 'topics',
-              )
-            }
-          >
-            话术/知识
-          </button>
-          <button
-            className="sp-btn"
-            onClick={() =>
-              setPage(
-                page === 'settings'
-                  ? isConsoleMode
-                    ? lastConsoleTabRef.current
-                    : 'workspace'
-                  : 'settings',
-              )
-            }
-          >
-            设置
-          </button>
-          <button
-            className="sp-btn"
-            onClick={() => {
-              const nextMode = state.mode === 'standalone' ? 'bridge' : 'standalone';
-              void persistState(
-                { ...state, mode: nextMode },
-                nextMode === 'bridge' ? '已切到联动工作台' : '已切到纯插件',
-              );
+      {!showCompactConsoleChrome && (
+        <div className="sp-header">
+          <span
+            className="sp-title"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
             }}
+            title={APP_FULL_TITLE}
           >
-            {state.mode === 'bridge' ? (bridgeConnected ? '联动在线' : '联动离线') : '纯插件'}
-          </button>
-        </div>
-      </div>
-
-      <div className="sp-role-wrap">
-        <div className="sp-row">
-          <select
-            className="sp-select"
-            style={{ flex: 1, padding: '4px 6px', fontSize: 11.5 }}
-            value={state.activeStoreId}
-            onChange={(e) => void handleSwitchStore(e.target.value)}
-          >
-            {(state.stores || []).map((s) => (
-              <option key={s.id} value={s.id}>
-                🏪 {s.name}
-              </option>
-            ))}
-          </select>
-          <label className="sp-row sp-muted" style={{ whiteSpace: 'nowrap' }}>
-            <input
-              type="checkbox"
-              checked={state.autoSwitchStoreByRoom !== false}
-              onChange={(e) =>
-                void persistState({ ...state, autoSwitchStoreByRoom: e.target.checked })
-              }
-            />
-            自动切店
-          </label>
-          {roomStatus.connected && (
+            {APP_FULL_TITLE}
+          </span>
+          <div className="sp-row sp-header-actions">
             <button
               className="sp-btn"
-              style={{ whiteSpace: 'nowrap' }}
-              onClick={() => void handleBindRoom()}
+              onClick={() =>
+                setPage(
+                  page === 'topics'
+                    ? isConsoleMode
+                      ? lastConsoleTabRef.current
+                      : 'workspace'
+                    : 'topics',
+                )
+              }
             >
-              绑当前房
+              话术/知识
             </button>
-          )}
-          <span
-            className={`sp-tag ${cloudStatus?.loggedIn && cloudStatus.connected ? 'ok' : ''}`}
-            style={{ cursor: 'pointer', whiteSpace: 'nowrap' }}
-            title="点击配置员工云端自动登录"
-            onClick={() => setPage('settings')}
-          >
-            👤 {cloudStatus?.user?.displayName || state.cloudConfig?.displayName || '未登云端'}
-          </span>
+            <button
+              className="sp-btn"
+              onClick={() =>
+                setPage(
+                  page === 'settings'
+                    ? isConsoleMode
+                      ? lastConsoleTabRef.current
+                      : 'workspace'
+                    : 'settings',
+                )
+              }
+            >
+              设置
+            </button>
+            <button
+              className="sp-btn"
+              onClick={() => {
+                const nextMode = state.mode === 'standalone' ? 'bridge' : 'standalone';
+                void persistState(
+                  { ...state, mode: nextMode },
+                  nextMode === 'bridge' ? '已切到联动工作台' : '已切到纯插件',
+                );
+              }}
+            >
+              {state.mode === 'bridge' ? (bridgeConnected ? '联动在线' : '联动离线') : '纯插件'}
+            </button>
+            {isConsoleMode && isConsolePrimaryPage && (
+              <button
+                type="button"
+                className="sp-btn sp-collapse-menu-btn"
+                aria-expanded={true}
+                title="折叠顶部菜单以扩大数据区视野"
+                onClick={toggleTopMenuExpanded}
+              >
+                收起 ▴
+              </button>
+            )}
+          </div>
         </div>
+      )}
+
+      <div className={`sp-role-wrap ${showCompactConsoleChrome ? 'compact-console' : ''}`}>
+        {!showCompactConsoleChrome && (
+          <div className="sp-row">
+            <select
+              className="sp-select"
+              style={{ flex: 1, padding: '4px 6px', fontSize: 11.5 }}
+              value={state.activeStoreId}
+              onChange={(e) => void handleSwitchStore(e.target.value)}
+            >
+              {(state.stores || []).map((s) => (
+                <option key={s.id} value={s.id}>
+                  🏪 {s.name}
+                </option>
+              ))}
+            </select>
+            <label className="sp-row sp-muted" style={{ whiteSpace: 'nowrap' }}>
+              <input
+                type="checkbox"
+                checked={state.autoSwitchStoreByRoom !== false}
+                onChange={(e) =>
+                  void persistState({ ...state, autoSwitchStoreByRoom: e.target.checked })
+                }
+              />
+              自动切店
+            </label>
+            {roomStatus.connected && (
+              <button
+                className="sp-btn"
+                style={{ whiteSpace: 'nowrap' }}
+                onClick={() => void handleBindRoom()}
+              >
+                绑当前房
+              </button>
+            )}
+            <span
+              className={`sp-tag ${cloudStatus?.loggedIn && cloudStatus.connected ? 'ok' : ''}`}
+              style={{ cursor: 'pointer', whiteSpace: 'nowrap' }}
+              title="点击配置员工云端自动登录"
+              onClick={() => setPage('settings')}
+            >
+              👤 {cloudStatus?.user?.displayName || state.cloudConfig?.displayName || '未登云端'}
+            </span>
+          </div>
+        )}
 
         {page === 'workspace' || (isConsoleMode && (page === 'data' || page === 'automation')) ? (
           <>
@@ -2473,6 +2529,11 @@ function SidePanelApp() {
                 activeConsoleTab={activeConsoleTab}
                 onSelectTab={handleSelectConsoleTab}
                 onToggleModule={(mod, next) => void handleToggleAutoModule(mod, next)}
+                compact={showCompactConsoleChrome}
+                storeName={activeStoreName}
+                hasPendingUpdate={hasPendingUpdate}
+                menuExpanded={topMenuExpanded}
+                onToggleMenuExpanded={toggleTopMenuExpanded}
               />
             )}
             {page === 'workspace' && (
@@ -2749,7 +2810,7 @@ function SidePanelApp() {
           <div className="sp-muted">来自：{remoteAlert.from}</div>
         </div>
       )}
-      {extensionUpdate?.updateAvailable && (
+      {hasPendingUpdate && !showCompactConsoleChrome && extensionUpdate && (
         <div className="sp-update-bar">
           <div>
             <strong>
@@ -2757,22 +2818,33 @@ function SidePanelApp() {
             </strong>
             <span>{extensionUpdate.releaseNotes}</span>
           </div>
-          <button
-            type="button"
-            className="sp-btn primary"
-            onClick={async () => {
-              const res = await sendMessage<{ ok: boolean; error?: string }>(
-                'DOWNLOAD_EXTENSION_UPDATE',
-              );
-              if (res?.ok) {
-                notify('已开始下载最新插件包，解压覆盖后在扩展页点击“重新加载”');
-              } else {
-                notify(res?.error || '下载更新包失败', true);
-              }
-            }}
-          >
-            下载更新包
-          </button>
+          <div className="sp-update-actions">
+            <button
+              type="button"
+              className="sp-btn primary"
+              onClick={async () => {
+                const res = await sendMessage<{ ok: boolean; error?: string }>(
+                  'DOWNLOAD_EXTENSION_UPDATE',
+                );
+                if (res?.ok) {
+                  notify('已开始下载最新插件包，解压覆盖后在扩展页点击“重新加载”');
+                } else {
+                  notify(res?.error || '下载更新包失败', true);
+                }
+              }}
+            >
+              下载更新包
+            </button>
+            <button
+              type="button"
+              className="sp-update-dismiss"
+              aria-label="本次隐藏更新提示"
+              title="本次隐藏更新提示"
+              onClick={() => setDismissedUpdateKey(updateKey)}
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 
@@ -2787,6 +2859,7 @@ function SidePanelApp() {
             products={liveProducts}
             config={activeDataPanelConfig}
             roomId={roomStatus.roomId}
+            refreshing={liveDataRefreshing}
             onUpdateDataPanelConfig={(patch) => void handleUpdateDataPanelConfig(patch)}
             onOpenScreen={(target) => void handleOpenLiveDataScreen(target)}
             onRefreshNow={() => void handleRefreshLiveAggregatedData()}

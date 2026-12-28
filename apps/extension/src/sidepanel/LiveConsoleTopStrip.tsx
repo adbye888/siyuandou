@@ -14,12 +14,17 @@ export interface LiveConsoleTopStripProps {
   activeConsoleTab: LiveConsoleTabKey;
   onSelectTab: (tab: LiveConsoleTabKey) => void;
   onToggleModule: (mod: LiveAutoModuleKey, next: boolean) => void;
+  compact?: boolean;
+  storeName?: string;
+  hasPendingUpdate?: boolean;
+  onToggleMenuExpanded?: () => void;
+  menuExpanded?: boolean;
 }
 
-const MODULE_META: Array<{ key: LiveAutoModuleKey; label: string; title: string }> = [
-  { key: 'autoComment', label: '发评', title: '定时自动发评' },
-  { key: 'explainCarousel', label: '讲解', title: '自动讲解轮播' },
-  { key: 'autoLuckyBag', label: '福袋', title: '自动发福袋' },
+const MODULE_META: Array<{ key: LiveAutoModuleKey; label: string; shortChar: string; title: string }> = [
+  { key: 'autoComment', label: '发评', shortChar: '发', title: '定时自动发评' },
+  { key: 'explainCarousel', label: '讲解', shortChar: '讲', title: '自动讲解轮播' },
+  { key: 'autoLuckyBag', label: '福袋', shortChar: '福', title: '自动发福袋' },
 ];
 
 const TAB_META: Array<{ key: LiveConsoleTabKey; label: string }> = [
@@ -127,8 +132,105 @@ export function LiveConsoleTopStrip({
   activeConsoleTab,
   onSelectTab,
   onToggleModule,
+  compact = false,
+  storeName,
+  hasPendingUpdate = false,
+  onToggleMenuExpanded,
+  menuExpanded = false,
 }: LiveConsoleTopStripProps) {
   const sourceStatus = resolveSourceStatus(data);
+
+  if (compact) {
+    const activeModules = MODULE_META.map((mod) => ({
+      mod,
+      state: resolveModulePillState(autoSnap, mod.key),
+    })).filter(({ state }) => state.running || state.tone === 'error');
+
+    const displayStore = storeName?.trim() || '当前店铺';
+
+    return (
+      <div className="zkb-top-strip compact">
+        <div className="zkb-compact-bar">
+          <div className="zkb-compact-left">
+            <span className="zkb-compact-store" title={displayStore}>
+              🏪 {displayStore}
+            </span>
+            <span
+              className={`zkb-source-badge compact tone-${sourceStatus.tone}`}
+              title={sourceStatus.title}
+            >
+              <span className={`zkb-dot tone-${sourceStatus.tone}`} />
+              <span>{sourceStatus.label}</span>
+            </span>
+          </div>
+
+          {activeModules.length > 0 && (
+            <div className="zkb-compact-running" role="group" aria-label="运行中的自动化模块">
+              {activeModules.map(({ mod, state }) => (
+                <button
+                  key={mod.key}
+                  type="button"
+                  className={`zkb-compact-chip state-${state.tone}`}
+                  title={`${mod.title}：${state.statusText}（点击${
+                    activeConsoleTab === 'automation'
+                      ? state.running
+                        ? '关闭'
+                        : '开启'
+                      : '查看自动化'
+                  }）`}
+                  onClick={() => {
+                    if (activeConsoleTab === 'automation') {
+                      onToggleModule(mod.key, !state.running);
+                    } else {
+                      onSelectTab('automation');
+                    }
+                  }}
+                >
+                  ● {mod.shortChar}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {onToggleMenuExpanded && (
+            <button
+              type="button"
+              className="zkb-menu-toggle-btn"
+              aria-expanded={menuExpanded}
+              title={
+                hasPendingUpdate
+                  ? '有新版插件可更新 · 展开顶部菜单、切店、设置与快捷开关'
+                  : '展开顶部菜单、切店、设置与快捷开关'
+              }
+              onClick={onToggleMenuExpanded}
+            >
+              {hasPendingUpdate && <span className="zkb-update-dot" aria-hidden="true" />}
+              <span>菜单 ▾</span>
+            </button>
+          )}
+        </div>
+
+        <div className="zkb-primary-tabs" role="tablist" aria-label="中控台主视图">
+          {TAB_META.map((tab) => {
+            const active = activeConsoleTab === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`zkb-primary-tab ${active ? 'active' : ''}`}
+                onClick={() => onSelectTab(tab.key)}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
   const gmvText = formatLiveDataMetricValue('gmv', data?.metrics.gmv);
   const onlineText = formatLiveDataMetricValue('online_users', data?.metrics.online_users);
 

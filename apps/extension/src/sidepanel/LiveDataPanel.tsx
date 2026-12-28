@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   LIVE_DATA_METRIC_META,
   formatLiveDataMetricValue,
@@ -15,6 +15,7 @@ export interface LiveDataPanelProps {
   products: LiveConsoleProductItem[];
   config: LiveDataPanelDefaults;
   roomId: string;
+  refreshing?: boolean;
   onUpdateDataPanelConfig: (patch: Partial<LiveDataPanelDefaults>) => void;
   onOpenScreen: (target: 'compass' | 'qianchuan') => void;
   onRefreshNow: () => void;
@@ -296,6 +297,7 @@ export function LiveDataPanel({
   products,
   config,
   roomId,
+  refreshing = false,
   onUpdateDataPanelConfig,
   onOpenScreen,
   onRefreshNow,
@@ -304,6 +306,32 @@ export function LiveDataPanel({
   const [selectorOpen, setSelectorOpen] = useState(false);
   const [detailTab, setDetailTab] = useState<DetailTabKey>(config.defaultDetailTab || 'traffic');
   const [expandedChannels, setExpandedChannels] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [justUpdated, setJustUpdated] = useState(false);
+  const prevUpdatedAtRef = useRef<number | undefined>(data?.updatedAt);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const nextTs = data?.updatedAt;
+    if (
+      typeof nextTs === 'number' &&
+      Number.isFinite(nextTs) &&
+      (prevUpdatedAtRef.current === undefined || nextTs > prevUpdatedAtRef.current)
+    ) {
+      prevUpdatedAtRef.current = nextTs;
+      setNowMs(Date.now());
+      setJustUpdated(true);
+      const timer = window.setTimeout(() => setJustUpdated(false), 700);
+      return () => window.clearTimeout(timer);
+    }
+    if (typeof nextTs === 'number' && Number.isFinite(nextTs)) {
+      prevUpdatedAtRef.current = nextTs;
+    }
+  }, [data?.updatedAt]);
 
   useEffect(() => {
     setDetailTab(config.defaultDetailTab || 'traffic');
@@ -378,11 +406,17 @@ export function LiveDataPanel({
       typeof funnel.clickPayRatePct === 'number' && Number.isFinite(funnel.clickPayRatePct)
         ? funnel.clickPayRatePct
         : undefined;
+    const exactClicks =
+      typeof funnel.productClickCount === 'number' && Number.isFinite(funnel.productClickCount)
+        ? Math.max(0, Math.round(funnel.productClickCount))
+        : undefined;
     const estimatedClicks =
-      clickRate !== undefined && watch > 0 ? Math.round((watch * clickRate) / 100) : undefined;
+      exactClicks === undefined && clickRate !== undefined && watch > 0
+        ? Math.round((watch * clickRate) / 100)
+        : undefined;
     const clickStageBarPct =
       clickRate !== undefined
-        ? Math.min(100, Math.max(8, expToWatch > 0 ? (expToWatch * clickRate) / 100 * 3 : clickRate))
+        ? Math.min(100, Math.max(8, expToWatch > 0 ? ((expToWatch * clickRate) / 100) * 3 : clickRate))
         : 28;
     const orderBarPct =
       exp > 0
@@ -407,7 +441,7 @@ export function LiveDataPanel({
         tone: 's2',
       },
       {
-        label: '商品点击转化',
+        label: clickRate !== undefined && clickRate > 100 ? '点击/观看比' : '商品点击转化',
         value:
           clickRate !== undefined
             ? formatPct(clickRate)
@@ -415,11 +449,13 @@ export function LiveDataPanel({
               ? formatPct(clickPayRate)
               : '--',
         sub:
-          estimatedClicks !== undefined
-            ? `约 ${formatCount(estimatedClicks)} 次点击`
-            : clickPayRate !== undefined
-              ? `点击成交率 ${formatPct(clickPayRate)}`
-              : '等待漏斗明细',
+          exactClicks !== undefined
+            ? `${formatCount(exactClicks)} 次点击`
+            : estimatedClicks !== undefined
+              ? `约 ${formatCount(estimatedClicks)} 次点击`
+              : clickPayRate !== undefined
+                ? `点击成交率 ${formatPct(clickPayRate)}`
+                : '等待漏斗明细',
         barPct: clickStageBarPct,
         tone: 's3',
       },
@@ -446,10 +482,39 @@ export function LiveDataPanel({
     return base;
   }, [refreshIntervalSec]);
 
+  const sourceClockTooltip = `中控台: ${formatClock(data?.sources.liveControlUpdatedAt)} · 千川: ${formatClock(data?.sources.qianchuanUpdatedAt)} · 罗盘: ${data?.sources.compassTabOpen ? formatClock(data?.sources.compassUpdatedAt) : '未连接'}`;
+
+  const freshnessBadge = useMemo<{
+    tone: 'syncing' | 'idle' | 'fresh' | 'stale';
+    text: string;
+  }>(() => {
+    if (refreshing) {
+      return { tone: 'syncing', text: '↻ 同步中...' };
+    }
+    if (!data?.updatedAt || !Number.isFinite(data.updatedAt)) {
+      return { tone: 'idle', text: '等待同步' };
+    }
+    const ageSec = Math.max(0, Math.floor((nowMs - data.updatedAt) / 1000));
+    if (ageSec <= 5) {
+      return { tone: 'fresh', text: '● 刚刚更新' };
+    }
+    if (ageSec < 60) {
+      const freshLimit = Math.max(refreshIntervalSec + 15, 45);
+      return {
+        tone: ageSec <= freshLimit ? 'fresh' : 'stale',
+        text: `● ${ageSec}秒前`,
+      };
+    }
+    return {
+      tone: 'stale',
+      text: `● ${Math.floor(ageSec / 60)}分前`,
+    };
+  }, [refreshing, data?.updatedAt, nowMs, refreshIntervalSec]);
+
   return (
     <div className="zkb-data-panel">
       {/* Hero Primary Metric Card */}
-      <div className="zkb-hero-card">
+      <div className={`zkb-hero-card ${justUpdated ? 'updated' : ''}`}>
         <div className="zkb-hero-top">
           <div className="zkb-hero-label-wrap">
             <span className="zkb-hero-label">{primaryMeta.label}</span>
@@ -473,10 +538,18 @@ export function LiveDataPanel({
         <div className="zkb-hero-value zkb-tabular">{primaryValText}</div>
 
         <div className="zkb-hero-meta">
-          <span className="zkb-hero-room">
-            {effectiveRoomId ? `房号 ${effectiveRoomId.slice(-8)}` : '等待连接直播间'}
-          </span>
-          <span className="zkb-hero-sources">
+          <div className="zkb-hero-meta-left">
+            <span className="zkb-hero-room">
+              {effectiveRoomId ? `房号 ${effectiveRoomId.slice(-8)}` : '等待连接直播间'}
+            </span>
+            <span
+              className={`zkb-fresh-badge tone-${freshnessBadge.tone} ${justUpdated ? 'updated' : ''}`}
+              title={sourceClockTooltip}
+            >
+              {freshnessBadge.text}
+            </span>
+          </div>
+          <span className="zkb-hero-sources" title={sourceClockTooltip}>
             <span className={data?.sources.compassTabOpen ? 'on' : ''}>
               罗盘{data?.sources.compassTabOpen ? '✓' : '·'}
             </span>
@@ -869,10 +942,15 @@ export function LiveDataPanel({
         <div className="zkb-conn-actions">
           <button
             type="button"
-            className="zkb-btn xs"
+            className={`zkb-btn xs ${data?.sources.compassTabOpen ? 'connected' : ''}`}
+            title={
+              data?.sources.compassTabOpen
+                ? `罗盘大屏已连接（${formatClock(data?.sources.compassUpdatedAt)}）`
+                : '后台打开罗盘大屏，解锁二级渠道与核心指标'
+            }
             onClick={() => onOpenScreen('compass')}
           >
-            后台挂罗盘大屏
+            {data?.sources.compassTabOpen ? '罗盘已连 ✓' : '后台挂罗盘大屏'}
           </button>
           <button
             type="button"
@@ -884,9 +962,10 @@ export function LiveDataPanel({
           <button
             type="button"
             className="zkb-btn xs primary"
+            disabled={Boolean(refreshing)}
             onClick={onRefreshNow}
           >
-            刷新
+            {refreshing ? '刷新中...' : '刷新'}
           </button>
         </div>
         <div className="zkb-auto-refresh-row">

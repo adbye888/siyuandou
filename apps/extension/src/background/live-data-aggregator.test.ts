@@ -1544,4 +1544,149 @@ describe('LiveDataAggregator', () => {
       (globalThis as { chrome?: unknown }).chrome = prevChrome;
     }
   });
+
+  it('derives exact pay_users from live_watch_ucount_for_roi2 * live_watch_to_pay_rate_for_roi2 while letting direct keys and Tier-3 Compass pay_ucnt override', () => {
+    const snap1 = aggregator.parseQianchuanStatQuery('commonMetricCard', {
+      status_code: 0,
+      data: {
+        StatsData: {
+          Totals: {
+            live_watch_ucount_for_roi2: { Value: 1706 },
+            live_watch_to_pay_rate_for_roi2: { Value: 0.7 },
+          },
+        },
+      },
+    });
+    expect(snap1.metrics?.pay_users).toBe(12);
+
+    const snap2 = aggregator.parseQianchuanStatQuery('commonMetricCard', {
+      status_code: 0,
+      data: {
+        StatsData: {
+          Totals: {
+            live_watch_ucount_for_roi2: { Value: 1644 },
+            live_watch_to_pay_rate_for_roi2: { Value: 0.67 },
+          },
+        },
+      },
+    });
+    expect(snap2.metrics?.pay_users).toBe(11);
+
+    // Direct pay_users keys (e.g. live_pay_ucount_for_roi2 / pay_ucnt) win over derived calculation
+    const directKey = aggregator.parseQianchuanStatQuery('commonMetricCard', {
+      status_code: 0,
+      data: {
+        StatsData: {
+          Totals: {
+            live_pay_ucount_for_roi2: { Value: 19 },
+            live_watch_ucount_for_roi2: { Value: 1706 },
+            live_watch_to_pay_rate_for_roi2: { Value: 0.7 },
+          },
+        },
+      },
+    });
+    expect(directKey.metrics?.pay_users).toBe(19);
+
+    // Tier-3 Compass pay_ucnt still overrides Qianchuan derived pay_users when Compass connects
+    const afterQc = aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              live_watch_ucount_for_roi2: { Value: 1706 },
+              live_watch_to_pay_rate_for_roi2: { Value: 0.7 },
+            },
+          },
+        },
+      },
+    });
+    expect(afterQc.metrics.pay_users).toBe(12);
+
+    const afterCompass = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'core_data',
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            core_data: [{ index_name: 'pay_ucnt', value: { unit: 'count', value: 15 } }],
+          },
+        },
+      },
+      42,
+    );
+    expect(afterCompass.metrics.pay_users).toBe(15);
+  });
+
+  it('extracts exact productClickCount from funnelModule live_product_click_count_for_roi2', () => {
+    const funnelRaw = {
+      status_code: 0,
+      data: {
+        StatsData: {
+          Totals: {
+            live_show_count_for_roi2: { Value: 32000 },
+            total_show_to_watch_rate_for_roi2: { Value: 8.2 },
+            live_watch_count_for_roi2: { Value: 2624 },
+            live_product_click_count_for_roi2: { Value: 418 },
+            total_watch_to_product_click_rate_for_roi2: { Value: 15.93 },
+            total_product_click_to_pay_rate_realtime_for_roi2: { Value: 2.87 },
+            total_pay_order_count_for_roi2: { Value: 12 },
+          },
+        },
+      },
+    };
+    const parsed = aggregator.parseQianchuanStatQuery('funnelModule', funnelRaw);
+    expect(parsed.funnel).toEqual({
+      exposureCount: 32000,
+      exposureWatchRatePct: 8.2,
+      watchCount: 2624,
+      productClickCount: 418,
+      productClickRatePct: 15.93,
+      clickPayRatePct: 2.87,
+      payOrderCount: 12,
+    });
+  });
+
+  it('refreshDirectTier2 passes cache: no-store on all requests and does not advance updatedAt when all calls fail', async () => {
+    const initialSnap = aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      capturedAt: 1_700_000_000_000,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              stat_cost_for_overall_roi2: { Value: 1200 },
+            },
+          },
+        },
+      },
+    });
+    expect(initialSnap.updatedAt).toBe(1_700_000_000_000);
+
+    const seenCaches: Array<{ url: string; cache: RequestCache | undefined }> = [];
+    const allFailFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      seenCaches.push({ url: String(input), cache: init?.cache });
+      return new Response('Upstream error', { status: 502 });
+    }) as unknown as typeof fetch;
+
+    const failedSnap = await aggregator.refreshDirectTier2(ROOM_ID, AAVID, allFailFetch);
+    expect(failedSnap).not.toBeNull();
+    // All 6 requests (live_base_info, blend_trend_v3, init, commonMetricCard, sourceChannel, funnelModule) must use cache: 'no-store'
+    expect(seenCaches.length).toBe(6);
+    for (const entry of seenCaches) {
+      expect(entry.cache).toBe('no-store');
+    }
+    // updatedAt MUST stay at the previous known-good timestamp when every call failed
+    expect(failedSnap?.updatedAt).toBe(1_700_000_000_000);
+    expect(failedSnap?.metrics.qc_cost).toBe(1200);
+    expect(failedSnap?.lastError).toMatch(/502/);
+  });
 });

@@ -34,15 +34,39 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 6px;
+  padding: 9px 10px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.sp-header-actions {
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sp-header-actions .sp-btn {
+  padding: 4px 7px;
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sp-collapse-menu-btn {
+  border-color: rgba(167, 139, 250, 0.38);
+  background: rgba(124, 58, 237, 0.16);
+  color: #ddd6fe;
+}
+
+.sp-collapse-menu-btn:hover {
+  background: rgba(124, 58, 237, 0.28);
+  border-color: rgba(196, 181, 253, 0.55);
 }
 
 .sp-title {
   font-weight: 700;
-  font-size: 13.5px;
+  font-size: 13px;
 }
 
 .sp-role-wrap {
@@ -52,6 +76,13 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.sp-role-wrap.compact-console {
+  padding: 6px 8px;
+  background: #0d101c;
+  border-bottom: 1px solid rgba(167, 139, 250, 0.16);
+  gap: 5px;
 }
 
 .sp-role-switch {
@@ -411,6 +442,36 @@ body {
 
 .sp-update-bar .sp-btn {
   flex: 0 0 auto;
+}
+
+.sp-update-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.sp-update-dismiss {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  background: rgba(15, 23, 42, 0.45);
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.sp-update-dismiss:hover {
+  color: #f8fafc;
+  border-color: rgba(148, 163, 184, 0.55);
+  background: rgba(148, 163, 184, 0.16);
 }
 
 .sp-guard-shell {
@@ -1082,6 +1143,116 @@ body {
   min-width: 0;
 }
 
+.zkb-top-strip.compact {
+  gap: 5px;
+  padding: 5px 6px;
+  border-radius: 9px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+}
+
+.zkb-compact-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  min-height: 26px;
+  min-width: 0;
+}
+
+.zkb-compact-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.zkb-compact-store {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  color: #e2e8f0;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  padding: 2px 7px;
+  min-width: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zkb-source-badge.compact {
+  padding: 2px 6px;
+  font-size: 9.5px;
+}
+
+.zkb-compact-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.zkb-compact-chip {
+  border-radius: 999px;
+  padding: 1px 5px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  border: 1px solid rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.18);
+  color: #a7f3d0;
+}
+
+.zkb-compact-chip.state-paused {
+  border-color: rgba(251, 191, 36, 0.55);
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+}
+
+.zkb-compact-chip.state-error {
+  border-color: rgba(248, 113, 113, 0.65);
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+}
+
+.zkb-menu-toggle-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.34);
+  background: rgba(124, 58, 237, 0.16);
+  color: #ede9fe;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.zkb-menu-toggle-btn:hover {
+  background: rgba(124, 58, 237, 0.3);
+  border-color: rgba(196, 181, 253, 0.55);
+}
+
+.zkb-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.9);
+  flex-shrink: 0;
+}
+
 .zkb-mini-kpi-bar {
   display: flex;
   align-items: center;
@@ -1324,6 +1495,12 @@ body {
   flex-direction: column;
   gap: 6px;
   min-width: 0;
+  transition: border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.zkb-hero-card.updated {
+  border-color: rgba(110, 231, 183, 0.72);
+  box-shadow: 0 8px 26px rgba(16, 185, 129, 0.28), 0 0 0 1px rgba(110, 231, 183, 0.32);
 }
 
 .zkb-hero-top {
@@ -1404,12 +1581,81 @@ body {
   gap: 6px;
   font-size: 10.5px;
   color: rgba(233, 213, 255, 0.85);
+  min-width: 0;
+}
+
+.zkb-hero-meta-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
 }
 
 .zkb-hero-room {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+
+@keyframes zkbFreshFlash {
+  0% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55);
+  }
+  45% {
+    transform: scale(1.04);
+    box-shadow: 0 0 10px 2px rgba(52, 211, 153, 0.38);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0);
+  }
+}
+
+.zkb-fresh-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(15, 23, 42, 0.35);
+  color: #e2e8f0;
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.zkb-fresh-badge.tone-fresh {
+  border-color: rgba(110, 231, 183, 0.55);
+  background: rgba(16, 185, 129, 0.24);
+  color: #d1fae5;
+}
+
+.zkb-fresh-badge.tone-syncing {
+  border-color: rgba(147, 197, 253, 0.6);
+  background: rgba(59, 130, 246, 0.28);
+  color: #dbeafe;
+}
+
+.zkb-fresh-badge.tone-stale {
+  border-color: rgba(251, 191, 36, 0.58);
+  background: rgba(245, 158, 11, 0.24);
+  color: #fef3c7;
+}
+
+.zkb-fresh-badge.tone-idle {
+  border-color: rgba(203, 213, 225, 0.3);
+  background: rgba(15, 23, 42, 0.32);
+  color: #cbd5e1;
+}
+
+.zkb-fresh-badge.updated {
+  animation: zkbFreshFlash 0.7s ease-out;
 }
 
 .zkb-hero-sources {
@@ -2187,6 +2433,17 @@ body {
 .zkb-btn.xs {
   padding: 3px 7px;
   font-size: 10.5px;
+}
+
+.zkb-btn.connected {
+  border-color: rgba(52, 211, 153, 0.48);
+  background: rgba(16, 185, 129, 0.16);
+  color: #a7f3d0;
+}
+
+.zkb-btn.connected:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.26);
+  border-color: rgba(110, 231, 183, 0.65);
 }
 
 .zkb-btn.primary {

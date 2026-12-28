@@ -1478,6 +1478,10 @@ export class LiveDataAggregator {
           : exposureCount > 0
             ? round2((watchCount / exposureCount) * 100)
             : 0;
+      const productClickCount = extractQcNumber(totals, [
+        'live_product_click_count_for_roi2',
+        'product_click_count',
+      ]);
       const productClickRatePct = extractQcNumber(totals, [
         'total_watch_to_product_click_rate_for_roi2',
         'live_watch_to_product_click_rate_for_roi2',
@@ -1504,6 +1508,9 @@ export class LiveDataAggregator {
         exposureCount,
         exposureWatchRatePct,
         watchCount,
+        ...(productClickCount !== undefined
+          ? { productClickCount: Math.max(0, Math.round(productClickCount)) }
+          : {}),
         ...(productClickRatePct !== undefined ? { productClickRatePct: round2(productClickRatePct) } : {}),
         ...(clickPayRatePct !== undefined ? { clickPayRatePct: round2(clickPayRatePct) } : {}),
         payOrderCount,
@@ -1572,13 +1579,30 @@ export class LiveDataAggregator {
         ['total_pay_order_gmv_realtime_for_roi2', 'total_live_pay_amt_for_roi2'],
         'round2',
       ],
-      ['pay_users', ['total_live_pay_ucount_for_roi2', 'pay_ucount'], 'int'],
+      [
+        'pay_users',
+        ['total_live_pay_ucount_for_roi2', 'live_pay_ucount_for_roi2', 'pay_ucnt', 'pay_ucount'],
+        'int',
+      ],
     ];
 
     for (const [metricKey, keys, mode] of assignments) {
       const value = extractQcNumber(totals, keys);
       if (value !== undefined) {
         metrics[metricKey] = mode === 'int' ? Math.round(value) : round2(value);
+      }
+    }
+
+    if (metrics.pay_users === undefined) {
+      const watchUcount = extractQcNumber(totals, ['live_watch_ucount_for_roi2']);
+      const watchPayRatePct = metrics.watch_pay_rate;
+      if (
+        watchUcount !== undefined &&
+        watchUcount > 0 &&
+        watchPayRatePct !== undefined &&
+        watchPayRatePct >= 0
+      ) {
+        metrics.pay_users = Math.round((watchUcount * watchPayRatePct) / 100);
       }
     }
 
@@ -1831,7 +1855,11 @@ export class LiveDataAggregator {
           const url = `https://compass.jinritemai.com/compass_api/shop/live/live_screen/live_base_info?room_id=${encodeURIComponent(cleanRoomId)}`;
           const timeout = createTimeoutAbort(timeoutMs);
           try {
-            const resp = await fetcher(url, { credentials: 'include', signal: timeout.signal });
+            const resp = await fetcher(url, {
+              credentials: 'include',
+              cache: 'no-store',
+              signal: timeout.signal,
+            });
             if (!resp.ok) {
               errors.push(`live_base_info HTTP ${resp.status}`);
               return;
@@ -1864,7 +1892,11 @@ export class LiveDataAggregator {
           const url = `https://compass.jinritemai.com/compass_api/content_live/shop/live_screen/blend_trend_v3?date_type=16&room_id=${encodeURIComponent(cleanRoomId)}&index_selected=online_user_cnt,new_pay_amt&vertical_order=anchor,warn,record,bless,product,ad&version=qc`;
           const timeout = createTimeoutAbort(timeoutMs);
           try {
-            const resp = await fetcher(url, { credentials: 'include', signal: timeout.signal });
+            const resp = await fetcher(url, {
+              credentials: 'include',
+              cache: 'no-store',
+              signal: timeout.signal,
+            });
             if (!resp.ok) {
               errors.push(`blend_trend_v3 HTTP ${resp.status}`);
               return;
@@ -1904,6 +1936,7 @@ export class LiveDataAggregator {
                 const resp = await fetcher(initUrl, {
                   method: 'POST',
                   credentials: 'include',
+                  cache: 'no-store',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify(initBody),
                   signal: initTimeout.signal,
@@ -1949,6 +1982,7 @@ export class LiveDataAggregator {
                   const resp = await fetcher(url, {
                     method: 'POST',
                     credentials: 'include',
+                    cache: 'no-store',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(body),
                     signal: timeout.signal,
@@ -1994,7 +2028,9 @@ export class LiveDataAggregator {
       } else if (anySucceeded) {
         state.lastError = undefined;
       }
-      state.updatedAt = Date.now();
+      if (anySucceeded) {
+        state.updatedAt = Date.now();
+      }
       return this.buildSnapshot(state);
     })();
 
