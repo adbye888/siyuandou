@@ -1,14 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type {
-  AutoLuckyBagRuntimeSnapshot,
-  AutoLuckyBagTemplateConfig,
-  LiveAutomationLocalRuntime,
-  LuckyBagActivityRaw,
+import {
+  isPlaceholderRoomId,
+  type AutoLuckyBagRuntimeSnapshot,
+  type AutoLuckyBagTemplateConfig,
+  type LiveAutomationLocalRuntime,
+  type LuckyBagActivityRaw,
 } from '@douyin-assistant/shared';
+import { AutoCommentController } from './auto-comment-controller.js';
 import {
   AutoLuckyBagController,
   type LuckyBagSnapshotResult,
 } from './auto-luckybag-controller.js';
+import { confirmModalIfShown } from './live-control-luckybag-actions.js';
+import {
+  buildCapturedWriteTemplate,
+  evaluateLuckyBagExecResponse,
+  getLuckyBagApiErrorMessage,
+  isLuckyBagApiSuccessJson,
+} from './live-control-page-bridge.js';
 
 function makeBag(
   activityId: string,
@@ -648,5 +657,446 @@ describe('AutoLuckyBagController', () => {
     expect(runningChanges).toEqual([{ running: false, reason: 'room_changed_non_persistent' }]);
 
     controller.destroy();
+  });
+
+  it('does not re-launch the same activity during the 1.5s post-launch verification window in launchTemplateOnce', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const pending: LuckyBagActivityRaw[] = [makeBag('bag_1', '10元红包')];
+    const running: LuckyBagActivityRaw[] = [];
+    const launches: string[] = [];
+    const toasts: Array<{ message: string; err?: boolean }> = [];
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'multi_loop', maxConcurrent: 2, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({
+        ok: true,
+        pending: pending.map((p) => ({ ...p })),
+        running: running.map((r) => ({ ...r })),
+      }),
+      launchActivity: async (id) => {
+        launches.push(id);
+        return { ok: true, message: 'launched' };
+      },
+      detectCaptcha: () => null,
+      onToast: (message, err) => toasts.push({ message, err }),
+    });
+
+    await controller.refreshNow();
+
+    // First manual launch resolves immediately; bag_1 remains in pendingActivities during 1.5s verify window
+    await controller.launchTemplateOnce(t1Key);
+    expect(launches).toEqual(['bag_1']);
+
+    // Second manual click by templateKey during 1.5s verification window must NOT re-launch bag_1
+    await vi.advanceTimersByTimeAsync(500);
+    await controller.launchTemplateOnce(t1Key);
+    expect(launches).toEqual(['bag_1']);
+    expect(toasts.some((t) => Boolean(t.err) && t.message.includes('请勿重复点击'))).toBe(true);
+
+    // Explicit activityId click during 1.5s verification window must also be blocked
+    await controller.launchTemplateOnce(t1Key, 'bag_1');
+    expect(launches).toEqual(['bag_1']);
+
+    // Also verify concurrent overlapping manual launches are guarded
+    const pending2: LuckyBagActivityRaw[] = [
+      makeBag('bag_a', '10元红包'),
+      makeBag('bag_b', '10元红包'),
+    ];
+    let resolveA!: (v: { ok: boolean; message: string }) => void;
+    const launches2: string[] = [];
+    const ctrl2 = new AutoLuckyBagController({
+      initialConfig: makeConfig(),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({ ok: true, pending: pending2, running: [] }),
+      launchActivity: (id) => {
+        launches2.push(id);
+        if (id === 'bag_a') {
+          return new Promise((resolve) => {
+            resolveA = resolve;
+          });
+        }
+        return Promise.resolve({ ok: true, message: 'ok' });
+      },
+      detectCaptcha: () => null,
+    });
+    await ctrl2.refreshNow();
+
+    const p1 = ctrl2.launchTemplateOnce(t1Key);
+    const p2 = ctrl2.launchTemplateOnce(t1Key);
+    await flushMicrotasks();
+    expect(launches2).toEqual(['bag_a']);
+
+    resolveA({ ok: true, message: 'ok' });
+    await Promise.all([p1, p2]);
+    // After bag_a resolves, bag_a is in recentlyAttemptedIds so clicking template picks bag_b (not bag_a)
+    await ctrl2.launchTemplateOnce(t1Key);
+    expect(launches2).toEqual(['bag_a', 'bag_b']);
+
+    controller.destroy();
+    ctrl2.destroy();
+  });
+
+  it('does not falsely trigger exhaustion auto-stop when updateConfig runs before initial poll resolves', async () => {
+    const t1Key = '10元红包|评论666|5|10|1';
+    const t2Key = '20元红包|评论666|5|20|1';
+    let resolveInitialPoll!: (snap: LuckyBagSnapshotResult) => void;
+    const runningChanges: Array<{ running: boolean; reason: string }> = [];
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig({ mode: 'multi_loop', maxConcurrent: 2, intervalSec: 3 }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialLiveStatus: '直播中',
+      fetchSnapshot: () =>
+        new Promise<LuckyBagSnapshotResult>((resolve) => {
+          resolveInitialPoll = resolve;
+        }),
+      launchActivity: async () => ({ ok: true, message: 'ok' }),
+      detectCaptcha: () => null,
+      onRunningChange: (running, reason) => runningChanges.push({ running, reason }),
+    });
+
+    controller.setRunning(true);
+    await flushMicrotasks();
+
+    // Initial poll is still in-flight (lastPollAt === undefined, pendingActivities === [])
+    controller.updateConfig(makeConfig({ intervalSec: 5 }), [t1Key, t2Key]);
+
+    expect(controller.getSnapshot().running).toBe(true);
+    expect(controller.getSnapshot().status).toBe('running');
+    expect(runningChanges).toEqual([]);
+
+    // Once initial poll resolves with pending bags, controller schedules launch using updated config
+    resolveInitialPoll({
+      ok: true,
+      pending: [makeBag('bag_1', '10元红包')],
+      running: [],
+    });
+    await flushMicrotasks();
+
+    expect(controller.getSnapshot().running).toBe(true);
+    expect(controller.getSnapshot().status).toBe('waiting');
+    expect(runningChanges).toEqual([]);
+
+    controller.destroy();
+  });
+
+  it('replaces luckyBagCopyLogs cleanly via setCopyLogs on store switch without leaking prior store logs', async () => {
+    const storeALogs: LiveAutomationLocalRuntime['luckyBagCopyLogs'] = [
+      {
+        id: 'storeA_1',
+        timestamp: 1000,
+        prizeName: '店铺A红包',
+        requestedCount: 3,
+        succeededCount: 3,
+        failedCount: 0,
+        status: 'done',
+      },
+    ];
+    const storeBLogs: LiveAutomationLocalRuntime['luckyBagCopyLogs'] = [
+      {
+        id: 'storeB_1',
+        timestamp: 2000,
+        prizeName: '店铺B红包',
+        requestedCount: 2,
+        succeededCount: 2,
+        failedCount: 0,
+        status: 'done',
+      },
+    ];
+    const onCopyLogsChange = vi.fn();
+    let resolveCopy!: (v: { succeeded: number; failed: number; aborted: boolean }) => void;
+
+    const controller = new AutoLuckyBagController({
+      initialConfig: makeConfig(),
+      initialCopyLogs: storeALogs,
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({ ok: true, pending: [], running: [] }),
+      copyActivity: () =>
+        new Promise((resolve) => {
+          resolveCopy = resolve;
+        }),
+      onCopyLogsChange,
+      detectCaptcha: () => null,
+    });
+
+    expect(controller.getSnapshot().copyLogs.map((l) => l.id)).toEqual(['storeA_1']);
+
+    // Start a copy under Store A, then switch to Store B mid-flight
+    const copyPromise = controller.batchCopy('bag_a', '店铺A红包', 3);
+    await flushMicrotasks();
+
+    controller.abortBatchCopy();
+    controller.setCopyLogs(storeBLogs);
+    expect(controller.getSnapshot().copyLogs.map((l) => l.id)).toEqual(['storeB_1']);
+
+    // Resolving Store A's aborted copy must NOT pollute Store B's copyLogs
+    resolveCopy({ succeeded: 1, failed: 0, aborted: true });
+    await copyPromise;
+    await flushMicrotasks();
+
+    expect(controller.getSnapshot().copyLogs.map((l) => l.id)).toEqual(['storeB_1']);
+    expect(onCopyLogsChange).not.toHaveBeenCalled();
+
+    controller.destroy();
+  });
+
+  it('rejects live-control:<shopName> placeholder room IDs and stops non-persistent controllers on room1 -> room2 after initial seed', async () => {
+    expect(isPlaceholderRoomId('live-control:振林家具旗舰店')).toBe(true);
+    expect(isPlaceholderRoomId('live_control:测试店')).toBe(true);
+    expect(isPlaceholderRoomId('room_1')).toBe(false);
+
+    const t1Key = '10元红包|评论666|5|10|1';
+    const bagRunningChanges: Array<{ running: boolean; reason: string }> = [];
+    const bagCtrl = new AutoLuckyBagController({
+      initialConfig: makeConfig({ persistent: false }),
+      initialSelectedTemplateKeys: [t1Key],
+      initialRoomId: '',
+      initialLiveStatus: '直播中',
+      fetchSnapshot: async () => ({
+        ok: true,
+        pending: [makeBag('bag_1', '10元红包')],
+        running: [],
+      }),
+      launchActivity: async () => ({ ok: true, message: 'ok' }),
+      detectCaptcha: () => null,
+      onRunningChange: (running, reason) => bagRunningChanges.push({ running, reason }),
+    });
+
+    const commentRunningChanges: Array<{ running: boolean; reason: string }> = [];
+    const commentCtrl = new AutoCommentController({
+      initialConfig: {
+        persistent: false,
+        intervalSec: 60,
+        cycleIntervalSec: 60,
+        order: 'sequential',
+        activeGroupId: 'g1',
+        autoPinIndices: [],
+      },
+      initialGroups: [{ id: 'g1', name: '默认组', items: ['欢迎来到直播间'], updatedAt: 1 }],
+      initialRoomId: '',
+      initialLiveStatus: '直播中',
+      publishComment: async () => ({ ok: true, message: 'ok' }),
+      detectCaptcha: () => null,
+      onRunningChange: (running, reason) => commentRunningChanges.push({ running, reason }),
+    });
+
+    bagCtrl.setRunning(true);
+    commentCtrl.setRunning(true);
+    await flushMicrotasks();
+
+    // Placeholder room ID before bridgeCurRoomId must be completely ignored
+    bagCtrl.onRoomChanged('live-control:振林家具旗舰店');
+    commentCtrl.onRoomChanged('live-control:振林家具旗舰店');
+    expect(bagCtrl.getSnapshot().running).toBe(true);
+    expect(commentCtrl.getSnapshot().running).toBe(true);
+
+    // First real room seed sets internal roomId without stopping active loops
+    bagCtrl.onRoomChanged('room_1');
+    commentCtrl.onRoomChanged('room_1');
+    expect(bagCtrl.getSnapshot().running).toBe(true);
+    expect(commentCtrl.getSnapshot().running).toBe(true);
+
+    // Placeholder emitted on reload/re-render must NOT trigger a transition out of room_1
+    bagCtrl.onRoomChanged('live-control:振林家具旗舰店');
+    commentCtrl.onRoomChanged('live-control:振林家具旗舰店');
+    expect(bagCtrl.getSnapshot().running).toBe(true);
+    expect(commentCtrl.getSnapshot().running).toBe(true);
+
+    // Real SPA transition room_1 -> room_2 must stop non-persistent controllers
+    bagCtrl.onRoomChanged('room_2');
+    commentCtrl.onRoomChanged('room_2');
+    expect(bagCtrl.getSnapshot().running).toBe(false);
+    expect(commentCtrl.getSnapshot().running).toBe(false);
+    expect(bagRunningChanges).toEqual([{ running: false, reason: 'room_changed_non_persistent' }]);
+    expect(commentRunningChanges).toEqual([
+      { running: false, reason: 'room_changed_non_persistent' },
+    ]);
+
+    bagCtrl.destroy();
+    commentCtrl.destroy();
+  });
+});
+
+describe('confirmModalIfShown ancestor dialog protection', () => {
+  class FakeEl {
+    textContent: string;
+    hidden = false;
+    private readonly attrs = new Map<string, string>();
+    private readonly childrenList: FakeEl[] = [];
+    private readonly buttonsList: FakeEl[] = [];
+    public clicks = 0;
+
+    constructor(text = '', attrs: Record<string, string> = {}) {
+      this.textContent = text;
+      for (const [k, v] of Object.entries(attrs)) {
+        this.attrs.set(k, v);
+      }
+    }
+
+    append(child: FakeEl, isButton = false): FakeEl {
+      this.childrenList.push(child);
+      if (isButton) this.buttonsList.push(child);
+      return child;
+    }
+
+    getAttribute(name: string): string | null {
+      return this.attrs.get(name) ?? null;
+    }
+
+    getBoundingClientRect() {
+      return { width: 100, height: 40 };
+    }
+
+    contains(other: unknown): boolean {
+      if (other === this) return true;
+      for (const child of this.childrenList) {
+        if (child === other || child.contains(other)) return true;
+      }
+      return false;
+    }
+
+    querySelectorAll(): FakeEl[] {
+      const result: FakeEl[] = [];
+      const walk = (node: FakeEl) => {
+        for (const child of node.childrenList) {
+          if (node.buttonsList.includes(child)) {
+            result.push(child);
+          }
+          walk(child);
+        }
+      };
+      walk(this);
+      return result;
+    }
+
+    click(): void {
+      this.clicks += 1;
+    }
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('HTMLElement', FakeEl);
+    vi.stubGlobal('window', {
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('skips ancestor [role="dialog"] wrapping the drawer and does not click another row button', async () => {
+    const outerWrapper = new FakeEl('', { role: 'dialog' });
+    const drawer = outerWrapper.append(new FakeEl(''));
+    const otherRow = drawer.append(new FakeEl('其他活动'));
+    const otherStartBtn = otherRow.append(new FakeEl('开始活动'), true);
+    const otherDeleteBtn = otherRow.append(new FakeEl('删除'), true);
+
+    vi.stubGlobal('document', {
+      querySelectorAll: () => [outerWrapper],
+    });
+
+    const launchConfirmPromise = confirmModalIfShown(
+      drawer as unknown as HTMLElement,
+      ['确定', '确认', '开始活动'],
+    );
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await launchConfirmPromise).toBe(false);
+    expect(otherStartBtn.clicks).toBe(0);
+
+    const deleteConfirmPromise = confirmModalIfShown(
+      drawer as unknown as HTMLElement,
+      ['确认删除', '删除', '确定'],
+    );
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await deleteConfirmPromise).toBe(false);
+    expect(otherDeleteBtn.clicks).toBe(0);
+  });
+
+  it('still clicks a real separate confirmation modal outside the drawer', async () => {
+    const outerWrapper = new FakeEl('', { role: 'dialog' });
+    const drawer = outerWrapper.append(new FakeEl(''));
+    const otherRowBtn = drawer.append(new FakeEl('开始活动'), true);
+
+    const realModal = new FakeEl('确认开始活动？', { role: 'dialog' });
+    const confirmBtn = realModal.append(new FakeEl('确定'), true);
+
+    vi.stubGlobal('document', {
+      querySelectorAll: () => [outerWrapper, realModal],
+    });
+
+    const p = confirmModalIfShown(drawer as unknown as HTMLElement, ['确定', '确认', '开始活动']);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(await p).toBe(true);
+    expect(otherRowBtn.clicks).toBe(0);
+    expect(confirmBtn.clicks).toBe(1);
+  });
+});
+
+describe('live-control-page-bridge lucky-bag validation & write URL safety', () => {
+  it('treats non-zero err_no and errno responses as errors and requires explicit success status in exec response', () => {
+    expect(getLuckyBagApiErrorMessage({ err_no: 10001, err_tips: '操作频繁请稍后' })).toBe(
+      '10001: 操作频繁请稍后',
+    );
+    expect(getLuckyBagApiErrorMessage({ errno: 40003, status_msg: '参数非法' })).toBe(
+      '40003: 参数非法',
+    );
+    expect(isLuckyBagApiSuccessJson({ err_no: 10001, err_tips: '操作频繁' })).toBe(false);
+    expect(isLuckyBagApiSuccessJson({ errno: 40003, status_msg: '参数非法' })).toBe(false);
+    expect(isLuckyBagApiSuccessJson({ err_no: 0, data: {} })).toBe(true);
+    expect(isLuckyBagApiSuccessJson({ errno: 0, data: {} })).toBe(true);
+    expect(isLuckyBagApiSuccessJson({})).toBe(false);
+
+    const errNoRes = evaluateLuckyBagExecResponse(true, 200, {
+      err_no: 10001,
+      err_tips: '触发风控校验',
+    });
+    expect(errNoRes.ok).toBe(false);
+    expect(errNoRes.fallbackRequired).toBe(true);
+    expect(errNoRes.message).toContain('10001');
+    expect(errNoRes.message).toContain('触发风控校验');
+
+    const missingKeyRes = evaluateLuckyBagExecResponse(true, 200, { data: { ok: true } });
+    expect(missingKeyRes.ok).toBe(false);
+    expect(missingKeyRes.fallbackRequired).toBe(true);
+
+    const okRes = evaluateLuckyBagExecResponse(true, 200, { err_no: 0, data: {} });
+    expect(okRes.ok).toBe(true);
+  });
+
+  it('skips capturing write templates whose URL query string or path contains the captured activityId', () => {
+    const unsafeQueryTpl = buildCapturedWriteTemplate(
+      'POST',
+      '/api/buyin/marketing/draw/start?_bid=mcenter_buyin&activity_id=751234567890',
+      'application/json',
+      { activity_id: '751234567890' },
+      { err_no: 0, data: {} },
+    );
+    expect(unsafeQueryTpl).toBeNull();
+
+    const unsafePathTpl = buildCapturedWriteTemplate(
+      'POST',
+      '/api/buyin/marketing/draw/start/751234567890',
+      'application/json',
+      { activity_id: '751234567890' },
+      { code: 0, data: {} },
+    );
+    expect(unsafePathTpl).toBeNull();
+
+    const safeTpl = buildCapturedWriteTemplate(
+      'POST',
+      '/api/buyin/marketing/draw/start?_bid=mcenter_buyin&from_platform=pc',
+      'application/json',
+      { activity_id: '751234567890', scene: 1 },
+      { err_no: 0, data: {} },
+    );
+    expect(safeTpl).not.toBeNull();
+    expect(safeTpl?.action).toBe('launch');
+    expect(safeTpl?.activityIdField).toBe('activity_id');
   });
 });

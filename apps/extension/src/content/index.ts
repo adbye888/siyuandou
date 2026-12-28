@@ -8,6 +8,7 @@ import {
   DEFAULT_DOUYIN_SELECTORS,
   generateId,
   isLikelyUnmaskedNickname,
+  isPlaceholderRoomId,
   isWarmupAccountMessage,
   matchFaqs,
   normalizeLiveAutomationConfig,
@@ -53,7 +54,6 @@ import { DouyinStreamKeepalive } from './stream-keepalive.js';
 import { detectPageMode, isSupportedExtensionUrl } from '../domain.js';
 
 const LIVE_AUTOMATION_RUNTIME_STORAGE_KEY = 'jjzl_live_automation_runtime_v1';
-const PLACEHOLDER_ROOM_IDS = new Set(['live-control', 'live_control', 'unknown', 'default']);
 
 let currentState: AssistantStateBundle = createDefaultStateBundle();
 let activePageMode: PageMode | null = null;
@@ -77,6 +77,8 @@ let warmupKeyListenerBound = false;
 
 let liveAutoRuntime: LiveAutomationLocalRuntime = createDefaultLiveAutomationLocalRuntime();
 let liveAutoStoreId = 'default';
+let liveAutoStoreLoading = false;
+let liveAutoStoreSwitchSeq = 0;
 let liveAutoLogs: LiveAutoLogEntry[] = [];
 let latestLiveControlProducts: LiveConsoleProductItem[] = [];
 let latestLiveControlStatus: string | undefined;
@@ -95,13 +97,13 @@ function getEffectiveLiveAutomationConfig(): LiveAutomationConfig {
 }
 
 function isRealRoomId(roomId?: string): boolean {
-  const clean = String(roomId || '').trim();
-  return Boolean(clean) && !PLACEHOLDER_ROOM_IDS.has(clean.toLowerCase());
+  return !isPlaceholderRoomId(roomId);
 }
 
 function getCurrentLiveControlRoomId(): string {
   const roomId = liveControlObserver?.getRoomMeta().roomId || '';
-  return isRealRoomId(roomId) ? roomId : liveAutoRuntime.lastRoomId || '';
+  if (isRealRoomId(roomId)) return roomId;
+  return isRealRoomId(liveAutoRuntime.lastRoomId) ? liveAutoRuntime.lastRoomId : '';
 }
 
 async function readLiveAutoRuntime(storeId: string): Promise<LiveAutomationLocalRuntime> {
@@ -235,10 +237,9 @@ function createExplainCarouselInstance(
 
 function syncControllersFromStateChange(): void {
   if (activePageMode !== 'live_control') return;
-  const cfg = getEffectiveLiveAutomationConfig();
   const nextStoreId = getActiveStoreId();
 
-  const applyConfigs = (runtime: LiveAutomationLocalRuntime) => {
+  const applyConfigs = (runtime: LiveAutomationLocalRuntime, cfg: LiveAutomationConfig) => {
     const resolved = resolveEffectiveCommentGroups(cfg, runtime);
     autoCommentController?.updateConfig(cfg.autoComment, resolved.groups, {
       isLocalOverride: resolved.isLocalOverride,
@@ -254,18 +255,47 @@ function syncControllersFromStateChange(): void {
 
   if (nextStoreId !== liveAutoStoreId) {
     liveAutoStoreId = nextStoreId;
+    liveAutoStoreLoading = true;
+    const switchSeq = ++liveAutoStoreSwitchSeq;
+    liveAutoPendingResumeChecked = false;
+
+    autoCommentController?.setRunning(false);
+    explainCarouselController?.setRunning(false);
+    autoLuckyBagController?.abortBatchCopy();
+    autoLuckyBagController?.setRunning(false);
+
     void readLiveAutoRuntime(nextStoreId).then((loaded) => {
-      if (invalidated || getActiveStoreId() !== nextStoreId) return;
+      if (invalidated || switchSeq !== liveAutoStoreSwitchSeq || getActiveStoreId() !== nextStoreId) {
+        return;
+      }
+      liveAutoStoreLoading = false;
       liveAutoRuntime = loaded;
-      applyConfigs(loaded);
+      const freshCfg = getEffectiveLiveAutomationConfig();
+
+      autoCommentController?.setRoomId(loaded.lastRoomId);
+      autoLuckyBagController?.setRoomId(loaded.lastRoomId);
+      autoLuckyBagController?.setCopyLogs(loaded.luckyBagCopyLogs);
+      explainCarouselController?.destroy();
+      explainCarouselController = createExplainCarouselInstance(freshCfg, loaded);
+
+      applyConfigs(loaded, freshCfg);
+
+      const currentRoomId = liveControlObserver?.getRoomMeta().roomId || '';
+      if (isRealRoomId(currentRoomId)) {
+        void handleLiveAutoRoomChange(currentRoomId);
+      }
     });
     return;
   }
-  applyConfigs(liveAutoRuntime);
+
+  if (liveAutoStoreLoading) return;
+  applyConfigs(liveAutoRuntime, getEffectiveLiveAutomationConfig());
 }
 
 async function handleLiveAutoRoomChange(nextRoomId: string): Promise<void> {
-  if (activePageMode !== 'live_control' || !isRealRoomId(nextRoomId)) return;
+  if (activePageMode !== 'live_control' || liveAutoStoreLoading || !isRealRoomId(nextRoomId)) return;
+  const targetStoreId = getActiveStoreId();
+  const switchSeq = liveAutoStoreSwitchSeq;
   const cfg = getEffectiveLiveAutomationConfig();
   const wasPendingInitialCheck = !liveAutoPendingResumeChecked;
   liveAutoPendingResumeChecked = true;
@@ -277,16 +307,23 @@ async function handleLiveAutoRoomChange(nextRoomId: string): Promise<void> {
     const res = applyRoomSessionTransition(cur, cfg, nextRoomId);
     transitionChanged = res.changed;
     return res.runtime;
-  });
+  }, targetStoreId);
+
+  if (invalidated || switchSeq !== liveAutoStoreSwitchSeq || getActiveStoreId() !== targetStoreId) {
+    return;
+  }
+
+  const hadRealPreviousRoom = isRealRoomId(previousRoomId);
 
   if (wasPendingInitialCheck) {
-    if (transitionChanged && previousRoomId) {
+    if (transitionChanged) {
       autoCommentController?.onRoomChanged(nextRoomId);
       autoLuckyBagController?.onRoomChanged(nextRoomId);
-      if (!cfg.explainCarousel.persistent && explainCarouselController?.getSnapshot().running) {
-        explainCarouselController.setRunning(false);
+      if (hadRealPreviousRoom) {
+        explainCarouselController?.destroy();
+        explainCarouselController = createExplainCarouselInstance(cfg, updated);
+        pushLiveAutoLog('system', 'info', '检测到进入新直播间，已按常驻规则同步自动化开关');
       }
-      pushLiveAutoLog('system', 'info', '检测到进入新直播间，已按常驻规则同步自动化开关');
     }
     if (updated.running.autoComment && !autoCommentController?.getSnapshot().running) {
       autoCommentController?.setRunning(true);
@@ -304,9 +341,15 @@ async function handleLiveAutoRoomChange(nextRoomId: string): Promise<void> {
   if (!transitionChanged) return;
   autoCommentController?.onRoomChanged(nextRoomId);
   autoLuckyBagController?.onRoomChanged(nextRoomId);
-  if (!cfg.explainCarousel.persistent && explainCarouselController?.getSnapshot().running) {
-    explainCarouselController.setRunning(false);
-    pushLiveAutoLog('explainCarousel', 'info', '进入新直播间且未开启常驻，自动讲解轮播已停止');
+  if (hadRealPreviousRoom) {
+    const carouselWasRunning = Boolean(explainCarouselController?.getSnapshot().running);
+    explainCarouselController?.destroy();
+    explainCarouselController = createExplainCarouselInstance(cfg, updated);
+    if (updated.running.explainCarousel) {
+      explainCarouselController.setRunning(true);
+    } else if (carouselWasRunning && !cfg.explainCarousel.persistent) {
+      pushLiveAutoLog('explainCarousel', 'info', '进入新直播间且未开启常驻，自动讲解轮播已停止');
+    }
   }
   emitLiveAutoSnapshot();
 }
@@ -1205,6 +1248,7 @@ async function bootstrap(): Promise<void> {
         currentState = res.state;
         douyinObserver?.updateSelectors(res.state.selectors);
         keepalive?.updateConfig(res.state.streamKeepaliveConfig);
+        syncControllersFromStateChange();
       }
       return res;
     },
@@ -1317,16 +1361,18 @@ async function bootstrap(): Promise<void> {
           | Record<string, Partial<LiveAutomationLocalRuntime> | undefined>
           | undefined;
         const storeId = getActiveStoreId();
-        if (nextRaw && typeof nextRaw === 'object') {
+        if (nextRaw && typeof nextRaw === 'object' && !liveAutoStoreLoading) {
           const prevOverrideSig = JSON.stringify(liveAutoRuntime.localCommentGroupsOverride ?? null);
           const prevBagKeysSig = JSON.stringify(
             liveAutoRuntime.sessionOverrides.selectedLuckyBagTemplateKeys,
           );
+          const prevCopyLogsSig = JSON.stringify(liveAutoRuntime.luckyBagCopyLogs);
           liveAutoRuntime = normalizeLiveAutomationLocalRuntime(nextRaw[storeId] ?? null);
           const nextOverrideSig = JSON.stringify(liveAutoRuntime.localCommentGroupsOverride ?? null);
           const nextBagKeysSig = JSON.stringify(
             liveAutoRuntime.sessionOverrides.selectedLuckyBagTemplateKeys,
           );
+          const nextCopyLogsSig = JSON.stringify(liveAutoRuntime.luckyBagCopyLogs);
           const cfg = getEffectiveLiveAutomationConfig();
           if (nextOverrideSig !== prevOverrideSig) {
             const resolved = resolveEffectiveCommentGroups(cfg, liveAutoRuntime);
@@ -1340,7 +1386,14 @@ async function bootstrap(): Promise<void> {
               liveAutoRuntime.sessionOverrides.selectedLuckyBagTemplateKeys,
             );
           }
-          if (nextOverrideSig !== prevOverrideSig || nextBagKeysSig !== prevBagKeysSig) {
+          if (nextCopyLogsSig !== prevCopyLogsSig) {
+            autoLuckyBagController?.setCopyLogs(liveAutoRuntime.luckyBagCopyLogs);
+          }
+          if (
+            nextOverrideSig !== prevOverrideSig ||
+            nextBagKeysSig !== prevBagKeysSig ||
+            nextCopyLogsSig !== prevCopyLogsSig
+          ) {
             emitLiveAutoSnapshot();
           }
         }

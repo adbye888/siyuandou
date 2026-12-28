@@ -39,6 +39,13 @@ export const LIVE_DATA_METRIC_META: Record<
 const VALID_METRIC_KEYS = new Set<string>(Object.keys(LIVE_DATA_METRIC_META));
 const PLACEHOLDER_ROOM_IDS = new Set(['live-control', 'live_control', 'unknown', 'default']);
 
+export function isPlaceholderRoomId(roomId?: string): boolean {
+  const clean = String(roomId ?? '').trim().toLowerCase();
+  if (!clean) return true;
+  if (PLACEHOLDER_ROOM_IDS.has(clean)) return true;
+  return clean.startsWith('live-control:') || clean.startsWith('live_control:');
+}
+
 const DEFAULT_SECONDARY_METRICS: Array<LiveDataMetricKey | null> = [
   'avg_watch_duration',
   'new_fans',
@@ -386,15 +393,11 @@ export function applyRoomSessionTransition(
   nextRoomId: string,
 ): { runtime: LiveAutomationLocalRuntime; changed: boolean } {
   const cleanNext = String(nextRoomId ?? '').trim();
-  if (
-    !cleanNext ||
-    PLACEHOLDER_ROOM_IDS.has(cleanNext.toLowerCase()) ||
-    cleanNext === runtime.lastRoomId
-  ) {
+  if (isPlaceholderRoomId(cleanNext) || cleanNext === runtime.lastRoomId) {
     return { runtime, changed: false };
   }
 
-  if (!runtime.lastRoomId) {
+  if (!runtime.lastRoomId || isPlaceholderRoomId(runtime.lastRoomId)) {
     return {
       runtime: {
         ...runtime,

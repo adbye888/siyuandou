@@ -208,7 +208,7 @@ function findActivityActionButtonInDrawer(
   return null;
 }
 
-async function confirmModalIfShown(
+export async function confirmModalIfShown(
   drawer: HTMLElement,
   confirmLabels: string[],
   signal?: AbortSignal,
@@ -222,7 +222,7 @@ async function confirmModalIfShown(
       ),
     ];
     for (const modal of modals) {
-      if (modal === drawer || drawer.contains(modal)) continue;
+      if (modal === drawer || drawer.contains(modal) || modal.contains(drawer)) continue;
       if (!isVisibleElement(modal)) continue;
       const confirmBtn = findActionButtonInside(modal, confirmLabels);
       if (confirmBtn) {

@@ -7,7 +7,214 @@
  */
 import type { LuckyBagActivityRaw } from '@douyin-assistant/shared';
 
+export type LuckyBagWriteAction = 'launch' | 'copy' | 'delete';
+
+export interface CapturedWriteTemplate {
+  action: LuckyBagWriteAction;
+  url: string;
+  contentType: string;
+  bodyTemplate: Record<string, unknown>;
+  activityIdField: string;
+  isArrayField: boolean;
+  capturedAt: number;
+}
+
+const API_STATUS_KEYS = ['st', 'code', 'status_code', 'err_no', 'errno'] as const;
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseJsonValueSafe(raw: unknown): unknown {
+  if (typeof raw !== 'string') return isRecordValue(raw) ? raw : undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function cloneJsonValueSafe<T>(value: T): T | null {
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function getLuckyBagApiErrorMessage(json: unknown): string | null {
+  if (!isRecordValue(json)) return '响应格式异常';
+  for (const key of API_STATUS_KEYS) {
+    if (!(key in json) || json[key] === undefined || json[key] === null) continue;
+    const val = json[key];
+    if (val !== 0 && val !== '0') {
+      const msg =
+        (typeof json.msg === 'string' && json.msg) ||
+        (typeof json.message === 'string' && json.message) ||
+        (typeof json.err_tips === 'string' && json.err_tips) ||
+        (typeof json.status_msg === 'string' && json.status_msg) ||
+        (typeof json.err_msg === 'string' && json.err_msg) ||
+        '';
+      return msg ? `${String(val)}: ${msg}` : String(val);
+    }
+  }
+  return null;
+}
+
+export function isLuckyBagApiSuccessJson(json: unknown): boolean {
+  if (!isRecordValue(json)) return false;
+  const hasStatusKey = API_STATUS_KEYS.some(
+    (key) => key in json && json[key] !== undefined && json[key] !== null,
+  );
+  if (!hasStatusKey) return false;
+  return getLuckyBagApiErrorMessage(json) === null;
+}
+
+export function isDrawWriteUrl(
+  urlStr: string,
+  baseOrigin = 'https://fxg.jinritemai.com',
+): boolean {
+  let pathname = '';
+  try {
+    pathname = new URL(urlStr, baseOrigin).pathname.toLowerCase();
+  } catch {
+    pathname = urlStr.toLowerCase();
+  }
+  if (
+    !pathname.includes('/api/buyin/marketing/draw/') &&
+    !pathname.includes('/api/anchor/draw/')
+  ) {
+    return false;
+  }
+  return !/\/(search|detail|list|info|query|stat)\b/.test(pathname);
+}
+
+export function classifyDrawWriteAction(
+  urlStr: string,
+  baseOrigin = 'https://fxg.jinritemai.com',
+): LuckyBagWriteAction | null {
+  let pathname = '';
+  try {
+    pathname = new URL(urlStr, baseOrigin).pathname.toLowerCase();
+  } catch {
+    pathname = urlStr.toLowerCase();
+  }
+  if (/(start|launch|begin|open|publish)/.test(pathname)) return 'launch';
+  if (/(copy|clone|duplicate)/.test(pathname)) return 'copy';
+  if (/(delete|remove|cancel)/.test(pathname)) return 'delete';
+  return null;
+}
+
+function detectActivityIdFieldInBody(body: Record<string, unknown>): {
+  field: string;
+  isArray: boolean;
+  activityId: string;
+} | null {
+  for (const key of ['activity_id', 'activityId', 'draw_id', 'id']) {
+    const val = body[key];
+    if (typeof val === 'string' && val.trim()) {
+      return { field: key, isArray: false, activityId: val.trim() };
+    }
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return { field: key, isArray: false, activityId: String(val) };
+    }
+  }
+  for (const key of ['activity_ids', 'activityIds', 'draw_ids', 'ids']) {
+    const val = body[key];
+    if (Array.isArray(val) && val.length === 1 && val[0] !== undefined && val[0] !== null) {
+      const idStr = String(val[0]).trim();
+      if (idStr) {
+        return { field: key, isArray: true, activityId: idStr };
+      }
+    }
+  }
+  return null;
+}
+
+export function urlContainsCapturedActivityId(
+  urlStr: string,
+  capturedActivityId: string,
+  baseOrigin = 'https://fxg.jinritemai.com',
+): boolean {
+  const cleanId = String(capturedActivityId || '').trim();
+  if (!cleanId) return false;
+  const encodedId = encodeURIComponent(cleanId);
+  try {
+    const parsed = new URL(urlStr, baseOrigin);
+    if (parsed.pathname.includes(cleanId) || parsed.pathname.includes(encodedId)) {
+      return true;
+    }
+    if (parsed.search.includes(cleanId) || parsed.search.includes(encodedId)) {
+      return true;
+    }
+    for (const [, val] of parsed.searchParams.entries()) {
+      if (val === cleanId || val.includes(cleanId)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return urlStr.includes(cleanId) || urlStr.includes(encodedId);
+  }
+}
+
+export function buildCapturedWriteTemplate(
+  method: string,
+  urlStr: string,
+  contentType: string,
+  reqBody: unknown,
+  respJson: unknown,
+  baseOrigin = 'https://fxg.jinritemai.com',
+): CapturedWriteTemplate | null {
+  if (method.toUpperCase() !== 'POST') return null;
+  if (!isDrawWriteUrl(urlStr, baseOrigin)) return null;
+  if (!isLuckyBagApiSuccessJson(respJson)) return null;
+  const action = classifyDrawWriteAction(urlStr, baseOrigin);
+  if (!action) return null;
+  const parsedBody = parseJsonValueSafe(reqBody);
+  if (!isRecordValue(parsedBody)) return null;
+  const detected = detectActivityIdFieldInBody(parsedBody);
+  if (!detected) return null;
+  if (urlContainsCapturedActivityId(urlStr, detected.activityId, baseOrigin)) {
+    return null;
+  }
+  const clonedBody = cloneJsonValueSafe(parsedBody);
+  if (!clonedBody) return null;
+
+  return {
+    action,
+    url: urlStr,
+    contentType: contentType || 'application/json',
+    bodyTemplate: clonedBody,
+    activityIdField: detected.field,
+    isArrayField: detected.isArray,
+    capturedAt: Date.now(),
+  };
+}
+
+export function evaluateLuckyBagExecResponse(
+  respOk: boolean,
+  status: number,
+  json: unknown,
+): { ok: boolean; fallbackRequired?: boolean; message: string } {
+  if (!respOk) {
+    return { ok: false, fallbackRequired: true, message: `HTTP ${status}` };
+  }
+  if (!isLuckyBagApiSuccessJson(json)) {
+    const apiErr = getLuckyBagApiErrorMessage(json);
+    return {
+      ok: false,
+      fallbackRequired: true,
+      message: apiErr || '写接口响应缺少成功状态码',
+    };
+  }
+  return { ok: true, message: '已通过页面签名接口执行' };
+}
+
 (() => {
+  if (typeof window === 'undefined') return;
   const FLAG = '__jjzlLiveControlPageBridgeInstalled';
   if ((window as unknown as Record<string, unknown>)[FLAG]) return;
   (window as unknown as Record<string, unknown>)[FLAG] = true;
@@ -21,8 +228,6 @@ import type { LuckyBagActivityRaw } from '@douyin-assistant/shared';
   const LUCKY_BAG_PAGE_SIZE = 20;
   const LUCKY_BAG_MAX_PAGES = 10;
   const LUCKY_BAG_MAX_PENDING = 200;
-
-  type LuckyBagWriteAction = 'launch' | 'copy' | 'delete';
 
   interface BridgeRawItem {
     index?: number | string;
@@ -47,22 +252,13 @@ import type { LuckyBagActivityRaw } from '@douyin-assistant/shared';
     };
   }
 
-  interface CapturedWriteTemplate {
-    action: LuckyBagWriteAction;
-    url: string;
-    contentType: string;
-    bodyTemplate: Record<string, unknown>;
-    activityIdField: string;
-    isArrayField: boolean;
-    capturedAt: number;
-  }
-
   const capturedWriteTemplates = new Map<LuckyBagWriteAction, CapturedWriteTemplate>();
   let suppressCaptureDepth = 0;
 
-  function isRecord(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-  }
+  const isRecord = isRecordValue;
+  const parseJsonSafe = parseJsonValueSafe;
+  const cloneJsonSafe = cloneJsonValueSafe;
+  const getApiErrorMessage = getLuckyBagApiErrorMessage;
 
   function toFiniteNumber(raw: unknown): number | undefined {
     if (typeof raw === 'number') return Number.isFinite(raw) ? raw : undefined;
@@ -81,99 +277,6 @@ import type { LuckyBagActivityRaw } from '@douyin-assistant/shared';
     return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
   }
 
-  function parseJsonSafe(raw: unknown): unknown {
-    if (typeof raw !== 'string') return isRecord(raw) ? raw : undefined;
-    const trimmed = raw.trim();
-    if (!trimmed) return undefined;
-    try {
-      return JSON.parse(trimmed) as unknown;
-    } catch {
-      return undefined;
-    }
-  }
-
-  function getApiErrorMessage(json: unknown): string | null {
-    if (!isRecord(json)) return '响应格式异常';
-    for (const key of ['st', 'code', 'status_code'] as const) {
-      if (!(key in json) || json[key] === undefined || json[key] === null) continue;
-      const val = json[key];
-      if (val !== 0 && val !== '0') {
-        const msg =
-          (typeof json.msg === 'string' && json.msg) ||
-          (typeof json.message === 'string' && json.message) ||
-          '';
-        return msg ? `${String(val)}: ${msg}` : String(val);
-      }
-    }
-    return null;
-  }
-
-  function isApiSuccessJson(json: unknown): boolean {
-    if (!isRecord(json)) return false;
-    const hasStatusKey =
-      ('st' in json && json.st !== undefined && json.st !== null) ||
-      ('code' in json && json.code !== undefined && json.code !== null) ||
-      ('status_code' in json && json.status_code !== undefined && json.status_code !== null);
-    if (!hasStatusKey) return false;
-    return getApiErrorMessage(json) === null;
-  }
-
-  function isDrawWriteUrl(urlStr: string): boolean {
-    let pathname = '';
-    try {
-      pathname = new URL(urlStr, location.origin).pathname.toLowerCase();
-    } catch {
-      pathname = urlStr.toLowerCase();
-    }
-    if (
-      !pathname.includes('/api/buyin/marketing/draw/') &&
-      !pathname.includes('/api/anchor/draw/')
-    ) {
-      return false;
-    }
-    return !/\/(search|detail|list|info|query|stat)\b/.test(pathname);
-  }
-
-  function classifyDrawWriteAction(urlStr: string): LuckyBagWriteAction | null {
-    let pathname = '';
-    try {
-      pathname = new URL(urlStr, location.origin).pathname.toLowerCase();
-    } catch {
-      pathname = urlStr.toLowerCase();
-    }
-    if (/(start|launch|begin|open|publish)/.test(pathname)) return 'launch';
-    if (/(copy|clone|duplicate)/.test(pathname)) return 'copy';
-    if (/(delete|remove|cancel)/.test(pathname)) return 'delete';
-    return null;
-  }
-
-  function detectActivityIdField(body: Record<string, unknown>): {
-    field: string;
-    isArray: boolean;
-  } | null {
-    for (const key of ['activity_id', 'activityId', 'draw_id', 'id']) {
-      const val = body[key];
-      if ((typeof val === 'string' && val.trim()) || (typeof val === 'number' && val > 0)) {
-        return { field: key, isArray: false };
-      }
-    }
-    for (const key of ['activity_ids', 'activityIds', 'draw_ids', 'ids']) {
-      const val = body[key];
-      if (Array.isArray(val) && val.length === 1 && val[0] !== undefined && val[0] !== null) {
-        return { field: key, isArray: true };
-      }
-    }
-    return null;
-  }
-
-  function cloneJsonSafe<T>(value: T): T | null {
-    try {
-      return JSON.parse(JSON.stringify(value)) as T;
-    } catch {
-      return null;
-    }
-  }
-
   function maybeRecordWriteTemplate(
     method: string,
     urlStr: string,
@@ -181,27 +284,16 @@ import type { LuckyBagActivityRaw } from '@douyin-assistant/shared';
     reqBody: unknown,
     respJson: unknown,
   ): void {
-    if (method.toUpperCase() !== 'POST') return;
-    if (!isDrawWriteUrl(urlStr)) return;
-    if (!isApiSuccessJson(respJson)) return;
-    const action = classifyDrawWriteAction(urlStr);
-    if (!action) return;
-    const parsedBody = parseJsonSafe(reqBody);
-    if (!isRecord(parsedBody)) return;
-    const detected = detectActivityIdField(parsedBody);
-    if (!detected) return;
-    const clonedBody = cloneJsonSafe(parsedBody);
-    if (!clonedBody) return;
-
-    capturedWriteTemplates.set(action, {
-      action,
-      url: urlStr,
-      contentType: contentType || 'application/json',
-      bodyTemplate: clonedBody,
-      activityIdField: detected.field,
-      isArrayField: detected.isArray,
-      capturedAt: Date.now(),
-    });
+    const template = buildCapturedWriteTemplate(
+      method,
+      urlStr,
+      contentType,
+      reqBody,
+      respJson,
+      location.origin,
+    );
+    if (!template) return;
+    capturedWriteTemplates.set(template.action, template);
   }
 
   function installPassiveDrawWriteObserver(): void {
@@ -221,7 +313,10 @@ import type { LuckyBagActivityRaw } from '@douyin-assistant/shared';
         const method =
           init?.method ||
           (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET');
-        const isTarget = shouldInspect && method.toUpperCase() === 'POST' && isDrawWriteUrl(urlStr);
+        const isTarget =
+          shouldInspect &&
+          method.toUpperCase() === 'POST' &&
+          isDrawWriteUrl(urlStr, location.origin);
 
         let contentType = 'application/json';
         let reqBodyPromise: Promise<unknown> = Promise.resolve(undefined);
@@ -282,7 +377,9 @@ import type { LuckyBagActivityRaw } from '@douyin-assistant/shared';
     ): void {
       const urlStr = typeof url === 'string' ? url : url?.toString?.() || '';
       const isTarget =
-        suppressCaptureDepth === 0 && method.toUpperCase() === 'POST' && isDrawWriteUrl(urlStr);
+        suppressCaptureDepth === 0 &&
+        method.toUpperCase() === 'POST' &&
+        isDrawWriteUrl(urlStr, location.origin);
       xhrMetaMap.set(this, {
         method,
         url: urlStr,
@@ -651,15 +748,8 @@ import type { LuckyBagActivityRaw } from '@douyin-assistant/shared';
 
     try {
       const resp = await promise;
-      if (!resp.ok) {
-        return { ok: false, fallbackRequired: true, message: `HTTP ${resp.status}` };
-      }
-      const json = (await resp.json().catch(() => null)) as unknown;
-      const apiErr = getApiErrorMessage(json);
-      if (apiErr) {
-        return { ok: false, fallbackRequired: true, message: apiErr };
-      }
-      return { ok: true, message: '已通过页面签名接口执行' };
+      const json = resp.ok ? ((await resp.json().catch(() => null)) as unknown) : null;
+      return evaluateLuckyBagExecResponse(resp.ok, resp.status, json);
     } catch (err) {
       return {
         ok: false,

@@ -5,6 +5,7 @@ import {
   createDefaultLiveAutomationLocalRuntime,
   generateId,
   groupLuckyBagsByTemplate,
+  isPlaceholderRoomId,
   selectNextLuckyBagToLaunch,
   type AutoLuckyBagRuntimeSnapshot,
   type AutoLuckyBagTemplateConfig,
@@ -29,6 +30,8 @@ export const LUCKY_BAG_RECENT_ATTEMPT_TTL_MS = 30_000;
 export const LUCKY_BAG_MAX_CONSECUTIVE_FAILURES = 3;
 export const LUCKY_BAG_MAX_COPY_LOGS = 50;
 export const LUCKY_BAG_EXHAUSTED_MESSAGE = '循环福袋已用尽，自动发福袋开关已自动关闭';
+
+export type LuckyBagCopyLogEntry = LiveAutomationLocalRuntime['luckyBagCopyLogs'][number];
 
 export interface LuckyBagSnapshotResult {
   ok: boolean;
@@ -142,10 +145,11 @@ export class AutoLuckyBagController {
   private pollTimerHandle: unknown = null;
   private slotWaitTimerHandle: unknown = null;
   private verifyTimerHandles = new Set<unknown>();
-  private verifyingActivityId: string | null = null;
+  private verifyingActivityIds = new Set<string>();
   private pollInFlight = false;
   private launchInFlight = false;
   private epoch = 0;
+  private copyLogsEpoch = 0;
   private batchCopyAbortController: AbortController | null = null;
   private batchCopyActive = false;
   private destroyed = false;
@@ -228,7 +232,7 @@ export class AutoLuckyBagController {
       this.clearTimeoutFn(handle);
     }
     this.verifyTimerHandles.clear();
-    this.verifyingActivityId = null;
+    this.verifyingActivityIds.clear();
   }
 
   private clearAllTimers(): void {
@@ -331,7 +335,7 @@ export class AutoLuckyBagController {
     if (this.destroyed || !this.running || isOfflineStatus(this.liveStatus)) return;
 
     // Wait for any in-flight launch or 1.5s post-launch verification to settle before selecting the next bag
-    if (this.inFlightActivityIds.size > 0 || this.verifyingActivityId !== null) {
+    if (this.inFlightActivityIds.size > 0 || this.verifyingActivityIds.size > 0) {
       this.status = 'running';
       this.scheduleNextPoll();
       this.emitSnapshot();
@@ -434,13 +438,11 @@ export class AutoLuckyBagController {
     prizeName: string,
     expectedEpoch: number,
   ): void {
-    this.verifyingActivityId = activityId;
+    this.verifyingActivityIds.add(activityId);
     const handle = this.setTimeoutFn(() => {
       this.verifyTimerHandles.delete(handle);
       if (this.destroyed || expectedEpoch !== this.epoch) {
-        if (this.verifyingActivityId === activityId) {
-          this.verifyingActivityId = null;
-        }
+        this.verifyingActivityIds.delete(activityId);
         return;
       }
       void this.runPostLaunchVerification(activityId, prizeName, expectedEpoch);
@@ -465,9 +467,7 @@ export class AutoLuckyBagController {
       };
     }
 
-    if (this.verifyingActivityId === activityId) {
-      this.verifyingActivityId = null;
-    }
+    this.verifyingActivityIds.delete(activityId);
     if (this.destroyed || expectedEpoch !== this.epoch) return;
 
     if (verifySnap.ok) {
@@ -491,7 +491,11 @@ export class AutoLuckyBagController {
 
   private async recheckAndLaunch(): Promise<void> {
     if (this.destroyed || !this.running || isOfflineStatus(this.liveStatus)) return;
-    if (this.launchInFlight || this.inFlightActivityIds.size > 0 || this.verifyingActivityId !== null) {
+    if (
+      this.launchInFlight ||
+      this.inFlightActivityIds.size > 0 ||
+      this.verifyingActivityIds.size > 0
+    ) {
       this.scheduleNextPoll();
       return;
     }
@@ -668,10 +672,27 @@ export class AutoLuckyBagController {
     if (!changed) return;
     if (this.running && !isOfflineStatus(this.liveStatus)) {
       this.clearSlotWaitTimer();
-      this.evaluateAndSchedule();
-      return;
+      if (this.lastPollAt !== undefined && !this.pollInFlight) {
+        this.evaluateAndSchedule();
+        return;
+      }
     }
     this.emitSnapshot();
+  }
+
+  setCopyLogs(logs: LuckyBagCopyLogEntry[]): void {
+    if (this.destroyed) return;
+    this.copyLogsEpoch += 1;
+    this.copyLogs = Array.isArray(logs)
+      ? logs.slice(0, LUCKY_BAG_MAX_COPY_LOGS).map((entry) => ({ ...entry }))
+      : [];
+    this.emitSnapshot();
+  }
+
+  setRoomId(roomId: string): void {
+    if (this.destroyed) return;
+    this.roomId = String(roomId || '').trim();
+    this.lastPollAt = undefined;
   }
 
   setLiveStatus(liveStatus?: string): void {
@@ -744,39 +765,63 @@ export class AutoLuckyBagController {
       );
       return;
     }
+    if (this.launchInFlight) {
+      this.onToast?.('正在发起福袋，请稍后再试', true);
+      return;
+    }
 
     const activeSet = new Set(this.runningActivities.map((r) => r.activityId));
     for (const id of this.buildCombinedActiveIds(this.runningActivities)) {
       activeSet.add(id);
     }
+
+    const cleanExplicitId = String(explicitActivityId || '').trim();
+    if (cleanExplicitId && activeSet.has(cleanExplicitId)) {
+      this.onToast?.('该福袋正在发放或投放中，请勿重复点击', true);
+      return;
+    }
+
     if (activeSet.size >= 2) {
       this.onToast?.('当前已有 2 个福袋在投或发放中，已达平台并发上限', true);
       return;
     }
 
     let target: LuckyBagActivityRaw | undefined;
-    if (explicitActivityId) {
-      target = this.pendingActivities.find((p) => p.activityId === explicitActivityId);
+    if (cleanExplicitId) {
+      target = this.pendingActivities.find(
+        (p) => p.activityId === cleanExplicitId && !activeSet.has(p.activityId),
+      );
     }
     if (!target && templateKey) {
       target = this.pendingActivities.find(
         (p) =>
           buildLuckyBagTemplateKey(p) === templateKey &&
-          !this.inFlightActivityIds.has(p.activityId),
+          !activeSet.has(p.activityId),
       );
     }
-    const activityId = explicitActivityId || target?.activityId || '';
+    const activityId = cleanExplicitId || target?.activityId || '';
     if (!activityId) {
-      this.onToast?.('当前模板暂无待开始福袋', true);
+      const hasActiveTemplateBag =
+        Boolean(templateKey) &&
+        this.pendingActivities.some(
+          (p) => buildLuckyBagTemplateKey(p) === templateKey && activeSet.has(p.activityId),
+        );
+      this.onToast?.(
+        hasActiveTemplateBag
+          ? '该福袋正在发放或投放中，请勿重复点击'
+          : '当前模板暂无待开始福袋',
+        true,
+      );
       return;
     }
-    if (this.inFlightActivityIds.has(activityId)) {
-      this.onToast?.('该福袋正在发放中，请勿重复点击', true);
+    if (activeSet.has(activityId)) {
+      this.onToast?.('该福袋正在发放或投放中，请勿重复点击', true);
       return;
     }
 
     const prizeName = target?.prizeName || activityId;
     const currentEpoch = this.epoch;
+    this.launchInFlight = true;
     this.inFlightActivityIds.add(activityId);
     this.recentlyAttemptedIds.set(activityId, this.now());
     this.emitSnapshot();
@@ -788,6 +833,7 @@ export class AutoLuckyBagController {
       res = { ok: false, message: err instanceof Error ? err.message : String(err) };
     } finally {
       this.inFlightActivityIds.delete(activityId);
+      this.launchInFlight = false;
     }
 
     if (this.destroyed || currentEpoch !== this.epoch) return;
@@ -817,6 +863,7 @@ export class AutoLuckyBagController {
     if (!safeId) return;
 
     const controller = new AbortController();
+    const copyEpoch = this.copyLogsEpoch;
     this.batchCopyAbortController = controller;
     this.batchCopyActive = true;
     this.batchCopyProgress = {
@@ -857,7 +904,7 @@ export class AutoLuckyBagController {
       this.batchCopyProgress = undefined;
     }
 
-    if (this.destroyed) return;
+    if (this.destroyed || copyEpoch !== this.copyLogsEpoch) return;
     const status: LiveAutomationLocalRuntime['luckyBagCopyLogs'][number]['status'] = res.aborted
       ? 'aborted'
       : res.succeeded === 0 && res.failed > 0
@@ -925,7 +972,7 @@ export class AutoLuckyBagController {
     if (!changed) return;
 
     this.roomId = runtime.lastRoomId;
-    if (!previousRoomId) {
+    if (!previousRoomId || isPlaceholderRoomId(previousRoomId)) {
       this.emitSnapshot();
       return;
     }
@@ -937,6 +984,7 @@ export class AutoLuckyBagController {
     this.selectedTemplateKeys = [];
     this.consecutiveFailures = 0;
     this.lastError = undefined;
+    this.lastPollAt = undefined;
     this.pendingActivities = [];
     this.runningActivities = [];
     this.templateGroups = [];

@@ -3,6 +3,7 @@ import {
   buildCommentSendOrder,
   createDefaultLiveAutomationConfig,
   createDefaultLiveAutomationLocalRuntime,
+  isPlaceholderRoomId,
   resolveEffectiveCommentGroups,
   type AutoCommentGroup,
   type AutoCommentRuntimeSnapshot,
@@ -603,6 +604,11 @@ export class AutoCommentController {
     }
   }
 
+  setRoomId(roomId: string): void {
+    if (this.destroyed) return;
+    this.roomId = String(roomId || '').trim();
+  }
+
   onRoomChanged(nextRoomId: string): void {
     if (this.destroyed) return;
 
@@ -620,7 +626,7 @@ export class AutoCommentController {
     if (!changed) return;
 
     this.roomId = runtime.lastRoomId;
-    if (!previousRoomId) {
+    if (!previousRoomId || isPlaceholderRoomId(previousRoomId)) {
       this.emitSnapshot();
       return;
     }

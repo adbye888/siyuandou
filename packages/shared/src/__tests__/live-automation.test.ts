@@ -11,6 +11,7 @@ import {
   exportConfigBundle,
   formatLiveDataMetricValue,
   groupLuckyBagsByTemplate,
+  isPlaceholderRoomId,
   LIVE_DATA_METRIC_META,
   normalizeLiveAutomationConfig,
   normalizeLiveAutomationLocalRuntime,
@@ -251,6 +252,54 @@ describe('room session transition & cloud push reconciliation', () => {
     expect(fallbackRoom.changed).toBe(false);
     expect(fallbackRoom.runtime.lastRoomId).toBe('room_1');
     expect(fallbackRoom.runtime.running).toEqual({ autoComment: true, explainCarousel: true, autoLuckyBag: true });
+
+    expect(isPlaceholderRoomId('live-control:振林家具旗舰店')).toBe(true);
+    expect(isPlaceholderRoomId('LIVE_CONTROL:shopA')).toBe(true);
+    expect(isPlaceholderRoomId('7451234567890')).toBe(false);
+
+    const shopPlaceholderRoom = applyRoomSessionTransition(
+      runtime,
+      config,
+      'live-control:振林家具旗舰店',
+    );
+    expect(shopPlaceholderRoom.changed).toBe(false);
+    expect(shopPlaceholderRoom.runtime.lastRoomId).toBe('room_1');
+    expect(shopPlaceholderRoom.runtime.running).toEqual({
+      autoComment: true,
+      explainCarousel: true,
+      autoLuckyBag: true,
+    });
+
+    const underscorePlaceholderRoom = applyRoomSessionTransition(
+      runtime,
+      config,
+      'live_control:振林家具旗舰店',
+    );
+    expect(underscorePlaceholderRoom.changed).toBe(false);
+    expect(underscorePlaceholderRoom.runtime.lastRoomId).toBe('room_1');
+
+    // First-ever seed ('' -> 'room_1') keeps running flags; subsequent 'room_1' -> 'room_2' applies persistent rules
+    const brandNewRuntime = {
+      ...createDefaultLiveAutomationLocalRuntime(),
+      lastRoomId: '',
+      running: { autoComment: true, explainCarousel: true, autoLuckyBag: true },
+    };
+    const seeded = applyRoomSessionTransition(brandNewRuntime, config, 'room_1');
+    expect(seeded.changed).toBe(true);
+    expect(seeded.runtime.lastRoomId).toBe('room_1');
+    expect(seeded.runtime.running).toEqual({
+      autoComment: true,
+      explainCarousel: true,
+      autoLuckyBag: true,
+    });
+    const afterSeedSwitch = applyRoomSessionTransition(seeded.runtime, config, 'room_2');
+    expect(afterSeedSwitch.changed).toBe(true);
+    expect(afterSeedSwitch.runtime.lastRoomId).toBe('room_2');
+    expect(afterSeedSwitch.runtime.running).toEqual({
+      autoComment: true,
+      explainCarousel: false,
+      autoLuckyBag: false,
+    });
 
     const switched = applyRoomSessionTransition(runtime, config, 'room_2');
     expect(switched.changed).toBe(true);
