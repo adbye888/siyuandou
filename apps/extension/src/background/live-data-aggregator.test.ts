@@ -731,8 +731,8 @@ describe('LiveDataAggregator', () => {
     expect(r1?.liveStatus).toBe('直播中');
     expect(r2?.liveStatus).toBe('直播中');
     expect(seenSignal).toBeInstanceOf(AbortSignal);
-    // Only 1 batch of 4 requests (live_base_info + blend_trend_v3 + flow_distribution + account/user-list auto-discovery) was issued
-    expect(slowFetch).toHaveBeenCalledTimes(4);
+    // Only 1 batch of 5 requests (live_base_info + blend_trend_v3 + flow_distribution + basic_live_screen/base_info + account/user-list auto-discovery) was issued
+    expect(slowFetch).toHaveBeenCalledTimes(5);
   });
 
   it('keeps richer Qianchuan primary channels instead of letting flat DOM-scraped Compass channels claim compass_full', () => {
@@ -1286,6 +1286,9 @@ describe('LiveDataAggregator', () => {
           { status: 200 },
         );
       }
+      if (url.includes('basic_live_screen/base_info')) {
+        return new Response(JSON.stringify({ st: 0, data: {} }), { status: 200 });
+      }
       const parsedUrl = new URL(url);
       const reqFrom = parsedUrl.searchParams.get('reqFrom') || '';
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
@@ -1694,8 +1697,8 @@ describe('LiveDataAggregator', () => {
 
     const failedSnap = await aggregator.refreshDirectTier2(ROOM_ID, AAVID, allFailFetch);
     expect(failedSnap).not.toBeNull();
-    // All 8 requests (live_base_info, blend_trend_v3, flow_distribution, init, commonMetricCard, sourceChannel, funnelModule, totalTrend) must use cache: 'no-store'
-    expect(seenCaches.length).toBe(8);
+    // All 9 requests (live_base_info, blend_trend_v3, flow_distribution, basic_live_screen/base_info, init, commonMetricCard, sourceChannel, funnelModule, totalTrend) must use cache: 'no-store'
+    expect(seenCaches.length).toBe(9);
     for (const entry of seenCaches) {
       expect(entry.cache).toBe('no-store');
     }
@@ -4479,5 +4482,271 @@ describe('LiveDataAggregator', () => {
       },
     });
     expect(afterNewerFlow.metrics.user_pay_amt).toBe(56000);
+  });
+
+  it('auto-fetches unsigned Compass basic_live_screen/base_info in refreshDirectTier2 without Compass tab open, populates whole-room metrics, and clears roi2 fallbacks', async () => {
+    const liveRoom = '7724525201890757402';
+    const basicPayload = {
+      st: 0,
+      msg: '',
+      data: {
+        gmv: 5593578,
+        gmv_all: 5906164,
+        live_status: 2,
+        title: '敬杰振林实木家具专场',
+        start_time: '2026-12-29 19:00:00',
+        online_user_ucnt: 1688,
+        pay_ucnt: 20,
+        pay_cnt: 30,
+        product_click_to_pay_rate: 0.046189,
+        pay_fans_ratio: 0.2,
+        gpm: 2264606.4777,
+        core_data: [
+          { index_name: 'pay_cnt', value: { unit: 'count', value: 30 } },
+          { index_name: 'pay_ucnt', value: { unit: 'count', value: 20 } },
+          { index_name: 'product_click_to_pay_rate', value: { unit: 'ratio', value: 0.046189 } },
+          { index_name: 'gpm', value: { unit: 'price', value: 2264606.4777 } },
+          { index_name: 'pay_fans_ratio', value: { unit: 'ratio', value: 0.2 } },
+          { index_name: 'use_coupon_pay_amt', value: { unit: 'price', value: 5132459 } },
+          { index_name: 'online_user_cnt', value: { unit: 'count', value: 37 } },
+          { index_name: 'online_user_ucnt', value: { unit: 'count', value: 1688 } },
+          { index_name: 'incr_fans_cnt', value: { unit: 'count', value: 25 } },
+          { index_name: 'avg_watch_duration', value: { unit: 'time', value: 173.6171875 } },
+        ],
+      },
+    };
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('live_base_info')) {
+        return new Response(JSON.stringify({ st: 0, data: { live_status: 2 } }), { status: 200 });
+      }
+      if (url.includes('blend_trend_v3')) {
+        return new Response(JSON.stringify({ st: 0, data: { trends: [] } }), { status: 200 });
+      }
+      if (url.includes('flow_distribution')) {
+        return new Response(JSON.stringify({ st: 0, data: { natural_data: [], pay_data: [] } }), {
+          status: 200,
+        });
+      }
+      if (url.includes('/compass_api/shop/live/basic_live_screen/base_info')) {
+        return new Response(JSON.stringify(basicPayload), { status: 200 });
+      }
+      const reqFrom = new URL(url).searchParams.get('reqFrom') || '';
+      if (reqFrom === 'commonMetricCard') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Totals: {
+                  total_pay_order_gmv_realtime_for_roi2: { Value: 7500 },
+                  total_pay_order_count_realtime_for_roi2: { Value: 4 },
+                  live_watch_ucount_for_roi2: { Value: 412 },
+                  total_live_pay_order_gpm_realtime_for_roi2: { Value: 18200 },
+                  total_show_to_watch_rate_for_roi2: { Value: 6.5 },
+                  total_product_click_to_pay_rate_realtime_for_roi2: { Value: 3.1 },
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (reqFrom === 'funnelModule') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Totals: {
+                  live_show_count_for_roi2: { Value: 6300 },
+                  live_watch_count_for_roi2: { Value: 412 },
+                  live_product_click_count_for_roi2: { Value: 95 },
+                  total_watch_to_product_click_rate_for_roi2: { Value: 23.06 },
+                  total_product_click_to_pay_rate_realtime_for_roi2: { Value: 3.1 },
+                  total_pay_order_count_for_roi2: { Value: 4 },
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ status_code: 0, data: {} }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const snap = await aggregator.refreshDirectTier2(liveRoom, AAVID, mockFetch);
+    expect(snap).not.toBeNull();
+    expect(snap?.sources.compassTabOpen).toBe(false);
+    expect(snap?.sources.payUsersSource).toBe('compass');
+    expect(snap?.metrics).toMatchObject({
+      gmv: 55935.78,
+      user_pay_amt: 55935.78,
+      click_pay_rate: 4.62,
+      old_fans_pay_ratio: 20,
+      coupon_pay_amt: 51324.59,
+      gpm: 22646.06,
+      pay_users: 20,
+      pay_items: 30,
+      online_users: 37,
+      new_fans: 25,
+      avg_watch_duration: 174,
+      product_click_count: 433,
+      watch_click_rate: 25.65,
+      watch_pay_rate: 1.18,
+    });
+    expect(snap?.sources.roi2Diverged).toBe(true);
+    expect(snap?.sources.roi2FallbackMetrics).toEqual(['exposure_count', 'exposure_watch_rate']);
+    expect(snap?.sources.roi2FallbackMetrics).not.toContain('click_pay_rate');
+    expect(snap?.sources.roi2FallbackMetrics).not.toContain('product_click_count');
+    expect(snap?.sources.roi2FallbackMetrics).not.toContain('watch_click_rate');
+    expect(snap?.sources.roi2FallbackMetrics).not.toContain('gpm');
+  });
+
+  it('allows signed Compass core_data to override compassBasicMetrics and fill refund_amt/refund_rate when Compass tab opens', () => {
+    const liveRoom = '7724525201890757402';
+    const afterBasic = aggregator.ingestCompassPayload(liveRoom, {
+      kind: 'basic_base_info',
+      source: 'api',
+      roomId: liveRoom,
+      data: {
+        st: 0,
+        data: {
+          gmv: 5593578,
+          core_data: [
+            { index_name: 'pay_cnt', value: { unit: 'count', value: 30 } },
+            { index_name: 'pay_ucnt', value: { unit: 'count', value: 20 } },
+            { index_name: 'gpm', value: { unit: 'price', value: 2264606 } },
+            { index_name: 'product_click_to_pay_rate', value: { unit: 'ratio', value: 0.0462 } },
+            { index_name: 'pay_fans_ratio', value: { unit: 'ratio', value: 0.2 } },
+            { index_name: 'online_user_ucnt', value: { unit: 'count', value: 1688 } },
+          ],
+        },
+      },
+    });
+    expect(afterBasic.sources.compassTabOpen).toBe(false);
+    expect(afterBasic.metrics.refund_amt).toBeUndefined();
+    expect(afterBasic.metrics.refund_rate).toBeUndefined();
+    expect(afterBasic.metrics.pay_users).toBe(20);
+    expect(afterBasic.metrics.gmv).toBe(55935.78);
+
+    // Compass tab opens and delivers signed primary + extended core_data
+    const urls = buildCompassRefreshUrls(liveRoom);
+    aggregator.ingestCompassPayload(
+      liveRoom,
+      {
+        kind: 'core_data',
+        url: urls.coreUrl,
+        roomId: liveRoom,
+        data: {
+          st: 0,
+          data: {
+            pay_amt: 5943500,
+            real_pay_amt: 5943500,
+            pay_amt_all: 6152108,
+            core_data: [
+              { index_name: 'pay_amt', value: { unit: 'price', value: 5620000 } },
+              { index_name: 'pay_ucnt', value: { unit: 'count', value: 21 } },
+              { index_name: 'gpm', value: { unit: 'price', value: 2310000 } },
+              { index_name: 'pay_combo_cnt', value: { unit: 'count', value: 32 } },
+            ],
+          },
+        },
+      },
+      99,
+    );
+    const afterSigned = aggregator.ingestCompassPayload(
+      liveRoom,
+      {
+        kind: 'core_data',
+        url: urls.extendedCoreUrl,
+        roomId: liveRoom,
+        data: {
+          st: 0,
+          data: {
+            pay_amt: 5943500,
+            real_pay_amt: 5943500,
+            pay_amt_all: 6152108,
+            core_data: [
+              { index_name: 'real_refund_amt', value: { unit: 'price', value: 420000 } },
+              { index_name: 'real_refund_amt_ratio', value: { unit: 'ratio', value: 0.0706 } },
+              { index_name: 'old_fans_pay_ucnt_ratio', value: { unit: 'ratio', value: 0.238 } },
+            ],
+          },
+        },
+      },
+      99,
+    );
+    expect(afterSigned.sources.compassTabOpen).toBe(true);
+    expect(afterSigned.metrics.gmv).toBe(59435);
+    expect(afterSigned.metrics.user_pay_amt).toBe(56200);
+    expect(afterSigned.metrics.pay_users).toBe(21);
+    expect(afterSigned.metrics.pay_items).toBe(32);
+    expect(afterSigned.metrics.gpm).toBe(23100);
+    expect(afterSigned.metrics.old_fans_pay_ratio).toBe(23.8);
+    expect(afterSigned.metrics.refund_amt).toBe(4200);
+    expect(afterSigned.metrics.refund_rate).toBe(7.06);
+  });
+
+  it('persists and hydrates compassBasicMetrics and compassBasicWatchUcnt across session restarts', async () => {
+    const sessionStore = new Map<string, unknown>();
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        session: {
+          get: vi.fn(async (key: string) => ({ [key]: sessionStore.get(key) })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(obj)) sessionStore.set(k, v);
+          }),
+        },
+      },
+    };
+
+    try {
+      const agg1 = new LiveDataAggregator();
+      agg1.ingestCompassPayload(ROOM_ID, {
+        kind: 'basic_base_info',
+        source: 'api',
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            gmv: 5593578,
+            core_data: [
+              { index_name: 'pay_cnt', value: { unit: 'count', value: 30 } },
+              { index_name: 'pay_ucnt', value: { unit: 'count', value: 20 } },
+              { index_name: 'product_click_to_pay_rate', value: { unit: 'ratio', value: 0.046189 } },
+              { index_name: 'gpm', value: { unit: 'price', value: 2264606.4777 } },
+              { index_name: 'pay_fans_ratio', value: { unit: 'ratio', value: 0.2 } },
+              { index_name: 'use_coupon_pay_amt', value: { unit: 'price', value: 5132459 } },
+              { index_name: 'online_user_ucnt', value: { unit: 'count', value: 1688 } },
+            ],
+          },
+        },
+      });
+      await agg1.flushSessionPersistence();
+
+      const agg2 = new LiveDataAggregator();
+      await agg2.hydrateSessionSnapshots();
+      const restored = agg2.getSnapshot(ROOM_ID);
+      expect(restored).not.toBeNull();
+      expect(restored?.sources.compassTabOpen).toBe(false);
+      expect(restored?.sources.payUsersSource).toBe('compass');
+      expect(restored?.metrics).toMatchObject({
+        gmv: 55935.78,
+        user_pay_amt: 55935.78,
+        click_pay_rate: 4.62,
+        old_fans_pay_ratio: 20,
+        coupon_pay_amt: 51324.59,
+        gpm: 22646.06,
+        pay_users: 20,
+        pay_items: 30,
+        product_click_count: 433,
+        watch_click_rate: 25.65,
+      });
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
   });
 });
