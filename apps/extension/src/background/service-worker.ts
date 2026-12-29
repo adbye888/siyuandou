@@ -80,6 +80,7 @@ import {
   type LiveAutomationLocalRuntime,
   type LiveConsoleMetricsSnapshot,
   type LiveConsoleProductItem,
+  type LiveDataPanelDefaults,
   type LlmCacheTestResult,
   type LlmConfig,
   type LlmDraftResult,
@@ -125,6 +126,12 @@ import {
   type CompassBridgePayload,
   type QianchuanBridgePayload,
 } from './live-data-aggregator.js';
+import {
+  extractSyncableDataPanel,
+  hasDataPanelPrefChanged,
+  overlayPendingDataPanelPrefs,
+  type PendingDataPanelSyncEntry,
+} from './data-panel-sync.js';
 import type { DouyinEcomSnapshot } from '../content/douyin-ecom-observer.js';
 
 const STORAGE_KEYS = {
@@ -136,6 +143,7 @@ const STORAGE_KEYS = {
   cloudAuth: 'cloudAuthData',
   kpiEvents: 'kpiEventsData',
   preconfigApplied: 'preconfigAppliedData',
+  pendingDataPanelSync: 'pendingDataPanelSyncData',
 } as const;
 
 const SESSION_LIVE_PRODUCTS_KEY = 'douyin_live_products_cache_v1';
@@ -561,8 +569,11 @@ chrome.alarms?.onAlarm?.addListener((alarm) => {
   if (alarm?.name !== SW_KEEPALIVE_ALARM_NAME) return;
   void (async () => {
     const state = await getState();
-    if (state.mode === 'standalone' && state.cloudConfig?.enabled && state.cloudConfig.autoLogin) {
-      void ensureCloudConnection(state);
+    if (state.mode === 'standalone' && state.cloudConfig?.enabled) {
+      void flushPendingDataPanelSync();
+      if (state.cloudConfig.autoLogin) {
+        void ensureCloudConnection(state);
+      }
     }
     const { autoRefreshEnabled, intervalMs } = resolveActiveDataPanelRefreshConfig(state);
     activeLiveDataAutoRefreshEnabled = autoRefreshEnabled;
@@ -1381,6 +1392,11 @@ async function applyRemoteCloudConfig(payload: {
         lastSyncAt: Date.now(),
       },
     };
+    const pendingDataPanelMap = await getPendingDataPanelSyncMap();
+    if (Object.keys(pendingDataPanelMap).length > 0) {
+      const activeUserId = (await getCloudAuth()).user?.id;
+      next = overlayPendingDataPanelPrefs(next, pendingDataPanelMap, activeUserId);
+    }
     clearedLocalCommentGroupsOverride = await reconcileAndPersistLiveAutomationRuntime({
       prevState: cur,
       nextState: next,
@@ -1427,6 +1443,128 @@ async function applyRemoteCloudConfig(payload: {
   }
   broadcastCloudStatus(await computeExtCloudStatus(saved));
   return saved;
+}
+
+let pendingDataPanelSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDataPanelFlushInFlight: Promise<void> | null = null;
+
+async function getPendingDataPanelSyncMap(): Promise<Record<string, PendingDataPanelSyncEntry>> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.pendingDataPanelSync);
+  const raw = res[STORAGE_KEYS.pendingDataPanelSync];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  return { ...(raw as Record<string, PendingDataPanelSyncEntry>) };
+}
+
+async function clearPendingDataPanelSync(): Promise<void> {
+  if (pendingDataPanelSyncTimer) {
+    clearTimeout(pendingDataPanelSyncTimer);
+    pendingDataPanelSyncTimer = null;
+  }
+  await withStorageLock('pendingDataPanelSync', async () => {
+    await chrome.storage.local.remove(STORAGE_KEYS.pendingDataPanelSync);
+  });
+}
+
+async function queuePendingDataPanelSync(
+  storeId: string,
+  storeName: string | undefined,
+  dataPanel: Partial<LiveDataPanelDefaults>,
+): Promise<void> {
+  const key = (storeId || '').trim() || '__default__';
+  const authUserId = (await getCloudAuth()).user?.id;
+  await withStorageLock('pendingDataPanelSync', async () => {
+    const current = await getPendingDataPanelSyncMap();
+    const prevUpdatedAt =
+      typeof current[key]?.updatedAt === 'number' && Number.isFinite(current[key].updatedAt)
+        ? current[key].updatedAt
+        : 0;
+    current[key] = {
+      storeId: key,
+      ...(storeName ? { storeName } : {}),
+      ...(authUserId ? { userId: authUserId } : {}),
+      dataPanel: extractSyncableDataPanel(dataPanel),
+      updatedAt: Math.max(Date.now(), prevUpdatedAt + 1),
+    };
+    await chrome.storage.local.set({ [STORAGE_KEYS.pendingDataPanelSync]: current });
+  });
+  if (pendingDataPanelSyncTimer) {
+    clearTimeout(pendingDataPanelSyncTimer);
+  }
+  pendingDataPanelSyncTimer = setTimeout(() => {
+    pendingDataPanelSyncTimer = null;
+    void flushPendingDataPanelSync();
+  }, 350);
+}
+
+async function flushPendingDataPanelSync(): Promise<void> {
+  if (pendingDataPanelSyncTimer) {
+    clearTimeout(pendingDataPanelSyncTimer);
+    pendingDataPanelSyncTimer = null;
+  }
+  if (pendingDataPanelFlushInFlight) {
+    await pendingDataPanelFlushInFlight;
+  }
+  let tracked!: Promise<void>;
+  const run = (async () => {
+    const st = await getState();
+    if (st.mode !== 'standalone' || !st.cloudConfig?.enabled) return;
+    const auth = await getCloudAuth();
+    const tokenBefore = auth.token;
+    const activeUserId = (auth.user?.id || '').trim();
+    const base = (st.cloudConfig.serverUrl || '').trim().replace(/\/+$/, '');
+    if (!tokenBefore || !base) return;
+    const pendingMap = await getPendingDataPanelSyncMap();
+    const entries = Object.entries(pendingMap);
+    if (entries.length === 0) return;
+
+    for (const [key, entry] of entries) {
+      const entryUserId = (entry.userId || '').trim();
+      if (activeUserId && entryUserId && entryUserId !== activeUserId) {
+        await withStorageLock('pendingDataPanelSync', async () => {
+          const latest = await getPendingDataPanelSyncMap();
+          if (latest[key]?.updatedAt === entry.updatedAt) {
+            delete latest[key];
+            await chrome.storage.local.set({ [STORAGE_KEYS.pendingDataPanelSync]: latest });
+          }
+        });
+        continue;
+      }
+      try {
+        const resp = await fetch(`${base}/api/client/data-panel-config`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${tokenBefore}`,
+          },
+          body: JSON.stringify({
+            storeId: entry.storeId,
+            storeName: entry.storeName,
+            dataPanel: entry.dataPanel,
+          }),
+        });
+        if (resp.ok) {
+          await withStorageLock('pendingDataPanelSync', async () => {
+            const latest = await getPendingDataPanelSyncMap();
+            if (latest[key]?.updatedAt === entry.updatedAt) {
+              delete latest[key];
+              await chrome.storage.local.set({ [STORAGE_KEYS.pendingDataPanelSync]: latest });
+            }
+          });
+        } else if (resp.status === 401 || resp.status === 403) {
+          break;
+        }
+      } catch {
+        // Leave pending entry intact for future retry
+      }
+    }
+  })();
+  tracked = run.finally(() => {
+    if (pendingDataPanelFlushInFlight === tracked) {
+      pendingDataPanelFlushInFlight = null;
+    }
+  });
+  pendingDataPanelFlushInFlight = tracked;
+  await tracked;
 }
 
 async function flushCloudPendingEvents(): Promise<void> {
@@ -1619,6 +1757,8 @@ async function syncFromCloud(
     const tokenBefore = auth.token;
     const base = (st.cloudConfig?.serverUrl || '').trim().replace(/\/+$/, '');
     if (!base || !tokenBefore) return { ok: false, error: '尚未登录云端账号' };
+
+    await flushPendingDataPanelSync();
 
     try {
       const resp = await fetch(`${base}/api/client/bootstrap`, {
@@ -1886,6 +2026,11 @@ async function bootstrapPreconfiguredExtension(): Promise<void> {
           lastSyncAt: Date.now(),
         },
       };
+      const pendingDataPanelMap = await getPendingDataPanelSyncMap();
+      if (Object.keys(pendingDataPanelMap).length > 0) {
+        const activeUserId = (await getCloudAuth()).user?.id;
+        next = overlayPendingDataPanelPrefs(next, pendingDataPanelMap, activeUserId);
+      }
       await reconcileAndPersistLiveAutomationRuntime({
         prevState: cur,
         nextState: next,
@@ -1907,6 +2052,7 @@ async function bootstrapPreconfiguredExtension(): Promise<void> {
       },
     });
     broadcastCloudStatus(await computeExtCloudStatus(saved));
+    void flushPendingDataPanelSync();
     void ensureCloudConnection(saved);
     void checkExtensionUpdate(true);
     void syncLiveProductsFromCloudIfNeeded(saved);
@@ -2149,6 +2295,7 @@ async function ensureCloudConnectionInner(stateOverride?: AssistantStateBundle):
     void sendExtHeartbeat();
     void flushCloudPendingEvents();
     void flushCloudPendingTopics();
+    void flushPendingDataPanelSync();
     void checkExtensionUpdate(true);
     broadcastCloudStatus(await computeExtCloudStatus());
     if (cloudHeartbeatTimer) clearInterval(cloudHeartbeatTimer);
@@ -2166,6 +2313,7 @@ async function ensureCloudConnectionInner(stateOverride?: AssistantStateBundle):
       void sendExtHeartbeat();
       void flushCloudPendingEvents();
       void flushCloudPendingTopics();
+      void flushPendingDataPanelSync();
       void checkExtensionUpdate(false);
     }, 20_000);
   });
@@ -5521,6 +5669,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               pendingTopics: prevAuth.pendingTopics,
             });
           });
+          await clearPendingDataPanelSync();
           if (data.status) broadcastCloudStatus(data.status);
           await updateState((curSt) => {
             const sanitized = sanitizeUnauthorizedAutoSend(curSt, data.status?.user);
@@ -5545,6 +5694,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           pendingTopics: prevAuth.pendingTopics,
         });
       });
+      await clearPendingDataPanelSync();
       const { state: saved } = await updateState((curSt) => ({
         ...curSt,
         cloudConfig: { ...curSt.cloudConfig!, enabled: false },
@@ -5670,6 +5820,50 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (type === 'SAVE_STATE') {
       const prev = await getState();
       const next = await saveState(payload as AssistantStateBundle);
+      if (next.mode === 'standalone' && next.cloudConfig?.enabled) {
+        const prevStoresById = new Map((prev.stores || []).map((s) => [s.id, s]));
+        const changedPanels: Array<{
+          storeId: string;
+          storeName?: string;
+          dataPanel: LiveDataPanelDefaults;
+        }> = [];
+        for (const nextStore of next.stores || []) {
+          const prevStore = prevStoresById.get(nextStore.id);
+          const prevPanel =
+            prevStore?.liveAutomationConfig?.dataPanel ??
+            (nextStore.id === prev.activeStoreId
+              ? prev.liveAutomationConfig?.dataPanel
+              : undefined);
+          const nextPanel =
+            nextStore.id === next.activeStoreId
+              ? (next.liveAutomationConfig?.dataPanel ?? nextStore.liveAutomationConfig?.dataPanel)
+              : nextStore.liveAutomationConfig?.dataPanel;
+          if (nextPanel && hasDataPanelPrefChanged(prevPanel, nextPanel)) {
+            changedPanels.push({
+              storeId: nextStore.id,
+              storeName: nextStore.name,
+              dataPanel: nextPanel,
+            });
+          }
+        }
+        if (
+          changedPanels.length === 0 &&
+          (next.stores || []).length === 0 &&
+          next.liveAutomationConfig?.dataPanel &&
+          hasDataPanelPrefChanged(
+            prev.liveAutomationConfig?.dataPanel,
+            next.liveAutomationConfig.dataPanel,
+          )
+        ) {
+          changedPanels.push({
+            storeId: next.activeStoreId || '__default__',
+            dataPanel: next.liveAutomationConfig.dataPanel,
+          });
+        }
+        for (const item of changedPanels) {
+          await queuePendingDataPanelSync(item.storeId, item.storeName, item.dataPanel);
+        }
+      }
       await pushStateToServerIfBridge(next);
       if (
         (next.roleMode !== 'warmup' && prev.roleMode === 'warmup') ||

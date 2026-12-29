@@ -3442,3 +3442,532 @@ describe('cloud-server preconfigured extension and topic workflow', () => {
     }
   });
 });
+
+describe('cloud-server data-panel-config persistence', () => {
+  const EIGHTEEN_METRICS = [
+    'online_users',
+    'user_pay_amt',
+    'pay_users',
+    'pay_orders',
+    'pay_items',
+    'avg_order_value',
+    'gpm',
+    'exposure_count',
+    'exposure_watch_rate',
+    'watch_count',
+    'avg_watch_duration',
+    'product_click_count',
+    'watch_click_rate',
+    'click_pay_rate',
+    'watch_pay_rate',
+    'qc_cost',
+    'qc_roi_1h',
+    'new_fans',
+  ] as const;
+
+  it('persists operator dataPanel prefs across bootstrap, activate, and REMOTE_CONFIG_PUSH without mutating teamConfig or qianchuanAavid', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-cloud-dp-op-'));
+    cleanupDirs.push(tempRoot);
+    const dataDir = resolve(tempRoot, 'cloud-data');
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'extension-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-123456',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+    const wsBase = `ws://127.0.0.1:${port}`;
+
+    try {
+      const adminLogin = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+      const adminToken = adminLogin.token;
+
+      // Seed store with a store-level qianchuanAavid
+      const initialCfg = await jsonRequest<{
+        ok: boolean;
+        state: { activeStoreId: string; stores: Array<{ id: string; name: string; liveAutomationConfig?: LiveAutomationConfig }> };
+      }>(`${base}/api/admin/config`, { token: adminToken });
+      const defaultStoreId = initialCfg.state.activeStoreId;
+      const defaultStore = initialCfg.state.stores.find((s) => s.id === defaultStoreId)!;
+      await jsonRequest(`${base}/api/admin/config`, {
+        method: 'PUT',
+        token: adminToken,
+        body: JSON.stringify({
+          state: {
+            stores: initialCfg.state.stores.map((s) =>
+              s.id === defaultStoreId
+                ? {
+                    ...s,
+                    liveAutomationConfig: {
+                      ...s.liveAutomationConfig,
+                      dataPanel: {
+                        ...s.liveAutomationConfig?.dataPanel,
+                        qianchuanAavid: '188000999888',
+                      },
+                    },
+                  }
+                : s,
+            ),
+          },
+        }),
+      });
+
+      // Create two operators + an extension package for op1
+      const op1Created = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: adminToken,
+          body: JSON.stringify({
+            username: 'op_one',
+            password: 'pass1234',
+            displayName: '运营一号',
+            role: 'operator',
+          }),
+        },
+      );
+      const op2Created = await jsonRequest<{ ok: boolean; user: { id: string } }>(
+        `${base}/api/admin/users`,
+        {
+          method: 'POST',
+          token: adminToken,
+          body: JSON.stringify({
+            username: 'op_two',
+            password: 'pass1234',
+            displayName: '运营二号',
+            role: 'operator',
+          }),
+        },
+      );
+      const pkg = await jsonRequest<{ ok: boolean; activationKey: string }>(
+        `${base}/api/admin/extension-packages`,
+        {
+          method: 'POST',
+          token: adminToken,
+          body: JSON.stringify({
+            name: '运营一号插件',
+            userId: op1Created.user.id,
+            expiresInDays: 30,
+          }),
+        },
+      );
+
+      const op1Login = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'op_one', password: 'pass1234' }),
+      });
+      const op2Login = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'op_two', password: 'pass1234' }),
+      });
+
+      // Operator 1 saves 18 secondary metrics + 10s refresh + custom alerts (+ spoofed qianchuanAavid that must be ignored)
+      const saveResp = await jsonRequest<{
+        ok: boolean;
+        storeId: string;
+        syncedToTeamConfig: boolean;
+        dataPanel: LiveAutomationConfig['dataPanel'];
+      }>(`${base}/api/client/data-panel-config`, {
+        method: 'POST',
+        token: op1Login.token,
+        body: JSON.stringify({
+          storeId: defaultStoreId,
+          storeName: defaultStore.name,
+          dataPanel: {
+            primaryMetric: 'user_pay_amt',
+            secondaryMetrics: [...EIGHTEEN_METRICS],
+            defaultDetailTab: 'qianchuan',
+            qianchuanAavid: 'SPOOFED_SHOULD_NOT_SAVE',
+            autoRefreshEnabled: false,
+            refreshIntervalSec: 10,
+            alerts: {
+              enabled: true,
+              soundEnabled: true,
+              minRoi1h: 2.6,
+              minOnlineUsers: 45,
+              minLuckyBagRemaining: 9,
+              maxQcCostYuan: 2800,
+            },
+          },
+        }),
+      });
+      expect(saveResp.ok).toBe(true);
+      expect(saveResp.storeId).toBe(defaultStoreId);
+      expect(saveResp.syncedToTeamConfig).toBe(false);
+      expect(saveResp.dataPanel.secondaryMetrics).toEqual([...EIGHTEEN_METRICS]);
+      expect(saveResp.dataPanel.refreshIntervalSec).toBe(10);
+      expect('qianchuanAavid' in saveResp.dataPanel).toBe(false);
+
+      // Verify persisted on disk in user-data-panel-prefs.json
+      const diskPrefs = JSON.parse(
+        readFileSync(resolve(dataDir, 'user-data-panel-prefs.json'), 'utf8'),
+      ) as Record<string, Record<string, { dataPanel: LiveAutomationConfig['dataPanel'] }>>;
+      expect(diskPrefs[op1Created.user.id][defaultStoreId].dataPanel.secondaryMetrics).toEqual([
+        ...EIGHTEEN_METRICS,
+      ]);
+      expect(diskPrefs[op1Created.user.id][defaultStoreId].dataPanel.refreshIntervalSec).toBe(10);
+
+      // Verify teamConfig & operator 2 were NOT mutated
+      const adminCfgAfter = await jsonRequest<{
+        ok: boolean;
+        state: { liveAutomationConfig?: LiveAutomationConfig };
+      }>(`${base}/api/admin/config`, { token: adminToken });
+      expect(adminCfgAfter.state.liveAutomationConfig?.dataPanel.refreshIntervalSec).toBe(30);
+      expect(adminCfgAfter.state.liveAutomationConfig?.dataPanel.secondaryMetrics).toHaveLength(6);
+      expect(adminCfgAfter.state.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe(
+        '188000999888',
+      );
+
+      const op2Bootstrap = await jsonRequest<{ ok: boolean; bundle: ConfigBundlePackage }>(
+        `${base}/api/client/bootstrap`,
+        { token: op2Login.token },
+      );
+      expect(op2Bootstrap.bundle.data.liveAutomationConfig?.dataPanel.refreshIntervalSec).toBe(30);
+      expect(op2Bootstrap.bundle.data.liveAutomationConfig?.dataPanel.secondaryMetrics).toHaveLength(
+        6,
+      );
+
+      // Verify op1 bootstrap returns 18 metrics + 10s + preserved store qianchuanAavid
+      const op1Bootstrap = await jsonRequest<{ ok: boolean; bundle: ConfigBundlePackage }>(
+        `${base}/api/client/bootstrap`,
+        { token: op1Login.token },
+      );
+      expect(op1Bootstrap.bundle.data.liveAutomationConfig?.dataPanel.primaryMetric).toBe(
+        'user_pay_amt',
+      );
+      expect(op1Bootstrap.bundle.data.liveAutomationConfig?.dataPanel.secondaryMetrics).toEqual([
+        ...EIGHTEEN_METRICS,
+      ]);
+      expect(op1Bootstrap.bundle.data.liveAutomationConfig?.dataPanel.refreshIntervalSec).toBe(10);
+      expect(op1Bootstrap.bundle.data.liveAutomationConfig?.dataPanel.autoRefreshEnabled).toBe(
+        false,
+      );
+      expect(op1Bootstrap.bundle.data.liveAutomationConfig?.dataPanel.alerts?.minRoi1h).toBe(2.6);
+      expect(op1Bootstrap.bundle.data.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe(
+        '188000999888',
+      );
+
+      // Verify op1 activate (update package install) also preserves 18 metrics + 10s + qianchuanAavid
+      const activated = await jsonRequest<{ ok: boolean; bundle: ConfigBundlePackage }>(
+        `${base}/api/client/activate`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ activationKey: pkg.activationKey }),
+        },
+      );
+      expect(activated.ok).toBe(true);
+      expect(activated.bundle.data.liveAutomationConfig?.dataPanel.secondaryMetrics).toEqual([
+        ...EIGHTEEN_METRICS,
+      ]);
+      expect(activated.bundle.data.liveAutomationConfig?.dataPanel.refreshIntervalSec).toBe(10);
+      expect(activated.bundle.data.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe(
+        '188000999888',
+      );
+
+      // Connect op1 WebSocket and verify REMOTE_CONFIG_PUSH from warmup-account & admin FAQ edit keeps op1's 18 metrics
+      const op1Ws = new WebSocket(
+        `${wsBase}/ws/cloud?clientType=extension&token=${encodeURIComponent(op1Login.token)}`,
+      );
+      const pushes: Array<{ bundle: ConfigBundlePackage }> = [];
+      await new Promise<void>((res, rej) => {
+        op1Ws.once('open', () => res());
+        op1Ws.once('error', rej);
+      });
+      const waitForNextPush = () =>
+        new Promise<{ bundle: ConfigBundlePackage }>((res) => {
+          const handler = (raw: WebSocket.RawData) => {
+            const msg = JSON.parse(String(raw)) as {
+              type: string;
+              payload?: { bundle: ConfigBundlePackage };
+            };
+            if (msg.type === 'REMOTE_CONFIG_PUSH' && msg.payload) {
+              op1Ws.off('message', handler);
+              pushes.push(msg.payload);
+              res(msg.payload);
+            }
+          };
+          op1Ws.on('message', handler);
+        });
+
+      const warmupPushPromise = waitForNextPush();
+      await jsonRequest(`${base}/api/client/warmup-account`, {
+        method: 'POST',
+        token: op2Login.token,
+        body: JSON.stringify({ nickname: '暖场测试账号阿明' }),
+      });
+      const warmupPush = await warmupPushPromise;
+      const warmupPushStore = warmupPush.bundle.data.stores?.find((s) => s.id === defaultStoreId);
+      expect(warmupPushStore?.liveAutomationConfig?.dataPanel.secondaryMetrics).toEqual([
+        ...EIGHTEEN_METRICS,
+      ]);
+      expect(warmupPushStore?.liveAutomationConfig?.dataPanel.refreshIntervalSec).toBe(10);
+      expect(warmupPushStore?.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe('188000999888');
+
+      const faqPushPromise = waitForNextPush();
+      await jsonRequest(`${base}/api/admin/config`, {
+        method: 'PUT',
+        token: adminToken,
+        body: JSON.stringify({
+          pushImmediately: true,
+          state: {
+            faqs: [
+              {
+                id: 'faq_dp_test',
+                question: '支持发货吗',
+                keywords: ['发货'],
+                answer: '现货当天发',
+                enabled: true,
+              },
+            ],
+          },
+        }),
+      });
+      const faqPush = await faqPushPromise;
+      expect(faqPush.bundle.data.liveAutomationConfig?.dataPanel.secondaryMetrics).toEqual([
+        ...EIGHTEEN_METRICS,
+      ]);
+      expect(faqPush.bundle.data.liveAutomationConfig?.dataPanel.refreshIntervalSec).toBe(10);
+      expect(faqPush.bundle.data.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe(
+        '188000999888',
+      );
+      op1Ws.close();
+
+      // Deleting op1 cleans up their persisted dataPanel prefs
+      await jsonRequest(`${base}/api/admin/users/${encodeURIComponent(op1Created.user.id)}`, {
+        method: 'DELETE',
+        token: adminToken,
+      });
+      const diskPrefsAfterDelete = JSON.parse(
+        readFileSync(resolve(dataDir, 'user-data-panel-prefs.json'), 'utf8'),
+      ) as Record<string, unknown>;
+      expect(diskPrefsAfterDelete[op1Created.user.id]).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('syncs admin dataPanel prefs to both user-data-panel-prefs and teamConfig, survives reload, and yields to newer Cloud Admin edits', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-cloud-dp-admin-'));
+    cleanupDirs.push(tempRoot);
+    const dataDir = resolve(tempRoot, 'cloud-data');
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'extension-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-123456',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const adminLogin = await jsonRequest<{ ok: boolean; token: string; user: { id: string } }>(
+        `${base}/api/auth/login`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+        },
+      );
+      const adminToken = adminLogin.token;
+
+      // Seed store with qianchuanAavid
+      const initialCfg = await jsonRequest<{
+        ok: boolean;
+        configVersion: number;
+        state: { activeStoreId: string; stores: Array<{ id: string; name: string; liveAutomationConfig?: LiveAutomationConfig }> };
+      }>(`${base}/api/admin/config`, { token: adminToken });
+      const defaultStoreId = initialCfg.state.activeStoreId;
+      await jsonRequest(`${base}/api/admin/config`, {
+        method: 'PUT',
+        token: adminToken,
+        body: JSON.stringify({
+          state: {
+            stores: initialCfg.state.stores.map((s) =>
+              s.id === defaultStoreId
+                ? {
+                    ...s,
+                    liveAutomationConfig: {
+                      ...s.liveAutomationConfig,
+                      dataPanel: {
+                        ...s.liveAutomationConfig?.dataPanel,
+                        qianchuanAavid: '1999111222',
+                      },
+                    },
+                  }
+                : s,
+            ),
+          },
+        }),
+      });
+      const cfgBeforeSave = await jsonRequest<{ ok: boolean; configVersion: number }>(
+        `${base}/api/admin/config`,
+        { token: adminToken },
+      );
+
+      // Admin saves 18 metrics + 10s from extension
+      const saveResp = await jsonRequest<{
+        ok: boolean;
+        storeId: string;
+        syncedToTeamConfig: boolean;
+      }>(`${base}/api/client/data-panel-config`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          storeId: defaultStoreId,
+          dataPanel: {
+            primaryMetric: 'qc_pay_amt_1h',
+            secondaryMetrics: [...EIGHTEEN_METRICS],
+            defaultDetailTab: 'sales',
+            autoRefreshEnabled: true,
+            refreshIntervalSec: 10,
+            alerts: {
+              enabled: true,
+              soundEnabled: true,
+              minRoi1h: 2.2,
+              minOnlineUsers: 30,
+              minLuckyBagRemaining: 10,
+              maxQcCostYuan: 4000,
+            },
+          },
+        }),
+      });
+      expect(saveResp.ok).toBe(true);
+      expect(saveResp.syncedToTeamConfig).toBe(true);
+
+      // GET /api/admin/config immediately reflects 18 metrics + 10s, keeps qianchuanAavid, and does NOT bump configVersion
+      const cfgAfterSave = await jsonRequest<{
+        ok: boolean;
+        configVersion: number;
+        state: {
+          liveAutomationConfig?: LiveAutomationConfig;
+          stores: Array<{ id: string; liveAutomationConfig?: LiveAutomationConfig }>;
+        };
+      }>(`${base}/api/admin/config`, { token: adminToken });
+      expect(cfgAfterSave.configVersion).toBe(cfgBeforeSave.configVersion);
+      expect(cfgAfterSave.state.liveAutomationConfig?.dataPanel.secondaryMetrics).toEqual([
+        ...EIGHTEEN_METRICS,
+      ]);
+      expect(cfgAfterSave.state.liveAutomationConfig?.dataPanel.refreshIntervalSec).toBe(10);
+      expect(cfgAfterSave.state.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe('1999111222');
+      const savedStore = cfgAfterSave.state.stores.find((s) => s.id === defaultStoreId)!;
+      expect(savedStore.liveAutomationConfig?.dataPanel.secondaryMetrics).toEqual([
+        ...EIGHTEEN_METRICS,
+      ]);
+      expect(savedStore.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe('1999111222');
+
+      // Reload from disk via a fresh CloudDataStore instance
+      const reloadedStore = new CloudDataStore(dataDir, {
+        jwtSecret: 'test-secret-that-is-long-enough-123456',
+      });
+      expect(
+        reloadedStore.getTeamRawState().state.liveAutomationConfig?.dataPanel.secondaryMetrics,
+      ).toEqual([...EIGHTEEN_METRICS]);
+      expect(
+        reloadedStore.getTeamRawState().state.liveAutomationConfig?.dataPanel.refreshIntervalSec,
+      ).toBe(10);
+      const reloadedBundle = reloadedStore.buildEffectiveBundleForUser(adminLogin.user.id);
+      expect(reloadedBundle.bundle.data.liveAutomationConfig?.dataPanel.secondaryMetrics).toEqual([
+        ...EIGHTEEN_METRICS,
+      ]);
+      expect(reloadedBundle.bundle.data.liveAutomationConfig?.dataPanel.qianchuanAavid).toBe(
+        '1999111222',
+      );
+
+      // Admin later edits dataPanel explicitly via Cloud Admin PUT /api/admin/config -> new Cloud Admin edit wins in bootstrap!
+      await jsonRequest(`${base}/api/admin/config`, {
+        method: 'PUT',
+        token: adminToken,
+        body: JSON.stringify({
+          state: {
+            liveAutomationConfig: {
+              ...cfgAfterSave.state.liveAutomationConfig,
+              dataPanel: {
+                ...cfgAfterSave.state.liveAutomationConfig?.dataPanel,
+                primaryMetric: 'gmv',
+                secondaryMetrics: ['online_users', 'pay_users', 'gpm', 'qc_roi_1h'],
+                refreshIntervalSec: 20,
+              },
+            },
+          },
+        }),
+      });
+
+      const adminBootstrapAfterAdminEdit = await jsonRequest<{
+        ok: boolean;
+        bundle: ConfigBundlePackage;
+      }>(`${base}/api/client/bootstrap`, { token: adminToken });
+      expect(
+        adminBootstrapAfterAdminEdit.bundle.data.liveAutomationConfig?.dataPanel.primaryMetric,
+      ).toBe('gmv');
+      expect(
+        adminBootstrapAfterAdminEdit.bundle.data.liveAutomationConfig?.dataPanel.secondaryMetrics,
+      ).toEqual(['online_users', 'pay_users', 'gpm', 'qc_roi_1h']);
+      expect(
+        adminBootstrapAfterAdminEdit.bundle.data.liveAutomationConfig?.dataPanel.refreshIntervalSec,
+      ).toBe(20);
+      expect(
+        adminBootstrapAfterAdminEdit.bundle.data.liveAutomationConfig?.dataPanel.qianchuanAavid,
+      ).toBe('1999111222');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects unauthenticated or invalid data-panel-config requests with 401/400', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-cloud-dp-val-'));
+    cleanupDirs.push(tempRoot);
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'cloud-data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'extension-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-123456',
+      adminPassword: 'admin-test-pass',
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const unauthResp = await fetch(`${base}/api/client/data-panel-config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dataPanel: { refreshIntervalSec: 10 } }),
+      });
+      expect(unauthResp.status).toBe(401);
+
+      const login = await jsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+        method: 'POST',
+        body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+      });
+
+      for (const badBody of [{}, { dataPanel: null }, { dataPanel: [] }, { dataPanel: 'bad' }]) {
+        const resp = await fetch(`${base}/api/client/data-panel-config`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${login.token}`,
+          },
+          body: JSON.stringify(badBody),
+        });
+        expect(resp.status).toBe(400);
+        const json = (await resp.json()) as { ok: boolean; error?: string };
+        expect(json.ok).toBe(false);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+});

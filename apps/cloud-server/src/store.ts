@@ -66,6 +66,7 @@ import {
   type ExtensionBuildRecord,
   type ExtensionLatestInfo,
   type KpiTargetsConfig,
+  type LiveDataPanelDefaults,
   type OperatorActionEvent,
   type QuickScriptItem,
   type UserFeaturePermissions,
@@ -103,6 +104,23 @@ interface StoredTeamConfig {
   lastPushMode?: ConfigBundleImportMode;
   state: AssistantStateBundle;
   kpiTargets: KpiTargetsConfig;
+}
+
+export type SyncableDataPanelPref = Omit<LiveDataPanelDefaults, 'qianchuanAavid'>;
+
+export interface StoredUserDataPanelPrefEntry {
+  dataPanel: SyncableDataPanelPref;
+  updatedAt: number;
+}
+
+export function sanitizeSyncableDataPanel(
+  raw?: Partial<LiveDataPanelDefaults> | null,
+): SyncableDataPanelPref {
+  const normalized = normalizeLiveAutomationConfig({
+    dataPanel: (raw ?? undefined) as LiveDataPanelDefaults | undefined,
+  }).dataPanel;
+  const { qianchuanAavid: _ignored, ...syncable } = normalized;
+  return syncable;
 }
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
@@ -161,6 +179,7 @@ export class CloudDataStore {
   private users: CloudUserRecord[] = [];
   private teamConfig!: StoredTeamConfig;
   private overrides = new Map<string, CloudUserOverride>();
+  private userDataPanelPrefs = new Map<string, Record<string, StoredUserDataPanelPrefEntry>>();
   private eventIdsByDate = new Map<string, Set<string>>();
   private extensionPackages: StoredExtensionPackage[] = [];
   private extensionBuilds: ExtensionBuildRecord[] = [];
@@ -193,6 +212,7 @@ export class CloudDataStore {
     this.loadOrInitTeamConfig();
     this.backfillWarmupAccountNicknamesFromHistory();
     this.loadOverrides();
+    this.loadUserDataPanelPrefs();
     this.loadExtensionPackages();
     this.loadExtensionBuilds();
     this.loadAiAnalyses();
@@ -213,6 +233,9 @@ export class CloudDataStore {
   }
   private get overridesPath() {
     return resolve(this.dataDir, 'user-overrides.json');
+  }
+  private get userDataPanelPrefsPath() {
+    return resolve(this.dataDir, 'user-data-panel-prefs.json');
   }
   private get extensionPackagesPath() {
     return resolve(this.dataDir, 'extension-packages.json');
@@ -470,6 +493,33 @@ export class CloudDataStore {
     }
   }
 
+  private loadUserDataPanelPrefs(): void {
+    const loaded = readJsonOrNull<Record<string, Record<string, StoredUserDataPanelPrefEntry>>>(
+      this.userDataPanelPrefsPath,
+    );
+    this.userDataPanelPrefs.clear();
+    if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) return;
+    for (const [userId, storeMap] of Object.entries(loaded)) {
+      if (!userId || !storeMap || typeof storeMap !== 'object' || Array.isArray(storeMap)) {
+        continue;
+      }
+      const sanitizedStores: Record<string, StoredUserDataPanelPrefEntry> = {};
+      for (const [storeId, entry] of Object.entries(storeMap)) {
+        if (!storeId || !entry || typeof entry !== 'object' || !entry.dataPanel) continue;
+        sanitizedStores[storeId] = {
+          dataPanel: sanitizeSyncableDataPanel(entry.dataPanel),
+          updatedAt:
+            typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+              ? entry.updatedAt
+              : Date.now(),
+        };
+      }
+      if (Object.keys(sanitizedStores).length > 0) {
+        this.userDataPanelPrefs.set(userId, sanitizedStores);
+      }
+    }
+  }
+
   private loadExtensionPackages(): void {
     const loaded = readJsonOrNull<StoredExtensionPackage[]>(this.extensionPackagesPath);
     this.extensionPackages = Array.isArray(loaded)
@@ -499,6 +549,16 @@ export class CloudDataStore {
 
   private saveOverrides(): void {
     writeJsonAtomic(this.overridesPath, [...this.overrides.values()]);
+  }
+
+  private saveUserDataPanelPrefs(): void {
+    const serialized: Record<string, Record<string, StoredUserDataPanelPrefEntry>> = {};
+    for (const [userId, storeMap] of this.userDataPanelPrefs.entries()) {
+      if (Object.keys(storeMap).length > 0) {
+        serialized[userId] = storeMap;
+      }
+    }
+    writeJsonAtomic(this.userDataPanelPrefsPath, serialized);
   }
 
   private saveExtensionPackages(): void {
@@ -670,8 +730,10 @@ export class CloudDataStore {
     }
     this.users = this.users.filter((u) => u.id !== id);
     this.overrides.delete(id);
+    this.userDataPanelPrefs.delete(id);
     this.saveUsers();
     this.saveOverrides();
+    this.saveUserDataPanelPrefs();
     return { ok: true };
   }
 
@@ -717,10 +779,12 @@ export class CloudDataStore {
       targetStoreId?: string;
     },
     updatedBy: string,
+    actorUserId?: string,
   ): StoredTeamConfig {
-    let nextState = this.teamConfig.state;
+    const prevTeamState = this.teamConfig.state;
+    let nextState = prevTeamState;
     if (patch.state) {
-      const prevState = this.teamConfig.state;
+      const prevState = prevTeamState;
       const candidateStores = Array.isArray(patch.state.stores)
         ? patch.state.stores
         : prevState.stores;
@@ -823,7 +887,129 @@ export class CloudDataStore {
       kpiTargets: nextKpiTargets,
     };
     this.saveTeamConfig();
+
+    if (patch.state && actorUserId) {
+      const actorPrefs = this.userDataPanelPrefs.get(actorUserId);
+      if (actorPrefs) {
+        let prefsDirty = false;
+        for (const nextStore of nextState.stores) {
+          const prevStore = prevTeamState.stores.find((s) => s.id === nextStore.id);
+          const prevPanel = sanitizeSyncableDataPanel(
+            prevStore?.liveAutomationConfig?.dataPanel ??
+              (nextStore.id === prevTeamState.activeStoreId
+                ? prevTeamState.liveAutomationConfig?.dataPanel
+                : undefined),
+          );
+          const nextPanel = sanitizeSyncableDataPanel(nextStore.liveAutomationConfig?.dataPanel);
+          if (JSON.stringify(prevPanel) !== JSON.stringify(nextPanel)) {
+            if (actorPrefs[nextStore.id]) {
+              delete actorPrefs[nextStore.id];
+              prefsDirty = true;
+            }
+            if (nextStore.id === nextState.activeStoreId && actorPrefs['__default__']) {
+              delete actorPrefs['__default__'];
+              prefsDirty = true;
+            }
+          }
+        }
+        if (prefsDirty) {
+          if (Object.keys(actorPrefs).length === 0) {
+            this.userDataPanelPrefs.delete(actorUserId);
+          }
+          this.saveUserDataPanelPrefs();
+        }
+      }
+    }
+
     return this.teamConfig;
+  }
+
+  saveUserDataPanelPref(
+    userId: string,
+    target: { storeId?: string; storeName?: string },
+    rawDataPanel: Partial<LiveDataPanelDefaults>,
+    options: { syncToTeamConfig?: boolean; updatedBy?: string } = {},
+  ): {
+    ok: boolean;
+    storeId: string;
+    dataPanel: SyncableDataPanelPref;
+    syncedToTeamConfig: boolean;
+  } {
+    const stores = this.teamConfig.state.stores || [];
+    const user = this.findUserById(userId);
+    const trimmedStoreId = typeof target.storeId === 'string' ? target.storeId.trim() : '';
+    const trimmedStoreName = typeof target.storeName === 'string' ? target.storeName.trim() : '';
+    const resolvedStore =
+      (trimmedStoreId ? stores.find((s) => s.id === trimmedStoreId) : undefined) ||
+      (trimmedStoreName ? stores.find((s) => s.name.trim() === trimmedStoreName) : undefined) ||
+      (user?.boundStoreId ? stores.find((s) => s.id === user.boundStoreId) : undefined) ||
+      stores.find((s) => s.id === this.teamConfig.state.activeStoreId) ||
+      stores[0];
+    const resolvedStoreId = resolvedStore?.id || '__default__';
+    const safePref = sanitizeSyncableDataPanel(rawDataPanel);
+
+    const userPrefs = { ...(this.userDataPanelPrefs.get(userId) || {}) };
+    userPrefs[resolvedStoreId] = {
+      dataPanel: safePref,
+      updatedAt: Date.now(),
+    };
+    this.userDataPanelPrefs.set(userId, userPrefs);
+    this.saveUserDataPanelPrefs();
+
+    let syncedToTeamConfig = false;
+    if (options.syncToTeamConfig === true && resolvedStore) {
+      let matchedStoreAavid: string | undefined;
+      const nextStores = this.teamConfig.state.stores.map((s) => {
+        if (s.id !== resolvedStoreId) return s;
+        const prevCfg = normalizeLiveAutomationConfig(s.liveAutomationConfig);
+        matchedStoreAavid = prevCfg.dataPanel.qianchuanAavid;
+        return {
+          ...s,
+          liveAutomationConfig: {
+            ...prevCfg,
+            dataPanel: {
+              ...safePref,
+              ...(matchedStoreAavid ? { qianchuanAavid: matchedStoreAavid } : {}),
+            },
+          },
+        };
+      });
+
+      let nextTopLiveAutomation = this.teamConfig.state.liveAutomationConfig;
+      if (resolvedStoreId === this.teamConfig.state.activeStoreId) {
+        const prevTopCfg = normalizeLiveAutomationConfig(
+          this.teamConfig.state.liveAutomationConfig,
+        );
+        const existingTopAavid = prevTopCfg.dataPanel.qianchuanAavid || matchedStoreAavid;
+        nextTopLiveAutomation = {
+          ...prevTopCfg,
+          dataPanel: {
+            ...safePref,
+            ...(existingTopAavid ? { qianchuanAavid: existingTopAavid } : {}),
+          },
+        };
+      }
+
+      this.teamConfig = {
+        ...this.teamConfig,
+        updatedAt: Date.now(),
+        ...(options.updatedBy ? { updatedBy: options.updatedBy } : {}),
+        state: {
+          ...this.teamConfig.state,
+          stores: nextStores,
+          liveAutomationConfig: nextTopLiveAutomation,
+        },
+      };
+      this.saveTeamConfig();
+      syncedToTeamConfig = true;
+    }
+
+    return {
+      ok: true,
+      storeId: resolvedStoreId,
+      dataPanel: safePref,
+      syncedToTeamConfig,
+    };
   }
 
   importBundleToTeam(
@@ -980,6 +1166,36 @@ export class CloudDataStore {
         liveAutomationConfig: normalizeLiveAutomationConfig(s.liveAutomationConfig),
       })),
     };
+
+    const userPrefs = this.userDataPanelPrefs.get(userId);
+    if (userPrefs && Object.keys(userPrefs).length > 0) {
+      const mergedStores = effectiveState.stores.map((s) => {
+        const prefEntry =
+          userPrefs[s.id] ??
+          (s.id === effectiveState.activeStoreId ? userPrefs['__default__'] : undefined);
+        if (!prefEntry) return s;
+        const prevCfg = normalizeLiveAutomationConfig(s.liveAutomationConfig);
+        const existingAavid = prevCfg.dataPanel.qianchuanAavid;
+        return {
+          ...s,
+          liveAutomationConfig: {
+            ...prevCfg,
+            dataPanel: {
+              ...sanitizeSyncableDataPanel(prefEntry.dataPanel),
+              ...(existingAavid ? { qianchuanAavid: existingAavid } : {}),
+            },
+          },
+        };
+      });
+      const activeStore = mergedStores.find((s) => s.id === effectiveState.activeStoreId);
+      effectiveState = {
+        ...effectiveState,
+        stores: mergedStores,
+        ...(activeStore?.liveAutomationConfig
+          ? { liveAutomationConfig: activeStore.liveAutomationConfig }
+          : {}),
+      };
+    }
 
     const bundle = exportConfigBundle(effectiveState, {
       sections:

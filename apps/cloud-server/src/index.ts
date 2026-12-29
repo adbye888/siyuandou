@@ -66,6 +66,7 @@ import {
   type KpiTargetsConfig,
   type LiveConsoleMetricsSnapshot,
   type LiveConsoleProductItem,
+  type LiveDataPanelDefaults,
   type LiveMetricsGranularity,
   type LlmBenchmarkMode,
   type OperatorActionEvent,
@@ -1469,6 +1470,41 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           pushedBy: user.displayName || user.username,
         });
         sendJson(res, 200, { ...result, item, pushedClients });
+        return;
+      }
+
+      if (pathname === '/api/client/data-panel-config' && req.method === 'POST') {
+        const auth = authenticateRequest(req, res, false);
+        if (!auth) return;
+        const user = store.findUserById(auth.claims.sub);
+        if (!user) {
+          sendJson(res, 401, { ok: false, error: '用户不存在' });
+          return;
+        }
+        const body = await readJsonBody<{
+          storeId?: string;
+          storeName?: string;
+          dataPanel?: Partial<LiveDataPanelDefaults>;
+        }>(req);
+        if (
+          !body ||
+          typeof body !== 'object' ||
+          Array.isArray(body) ||
+          !body.dataPanel ||
+          typeof body.dataPanel !== 'object' ||
+          Array.isArray(body.dataPanel)
+        ) {
+          sendJson(res, 400, { ok: false, error: '请提供有效的数据面板配置 dataPanel' });
+          return;
+        }
+        const syncToTeamConfig = user.role === 'admin';
+        const result = store.saveUserDataPanelPref(
+          user.id,
+          { storeId: body.storeId, storeName: body.storeName },
+          body.dataPanel,
+          { syncToTeamConfig, updatedBy: user.displayName || user.username },
+        );
+        sendJson(res, 200, { ...result });
         return;
       }
 
@@ -2959,7 +2995,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           targetUserIds?: string[];
           targetStoreId?: string;
         }>(req);
-        const saved = store.updateTeamRawState(body, auth.claims.displayName);
+        const saved = store.updateTeamRawState(body, auth.claims.displayName, auth.claims.sub);
         let pushedClients = 0;
         if (body.pushImmediately) {
           pushedClients = pushConfigToConnectedUsers({
