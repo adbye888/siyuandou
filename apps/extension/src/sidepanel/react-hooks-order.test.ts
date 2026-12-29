@@ -508,7 +508,11 @@ describe('Sidepanel sub-components initial render smoke tests', () => {
     expect(roi2DivergedHtml).toContain('zkb-roi2-tag');
     expect(roi2DivergedHtml).toContain('zkb-qc-scope-note');
     expect(roi2DivergedHtml).toContain('千川全域投放期漏斗');
-    expect(roi2DivergedHtml).toContain('点击底部「后台挂罗盘大屏」可解锁罗盘实时指标');
+    expect(roi2DivergedHtml).toContain('zkb-compass-unlock-btn');
+    expect(roi2DivergedHtml).toContain('挂罗盘');
+    expect(roi2DivergedHtml).toContain(
+      '退款金额/退款率需后台挂罗盘大屏签名采集，点击「挂罗盘」一键开启',
+    );
 
     const liveControlEstHtml = renderToStaticMarkup(
       React.createElement(LiveDataPanel, {

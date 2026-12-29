@@ -46,12 +46,7 @@ const METRICS_EXPANDED_STORAGE_KEY = 'jjzl_sp_metrics_expanded_v1';
 const ROI2_FALLBACK_TOOLTIP =
   '千川全域投放期口径（停投后保持投放期数值）；点击底部「后台挂罗盘大屏」可切换全场实时数据';
 
-const COMPASS_ONLY_HINT_METRICS = new Set<LiveDataMetricKey>([
-  'refund_amt',
-  'refund_rate',
-  'old_fans_pay_ratio',
-  'coupon_pay_amt',
-]);
+const COMPASS_ONLY_HINT_METRICS = new Set<LiveDataMetricKey>(['refund_amt', 'refund_rate']);
 
 interface AlertDraftState {
   minRoi1h: string;
@@ -1614,12 +1609,13 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
               const meta = LIVE_DATA_METRIC_META[slotKey];
               const valText = formatLiveDataMetricValue(slotKey, data?.metrics[slotKey]);
               const isRoi2Fallback = roi2FallbackSet.has(slotKey);
-              const tileTitle =
+              const needsCompassUnlock =
                 valText === '--' &&
                 !data?.sources.compassTabOpen &&
-                COMPASS_ONLY_HINT_METRICS.has(slotKey)
-                  ? `${meta.label} · 点击底部「后台挂罗盘大屏」可解锁罗盘实时指标`
-                  : meta.label;
+                COMPASS_ONLY_HINT_METRICS.has(slotKey);
+              const tileTitle = needsCompassUnlock
+                ? '退款金额/退款率需后台挂罗盘大屏签名采集，点击「挂罗盘」一键开启'
+                : meta.label;
               return (
                 <div key={slotKey} className="zkb-sec-tile" title={tileTitle}>
                   <span className="zkb-sec-label">
@@ -1633,6 +1629,16 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
                       <span className="zkb-roi2-tag" title={ROI2_FALLBACK_TOOLTIP}>
                         投
                       </span>
+                    )}
+                    {needsCompassUnlock && (
+                      <button
+                        type="button"
+                        className="zkb-compass-unlock-btn"
+                        title="退款金额/退款率受抖店罗盘签名保护，点击一键后台挂罗盘大屏即可实时显示"
+                        onClick={() => onOpenScreen('compass')}
+                      >
+                        挂罗盘
+                      </button>
                     )}
                   </span>
                   <strong className="zkb-sec-val zkb-tabular">{valText}</strong>
