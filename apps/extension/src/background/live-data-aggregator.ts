@@ -28,6 +28,9 @@ export const LIVE_DATA_DNR_RULE_QIANCHUAN_ID = 2002;
 const MAX_TREND_POINTS = 240;
 const MAX_QC_TREND_POINTS = 120;
 const MAX_CACHED_ANCHOR_ROOMS = 50;
+const MAX_QIANCHUAN_ATTEMPTED_ROOMS = 50;
+const MAX_AAVID_DISCOVERY_PROBES = 5;
+const AAVID_DISCOVERY_FAILURE_COOLDOWN_MS = 60_000;
 const MAX_PERSISTED_SESSION_ROOMS = 10;
 const SESSION_SNAPSHOT_TTL_MS = 12 * 3600_000;
 const SESSION_PERSIST_DEBOUNCE_MS = 250;
@@ -109,6 +112,7 @@ interface StoredQcTemplate {
 interface RoomAggregateState {
   roomId: string;
   roomTitle?: string;
+  anchorNickname?: string;
   liveStatus?: string;
   liveStartTime?: string;
   liveControlMetrics: Partial<Record<LiveDataMetricKey, number>>;
@@ -750,6 +754,87 @@ function replaceTemplateIdentifiers(
   return node;
 }
 
+export interface QianchuanAccountCandidate {
+  id: string;
+  name?: string;
+}
+
+export interface RankedQianchuanAccountCandidate {
+  id: string;
+  name: string;
+  matchRank: 0 | 1 | 2;
+}
+
+function normalizeAccountMatchName(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase().replace(/\s+/g, '') : '';
+}
+
+export function rankQianchuanAccountCandidates(
+  accounts: ReadonlyArray<QianchuanAccountCandidate>,
+  preferredNames?: ReadonlyArray<string | undefined | null>,
+): RankedQianchuanAccountCandidate[] {
+  const targets = Array.from(
+    new Set((preferredNames || []).map((name) => normalizeAccountMatchName(name)).filter(Boolean)),
+  );
+
+  const seenIds = new Set<string>();
+  const scored: Array<{
+    id: string;
+    name: string;
+    matchRank: 0 | 1 | 2;
+    lengthDelta: number;
+    originalIndex: number;
+  }> = [];
+
+  for (let i = 0; i < accounts.length; i += 1) {
+    const acc = accounts[i];
+    if (!acc) continue;
+    const id = String(acc.id ?? '').trim();
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const name = String(acc.name ?? '').trim();
+    const accNorm = normalizeAccountMatchName(name);
+    let matchRank: 0 | 1 | 2 = 2;
+    let lengthDelta = Number.MAX_SAFE_INTEGER;
+
+    if (accNorm && targets.length > 0) {
+      if (targets.includes(accNorm)) {
+        matchRank = 0;
+        lengthDelta = 0;
+      } else {
+        for (const targetNorm of targets) {
+          if (accNorm.includes(targetNorm) || targetNorm.includes(accNorm)) {
+            matchRank = 1;
+            const delta = Math.abs(accNorm.length - targetNorm.length);
+            if (delta < lengthDelta) {
+              lengthDelta = delta;
+            }
+          }
+        }
+      }
+    }
+
+    scored.push({
+      id,
+      name,
+      matchRank,
+      lengthDelta,
+      originalIndex: i,
+    });
+  }
+
+  scored.sort((a, b) => {
+    if (a.matchRank !== b.matchRank) return a.matchRank - b.matchRank;
+    if (a.matchRank === 1 && a.lengthDelta !== b.lengthDelta) {
+      return a.lengthDelta - b.lengthDelta;
+    }
+    return a.originalIndex - b.originalIndex;
+  });
+
+  return scored.map(({ id, name, matchRank }) => ({ id, name, matchRank }));
+}
+
 export function buildLiveDataScreenUrl(
   target: 'compass' | 'qianchuan',
   roomId: string,
@@ -934,6 +1019,12 @@ export class LiveDataAggregator {
   private readonly qcTemplates: Record<string, StoredQcTemplate> = {};
   private readonly anchorIdByRoom: Record<string, string> = {};
   private readonly inFlightRefreshes = new Map<string, Promise<LiveAggregatedScreenData | null>>();
+  private readonly inFlightAavidDiscovery = new Map<string, Promise<string | undefined>>();
+  private readonly lastAavidDiscoveryFailedAtByKey = new Map<string, number>();
+  private readonly qianchuanRefreshAttemptedRooms = new Set<string>();
+  private lastAavidDiscoveryGlobalUnauthAt = 0;
+  private dnrRulesSynced = false;
+  private dnrSyncPromise: Promise<void> | null = null;
   private activeRoomId = '';
   private detectedQianchuanAavid?: string;
   private detectedQianchuanRoomId?: string;
@@ -992,9 +1083,35 @@ export class LiveDataAggregator {
     if (!state) return false;
     return (
       typeof state.sources.qianchuanUpdatedAt === 'number' ||
-      state.onlineTrend.length > 0 ||
-      state.qianchuanTrend.length > 0
+      state.qianchuanTrend.length > 0 ||
+      (state.onlineTrend.length > 0 && this.qianchuanRefreshAttemptedRooms.has(key))
     );
+  }
+
+  private markQianchuanRefreshAttempted(roomId: string): void {
+    const clean = String(roomId ?? '').trim();
+    if (!clean || isPlaceholderRoomId(clean)) return;
+    if (this.qianchuanRefreshAttemptedRooms.has(clean)) {
+      this.qianchuanRefreshAttemptedRooms.delete(clean);
+    } else if (this.qianchuanRefreshAttemptedRooms.size >= MAX_QIANCHUAN_ATTEMPTED_ROOMS) {
+      const oldest = this.qianchuanRefreshAttemptedRooms.values().next().value;
+      if (oldest !== undefined) {
+        this.qianchuanRefreshAttemptedRooms.delete(oldest);
+      }
+    }
+    this.qianchuanRefreshAttemptedRooms.add(clean);
+  }
+
+  private recordAavidDiscoveryRoomFailure(key: string): void {
+    if (this.lastAavidDiscoveryFailedAtByKey.has(key)) {
+      this.lastAavidDiscoveryFailedAtByKey.delete(key);
+    } else if (this.lastAavidDiscoveryFailedAtByKey.size >= MAX_CACHED_ANCHOR_ROOMS) {
+      const oldest = this.lastAavidDiscoveryFailedAtByKey.keys().next().value;
+      if (oldest !== undefined) {
+        this.lastAavidDiscoveryFailedAtByKey.delete(oldest);
+      }
+    }
+    this.lastAavidDiscoveryFailedAtByKey.set(key, Date.now());
   }
 
   hasApiCompassChannels(roomId?: string): boolean {
@@ -1199,6 +1316,9 @@ export class LiveDataAggregator {
                 ...(typeof room.roomTitle === 'string' && room.roomTitle
                   ? { roomTitle: room.roomTitle }
                   : {}),
+                ...(typeof room.anchorNickname === 'string' && room.anchorNickname
+                  ? { anchorNickname: room.anchorNickname }
+                  : {}),
                 ...(typeof room.liveStatus === 'string' && room.liveStatus
                   ? { liveStatus: room.liveStatus }
                   : {}),
@@ -1272,6 +1392,9 @@ export class LiveDataAggregator {
 
               if (!existing.roomTitle && restored.roomTitle) {
                 existing.roomTitle = restored.roomTitle;
+              }
+              if (!existing.anchorNickname && restored.anchorNickname) {
+                existing.anchorNickname = restored.anchorNickname;
               }
               if (!existing.liveStatus && restored.liveStatus) {
                 existing.liveStatus = restored.liveStatus;
@@ -2302,8 +2425,12 @@ export class LiveDataAggregator {
         if (statusText) state.liveStatus = statusText;
         const parsedStartTime = normalizeLiveStartTime(inner.live_start_time);
         if (parsedStartTime) state.liveStartTime = parsedStartTime;
-        if (typeof inner.nickname === 'string' && inner.nickname.trim() && !state.roomTitle) {
-          state.roomTitle = inner.nickname.trim();
+        if (typeof inner.nickname === 'string' && inner.nickname.trim()) {
+          const trimmedNickname = inner.nickname.trim();
+          state.anchorNickname = trimmedNickname;
+          if (!state.roomTitle) {
+            state.roomTitle = trimmedNickname;
+          }
         }
         state.sources.compassUpdatedAt = now;
         state.lastError = undefined;
@@ -2485,11 +2612,163 @@ export class LiveDataAggregator {
     return this.buildSnapshot(state);
   }
 
+  discoverQianchuanAavid(
+    roomId: string,
+    preferredNames?: string[],
+    fetcher: typeof fetch = fetch,
+    timeoutMs = 8_000,
+    force = false,
+  ): Promise<string | undefined> {
+    const cleanRoomId = String(roomId ?? '').trim();
+    const hasRealRoom = Boolean(cleanRoomId && !isPlaceholderRoomId(cleanRoomId));
+    const dedupeKey = hasRealRoom ? cleanRoomId : '__default__';
+
+    const existing = this.inFlightAavidDiscovery.get(dedupeKey);
+    if (existing) {
+      return existing;
+    }
+
+    if (!force) {
+      const now = Date.now();
+      if (now - this.lastAavidDiscoveryGlobalUnauthAt < AAVID_DISCOVERY_FAILURE_COOLDOWN_MS) {
+        return Promise.resolve(undefined);
+      }
+      const roomFailedAt = this.lastAavidDiscoveryFailedAtByKey.get(dedupeKey) ?? 0;
+      if (now - roomFailedAt < AAVID_DISCOVERY_FAILURE_COOLDOWN_MS) {
+        return Promise.resolve(undefined);
+      }
+    }
+
+    const run = (async (): Promise<string | undefined> => {
+      await this.ensureLiveDataDnrRules().catch(() => undefined);
+
+      const listUrl =
+        'https://qianchuan.jinritemai.com/ad/api/v1/account/user-list?keyword=&limit=100&page=1';
+      const listTimeout = createTimeoutAbort(timeoutMs);
+      let accounts: QianchuanAccountCandidate[] = [];
+      try {
+        const resp = await fetcher(listUrl, {
+          credentials: 'include',
+          cache: 'no-store',
+          signal: listTimeout.signal,
+        });
+        if (!resp.ok) {
+          this.lastAavidDiscoveryGlobalUnauthAt = Date.now();
+          return undefined;
+        }
+        const json = (await resp.json()) as unknown;
+        if (hasApiError(json)) {
+          this.lastAavidDiscoveryGlobalUnauthAt = Date.now();
+          return undefined;
+        }
+        const dataObj = isRecord(json) && isRecord(json.data) ? json.data : json;
+        const rawList =
+          isRecord(dataObj) && Array.isArray(dataObj.userAccountInfos)
+            ? dataObj.userAccountInfos
+            : [];
+        accounts = rawList
+          .map((entry): QianchuanAccountCandidate | null => {
+            if (!isRecord(entry)) return null;
+            const rawId = entry.id;
+            const id =
+              typeof rawId === 'string'
+                ? rawId.trim()
+                : typeof rawId === 'number' && Number.isFinite(rawId)
+                  ? String(rawId)
+                  : '';
+            if (!id) return null;
+            const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+            return { id, name };
+          })
+          .filter((item): item is QianchuanAccountCandidate => item !== null);
+      } catch {
+        this.lastAavidDiscoveryGlobalUnauthAt = Date.now();
+        return undefined;
+      } finally {
+        listTimeout.cleanup();
+      }
+
+      if (accounts.length === 0) {
+        this.lastAavidDiscoveryGlobalUnauthAt = Date.now();
+        return undefined;
+      }
+
+      const roomState = hasRealRoom ? this.rooms.get(cleanRoomId) : undefined;
+      const mergedPreferredNames = [
+        ...(preferredNames || []),
+        ...(roomState?.anchorNickname ? [roomState.anchorNickname] : []),
+        ...(roomState?.roomTitle ? [roomState.roomTitle] : []),
+      ];
+      const ranked = rankQianchuanAccountCandidates(accounts, mergedPreferredNames);
+      if (ranked.length === 0) {
+        this.lastAavidDiscoveryGlobalUnauthAt = Date.now();
+        return undefined;
+      }
+
+      if (hasRealRoom) {
+        for (const cand of ranked.slice(0, MAX_AAVID_DISCOVERY_PROBES)) {
+          const initUrl = `https://qianchuan.jinritemai.com/ad/api/data/v1/common/statQuery?reqFrom=init&aavid=${encodeURIComponent(cand.id)}&gfversion=1.0.0.435`;
+          const initBody = buildDefaultQianchuanInitBody(cleanRoomId, cand.id);
+          const initTimeout = createTimeoutAbort(timeoutMs);
+          try {
+            const resp = await fetcher(initUrl, {
+              method: 'POST',
+              credentials: 'include',
+              cache: 'no-store',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(initBody),
+              signal: initTimeout.signal,
+            });
+            if (!resp.ok) continue;
+            const json = (await resp.json()) as unknown;
+            if (hasApiError(json)) continue;
+            const parsed = this.parseQianchuanStatQuery('init', json);
+            if (parsed.anchorId) {
+              this.ingestQianchuanPayload(cleanRoomId, {
+                reqFrom: 'init',
+                url: initUrl,
+                aavid: cand.id,
+                roomId: cleanRoomId,
+                data: json,
+              });
+              this.lastAavidDiscoveryGlobalUnauthAt = 0;
+              this.lastAavidDiscoveryFailedAtByKey.delete(dedupeKey);
+              return cand.id;
+            }
+          } catch {
+            // Try next candidate
+          } finally {
+            initTimeout.cleanup();
+          }
+        }
+      }
+
+      if (ranked[0] && (ranked[0].matchRank <= 1 || ranked.length === 1)) {
+        this.setDetectedQianchuanAavid(ranked[0].id);
+        this.lastAavidDiscoveryGlobalUnauthAt = 0;
+        this.lastAavidDiscoveryFailedAtByKey.delete(dedupeKey);
+        return ranked[0].id;
+      }
+
+      this.recordAavidDiscoveryRoomFailure(dedupeKey);
+      return undefined;
+    })();
+
+    const tracked = run.finally(() => {
+      if (this.inFlightAavidDiscovery.get(dedupeKey) === tracked) {
+        this.inFlightAavidDiscovery.delete(dedupeKey);
+      }
+    });
+    this.inFlightAavidDiscovery.set(dedupeKey, tracked);
+    return tracked;
+  }
+
   refreshDirectTier2(
     roomId: string,
     aavid?: string,
     fetcher: typeof fetch = fetch,
     timeoutMs = 8_000,
+    options?: { preferredNames?: string[]; forceDiscoverAavid?: boolean },
   ): Promise<LiveAggregatedScreenData | null> {
     const cleanRoomId = String(roomId ?? '').trim();
     if (!cleanRoomId) return Promise.resolve(null);
@@ -2501,7 +2780,7 @@ export class LiveDataAggregator {
 
     const run = (async (): Promise<LiveAggregatedScreenData | null> => {
       await this.hydrateTemplates();
-      const effectiveAavid = String(aavid || this.detectedQianchuanAavid || '').trim();
+      await this.ensureLiveDataDnrRules().catch(() => undefined);
       const hadExisting = this.rooms.has(cleanRoomId);
       const errors: string[] = [];
       let anySucceeded = false;
@@ -2582,10 +2861,46 @@ export class LiveDataAggregator {
         })(),
       );
 
-      // 3. Qianchuan statQuery (resolves anchor_id via init if unknown, then runs captured or built-in templates)
-      if (effectiveAavid) {
-        tasks.push(
-          (async () => {
+      // 3. Qianchuan statQuery (auto-discovers aavid when missing/mismatched, resolves anchor_id via init, then runs templates)
+      tasks.push(
+        (async () => {
+          try {
+            const explicitAavid = String(aavid || '').trim();
+            let effectiveAavid = explicitAavid || String(this.detectedQianchuanAavid || '').trim();
+            const collectPreferredNames = (): string[] => {
+              const roomState = this.rooms.get(cleanRoomId);
+              return [
+                ...(options?.preferredNames || []),
+                ...(roomState?.anchorNickname ? [roomState.anchorNickname] : []),
+                ...(roomState?.roomTitle ? [roomState.roomTitle] : []),
+              ].filter((name) => Boolean(name && name.trim()));
+            };
+
+            if (!effectiveAavid) {
+              if (!this.rooms.get(cleanRoomId)?.anchorNickname) {
+                await liveBaseInfoPromise;
+              }
+              const hadAnchorBeforeDiscover = Boolean(this.getCachedAnchorId(cleanRoomId));
+              const discovered = await this.discoverQianchuanAavid(
+                cleanRoomId,
+                collectPreferredNames(),
+                fetcher,
+                timeoutMs,
+                Boolean(options?.forceDiscoverAavid),
+              );
+              if (discovered) {
+                effectiveAavid = discovered;
+                if (!hadAnchorBeforeDiscover && this.getCachedAnchorId(cleanRoomId)) {
+                  anySucceeded = true;
+                  anyQianchuanSucceeded = true;
+                }
+              }
+            }
+
+            if (!effectiveAavid) {
+              return;
+            }
+
             let anchorId = this.getCachedAnchorId(cleanRoomId);
             if (!anchorId) {
               const initUrl = `https://qianchuan.jinritemai.com/ad/api/data/v1/common/statQuery?reqFrom=init&aavid=${encodeURIComponent(effectiveAavid)}&gfversion=1.0.0.435`;
@@ -2603,22 +2918,48 @@ export class LiveDataAggregator {
                 if (resp.ok) {
                   const json = (await resp.json()) as unknown;
                   if (!hasApiError(json)) {
-                    this.ingestQianchuanPayload(cleanRoomId, {
-                      reqFrom: 'init',
-                      url: initUrl,
-                      aavid: effectiveAavid,
-                      roomId: cleanRoomId,
-                      data: json,
-                    });
-                    anchorId = this.getCachedAnchorId(cleanRoomId);
-                    anySucceeded = true;
-                    anyQianchuanSucceeded = true;
+                    const parsedInit = this.parseQianchuanStatQuery('init', json);
+                    if (parsedInit.anchorId || parsedInit.liveStatus || parsedInit.roomTitle) {
+                      this.ingestQianchuanPayload(cleanRoomId, {
+                        reqFrom: 'init',
+                        url: initUrl,
+                        aavid: effectiveAavid,
+                        roomId: cleanRoomId,
+                        data: json,
+                      });
+                      anchorId = this.getCachedAnchorId(cleanRoomId);
+                      if (parsedInit.anchorId || parsedInit.liveStatus) {
+                        anySucceeded = true;
+                        anyQianchuanSucceeded = true;
+                      }
+                    }
                   }
                 }
               } catch {
                 // Do not fail downstream Qianchuan queries if init fails
               } finally {
                 initTimeout.cleanup();
+              }
+            }
+
+            if (!anchorId && !explicitAavid) {
+              if (!this.rooms.get(cleanRoomId)?.anchorNickname) {
+                await liveBaseInfoPromise;
+              }
+              const rediscovered = await this.discoverQianchuanAavid(
+                cleanRoomId,
+                collectPreferredNames(),
+                fetcher,
+                timeoutMs,
+                Boolean(options?.forceDiscoverAavid),
+              );
+              if (rediscovered && rediscovered !== effectiveAavid) {
+                effectiveAavid = rediscovered;
+                anchorId = this.getCachedAnchorId(cleanRoomId);
+                if (anchorId) {
+                  anySucceeded = true;
+                  anyQianchuanSucceeded = true;
+                }
               }
             }
 
@@ -2708,9 +3049,11 @@ export class LiveDataAggregator {
                 }
               }),
             );
-          })(),
-        );
-      }
+          } finally {
+            this.markQianchuanRefreshAttempted(cleanRoomId);
+          }
+        })(),
+      );
 
       await Promise.all(tasks);
 
@@ -2886,6 +3229,23 @@ export class LiveDataAggregator {
     };
   }
 
+  async ensureLiveDataDnrRules(): Promise<void> {
+    if (this.dnrRulesSynced) return;
+    if (this.dnrSyncPromise) return this.dnrSyncPromise;
+    const pending = this.syncLiveDataDnrRules()
+      .catch((err) => {
+        this.dnrRulesSynced = false;
+        throw err;
+      })
+      .finally(() => {
+        if (this.dnrSyncPromise === pending) {
+          this.dnrSyncPromise = null;
+        }
+      });
+    this.dnrSyncPromise = pending;
+    return pending;
+  }
+
   async syncLiveDataDnrRules(): Promise<void> {
     if (typeof chrome === 'undefined' || !chrome.declarativeNetRequest?.updateSessionRules) {
       return;
@@ -2954,5 +3314,6 @@ export class LiveDataAggregator {
       removeRuleIds: [LIVE_DATA_DNR_RULE_COMPASS_ID, LIVE_DATA_DNR_RULE_QIANCHUAN_ID],
       addRules: rules,
     });
+    this.dnrRulesSynced = true;
   }
 }

@@ -380,6 +380,7 @@ async function pingCompassTabForRoom(roomId: string): Promise<boolean> {
 async function refreshLiveDataTier2ForRoom(
   explicitRoomId?: string,
   explicitAavid?: string,
+  options?: { forceDiscoverAavid?: boolean },
 ): Promise<LiveAggregatedScreenData | null> {
   await liveDataAggregator.hydrateTemplates();
   const [state, roomId] = await Promise.all([
@@ -388,17 +389,30 @@ async function refreshLiveDataTier2ForRoom(
   ]);
   if (!roomId) return null;
   const activeStore = state.stores.find((s) => s.id === state.activeStoreId);
-  let aavid = String(
+  const preferredNames = [
+    activeStore?.name,
+    liveMetricsCache?.roomTitle,
+    liveProductsCache?.roomTitle,
+  ].filter((name): name is string => Boolean(name && name.trim()));
+  const configuredAavid = String(
     explicitAavid ||
       activeStore?.liveAutomationConfig?.dataPanel.qianchuanAavid ||
       state.liveAutomationConfig?.dataPanel.qianchuanAavid ||
-      liveDataAggregator.getDetectedQianchuanInfo().aavid ||
       '',
   ).trim();
-  if (!aavid) {
-    aavid = await discoverQianchuanAavidFromTabs(roomId);
+  if (!configuredAavid && !liveDataAggregator.getDetectedQianchuanInfo().aavid) {
+    await discoverQianchuanAavidFromTabs(roomId);
   }
-  const updated = await liveDataAggregator.refreshDirectTier2(roomId, aavid || undefined);
+  const updated = await liveDataAggregator.refreshDirectTier2(
+    roomId,
+    configuredAavid || undefined,
+    fetch,
+    8_000,
+    {
+      preferredNames,
+      forceDiscoverAavid: options?.forceDiscoverAavid,
+    },
+  );
   if (updated && shouldBroadcastRoomSnapshot(liveDataAggregator.getActiveRoomId(), updated.roomId)) {
     broadcastLiveAggregatedData(updated);
   }
@@ -408,6 +422,7 @@ async function refreshLiveDataTier2ForRoom(
 async function runLiveDataRefresh(
   explicitRoomId?: string,
   explicitAavid?: string,
+  options?: { forceDiscoverAavid?: boolean },
 ): Promise<LiveAggregatedScreenData | null> {
   ensureKeepaliveAlarm();
   const roomId = await resolveActiveLiveDataRoomId(explicitRoomId);
@@ -416,7 +431,7 @@ async function runLiveDataRefresh(
   lastLiveDataAutoRefreshAt = now;
   lastTier2InitialAttemptByRoom.set(roomId, now);
   void pingCompassTabForRoom(roomId);
-  return refreshLiveDataTier2ForRoom(roomId, explicitAavid);
+  return refreshLiveDataTier2ForRoom(roomId, explicitAavid, options);
 }
 
 function maybeTriggerInitialLiveDataRefresh(roomId?: string, force = false): void {
@@ -538,7 +553,7 @@ void (async () => {
     // Per-tab overrides below still protect the extension UI.
   }
   await Promise.all([syncAllTabsExtensionAvailability(), hydratePromise]);
-  await liveDataAggregator.syncLiveDataDnrRules().catch(() => undefined);
+  await liveDataAggregator.ensureLiveDataDnrRules().catch(() => undefined);
   ensureKeepaliveAlarm();
 })();
 
@@ -5312,7 +5327,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           audioRecordingController.ensureHydrated(),
         ]);
       void syncDnrRules(state);
-      void liveDataAggregator.syncLiveDataDnrRules().catch(() => undefined);
+      void liveDataAggregator.ensureLiveDataDnrRules().catch(() => undefined);
       void bootstrapPreconfiguredExtension();
       void checkExtensionUpdate(false);
       if (state.mode === 'bridge') {
@@ -6357,7 +6372,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (type === 'REFRESH_LIVE_AGGREGATED_DATA') {
       await hydrateLiveDataState();
       const req = (payload || {}) as { roomId?: string; aavid?: string };
-      const data = await runLiveDataRefresh(req.roomId, req.aavid);
+      const data = await runLiveDataRefresh(req.roomId, req.aavid, { forceDiscoverAavid: true });
       sendResponse({ ok: true, data });
       return;
     }
@@ -6393,6 +6408,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       ).trim();
       if (!aavid && target === 'qianchuan') {
         aavid = await discoverQianchuanAavidFromTabs(cleanRoomId);
+        if (!aavid) {
+          const preferredNames = [
+            activeStore?.name,
+            liveMetricsCache?.roomTitle,
+            liveProductsCache?.roomTitle,
+          ].filter((name): name is string => Boolean(name && name.trim()));
+          aavid =
+            (await liveDataAggregator.discoverQianchuanAavid(
+              cleanRoomId,
+              preferredNames,
+              fetch,
+              8_000,
+              true,
+            )) || '';
+        }
       }
       const url = buildLiveDataScreenUrl(target, cleanRoomId, aavid || undefined);
       const expectedHost =

@@ -17,6 +17,7 @@ import {
   buildLiveDataScreenUrl,
   parseQc5MinTimestamp,
   preserveLocalAutomationOnCloudConfig,
+  rankQianchuanAccountCandidates,
   resolveCloudLiveAutomationTargetStoreIds,
 } from './live-data-aggregator.js';
 import {
@@ -730,8 +731,8 @@ describe('LiveDataAggregator', () => {
     expect(r1?.liveStatus).toBe('直播中');
     expect(r2?.liveStatus).toBe('直播中');
     expect(seenSignal).toBeInstanceOf(AbortSignal);
-    // Only 1 batch of 2 requests (live_base_info + blend_trend_v3) was issued
-    expect(slowFetch).toHaveBeenCalledTimes(2);
+    // Only 1 batch of 3 requests (live_base_info + blend_trend_v3 + account/user-list auto-discovery) was issued
+    expect(slowFetch).toHaveBeenCalledTimes(3);
   });
 
   it('keeps richer Qianchuan primary channels instead of letting flat DOM-scraped Compass channels claim compass_full', () => {
@@ -2651,5 +2652,518 @@ describe('LiveDataAggregator', () => {
     } finally {
       (globalThis as { chrome?: unknown }).chrome = prevChrome;
     }
+  });
+
+  it('rankQianchuanAccountCandidates ranks exact > substring (shorter delta) > fallback and deduplicates by id', () => {
+    const ranked = rankQianchuanAccountCandidates(
+      [
+        { id: '', name: '空ID账号' },
+        { id: '   ', name: '空白ID账号' },
+        { id: '100', name: '其他店铺' },
+        { id: '200', name: '振林家具旗舰店官方直播间' },
+        { id: '300', name: '振林家具店' },
+        { id: '400', name: ' 振林家具 旗舰店 ' },
+        { id: '400', name: '重复ID应被忽略' },
+        { id: '500', name: '' },
+        { id: '600', name: '振林家具' },
+      ],
+      ['振林家具旗舰店'],
+    );
+
+    expect(ranked).toEqual([
+      { id: '400', name: '振林家具 旗舰店', matchRank: 0 },
+      { id: '600', name: '振林家具', matchRank: 1 }, // delta = |4 - 7| = 3
+      { id: '200', name: '振林家具旗舰店官方直播间', matchRank: 1 }, // delta = |12 - 7| = 5
+      { id: '100', name: '其他店铺', matchRank: 2 },
+      { id: '300', name: '振林家具店', matchRank: 2 },
+      { id: '500', name: '', matchRank: 2 },
+    ]);
+
+    // Substring match tie-breaks by length delta first, then original API order
+    const subRanked = rankQianchuanAccountCandidates(
+      [
+        { id: 'a', name: '振林家具官方旗舰店' }, // len 9, delta 5
+        { id: 'b', name: '振林家具专营' }, // len 6, delta 2
+        { id: 'c', name: '振林家具二店' }, // len 6, delta 2 (after b)
+        { id: 'd', name: '振林家具店' }, // len 5, delta 1
+      ],
+      ['振林家具'],
+    );
+    expect(subRanked.map((x) => x.id)).toEqual(['d', 'b', 'c', 'a']);
+    expect(subRanked.every((x) => x.matchRank === 1)).toBe(true);
+  });
+
+  it('auto-discovers Qianchuan aavid via live_base_info nickname + user-list + init and fetches metrics in the same refresh cycle', async () => {
+    const ANCHOR_ID = '2309439268861085';
+    const OTHER_AAVID = '1700000000000001';
+    // Even if liveControl already populated a broadcast roomTitle different from shop nickname,
+    // live_base_info nickname must still be used to rank candidates accurately.
+    aggregator.ingestLiveControl(ROOM_ID, null, [], '轻奢衣帽架专场特惠');
+
+    const callLog: string[] = [];
+    let liveBaseResolved = false;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      callLog.push(url);
+      if (url.includes('live_base_info')) {
+        await new Promise((r) => setTimeout(r, 10));
+        liveBaseResolved = true;
+        return new Response(
+          JSON.stringify({
+            st: 0,
+            data: {
+              live_status: 2,
+              nickname: '振林家具旗舰店',
+              live_start_time: '2026-12-29 10:00:00',
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('blend_trend_v3')) {
+        return new Response(
+          JSON.stringify({
+            st: 0,
+            data: {
+              intervals: [1735376400],
+              trends: { online_user_cnt: [42], new_pay_amt: [80000] },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/ad/api/v1/account/user-list')) {
+        expect(liveBaseResolved).toBe(true);
+        expect(init?.credentials).toBe('include');
+        expect(init?.cache).toBe('no-store');
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            message: 'success',
+            data: {
+              userAccountInfos: [
+                { id: OTHER_AAVID, clueRole: 100, name: '其他家具店', qcVersion: 'Prof' },
+                { id: AAVID, clueRole: 100, name: '振林家具旗舰店', qcVersion: 'Prof' },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      const parsedUrl = new URL(url);
+      const reqFrom = parsedUrl.searchParams.get('reqFrom') || '';
+      const reqAavid = parsedUrl.searchParams.get('aavid') || '';
+      if (reqFrom === 'init') {
+        // Exact-matched candidate AAVID must be probed first
+        expect(reqAavid).toBe(AAVID);
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Rows: [
+                  {
+                    Dimensions: {
+                      room_with_anchor_id: { Value: ANCHOR_ID },
+                      room_status: { Value: '2', ValueStr: '直播中' },
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (reqFrom === 'commonMetricCard') {
+        expect(reqAavid).toBe(AAVID);
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Totals: {
+                  total_live_pay_ucount_for_roi2: { Value: 19 },
+                  total_live_pay_order_gpm_realtime_for_roi2: { Value: 512.4 },
+                  stat_cost_for_overall_roi2: { Value: 2450.5 },
+                  total_prepay_and_pay_settle_realtime_overall_roi2_1h: { Value: 6.75 },
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (reqFrom === 'sourceChannel') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Rows: [
+                  {
+                    Dimensions: {
+                      combined_first_compass_entrance_code: { Value: '7', ValueStr: '千川付费' },
+                    },
+                    Metrics: {
+                      total_live_watch_cnt_for_roi2: { Value: 900 },
+                      total_live_pay_amt_for_roi2: { Value: 18000 },
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (reqFrom === 'funnelModule') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Totals: {
+                  live_show_count_for_roi2: { Value: 25000 },
+                  live_watch_count_for_roi2: { Value: 2100 },
+                  total_pay_order_count_for_roi2: { Value: 20 },
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (reqFrom === 'totalTrend') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Rows: [
+                  {
+                    Dimensions: {
+                      stat_time_5_minute: { Value: '2026-12-29 10:15:00' },
+                    },
+                    Metrics: {
+                      total_order_settle_amount_realtime_for_roi2_1h: { Value: 15000 },
+                      real_total_prepay_and_pay_settle_realtime_overall_roi2_1h: { Value: 6.75 },
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ status_code: 0, data: {} }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const snap = await aggregator.refreshDirectTier2(ROOM_ID, undefined, mockFetch);
+    expect(snap).not.toBeNull();
+    expect(snap?.lastError).toBeUndefined();
+    expect(snap?.detectedQianchuanAavid).toBe(AAVID);
+    expect(snap?.sources.qianchuanConnected).toBe(true);
+    expect(snap?.metrics.pay_users).toBe(19);
+    expect(snap?.metrics.gpm).toBe(512.4);
+    expect(snap?.metrics.qc_cost).toBe(2450.5);
+    expect(snap?.metrics.qc_roi_1h).toBe(6.75);
+    expect(snap?.channelSource).toBe('qianchuan_primary');
+    expect(snap?.qianchuanTrend).toHaveLength(1);
+    expect(callLog.filter((u) => u.includes('reqFrom=init'))).toHaveLength(1);
+    expect(callLog.filter((u) => u.includes('account/user-list'))).toHaveLength(1);
+  });
+
+  it('rediscovers Store B aavid when cached detectedQianchuanAavid belongs to Store A (multi-store switch fallback)', async () => {
+    const AAVID_A = '1711111111111111';
+    const AAVID_B = '1722222222222222';
+    const ROOM_B = '7724153917747098888';
+    const ANCHOR_B = '9988776655443322';
+
+    // Cached detectedQianchuanAavid points to Store A
+    aggregator.setDetectedQianchuanAavid(AAVID_A);
+
+    const seenStatAavids: Array<{ reqFrom: string; aavid: string }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('live_base_info')) {
+        return new Response(
+          JSON.stringify({ st: 0, data: { live_status: 2, nickname: '轻奢家居二号店' } }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('blend_trend_v3')) {
+        return new Response(JSON.stringify({ st: 0, data: { trends: [] } }), { status: 200 });
+      }
+      if (url.includes('/ad/api/v1/account/user-list')) {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              userAccountInfos: [
+                { id: AAVID_A, name: '振林家具旗舰店' },
+                { id: AAVID_B, name: '轻奢家居二号店' },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      const parsedUrl = new URL(url);
+      const reqFrom = parsedUrl.searchParams.get('reqFrom') || '';
+      const reqAavid = parsedUrl.searchParams.get('aavid') || '';
+      seenStatAavids.push({ reqFrom, aavid: reqAavid });
+      if (reqFrom === 'init') {
+        if (reqAavid === AAVID_A) {
+          // Store A does not own ROOM_B -> empty rows
+          return new Response(
+            JSON.stringify({ status_code: 0, data: { StatsData: { Rows: [] } } }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Rows: [
+                  {
+                    Dimensions: {
+                      room_with_anchor_id: { Value: ANCHOR_B },
+                      room_status: { Value: '2', ValueStr: '直播中' },
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (reqFrom === 'commonMetricCard') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Totals: {
+                  stat_cost_for_overall_roi2: { Value: 3320 },
+                  total_prepay_and_pay_settle_realtime_overall_roi2_1h: { Value: 5.4 },
+                },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ status_code: 0, data: {} }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const snap = await aggregator.refreshDirectTier2(ROOM_B, undefined, mockFetch, 8_000, {
+      preferredNames: ['轻奢家居二号店'],
+    });
+    expect(snap).not.toBeNull();
+    expect(snap?.detectedQianchuanAavid).toBe(AAVID_B);
+    expect(snap?.metrics.qc_cost).toBe(3320);
+    expect(snap?.metrics.qc_roi_1h).toBe(5.4);
+    expect(snap?.sources.qianchuanConnected).toBe(true);
+    // Downstream metric queries must run against rediscovered AAVID_B
+    const cardCall = seenStatAavids.find((c) => c.reqFrom === 'commonMetricCard');
+    expect(cardCall?.aavid).toBe(AAVID_B);
+  });
+
+  it('cools down failed user-list discovery for 60s, honors forceDiscoverAavid, keeps Compass clean, and hardens hasCompletedTier2Sync', async () => {
+    // 1. Compass-only onlineTrend ingestion before any Qianchuan refresh attempt -> hasCompletedTier2Sync MUST stay false
+    aggregator.ingestCompassPayload(ROOM_ID, {
+      kind: 'blend_trend_v3',
+      roomId: ROOM_ID,
+      data: {
+        st: 0,
+        data: {
+          intervals: [1735376400],
+          trends: { online_user_cnt: [25] },
+        },
+      },
+    });
+    expect(aggregator.hasCompletedTier2Sync(ROOM_ID)).toBe(false);
+
+    let userListCalls = 0;
+    const unauthFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('live_base_info')) {
+        return new Response(JSON.stringify({ st: 0, data: { live_status: 2 } }), { status: 200 });
+      }
+      if (url.includes('blend_trend_v3')) {
+        return new Response(
+          JSON.stringify({
+            st: 0,
+            data: {
+              intervals: [1735376400, 1735376460],
+              trends: { online_user_cnt: [25, 38] },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/ad/api/v1/account/user-list')) {
+        userListCalls += 1;
+        return new Response(JSON.stringify({ status_code: 40001, message: 'not logged in' }), {
+          status: 200,
+        });
+      }
+      return new Response('unexpected', { status: 500 });
+    }) as unknown as typeof fetch;
+
+    // First refresh attempts user-list (fails unauth), Compass onlineTrend succeeds cleanly with no noisy lastError
+    const first = await aggregator.refreshDirectTier2(ROOM_ID, undefined, unauthFetch);
+    expect(first).not.toBeNull();
+    expect(first?.onlineTrend).toHaveLength(2);
+    expect(first?.lastError).toBeUndefined();
+    expect(userListCalls).toBe(1);
+    // Now that Qianchuan was attempted and Compass onlineTrend is populated, Tier-2 sync is considered completed
+    expect(aggregator.hasCompletedTier2Sync(ROOM_ID)).toBe(true);
+
+    // Second refresh within 60s must NOT spam user-list
+    const second = await aggregator.refreshDirectTier2(ROOM_ID, undefined, unauthFetch);
+    expect(second?.lastError).toBeUndefined();
+    expect(userListCalls).toBe(1);
+
+    // Explicit forceDiscoverAavid: true bypasses the 60s cooldown
+    const forced = await aggregator.refreshDirectTier2(ROOM_ID, undefined, unauthFetch, 8_000, {
+      forceDiscoverAavid: true,
+    });
+    expect(forced?.lastError).toBeUndefined();
+    expect(userListCalls).toBe(2);
+  });
+
+  it('ensureLiveDataDnrRules runs before first fetch in refreshDirectTier2, deduplicates concurrent calls, and retries after errors', async () => {
+    const events: string[] = [];
+    let shouldFail = true;
+    const updateSessionRules = vi.fn(async () => {
+      events.push('dnr:start');
+      await new Promise((r) => setTimeout(r, 15));
+      if (shouldFail) {
+        events.push('dnr:fail');
+        throw new Error('DNR temporarily unavailable');
+      }
+      events.push('dnr:ok');
+    });
+
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      tabs: { TAB_ID_NONE: -1 },
+      declarativeNetRequest: {
+        RuleActionType: { MODIFY_HEADERS: 'modifyHeaders' },
+        HeaderOperation: { SET: 'set', REMOVE: 'remove' },
+        ResourceType: { XMLHTTPREQUEST: 'xmlhttprequest', OTHER: 'other' },
+        updateSessionRules,
+      },
+    };
+
+    try {
+      const agg = new LiveDataAggregator();
+      // 1. Concurrent calls while failing: deduplicated to 1 call, both reject, state stays unsynced
+      const [r1, r2] = await Promise.allSettled([
+        agg.ensureLiveDataDnrRules(),
+        agg.ensureLiveDataDnrRules(),
+      ]);
+      expect(r1.status).toBe('rejected');
+      expect(r2.status).toBe('rejected');
+      expect(updateSessionRules).toHaveBeenCalledTimes(1);
+
+      // 2. Subsequent refreshDirectTier2 retries DNR and awaits completion BEFORE first fetch
+      shouldFail = false;
+      events.length = 0;
+      const orderedFetch = vi.fn(async (input: RequestInfo | URL) => {
+        events.push(`fetch:${String(input)}`);
+        if (String(input).includes('live_base_info')) {
+          return new Response(JSON.stringify({ st: 0, data: { live_status: 2 } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ st: 0, data: {} }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      await agg.refreshDirectTier2(ROOM_ID, undefined, orderedFetch);
+      expect(updateSessionRules).toHaveBeenCalledTimes(2);
+      expect(events[0]).toBe('dnr:start');
+      expect(events[1]).toBe('dnr:ok');
+      expect(events[2]).toMatch(/^fetch:/);
+
+      // 3. Once synced, subsequent ensureLiveDataDnrRules() calls are no-ops
+      await Promise.all([agg.ensureLiveDataDnrRules(), agg.ensureLiveDataDnrRules()]);
+      expect(updateSessionRules).toHaveBeenCalledTimes(2);
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
+  });
+
+  it('discoverQianchuanAavid deduplicates concurrent calls, handles fallback rules when init returns no rows, and enforces room cooldown', async () => {
+    // 1. Concurrent calls deduplicate and fallback to single account when init has no rows yet
+    let resolveList!: () => void;
+    const gate = new Promise<void>((r) => {
+      resolveList = r;
+    });
+    let listCalls = 0;
+    const singleAccountFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/account/user-list')) {
+        listCalls += 1;
+        await gate;
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: { userAccountInfos: [{ id: 1737597317264398, name: '唯一账号' }] },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ status_code: 0, data: { StatsData: { Rows: [] } } }), {
+        status: 200,
+      });
+    }) as unknown as typeof fetch;
+
+    const p1 = aggregator.discoverQianchuanAavid(ROOM_ID, [], singleAccountFetch);
+    const p2 = aggregator.discoverQianchuanAavid(ROOM_ID, [], singleAccountFetch);
+    expect(p1).toBe(p2);
+    resolveList();
+    expect(await p1).toBe('1737597317264398');
+    expect(listCalls).toBe(1);
+    expect(aggregator.getDetectedQianchuanInfo().aavid).toBe('1737597317264398');
+
+    // 2. Multiple unmatched accounts with empty init rows -> returns undefined & sets room cooldown; force bypasses cooldown
+    const agg2 = new LiveDataAggregator();
+    let multiListCalls = 0;
+    const multiUnmatchedFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/account/user-list')) {
+        multiListCalls += 1;
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              userAccountInfos: [
+                { id: '1001', name: '店铺甲' },
+                { id: '1002', name: '店铺乙' },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ status_code: 0, data: { StatsData: { Rows: [] } } }), {
+        status: 200,
+      });
+    }) as unknown as typeof fetch;
+
+    expect(await agg2.discoverQianchuanAavid(ROOM_ID, ['完全不匹配'], multiUnmatchedFetch)).toBeUndefined();
+    expect(multiListCalls).toBe(1);
+    // Within cooldown -> skipped
+    expect(await agg2.discoverQianchuanAavid(ROOM_ID, ['完全不匹配'], multiUnmatchedFetch)).toBeUndefined();
+    expect(multiListCalls).toBe(1);
+    // force=true with matching preferredName -> bypasses cooldown and falls back to matchRank <= 1 candidate
+    expect(
+      await agg2.discoverQianchuanAavid(ROOM_ID, ['店铺乙'], multiUnmatchedFetch, 8_000, true),
+    ).toBe('1002');
+    expect(multiListCalls).toBe(2);
   });
 });
