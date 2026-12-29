@@ -62,6 +62,7 @@ export interface ExplainCarouselControllerDeps {
   ) => Promise<ExplainCarouselSellingPointResult>;
   sendPromptBoard?: (text: string) => Promise<{ ok: boolean; message: string }>;
   detectCaptcha?: () => string | null;
+  detectLiveDomExplaining?: () => { linkIndex: number; title?: string } | null;
   onSnapshot?: (snapshot: ExplainCarouselRuntimeSnapshot) => void;
   onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
   onError?: (message: string, reason?: string) => void;
@@ -192,6 +193,7 @@ export class ExplainCarouselController {
   >;
   private readonly sendPromptBoard: NonNullable<ExplainCarouselControllerDeps['sendPromptBoard']>;
   private readonly detectCaptcha: NonNullable<ExplainCarouselControllerDeps['detectCaptcha']>;
+  private readonly detectLiveDomExplaining?: ExplainCarouselControllerDeps['detectLiveDomExplaining'];
   private readonly onSnapshot?: ExplainCarouselControllerDeps['onSnapshot'];
   private readonly onLog?: ExplainCarouselControllerDeps['onLog'];
   private readonly onError?: ExplainCarouselControllerDeps['onError'];
@@ -228,6 +230,7 @@ export class ExplainCarouselController {
       ((text, options) => publishLiveControlComment(text, options));
     this.sendPromptBoard = deps.sendPromptBoard ?? ((text) => sendLiveControlAnchorPromptBoard(text));
     this.detectCaptcha = deps.detectCaptcha ?? (() => detectLiveControlCaptcha());
+    this.detectLiveDomExplaining = deps.detectLiveDomExplaining;
     this.onSnapshot = deps.onSnapshot;
     this.onLog = deps.onLog;
     this.onError = deps.onError;
@@ -319,6 +322,13 @@ export class ExplainCarouselController {
     return this.liveProducts[0] || null;
   }
 
+  private hasExplicitSingleLock(): boolean {
+    return Boolean(
+      this.explicitSingleProductId ||
+        (this.explicitSingleLinkIndex && this.explicitSingleLinkIndex > 0),
+    );
+  }
+
   private lockSingleProduct(product: LiveConsoleProductItem | null): void {
     this.lockedLinkIndex = product ? product.linkIndex : null;
     this.lockedProductId = product?.productId;
@@ -326,6 +336,70 @@ export class ExplainCarouselController {
     this.currentLinkIndex = product ? product.linkIndex : null;
     this.currentProductId = product?.productId;
     this.currentTitle = product?.title;
+  }
+
+  private adoptExternalManualSwitch(
+    nextTarget: LiveConsoleProductItem,
+    resetPeriodicHold: boolean,
+  ): void {
+    this.lockSingleProduct(nextTarget);
+    this.log('info', `检测到手动切换至 ${nextTarget.linkIndex}号，已更新单品锁定目标`);
+    if (
+      resetPeriodicHold &&
+      this.running &&
+      this.config.singleMode === 'periodic' &&
+      this.status !== 'error_paused' &&
+      !isOfflineStatus(this.liveStatus) &&
+      !this.isYieldedActive()
+    ) {
+      this.epoch += 1;
+      this.clearPhaseTimer();
+      this.runSideEffectsIfAllowed(nextTarget, this.epoch);
+      this.schedulePhase(this.config.durationSec * 1000, 'running', 'holding', () => {
+        void this.runCancelStep(nextTarget, false);
+      });
+    }
+  }
+
+  private resolveExternalDomSwitchTarget(): LiveConsoleProductItem | null {
+    if (
+      this.config.multiEnabled ||
+      this.hasExplicitSingleLock() ||
+      isOfflineStatus(this.liveStatus) ||
+      this.isYieldedActive() ||
+      this.resumeGraceTimerHandle !== null ||
+      this.awaitingPostYieldStart ||
+      this.selfCancelling ||
+      this.inFlightStartTargetLinkIndex !== null
+    ) {
+      return null;
+    }
+    const domExp = this.detectLiveDomExplaining?.();
+    if (
+      !domExp ||
+      !(domExp.linkIndex > 0) ||
+      this.lockedLinkIndex === null ||
+      domExp.linkIndex === this.lockedLinkIndex
+    ) {
+      return null;
+    }
+    const found = this.liveProducts.find((p) => p.linkIndex === domExp.linkIndex);
+    if (found) {
+      return { ...found, isExplaining: true };
+    }
+    return {
+      linkIndex: domExp.linkIndex,
+      linkNo: `${domExp.linkIndex}号链接`,
+      productId: `dom_${domExp.linkIndex}`,
+      title: domExp.title || `${domExp.linkIndex}号商品`,
+      thumbnailUrl: '',
+      minPriceYuan: 0,
+      priceText: '到手价',
+      payOrderGmvYuan: 0,
+      payOrderNum: 0,
+      isExplaining: true,
+      updatedAt: this.now(),
+    };
   }
 
   private clearYieldFields(): void {
@@ -610,6 +684,23 @@ export class ExplainCarouselController {
     }
     this.lockSingleProduct(single);
 
+    const domSwitch = this.resolveExternalDomSwitchTarget();
+    if (domSwitch) {
+      if (this.config.singleMode === 'periodic') {
+        this.adoptExternalManualSwitch(domSwitch, true);
+        return;
+      }
+      this.adoptExternalManualSwitch(domSwitch, false);
+      this.runSideEffectsIfAllowed(domSwitch, this.epoch);
+      this.schedulePhase(
+        EXPLAIN_CAROUSEL_CONTINUOUS_PATROL_MS,
+        'running',
+        'holding',
+        () => this.runContinuousPatrol(),
+      );
+      return;
+    }
+
     if (this.config.singleMode === 'continuous') {
       if (single.isExplaining && this.status !== 'waiting') {
         this.awaitingPostYieldStart = false;
@@ -653,6 +744,18 @@ export class ExplainCarouselController {
       return;
     }
     this.lockSingleProduct(target);
+    const domSwitch = this.resolveExternalDomSwitchTarget();
+    if (domSwitch) {
+      this.adoptExternalManualSwitch(domSwitch, false);
+      this.runSideEffectsIfAllowed(domSwitch, this.epoch);
+      this.schedulePhase(
+        EXPLAIN_CAROUSEL_CONTINUOUS_PATROL_MS,
+        'running',
+        'holding',
+        () => this.runContinuousPatrol(),
+      );
+      return;
+    }
     if (target.isExplaining) {
       this.schedulePhase(
         EXPLAIN_CAROUSEL_CONTINUOUS_PATROL_MS,
@@ -775,6 +878,14 @@ export class ExplainCarouselController {
     }
     this.pendingResume = false;
     if (isOfflineStatus(this.liveStatus) || this.isYieldedActive()) return;
+
+    if (!isMulti) {
+      const domSwitch = this.resolveExternalDomSwitchTarget();
+      if (domSwitch) {
+        this.adoptExternalManualSwitch(domSwitch, true);
+        return;
+      }
+    }
 
     const captchaReason = this.detectCaptcha();
     if (captchaReason) {
@@ -1065,10 +1176,7 @@ export class ExplainCarouselController {
         : [];
     }
 
-    const hasExplicitSingleLock = Boolean(
-      this.explicitSingleProductId ||
-        (this.explicitSingleLinkIndex && this.explicitSingleLinkIndex > 0),
-    );
+    const hasExplicitSingleLock = this.hasExplicitSingleLock();
 
     if (!this.config.multiEnabled && hasExplicitSingleLock && this.lockedLinkIndex === null) {
       const resolved = this.resolveSingleTarget();
@@ -1076,6 +1184,8 @@ export class ExplainCarouselController {
         this.lockSingleProduct(resolved);
       }
     }
+
+    const newExplaining = this.liveProducts.find((p) => p.isExplaining) || null;
 
     if (
       this.running &&
@@ -1088,18 +1198,31 @@ export class ExplainCarouselController {
       !this.selfCancelling &&
       this.inFlightStartTargetLinkIndex === null
     ) {
-      const newExplaining = this.liveProducts.find((p) => p.isExplaining) || null;
       if (
         newExplaining &&
         newExplaining.linkIndex > 0 &&
         this.lockedLinkIndex !== null &&
         newExplaining.linkIndex !== this.lockedLinkIndex
       ) {
+        this.adoptExternalManualSwitch(newExplaining, true);
+        if (this.config.singleMode === 'periodic' && this.status !== 'error_paused') {
+          return;
+        }
+      } else if (
+        newExplaining &&
+        newExplaining.linkIndex > 0 &&
+        newExplaining.linkIndex === this.lockedLinkIndex &&
+        this.lockedProductId?.startsWith('dom_')
+      ) {
         this.lockSingleProduct(newExplaining);
-        this.log(
-          'info',
-          `检测到手动切换至 ${newExplaining.linkIndex}号，已更新单品锁定目标`,
-        );
+      }
+    } else if (!this.running && !this.config.multiEnabled && !hasExplicitSingleLock) {
+      if (
+        newExplaining &&
+        newExplaining.linkIndex > 0 &&
+        newExplaining.linkIndex !== this.currentLinkIndex
+      ) {
+        this.lockSingleProduct(newExplaining);
       }
     }
 

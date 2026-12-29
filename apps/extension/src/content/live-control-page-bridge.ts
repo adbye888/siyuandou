@@ -1365,8 +1365,15 @@ export function isLuckyBagSnapshotTruncatedAtCap(
             if (!fullList && props.data && typeof props.data === 'object') {
               const d = props.data;
               if (typeof d.curRoomId === 'string' && d.curRoomId) curRoomId = d.curRoomId;
-              if (typeof d.livingPromotionId === 'string' && d.livingPromotionId) {
-                livingPromotionId = d.livingPromotionId;
+              if (
+                (typeof d.livingPromotionId === 'string' &&
+                  d.livingPromotionId.trim() &&
+                  d.livingPromotionId.trim() !== '0') ||
+                (typeof d.livingPromotionId === 'number' &&
+                  Number.isFinite(d.livingPromotionId) &&
+                  d.livingPromotionId > 0)
+              ) {
+                livingPromotionId = String(d.livingPromotionId).trim();
               }
               if (d.userInfo && typeof d.userInfo === 'object') {
                 if (d.userInfo.doudian_shop_id) {

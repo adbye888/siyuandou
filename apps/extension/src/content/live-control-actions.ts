@@ -8,7 +8,7 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function getRowLinkIndex(row: HTMLElement): number {
+export function getRowLinkIndex(row: HTMLElement): number {
   const idxInput = row.querySelector<HTMLInputElement>('[class*="indexWrapper-"] input');
   const raw =
     idxInput?.value || row.querySelector('[class*="indexWrapper-"]')?.textContent || '';
@@ -134,7 +134,7 @@ function flashRowOutline(row: HTMLElement, color = '#22c55e'): void {
   }, 1800);
 }
 
-function getRowExplainState(row: HTMLElement): {
+export function getRowExplainState(row: HTMLElement): {
   isExplaining: boolean;
   startBtn: HTMLButtonElement | null;
   cancelBtn: HTMLButtonElement | null;
@@ -146,6 +146,26 @@ function getRowExplainState(row: HTMLElement): {
     btns.find((b) => (b.textContent || '').replace(/\s+/g, '').trim() === '讲解') || null;
   const isExplaining = Boolean(cancelBtn) || (row.textContent || '').includes('讲解中');
   return { isExplaining, startBtn, cancelBtn };
+}
+
+export interface LiveDomExplainingInfo {
+  linkIndex: number;
+  title?: string;
+}
+
+export function detectCurrentDomExplainingLink(): LiveDomExplainingInfo | null {
+  if (typeof document === 'undefined') return null;
+  const rows = document.querySelectorAll<HTMLElement>('.rpa_lc__live-goods__goods-item');
+  for (const row of rows) {
+    if (getRowExplainState(row).isExplaining) {
+      const linkIndex = getRowLinkIndex(row);
+      if (linkIndex > 0) {
+        const title = (row.querySelector('[class*="title-"]')?.textContent || '').trim() || undefined;
+        return { linkIndex, title };
+      }
+    }
+  }
+  return null;
 }
 
 function isButtonDisabled(el: HTMLElement): boolean {

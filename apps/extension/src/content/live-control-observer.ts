@@ -17,6 +17,11 @@ import {
   type LiveMetricsGranularity,
 } from '@douyin-assistant/shared';
 import { isAnchorBadgeLabel } from './douyin-observer.js';
+import {
+  detectCurrentDomExplainingLink,
+  getRowExplainState,
+  getRowLinkIndex,
+} from './live-control-actions.js';
 
 export interface LiveControlRoomMeta {
   roomId: string;
@@ -254,6 +259,53 @@ export function normalizeLiveControlProductFromRaw(
   };
 }
 
+export function reconcileExplainingFlags(
+  products: LiveConsoleProductItem[],
+  livingPromotionId?: string,
+  domRowStates?: ReadonlyMap<number, boolean>,
+): LiveConsoleProductItem[] {
+  const result = products.map((p) => ({ ...p }));
+  const cleanLivingId = String(livingPromotionId || '').trim();
+  if (cleanLivingId && cleanLivingId !== '0') {
+    const hasMatch = result.some(
+      (p) =>
+        (Boolean(p.promotionId) && p.promotionId === cleanLivingId) ||
+        (Boolean(p.productId) && p.productId === cleanLivingId),
+    );
+    if (hasMatch) {
+      for (const p of result) {
+        p.isExplaining = Boolean(
+          (p.promotionId && p.promotionId === cleanLivingId) ||
+            (p.productId && p.productId === cleanLivingId),
+        );
+      }
+    }
+  }
+
+  if (domRowStates && domRowStates.size > 0) {
+    let domExplainingIdx = 0;
+    for (const [linkIndex, isExp] of domRowStates.entries()) {
+      if (isExp && linkIndex > 0) {
+        domExplainingIdx = linkIndex;
+        break;
+      }
+    }
+    if (domExplainingIdx > 0) {
+      for (const p of result) {
+        p.isExplaining = p.linkIndex === domExplainingIdx;
+      }
+    } else {
+      for (const p of result) {
+        if (domRowStates.has(p.linkIndex) && domRowStates.get(p.linkIndex) === false) {
+          p.isExplaining = false;
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
 export function parseLiveControlProductFromDomText(input: {
   indexText: string;
   title: string;
@@ -387,7 +439,10 @@ export class LiveControlObserver {
   private captureTimer: number | null = null;
   private initialCaptureTimer: number | null = null;
   private captureInFlight = false;
+  private productsCaptureSeq = 0;
   private granularityClickHandler: ((ev: Event) => void) | null = null;
+  private explainClickHandler: ((ev: Event) => void) | null = null;
+  private explainClickTimers: number[] = [];
   private seenElements = new WeakSet<Element>();
   private recentDedup = new Map<string, number>();
   private commentElements = new Map<
@@ -415,6 +470,7 @@ export class LiveControlObserver {
   start(): void {
     this.lastUrl = location.href;
     this.attachGranularityClickTracker();
+    this.attachExplainClickTracker();
     this.attachIfReady(true);
     this.notifyRoomIfChanged();
 
@@ -427,6 +483,7 @@ export class LiveControlObserver {
         this.attachIfReady(true);
       }
       this.notifyRoomIfChanged();
+      this.checkDomExplainingDrift();
       this.pruneDedup();
     }, 1500);
 
@@ -451,6 +508,11 @@ export class LiveControlObserver {
       document.removeEventListener('click', this.granularityClickHandler, true);
       this.granularityClickHandler = null;
     }
+    if (this.explainClickHandler) {
+      document.removeEventListener('click', this.explainClickHandler, true);
+      this.explainClickHandler = null;
+    }
+    this.clearExplainClickTimers();
     if (this.initialCaptureTimer !== null) {
       window.clearTimeout(this.initialCaptureTimer);
       this.initialCaptureTimer = null;
@@ -708,6 +770,74 @@ export class LiveControlObserver {
     document.addEventListener('click', this.granularityClickHandler, true);
   }
 
+  private clearExplainClickTimers(): void {
+    for (const id of this.explainClickTimers) {
+      window.clearTimeout(id);
+    }
+    this.explainClickTimers = [];
+  }
+
+  private scheduleFastExplainCapture(): void {
+    this.clearExplainClickTimers();
+    for (const delayMs of [450, 1200]) {
+      const id = window.setTimeout(() => {
+        this.explainClickTimers = this.explainClickTimers.filter((t) => t !== id);
+        void this.captureProductsAndCheckOrders();
+      }, delayMs);
+      this.explainClickTimers.push(id);
+    }
+  }
+
+  private attachExplainClickTracker(): void {
+    if (this.explainClickHandler) {
+      document.removeEventListener('click', this.explainClickHandler, true);
+    }
+    this.explainClickHandler = (ev: Event) => {
+      if (!ev.isTrusted) return;
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (!target) return;
+      const row = target.closest('.rpa_lc__live-goods__goods-item');
+      if (!row) return;
+      const btnOrTarget = target.closest('button, [role="button"]') || target;
+      if (btnOrTarget === row) return;
+      const label = (btnOrTarget.textContent || '').replace(/\s+/g, '').trim();
+      if (!label || label.length > 12 || !label.includes('讲解')) return;
+      this.scheduleFastExplainCapture();
+    };
+    document.addEventListener('click', this.explainClickHandler, true);
+  }
+
+  private readMountedDomExplainingStates(): Map<number, boolean> {
+    const map = new Map<number, boolean>();
+    if (typeof document === 'undefined') return map;
+    const rows = document.querySelectorAll<HTMLElement>('.rpa_lc__live-goods__goods-item');
+    for (const row of rows) {
+      const linkIndex = getRowLinkIndex(row);
+      if (linkIndex > 0) {
+        map.set(linkIndex, getRowExplainState(row).isExplaining);
+      }
+    }
+    return map;
+  }
+
+  private checkDomExplainingDrift(): void {
+    if (this.latestProducts.length === 0) return;
+    const domExplaining = detectCurrentDomExplainingLink();
+    const cachedExplainingIdx = this.latestProducts.find((p) => p.isExplaining)?.linkIndex ?? 0;
+
+    if (domExplaining && domExplaining.linkIndex !== cachedExplainingIdx) {
+      void this.captureProductsAndCheckOrders();
+      return;
+    }
+
+    if (!domExplaining && cachedExplainingIdx > 0) {
+      const domRowStates = this.readMountedDomExplainingStates();
+      if (domRowStates.get(cachedExplainingIdx) === false) {
+        void this.captureProductsAndCheckOrders();
+      }
+    }
+  }
+
   private async ensureCumulativeSelected(): Promise<boolean> {
     if (Date.now() < this.userPausedCumulativeUntil) {
       return false;
@@ -921,8 +1051,10 @@ export class LiveControlObserver {
   }
 
   private async captureProductsAndCheckOrders(): Promise<boolean> {
+    const seq = ++this.productsCaptureSeq;
     const now = Date.now();
     const bridgeRes = await this.requestMainWorldProductsSnapshot();
+    if (seq !== this.productsCaptureSeq) return false;
     if (bridgeRes.curRoomId && bridgeRes.curRoomId !== this.bridgeCurRoomId) {
       this.bridgeCurRoomId = bridgeRes.curRoomId;
     }
@@ -945,6 +1077,9 @@ export class LiveControlObserver {
     }
 
     if (products.length === 0) return false;
+
+    const domRowStates = this.readMountedDomExplainingStates();
+    products = reconcileExplainingFlags(products, bridgeRes.livingPromotionId, domRowStates);
 
     products.sort((a, b) => a.linkIndex - b.linkIndex);
     const sig = products

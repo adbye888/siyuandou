@@ -45,7 +45,10 @@ import { DouyinEcomObserver } from './douyin-ecom-observer.js';
 import { DouyinChatObserver } from './douyin-observer.js';
 import { ExplainArbitrator } from './explain-arbitrator.js';
 import { ExplainCarouselController } from './explain-carousel-controller.js';
-import { clickLiveControlExplainButton } from './live-control-actions.js';
+import {
+  clickLiveControlExplainButton,
+  detectCurrentDomExplainingLink,
+} from './live-control-actions.js';
 import {
   fillLiveControlChatInput,
   installLiveControlHumanInputTracker,
@@ -245,6 +248,7 @@ function createExplainCarouselInstance(
     initialCursor: runtime.sessionOverrides.carouselCursor,
     initialLiveStatus: latestLiveControlStatus,
     arbitrator: explainArbitrator ?? undefined,
+    detectLiveDomExplaining: () => detectCurrentDomExplainingLink(),
     onSnapshot: (snap) => {
       const nextCursor = Math.max(0, Math.floor(Number(snap.cursorIndex) || 0));
       if (

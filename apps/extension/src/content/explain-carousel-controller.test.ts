@@ -14,7 +14,10 @@ import {
   type ExplainActionResult,
 } from './explain-carousel-controller.js';
 import * as liveControlActions from './live-control-actions.js';
-import { normalizeLiveControlProductFromRaw } from './live-control-observer.js';
+import {
+  normalizeLiveControlProductFromRaw,
+  reconcileExplainingFlags,
+} from './live-control-observer.js';
 
 function makeLiveProduct(
   linkIndex: number,
@@ -100,6 +103,69 @@ describe('live-control-observer elastic_title and has_prompt mapping', () => {
     );
     expect(noPrompt?.sellingPointNote).toBeUndefined();
     expect(noPrompt?.hasPrompt).toBe(false);
+  });
+
+  it('reconcileExplainingFlags resolves stale in_prompt via livingPromotionId and mounted DOM states while preserving unmounted rows', () => {
+    // 1. livingPromotionId clears stale in_prompt on Link 1 when Link 2 is the active livingPromotionId
+    const staleInPrompt = [
+      makeLiveProduct(1, { promotionId: 'promo_1', isExplaining: true }),
+      makeLiveProduct(2, { promotionId: 'promo_2', isExplaining: true }),
+      makeLiveProduct(3, { promotionId: 'promo_3', isExplaining: false }),
+    ];
+    const byLivingId = reconcileExplainingFlags(staleInPrompt, 'promo_2');
+    expect(byLivingId.map((p) => [p.linkIndex, p.isExplaining])).toEqual([
+      [1, false],
+      [2, true],
+      [3, false],
+    ]);
+    // Pure: original array is not mutated
+    expect(staleInPrompt[0].isExplaining).toBe(true);
+
+    // Also matches by productId when promotionId differs
+    const byProductId = reconcileExplainingFlags(staleInPrompt, 'pid_3');
+    expect(byProductId.map((p) => [p.linkIndex, p.isExplaining])).toEqual([
+      [1, false],
+      [2, false],
+      [3, true],
+    ]);
+
+    // 2. Mounted DOM showing Link 2 explaining overrides stale React livingPromotionId & isExplaining on Link 1
+    const domOverride = reconcileExplainingFlags(
+      [
+        makeLiveProduct(1, { promotionId: 'promo_1', isExplaining: true }),
+        makeLiveProduct(2, { promotionId: 'promo_2', isExplaining: false }),
+        makeLiveProduct(10, { promotionId: 'promo_10', isExplaining: true }),
+      ],
+      'promo_1',
+      new Map([
+        [1, false],
+        [2, true],
+      ]),
+    );
+    expect(domOverride.map((p) => [p.linkIndex, p.isExplaining])).toEqual([
+      [1, false],
+      [2, true],
+      [10, false],
+    ]);
+
+    // 3. No mounted DOM row explaining: clears stale explaining on mounted rows, leaves unmounted rows untouched
+    const clearedMountedOnly = reconcileExplainingFlags(
+      [
+        makeLiveProduct(1, { promotionId: 'promo_1', isExplaining: true }),
+        makeLiveProduct(2, { promotionId: 'promo_2', isExplaining: false }),
+        makeLiveProduct(10, { promotionId: 'promo_10', isExplaining: true }),
+      ],
+      undefined,
+      new Map([
+        [1, false],
+        [2, false],
+      ]),
+    );
+    expect(clearedMountedOnly.map((p) => [p.linkIndex, p.isExplaining])).toEqual([
+      [1, false],
+      [2, false],
+      [10, true],
+    ]);
   });
 });
 
@@ -292,6 +358,17 @@ describe('live-control-actions cancel explain & anchor prompt board', () => {
     const resOk = await pOk;
     expect(resOk).toMatchObject({ ok: true, verified: true });
     expect(row1CancelBtn.click).toHaveBeenCalledTimes(1);
+    expect(liveControlActions.detectCurrentDomExplainingLink()).toBeNull();
+
+    // Switch row2 to explaining and verify detectCurrentDomExplainingLink returns link 2
+    const row2Title = makeEl('div', { className: 'title-2', textContent: '实木玄关鞋架' });
+    row2.children.push(row2Title);
+    row2Title.parentElement = row2;
+    row1StartBtn.textContent = '取消讲解';
+    expect(liveControlActions.detectCurrentDomExplainingLink()).toEqual({
+      linkIndex: 2,
+      title: '实木玄关鞋架',
+    });
   });
 
   it('writes to anchor prompt board textarea (never comment box) and clicks .sendButton-dbb74e', async () => {
@@ -1956,5 +2033,408 @@ describe('ExplainCarouselController & ExplainArbitrator', () => {
     arbitrator.destroy();
     frameSpy.mockRestore();
     collageSpy.mockRestore();
+  });
+
+  it('16. periodic follow mode resets hold timer to full durationSec on manual switch (holding & waiting) and never clicks Link 1 again', async () => {
+    const events: string[] = [];
+    const startExplain = vi.fn(async (linkIndex: number): Promise<ExplainActionResult> => {
+      events.push(`${Date.now()}:start:${linkIndex}`);
+      return { ok: true, verified: true, message: `start ${linkIndex}` };
+    });
+    const cancelExplain = vi.fn(async (linkIndex?: number): Promise<ExplainActionResult> => {
+      events.push(`${Date.now()}:cancel:${linkIndex}`);
+      return { ok: true, verified: true, message: `cancel ${linkIndex}` };
+    });
+
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'periodic',
+        durationSec: 9,
+        intervalSec: 10,
+      }),
+      initialLiveStatus: '直播中',
+      startExplain,
+      cancelExplain,
+      detectCaptcha: () => null,
+    });
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: true }),
+      makeLiveProduct(2, { isExplaining: false }),
+      makeLiveProduct(3, { isExplaining: false }),
+    ]);
+
+    ctrl.setRunning(true);
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:1']);
+
+    // Part A: Mid-hold at +4s, user manually clicks Link 2 -> resets full 9s hold (to t=1013000)
+    await vi.advanceTimersByTimeAsync(4_000);
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: false }),
+      makeLiveProduct(2, { isExplaining: true }),
+      makeLiveProduct(3, { isExplaining: false }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(2);
+    expect(ctrl.getSnapshot().phase).toBe('holding');
+
+    // Old Link 1 cancel at t=1009000 must NOT fire
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:1']);
+
+    // Link 2 cancels at t=1013000, waits 10s, then starts Link 2 at t=1023000 (never Link 1!)
+    await vi.advanceTimersByTimeAsync(4_000);
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:1', '1013000:cancel:2']);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:1', '1013000:cancel:2', '1023000:start:2']);
+
+    // Part B: Link 2 cancels at t=1032000 and enters 10s waiting; at t=1035000 user manually clicks Link 3
+    await vi.advanceTimersByTimeAsync(9_000);
+    await flushMicrotasks();
+    expect(events).toEqual([
+      '1000000:start:1',
+      '1013000:cancel:2',
+      '1023000:start:2',
+      '1032000:cancel:2',
+    ]);
+    expect(ctrl.getSnapshot().phase).toBe('waiting');
+
+    await vi.advanceTimersByTimeAsync(3_000); // t=1035000
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: false }),
+      makeLiveProduct(2, { isExplaining: false }),
+      makeLiveProduct(3, { isExplaining: true }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(3);
+    expect(ctrl.getSnapshot().phase).toBe('holding');
+
+    // Old Link 2 wait timer at t=1042000 must NOT fire
+    await vi.advanceTimersByTimeAsync(7_000);
+    await flushMicrotasks();
+    expect(events).toEqual([
+      '1000000:start:1',
+      '1013000:cancel:2',
+      '1023000:start:2',
+      '1032000:cancel:2',
+    ]);
+
+    // Link 3 cancels at t=1035000+9000=1044000, then starts Link 3 at t=1054000
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushMicrotasks();
+    expect(events).toEqual([
+      '1000000:start:1',
+      '1013000:cancel:2',
+      '1023000:start:2',
+      '1032000:cancel:2',
+      '1044000:cancel:3',
+    ]);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(events).toEqual([
+      '1000000:start:1',
+      '1013000:cancel:2',
+      '1023000:start:2',
+      '1032000:cancel:2',
+      '1044000:cancel:3',
+      '1054000:start:3',
+    ]);
+    ctrl.destroy();
+  });
+
+  it('17. race-window protection via detectLiveDomExplaining adopts Link 2 before start/cancel clicks even when setProducts has not fired yet', async () => {
+    // Scenario A: waiting timer expires while DOM already switched to Link 2
+    const waitEvents: string[] = [];
+    let domExplaining: { linkIndex: number; title?: string } | null = {
+      linkIndex: 1,
+      title: '商品1号标题',
+    };
+    const waitCtrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'periodic',
+        durationSec: 9,
+        intervalSec: 10,
+      }),
+      initialLiveStatus: '直播中',
+      startExplain: async (linkIndex) => {
+        waitEvents.push(`${Date.now()}:start:${linkIndex}`);
+        domExplaining = { linkIndex, title: `商品${linkIndex}号标题` };
+        return { ok: true, verified: true, message: `start ${linkIndex}` };
+      },
+      cancelExplain: async (linkIndex) => {
+        waitEvents.push(`${Date.now()}:cancel:${linkIndex}`);
+        domExplaining = null;
+        return { ok: true, verified: true, message: `cancel ${linkIndex}` };
+      },
+      detectLiveDomExplaining: () => domExplaining,
+      detectCaptcha: () => null,
+    });
+    waitCtrl.setProducts([
+      makeLiveProduct(1, { isExplaining: true }),
+      makeLiveProduct(2, { isExplaining: false }),
+    ]);
+
+    waitCtrl.setRunning(true);
+    await flushMicrotasks();
+    expect(waitEvents).toEqual(['1000000:start:1']);
+
+    // 9s hold -> cancel Link 1 -> enters 10s wait (until t=1019000)
+    await vi.advanceTimersByTimeAsync(9_000);
+    await flushMicrotasks();
+    expect(waitEvents).toEqual(['1000000:start:1', '1009000:cancel:1']);
+
+    // Right before wait expires, human clicks Link 2 in DOM (setProducts has NOT fired!)
+    domExplaining = { linkIndex: 2, title: '商品2号标题' };
+    await vi.advanceTimersByTimeAsync(10_000); // t=1019000
+    await flushMicrotasks();
+
+    // Must NOT call startExplain(1); adopts Link 2 and holds for 9s
+    expect(waitEvents).toEqual(['1000000:start:1', '1009000:cancel:1']);
+    expect(waitCtrl.getSnapshot().currentLinkIndex).toBe(2);
+    expect(waitCtrl.getSnapshot().phase).toBe('holding');
+
+    // At t=1028000 cancels Link 2, at t=1038000 starts Link 2
+    await vi.advanceTimersByTimeAsync(9_000);
+    await flushMicrotasks();
+    expect(waitEvents).toEqual(['1000000:start:1', '1009000:cancel:1', '1028000:cancel:2']);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(waitEvents).toEqual([
+      '1000000:start:1',
+      '1009000:cancel:1',
+      '1028000:cancel:2',
+      '1038000:start:2',
+    ]);
+    waitCtrl.destroy();
+
+    // Scenario B: holding timer expires while DOM already switched to Link 2 (before setProducts fires)
+    vi.setSystemTime(2_000_000);
+    const holdEvents: string[] = [];
+    let holdDom: { linkIndex: number; title?: string } | null = {
+      linkIndex: 1,
+      title: '商品1号标题',
+    };
+    const holdCtrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'periodic',
+        durationSec: 9,
+        intervalSec: 10,
+      }),
+      initialLiveStatus: '直播中',
+      startExplain: async (linkIndex) => {
+        holdEvents.push(`${Date.now()}:start:${linkIndex}`);
+        holdDom = { linkIndex, title: `商品${linkIndex}号标题` };
+        return { ok: true, verified: true, message: `start ${linkIndex}` };
+      },
+      cancelExplain: async (linkIndex) => {
+        holdEvents.push(`${Date.now()}:cancel:${linkIndex}`);
+        holdDom = null;
+        return { ok: true, verified: true, message: `cancel ${linkIndex}` };
+      },
+      detectLiveDomExplaining: () => holdDom,
+      detectCaptcha: () => null,
+    });
+    holdCtrl.setProducts([
+      makeLiveProduct(1, { isExplaining: true }),
+      makeLiveProduct(2, { isExplaining: false }),
+    ]);
+
+    holdCtrl.setRunning(true);
+    await flushMicrotasks();
+    expect(holdEvents).toEqual(['2000000:start:1']);
+
+    // At t=2008500 human clicks Link 2 in DOM; setProducts hasn't fired when 9s hold expires at t=2009000
+    await vi.advanceTimersByTimeAsync(8_500);
+    holdDom = { linkIndex: 2, title: '商品2号标题' };
+    await vi.advanceTimersByTimeAsync(500); // t=2009000
+    await flushMicrotasks();
+
+    // Must NOT call cancelExplain(1); adopts Link 2 and holds for a fresh 9s (to t=2018000)
+    expect(holdEvents).toEqual(['2000000:start:1']);
+    expect(holdCtrl.getSnapshot().currentLinkIndex).toBe(2);
+    expect(holdCtrl.getSnapshot().phase).toBe('holding');
+
+    await vi.advanceTimersByTimeAsync(9_000); // t=2018000
+    await flushMicrotasks();
+    expect(holdEvents).toEqual(['2000000:start:1', '2018000:cancel:2']);
+
+    await vi.advanceTimersByTimeAsync(10_000); // t=2028000
+    await flushMicrotasks();
+    expect(holdEvents).toEqual(['2000000:start:1', '2018000:cancel:2', '2028000:start:2']);
+    holdCtrl.destroy();
+  });
+
+  it('18. standby (running === false) follow mode immediately reflects manual switches in snapshot.currentLinkIndex', () => {
+    const snapshots: ExplainCarouselRuntimeSnapshot[] = [];
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'periodic',
+      }),
+      initialLiveStatus: '直播中',
+      onSnapshot: (snap) => snapshots.push(snap),
+    });
+
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: true }),
+      makeLiveProduct(2, { isExplaining: false }),
+    ]);
+    expect(ctrl.getSnapshot().running).toBe(false);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(1);
+    expect(ctrl.getSnapshot().currentTitle).toBe('商品1号标题');
+
+    // Manually switch to Link 2 while still in standby
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: false }),
+      makeLiveProduct(2, { isExplaining: true }),
+    ]);
+    expect(ctrl.getSnapshot().running).toBe(false);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(2);
+    expect(ctrl.getSnapshot().currentTitle).toBe('商品2号标题');
+    expect(snapshots[snapshots.length - 1]?.currentLinkIndex).toBe(2);
+    ctrl.destroy();
+  });
+
+  it('19. explicit single lock (setSingleTarget(1)) is never overridden by setProducts or detectLiveDomExplaining', async () => {
+    const events: string[] = [];
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'periodic',
+        durationSec: 9,
+        intervalSec: 10,
+      }),
+      initialLiveStatus: '直播中',
+      startExplain: async (linkIndex) => {
+        events.push(`${Date.now()}:start:${linkIndex}`);
+        return { ok: true, verified: true, message: `start ${linkIndex}` };
+      },
+      cancelExplain: async (linkIndex) => {
+        events.push(`${Date.now()}:cancel:${linkIndex}`);
+        return { ok: true, verified: true, message: `cancel ${linkIndex}` };
+      },
+      detectLiveDomExplaining: () => ({ linkIndex: 2, title: '商品2号标题' }),
+      detectCaptcha: () => null,
+    });
+
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: false }),
+      makeLiveProduct(2, { isExplaining: true }),
+    ]);
+    ctrl.setSingleTarget(1, 'pid_1');
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(1);
+
+    // Standby update reporting Link 2 explaining must NOT override explicit lock #1
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: false }),
+      makeLiveProduct(2, { isExplaining: true }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(1);
+
+    ctrl.setRunning(true);
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:1']);
+
+    // Mid-hold update + live DOM reporting Link 2 must NOT override explicit lock #1
+    await vi.advanceTimersByTimeAsync(4_000);
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: false }),
+      makeLiveProduct(2, { isExplaining: true }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(5_000); // t=1009000 -> cancels Link 1
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:1', '1009000:cancel:1']);
+
+    await vi.advanceTimersByTimeAsync(10_000); // t=1019000 -> starts Link 1 again
+    await flushMicrotasks();
+    expect(events).toEqual(['1000000:start:1', '1009000:cancel:1', '1019000:start:1']);
+    ctrl.destroy();
+  });
+
+  it('20. AI-yield grace protection blocks detectLiveDomExplaining from hijacking Link 1 to AI Link 8', async () => {
+    const arbitrator = new ExplainArbitrator();
+    const startExplain = vi.fn(async (linkIndex: number): Promise<ExplainActionResult> => ({
+      ok: true,
+      verified: true,
+      message: `start ${linkIndex}`,
+    }));
+    const cancelExplain = vi.fn(async (linkIndex?: number): Promise<ExplainActionResult> => ({
+      ok: true,
+      verified: true,
+      message: `cancel ${linkIndex}`,
+    }));
+
+    let domExplaining: { linkIndex: number; title?: string } | null = {
+      linkIndex: 1,
+      title: '商品1号标题',
+    };
+
+    const ctrl = new ExplainCarouselController({
+      initialConfig: makeCarouselConfig({
+        multiEnabled: false,
+        singleMode: 'periodic',
+        durationSec: 9,
+        intervalSec: 10,
+        interleaveWithAiExplain: true,
+      }),
+      initialLiveStatus: '直播中',
+      arbitrator,
+      startExplain,
+      cancelExplain,
+      detectLiveDomExplaining: () => domExplaining,
+      detectCaptcha: () => null,
+    });
+
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: true }),
+      makeLiveProduct(2, { isExplaining: false }),
+      makeLiveProduct(8, { isExplaining: false }),
+    ]);
+    ctrl.setRunning(true);
+    await flushMicrotasks();
+    expect(startExplain).toHaveBeenCalledTimes(1);
+    expect(startExplain).toHaveBeenLastCalledWith(1, 'pid_1', '商品1号标题');
+
+    // AI claims Link 8 -> DOM flips to Link 8
+    arbitrator.claimAiOwnership({ linkIndex: 8, reason: '买家求讲 8号' });
+    domExplaining = { linkIndex: 8, title: '商品8号标题' };
+    expect(ctrl.getSnapshot().status).toBe('yielded_to_ai');
+
+    // AI releases ownership -> enters 3s grace while DOM STILL shows Link 8 explaining
+    startExplain.mockClear();
+    arbitrator.releaseAiOwnership();
+    await vi.advanceTimersByTimeAsync(1_000);
+    ctrl.setProducts([
+      makeLiveProduct(1, { isExplaining: false }),
+      makeLiveProduct(2, { isExplaining: false }),
+      makeLiveProduct(8, { isExplaining: true }),
+    ]);
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(1);
+
+    // Grace expires while DOM still reports Link 8 -> awaitingPostYieldStart prevents hijacking!
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushMicrotasks();
+    expect(startExplain).toHaveBeenCalledTimes(1);
+    expect(startExplain).toHaveBeenCalledWith(1, 'pid_1', '商品1号标题');
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(1);
+
+    // Once Link 1 has resumed (awaitingPostYieldStart cleared), a genuine manual switch to Link 2 works
+    domExplaining = { linkIndex: 2, title: '商品2号标题' };
+    await vi.advanceTimersByTimeAsync(9_000);
+    await flushMicrotasks();
+    expect(cancelExplain).not.toHaveBeenCalled();
+    expect(ctrl.getSnapshot().currentLinkIndex).toBe(2);
+
+    ctrl.destroy();
+    arbitrator.destroy();
   });
 });
