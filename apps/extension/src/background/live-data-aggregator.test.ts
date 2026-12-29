@@ -2004,7 +2004,7 @@ describe('LiveDataAggregator', () => {
       pay_orders: 16,
     });
 
-    // When pay_users is unavailable, avg_order_value derives from gmv / pay_orders
+    // When pay_users is unavailable (e.g. uvValueYuan not available), avg_order_value derives from gmv / pay_orders
     const afterGmv = aggregator.ingestLiveControl(
       ROOM_ID,
       {
@@ -2013,7 +2013,7 @@ describe('LiveDataAggregator', () => {
         cumulativeGmvYuan: 24000,
         onlineUserCount: 30,
         watchPayRatePct: 0.5,
-        uvValueYuan: 1.5,
+        uvValueYuan: 0,
         newFansCount: 10,
         avgWatchDurationSec: 90,
       },
@@ -3566,5 +3566,330 @@ describe('LiveDataAggregator', () => {
     expect(urls.flowDistributionUrl).toBe(
       `/compass_api/content_live/shop/live_screen/flow_distribution?room_id=${ROOM_ID}`,
     );
+  });
+
+  it('derives live whole-room pay_users/watch_count/pay_orders from Live Control and prevents frozen Qianchuan ROI2 from overriding them', () => {
+    const tNoon = Date.now() - 60_000;
+
+    // Noon: Qianchuan ROI2 was active, then paused and froze at 412 watch / 0.73% / 4 orders / 3 est pay_users / 7500 GMV
+    const afterFrozenQc = aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      capturedAt: tNoon,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              total_pay_order_gmv_realtime_for_roi2: { Value: 7500 },
+              total_pay_order_count_realtime_for_roi2: { Value: 4 },
+              live_watch_ucount_for_roi2: { Value: 412 },
+              live_watch_to_pay_rate_for_roi2: { Value: 0.73 },
+              room_pack_online_user_count: { Value: 18 },
+              stat_cost_for_overall_roi2: { Value: 620.5 },
+            },
+          },
+        },
+      },
+    });
+    expect(afterFrozenQc.metrics.pay_users).toBe(3);
+    expect(afterFrozenQc.sources.payUsersSource).toBe('qianchuan_est');
+    expect(afterFrozenQc.metrics.pay_orders).toBe(4);
+    expect(afterFrozenQc.metrics.watch_count).toBe(412);
+    expect(afterFrozenQc.metrics.watch_pay_rate).toBe(0.73);
+
+    // 19:36 broadcast: Live Control updates with real whole-room cumulative metrics
+    const afterLiveControl = aggregator.ingestLiveControl(
+      ROOM_ID,
+      {
+        timestamp: tNoon + 60_000,
+        granularity: 'cumulative',
+        liveStatus: '直播中',
+        cumulativeGmvYuan: 39800,
+        productTotalGmvYuan: 39790.9,
+        productTotalOrders: 22,
+        onlineUserCount: 64,
+        watchPayRatePct: 1.06,
+        uvValueYuan: 30.26,
+        newFansCount: 95,
+        avgWatchDurationSec: 142,
+      },
+      [],
+      '轻奢家具专场',
+    );
+    expect(afterLiveControl.metrics.pay_users).toBe(14);
+    expect(afterLiveControl.sources.payUsersSource).toBe('live_control_est');
+    expect(afterLiveControl.metrics.pay_orders).toBe(22);
+    expect(afterLiveControl.metrics.watch_count).toBe(1315);
+    expect(afterLiveControl.metrics.watch_pay_rate).toBe(1.06);
+    expect(afterLiveControl.metrics.gmv).toBe(39800);
+    expect(afterLiveControl.metrics.online_users).toBe(64);
+    expect(afterLiveControl.metrics.qc_cost).toBe(620.5);
+    expect(afterLiveControl.metrics.avg_order_value).toBe(2842.86);
+
+    // Even if Qianchuan polls again with the same frozen ROI2 numbers, whole-room live metrics must stay unfrozen
+    const afterStaleQcPoll = aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'funnelModule',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      capturedAt: tNoon + 70_000,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              live_show_count_for_roi2: { Value: 6000 },
+              live_watch_count_for_roi2: { Value: 412 },
+              total_pay_order_count_for_roi2: { Value: 4 },
+            },
+          },
+        },
+      },
+    });
+    expect(afterStaleQcPoll.metrics.pay_users).toBe(14);
+    expect(afterStaleQcPoll.sources.payUsersSource).toBe('live_control_est');
+    expect(afterStaleQcPoll.metrics.pay_orders).toBe(22);
+    expect(afterStaleQcPoll.metrics.watch_count).toBe(1315);
+    expect(afterStaleQcPoll.metrics.watch_pay_rate).toBe(1.06);
+    expect(afterStaleQcPoll.metrics.gmv).toBe(39800);
+
+    // Subsequent Live Control growth continues updating dynamically
+    const afterGrowth = aggregator.ingestLiveControl(
+      ROOM_ID,
+      {
+        timestamp: tNoon + 120_000,
+        granularity: 'cumulative',
+        liveStatus: '直播中',
+        cumulativeGmvYuan: 52000,
+        productTotalOrders: 30,
+        onlineUserCount: 78,
+        watchPayRatePct: 1.1,
+        uvValueYuan: 26,
+        newFansCount: 120,
+        avgWatchDurationSec: 150,
+      },
+      [],
+    );
+    expect(afterGrowth.metrics.gmv).toBe(52000);
+    expect(afterGrowth.metrics.watch_count).toBe(2000);
+    expect(afterGrowth.metrics.pay_users).toBe(22);
+    expect(afterGrowth.sources.payUsersSource).toBe('live_control_est');
+    expect(afterGrowth.metrics.pay_orders).toBe(30);
+    expect(afterGrowth.metrics.watch_pay_rate).toBe(1.1);
+  });
+
+  it('guards cumulative Live Control metrics against 1m/5m granularity snapshots while updating online_users', () => {
+    const base = aggregator.ingestLiveControl(
+      ROOM_ID,
+      {
+        timestamp: 1000,
+        granularity: 'cumulative',
+        liveStatus: '直播中',
+        cumulativeGmvYuan: 39800,
+        productTotalGmvYuan: 39790.9,
+        productTotalOrders: 22,
+        onlineUserCount: 50,
+        watchPayRatePct: 1.06,
+        uvValueYuan: 30.26,
+        newFansCount: 80,
+        avgWatchDurationSec: 130,
+      },
+      [],
+    );
+    expect(base.metrics.gmv).toBe(39800);
+    expect(base.metrics.watch_count).toBe(1315);
+    expect(base.metrics.pay_users).toBe(14);
+    expect(base.metrics.online_users).toBe(50);
+
+    // Temporary 1m snapshot must NOT overwrite cumulative gmv/pay_users/watch_count/watch_pay_rate, but DOES update online_users
+    const after1m = aggregator.ingestLiveControl(
+      ROOM_ID,
+      {
+        timestamp: 2000,
+        granularity: '1m',
+        liveStatus: '直播中',
+        cumulativeGmvYuan: 1200,
+        onlineUserCount: 72,
+        watchPayRatePct: 0.4,
+        uvValueYuan: 4.5,
+        newFansCount: 2,
+        avgWatchDurationSec: 45,
+      },
+      [],
+    );
+    expect(after1m.metrics.gmv).toBe(39800);
+    expect(after1m.metrics.watch_count).toBe(1315);
+    expect(after1m.metrics.pay_users).toBe(14);
+    expect(after1m.metrics.watch_pay_rate).toBe(1.06);
+    expect(after1m.metrics.new_fans).toBe(80);
+    expect(after1m.metrics.avg_watch_duration).toBe(130);
+    expect(after1m.metrics.online_users).toBe(72);
+
+    // Temporary 5m snapshot similarly preserves cumulative metrics while updating online_users and liveStatus
+    const after5m = aggregator.ingestLiveControl(
+      ROOM_ID,
+      {
+        timestamp: 3000,
+        granularity: '5m',
+        liveStatus: '直播中',
+        cumulativeGmvYuan: 3600,
+        onlineUserCount: 85,
+        watchPayRatePct: 0.5,
+        uvValueYuan: 6.0,
+        newFansCount: 5,
+        avgWatchDurationSec: 60,
+      },
+      [],
+    );
+    expect(after5m.metrics.gmv).toBe(39800);
+    expect(after5m.metrics.watch_count).toBe(1315);
+    expect(after5m.metrics.pay_users).toBe(14);
+    expect(after5m.metrics.online_users).toBe(85);
+  });
+
+  it('upgrades payUsersSource from live_control_est to compass immediately on Compass core_data and handles products sum, clamps, and frozen qianchuan_exact', () => {
+    // 1. Products array fallback for payOrderNum / payOrderGmvYuan + clamp & floor guards
+    const fromProducts = aggregator.ingestLiveControl(
+      ROOM_ID,
+      {
+        timestamp: 1000,
+        granularity: 'cumulative',
+        cumulativeGmvYuan: 40000,
+        onlineUserCount: 40,
+        watchPayRatePct: 1.06,
+        uvValueYuan: 30.26,
+        newFansCount: 10,
+        avgWatchDurationSec: 100,
+      },
+      [
+        {
+          linkIndex: 1,
+          linkNo: '1',
+          productId: 'p1',
+          title: '衣帽架A',
+          thumbnailUrl: '',
+          minPriceYuan: 1800,
+          payOrderGmvYuan: 25000,
+          payOrderNum: 12,
+          updatedAt: 1000,
+        },
+        {
+          linkIndex: 2,
+          linkNo: '2',
+          productId: 'p2',
+          title: '衣帽架B',
+          thumbnailUrl: '',
+          minPriceYuan: 1500,
+          payOrderGmvYuan: 14790.9,
+          payOrderNum: 10,
+          updatedAt: 1000,
+        },
+      ],
+    );
+    expect(fromProducts.metrics.pay_orders).toBe(22);
+    expect(fromProducts.metrics.watch_count).toBe(1315);
+    expect(fromProducts.metrics.pay_users).toBe(14);
+    expect(fromProducts.sources.payUsersSource).toBe('live_control_est');
+
+    // 2. Frozen qianchuan_exact (smaller than Live Control) must NOT override growing live_control_est
+    const afterFrozenQcExact = aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              live_pay_ucount_for_roi2: { Value: 4 },
+            },
+          },
+        },
+      },
+    });
+    expect(afterFrozenQcExact.metrics.pay_users).toBe(14);
+    expect(afterFrozenQcExact.sources.payUsersSource).toBe('live_control_est');
+
+    // 3. Active qianchuan_exact (>= Live Control) wins as qianchuan_exact
+    const afterActiveQcExact = aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              live_pay_ucount_for_roi2: { Value: 15 },
+            },
+          },
+        },
+      },
+    });
+    expect(afterActiveQcExact.metrics.pay_users).toBe(15);
+    expect(afterActiveQcExact.sources.payUsersSource).toBe('qianchuan_exact');
+
+    // 4. Tier-3 Compass core_data with pay_ucnt: 14 immediately upgrades payUsersSource to 'compass' and overrides estimates
+    const afterCompass = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'core_data',
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            pay_amt_all: 3979090,
+            core_data: [
+              { index_name: 'pay_ucnt', value: { unit: 'count', value: 14 } },
+              { index_name: 'watch_pay_ucnt_ratio', value: { unit: 'ratio', value: 0.0108 } },
+            ],
+          },
+        },
+      },
+      55,
+    );
+    expect(afterCompass.metrics.pay_users).toBe(14);
+    expect(afterCompass.sources.payUsersSource).toBe('compass');
+    expect(afterCompass.metrics.watch_pay_rate).toBe(1.08);
+    expect(afterCompass.metrics.gmv).toBe(39790.9);
+
+    // 5. Edge clamps on a fresh room: floor to 1 when rate>0 & orders>0, clamp to pay_orders when derived > pay_orders, and >15% product GMV deviation falls back to cumulativeGmvYuan
+    const edgeRoom = '7724153917747091111';
+    const floorSnap = aggregator.ingestLiveControl(
+      edgeRoom,
+      {
+        timestamp: 1000,
+        granularity: 'cumulative',
+        cumulativeGmvYuan: 500,
+        productTotalOrders: 1,
+        onlineUserCount: 5,
+        watchPayRatePct: 0.2,
+        uvValueYuan: 5, // watch=100, raw pay_users=0.2 -> rounds to 0, floored to 1
+        newFansCount: 0,
+        avgWatchDurationSec: 30,
+      },
+      [],
+    );
+    expect(floorSnap.metrics.pay_users).toBe(1);
+
+    const clampSnap = aggregator.ingestLiveControl(
+      edgeRoom,
+      {
+        timestamp: 2000,
+        granularity: 'cumulative',
+        cumulativeGmvYuan: 10000,
+        productTotalGmvYuan: 1000, // >15% deviation from 10000 -> must fall back to 10000
+        productTotalOrders: 3,
+        onlineUserCount: 12,
+        watchPayRatePct: 5,
+        uvValueYuan: 10, // watch=1000, raw pay_users=50 -> clamped to pay_orders=3
+        newFansCount: 0,
+        avgWatchDurationSec: 30,
+      },
+      [],
+    );
+    expect(clampSnap.metrics.watch_count).toBe(1000);
+    expect(clampSnap.metrics.pay_users).toBe(3);
   });
 });

@@ -2533,7 +2533,7 @@ export interface LiveAggregatedScreenData {
     qianchuanUpdatedAt?: number;
     compassTabOpen: boolean;
     qianchuanConnected: boolean;
-    payUsersSource?: 'compass' | 'qianchuan_exact' | 'qianchuan_est';
+    payUsersSource?: 'compass' | 'qianchuan_exact' | 'live_control_est' | 'qianchuan_est';
   };
   detectedQianchuanAavid?: string;
   detectedQianchuanRoomId?: string;

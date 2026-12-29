@@ -1161,6 +1161,76 @@ export class LiveDataAggregator {
       ...state.compassMetrics,
     };
 
+    // Protect whole-room live metrics from frozen Qianchuan *_for_roi2 values
+    // (which pause when ROI2 stops delivering) whenever Tier-3 Compass hasn't provided that metric.
+    if (state.compassMetrics.gmv === undefined && state.liveControlMetrics.gmv !== undefined) {
+      if (
+        state.qianchuanMetrics.gmv === undefined ||
+        state.liveControlMetrics.gmv >= state.qianchuanMetrics.gmv
+      ) {
+        metrics.gmv = state.liveControlMetrics.gmv;
+      }
+    }
+
+    if (
+      state.compassMetrics.pay_orders === undefined &&
+      state.liveControlMetrics.pay_orders !== undefined
+    ) {
+      const qcOrders = state.qianchuanMetrics.pay_orders ?? state.qianchuanFunnelMetrics.pay_orders;
+      if (qcOrders === undefined || state.liveControlMetrics.pay_orders >= qcOrders) {
+        metrics.pay_orders = state.liveControlMetrics.pay_orders;
+      }
+    }
+
+    if (
+      state.compassMetrics.watch_count === undefined &&
+      state.liveControlMetrics.watch_count !== undefined
+    ) {
+      const qcWatch =
+        state.qianchuanMetrics.watch_count ?? state.qianchuanFunnelMetrics.watch_count;
+      if (qcWatch === undefined || state.liveControlMetrics.watch_count >= qcWatch) {
+        metrics.watch_count = state.liveControlMetrics.watch_count;
+      }
+    }
+
+    if (
+      state.compassMetrics.watch_pay_rate === undefined &&
+      state.liveControlMetrics.watch_pay_rate !== undefined
+    ) {
+      metrics.watch_pay_rate = state.liveControlMetrics.watch_pay_rate;
+    }
+
+    if (
+      state.compassMetrics.online_users === undefined &&
+      state.liveControlMetrics.online_users !== undefined &&
+      state.qianchuanMetrics.online_users !== undefined &&
+      (state.sources.liveControlUpdatedAt ?? 0) >= (state.sources.qianchuanUpdatedAt ?? 0)
+    ) {
+      metrics.online_users = state.liveControlMetrics.online_users;
+    }
+
+    let payUsersSource: LiveAggregatedScreenData['sources']['payUsersSource'];
+    if (state.compassMetrics.pay_users !== undefined) {
+      metrics.pay_users = state.compassMetrics.pay_users;
+      payUsersSource = 'compass';
+    } else if (
+      state.qianchuanMetrics.pay_users !== undefined &&
+      state.qcPayUsersExact === true &&
+      !(
+        state.liveControlMetrics.pay_users !== undefined &&
+        state.liveControlMetrics.pay_users > state.qianchuanMetrics.pay_users
+      )
+    ) {
+      metrics.pay_users = state.qianchuanMetrics.pay_users;
+      payUsersSource = 'qianchuan_exact';
+    } else if (state.liveControlMetrics.pay_users !== undefined) {
+      metrics.pay_users = state.liveControlMetrics.pay_users;
+      payUsersSource = 'live_control_est';
+    } else if (state.qianchuanMetrics.pay_users !== undefined) {
+      metrics.pay_users = state.qianchuanMetrics.pay_users;
+      payUsersSource = 'qianchuan_est';
+    }
+
     if (metrics.avg_order_value === undefined) {
       const baseAmt = metrics.user_pay_amt ?? metrics.gmv;
       const divisor =
@@ -1172,13 +1242,6 @@ export class LiveDataAggregator {
       if (typeof baseAmt === 'number' && Number.isFinite(baseAmt) && baseAmt > 0 && divisor > 0) {
         metrics.avg_order_value = round2(baseAmt / divisor);
       }
-    }
-
-    let payUsersSource: LiveAggregatedScreenData['sources']['payUsersSource'];
-    if (state.compassMetrics.pay_users !== undefined) {
-      payUsersSource = 'compass';
-    } else if (state.qianchuanMetrics.pay_users !== undefined) {
-      payUsersSource = state.qcPayUsersExact ? 'qianchuan_exact' : 'qianchuan_est';
     }
 
     const hasFullCompass = isCompassChannelsFull(
@@ -2363,7 +2426,7 @@ export class LiveDataAggregator {
   ingestLiveControl(
     roomId: string,
     metrics: LiveConsoleMetricsSnapshot | null,
-    _products: LiveConsoleProductItem[],
+    products: LiveConsoleProductItem[],
     roomTitle?: string,
   ): LiveAggregatedScreenData {
     const cleanRoomId = String(roomId ?? '').trim();
@@ -2412,15 +2475,58 @@ export class LiveDataAggregator {
     }
     if (roomTitle) state.roomTitle = roomTitle;
 
+    const isCumulative =
+      !metrics?.granularity ||
+      metrics.granularity === 'cumulative' ||
+      metrics.granularity === 'unknown';
+
     if (metrics) {
       if (metrics.liveStatus) {
         state.liveStatus = metrics.liveStatus;
       }
-      if (Number.isFinite(metrics.cumulativeGmvYuan)) {
-        state.liveControlMetrics.gmv = round2(metrics.cumulativeGmvYuan);
-      }
       if (Number.isFinite(metrics.onlineUserCount)) {
         state.liveControlMetrics.online_users = Math.round(metrics.onlineUserCount);
+      }
+    }
+
+    const productsPayOrdersSum =
+      Array.isArray(products) && products.length > 0
+        ? Math.round(
+            products.reduce(
+              (sum, item) =>
+                sum +
+                (Number.isFinite(item?.payOrderNum) && item.payOrderNum > 0
+                  ? item.payOrderNum
+                  : 0),
+              0,
+            ),
+          )
+        : undefined;
+    let lcPayOrders: number | undefined;
+    if (
+      typeof metrics?.productTotalOrders === 'number' &&
+      Number.isFinite(metrics.productTotalOrders) &&
+      metrics.productTotalOrders >= 0
+    ) {
+      lcPayOrders =
+        metrics.productTotalOrders === 0 &&
+        productsPayOrdersSum !== undefined &&
+        productsPayOrdersSum > 0
+          ? productsPayOrdersSum
+          : Math.round(metrics.productTotalOrders);
+    } else if (productsPayOrdersSum !== undefined) {
+      lcPayOrders = productsPayOrdersSum;
+    }
+    if (
+      lcPayOrders !== undefined &&
+      (lcPayOrders > 0 || state.liveControlMetrics.pay_orders === undefined)
+    ) {
+      state.liveControlMetrics.pay_orders = lcPayOrders;
+    }
+
+    if (metrics && isCumulative) {
+      if (Number.isFinite(metrics.cumulativeGmvYuan)) {
+        state.liveControlMetrics.gmv = round2(metrics.cumulativeGmvYuan);
       }
       if (Number.isFinite(metrics.watchPayRatePct)) {
         state.liveControlMetrics.watch_pay_rate = round2(metrics.watchPayRatePct);
@@ -2430,6 +2536,65 @@ export class LiveDataAggregator {
       }
       if (Number.isFinite(metrics.avgWatchDurationSec)) {
         state.liveControlMetrics.avg_watch_duration = Math.round(metrics.avgWatchDurationSec);
+      }
+
+      const productsGmvSum =
+        Array.isArray(products) && products.length > 0
+          ? round2(
+              products.reduce(
+                (sum, item) =>
+                  sum +
+                  (Number.isFinite(item?.payOrderGmvYuan) && item.payOrderGmvYuan > 0
+                    ? item.payOrderGmvYuan
+                    : 0),
+                0,
+              ),
+            )
+          : 0;
+      const productGmvCandidate =
+        typeof metrics.productTotalGmvYuan === 'number' &&
+        Number.isFinite(metrics.productTotalGmvYuan) &&
+        metrics.productTotalGmvYuan > 0
+          ? metrics.productTotalGmvYuan
+          : productsGmvSum;
+      const cumulativeGmv =
+        Number.isFinite(metrics.cumulativeGmvYuan) && metrics.cumulativeGmvYuan > 0
+          ? metrics.cumulativeGmvYuan
+          : 0;
+      const useProductGmv =
+        productGmvCandidate > 0 &&
+        (cumulativeGmv <= 0 ||
+          Math.abs(productGmvCandidate - cumulativeGmv) / cumulativeGmv <= 0.15);
+      const gmvForIdentity = useProductGmv ? productGmvCandidate : cumulativeGmv;
+
+      if (
+        gmvForIdentity > 0 &&
+        Number.isFinite(metrics.uvValueYuan) &&
+        metrics.uvValueYuan > 0
+      ) {
+        state.liveControlMetrics.watch_count = Math.max(
+          1,
+          Math.round(gmvForIdentity / metrics.uvValueYuan),
+        );
+        if (Number.isFinite(metrics.watchPayRatePct) && metrics.watchPayRatePct >= 0) {
+          let derivedPayUsers = Math.round(
+            (gmvForIdentity / metrics.uvValueYuan) * (metrics.watchPayRatePct / 100),
+          );
+          if (
+            derivedPayUsers === 0 &&
+            metrics.watchPayRatePct > 0 &&
+            (state.liveControlMetrics.pay_orders ?? 0) > 0
+          ) {
+            derivedPayUsers = 1;
+          }
+          if (
+            (state.liveControlMetrics.pay_orders ?? 0) > 0 &&
+            derivedPayUsers > state.liveControlMetrics.pay_orders!
+          ) {
+            derivedPayUsers = state.liveControlMetrics.pay_orders!;
+          }
+          state.liveControlMetrics.pay_users = Math.max(0, derivedPayUsers);
+        }
       }
     }
 

@@ -883,7 +883,13 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
     roomId ||
     data?.roomId ||
     '';
-  const isPayUsersEstimated = data?.sources.payUsersSource === 'qianchuan_est';
+  const payUsersSource = data?.sources.payUsersSource;
+  const isPayUsersEstimated =
+    payUsersSource === 'qianchuan_est' || payUsersSource === 'live_control_est';
+  const payUsersEstTooltip =
+    payUsersSource === 'live_control_est'
+      ? '由中控台累计 GMV ÷ UV价值 × 观看成交率实时推算（随中控台自动更新）；点击底部「后台挂罗盘大屏」可获取罗盘精确值'
+      : '由千川观看人数 × 观转率推算（全域停投时可能暂停更新）；点击底部「后台挂罗盘大屏」可获取罗盘精确值';
 
   useEffect(() => {
     const computeDeltas = () => {
@@ -1150,10 +1156,7 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
           <div className="zkb-hero-label-wrap">
             <span className="zkb-hero-label">{primaryMeta.label}</span>
             {primaryKey === 'pay_users' && isPayUsersEstimated && (
-              <span
-                className="zkb-est-tag hero"
-                title="由千川观看人数×观转率反算，挂罗盘大屏可获取实值"
-              >
+              <span className="zkb-est-tag hero" title={payUsersEstTooltip}>
                 估
               </span>
             )}
@@ -1596,10 +1599,7 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
                   <span className="zkb-sec-label">
                     <span className="zkb-ellipsis">{meta.shortLabel}</span>
                     {slotKey === 'pay_users' && isPayUsersEstimated && (
-                      <span
-                        className="zkb-est-tag"
-                        title="由千川观看人数×观转率反算，挂罗盘大屏可获取实值"
-                      >
+                      <span className="zkb-est-tag" title={payUsersEstTooltip}>
                         估
                       </span>
                     )}

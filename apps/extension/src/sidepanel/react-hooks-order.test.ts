@@ -418,6 +418,76 @@ describe('Sidepanel sub-components initial render smoke tests', () => {
     );
     expect(dataPanelHtml.length).toBeGreaterThan(0);
 
+    // Verify payUsersSource badge tooltip for live_control_est, qianchuan_est, and compass
+    const payUsersConfig = {
+      ...autoConfig.dataPanel,
+      primaryMetric: 'pay_users' as const,
+      secondaryMetrics: ['pay_users' as const],
+    };
+    const makeScreenData = (
+      payUsersSource: 'compass' | 'qianchuan_exact' | 'live_control_est' | 'qianchuan_est',
+    ) => ({
+      roomId: '7724153917747055387',
+      metrics: { pay_users: 14, gmv: 39800 },
+      onlineTrend: [],
+      trafficChannels: [],
+      channelSource: 'none' as const,
+      sources: {
+        compassTabOpen: payUsersSource === 'compass',
+        qianchuanConnected: true,
+        payUsersSource,
+      },
+      updatedAt: 1000,
+    });
+
+    const liveControlEstHtml = renderToStaticMarkup(
+      React.createElement(LiveDataPanel, {
+        data: makeScreenData('live_control_est'),
+        products: [],
+        config: payUsersConfig,
+        roomId: '7724153917747055387',
+        onUpdateDataPanelConfig: noop,
+        onOpenScreen: noop,
+        onRefreshNow: noop,
+        onManualExplain: noop,
+      }),
+    );
+    expect(liveControlEstHtml).toContain('zkb-est-tag');
+    expect(liveControlEstHtml).toContain(
+      '由中控台累计 GMV ÷ UV价值 × 观看成交率实时推算（随中控台自动更新）；点击底部「后台挂罗盘大屏」可获取罗盘精确值',
+    );
+
+    const qianchuanEstHtml = renderToStaticMarkup(
+      React.createElement(LiveDataPanel, {
+        data: makeScreenData('qianchuan_est'),
+        products: [],
+        config: payUsersConfig,
+        roomId: '7724153917747055387',
+        onUpdateDataPanelConfig: noop,
+        onOpenScreen: noop,
+        onRefreshNow: noop,
+        onManualExplain: noop,
+      }),
+    );
+    expect(qianchuanEstHtml).toContain('zkb-est-tag');
+    expect(qianchuanEstHtml).toContain(
+      '由千川观看人数 × 观转率推算（全域停投时可能暂停更新）；点击底部「后台挂罗盘大屏」可获取罗盘精确值',
+    );
+
+    const compassHtml = renderToStaticMarkup(
+      React.createElement(LiveDataPanel, {
+        data: makeScreenData('compass'),
+        products: [],
+        config: payUsersConfig,
+        roomId: '7724153917747055387',
+        onUpdateDataPanelConfig: noop,
+        onOpenScreen: noop,
+        onRefreshNow: noop,
+        onManualExplain: noop,
+      }),
+    );
+    expect(compassHtml).not.toContain('zkb-est-tag');
+
     const automationPanelHtml = renderToStaticMarkup(
       React.createElement(LiveAutomationPanel, {
         config: autoConfig,
