@@ -253,4 +253,49 @@ describe('pickBestResumeCandidate for Douyin idle pause popup', () => {
       pickBestResumeCandidate(destructiveModalCandidates, consoleViewport, null, keywords),
     ).toBeNull();
   });
+
+  it('blocks generic "刷新" substring buttons outside pause card and promo/close conflicts between text and aria', () => {
+    const consoleViewport = { width: 1920, height: 1080 };
+    const keywords = [...createDefaultStreamKeepaliveConfig().promptKeywords, '刷新'];
+
+    const blockedCandidates: ResumeCandidateDescriptor<string>[] = [
+      makeCandidate('refresh_list', {
+        text: '刷新列表',
+        tagName: 'button',
+        cursorPointer: true,
+        inControlBar: false,
+        dedicatedRecoveryControl: false,
+        insidePauseCard: false,
+        rect: { left: 100, right: 200, top: 700, bottom: 732, width: 100, height: 32 },
+      }),
+      makeCandidate('promo_text_strong_aria', {
+        text: '使用客户端免弹窗',
+        ariaText: '继续播放',
+        tagName: 'button',
+        cursorPointer: true,
+        insidePauseCard: true,
+        rect: { left: 100, right: 220, top: 700, bottom: 732, width: 120, height: 32 },
+      }),
+      makeCandidate('strong_text_promo_aria', {
+        text: '继续播放',
+        ariaText: '下载客户端免弹窗',
+        tagName: 'button',
+        cursorPointer: true,
+        insidePauseCard: true,
+        rect: { left: 100, right: 220, top: 700, bottom: 732, width: 120, height: 32 },
+      }),
+      makeCandidate('close_text_strong_aria', {
+        text: '关闭',
+        ariaText: '继续播放',
+        tagName: 'button',
+        cursorPointer: true,
+        insidePauseCard: true,
+        rect: { left: 100, right: 180, top: 700, bottom: 732, width: 80, height: 32 },
+      }),
+    ];
+
+    expect(
+      pickBestResumeCandidate(blockedCandidates, consoleViewport, videoRect, keywords),
+    ).toBeNull();
+  });
 });

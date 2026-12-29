@@ -20,6 +20,14 @@ export class KpiLocalStorage {
     return resolve(this.logsDir, `kpi-${safe}.jsonl`);
   }
 
+  private evictOldKnownIds(maxDates = 7): void {
+    if (this.knownIdsByDate.size <= maxDates) return;
+    const sorted = [...this.knownIdsByDate.keys()].sort((a, b) => b.localeCompare(a));
+    for (const date of sorted.slice(maxDates)) {
+      this.knownIdsByDate.delete(date);
+    }
+  }
+
   private getKnownIds(date: string): Set<string> {
     const cached = this.knownIdsByDate.get(date);
     if (cached) return cached;
@@ -38,6 +46,7 @@ export class KpiLocalStorage {
       }
     }
     this.knownIdsByDate.set(date, ids);
+    this.evictOldKnownIds();
     return ids;
   }
 

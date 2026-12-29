@@ -42,6 +42,19 @@ let nextChunkIndex = 0;
 let latestRms = 0;
 let latestSilenceWarning = false;
 let isStopping = false;
+let startSeq = 0;
+
+function stopStreamTracks(stream: MediaStream | null): void {
+  if (!stream) return;
+  for (const track of stream.getTracks()) {
+    track.onended = null;
+    try {
+      track.stop();
+    } catch {
+      // ignore
+    }
+  }
+}
 
 function serializeChunk(chunk: FlushedAudioChunk): SerializedChunkPayload {
   const chunkIndex = nextChunkIndex;
@@ -67,6 +80,7 @@ function safeSendRuntimeMessage(type: string, payload?: unknown): void {
 }
 
 function cleanupAudioGraph(): void {
+  startSeq += 1;
   if (levelTimerId !== null) {
     window.clearInterval(levelTimerId);
     levelTimerId = null;
@@ -157,9 +171,8 @@ async function startRecording(payload: StartRecordingPayload): Promise<{ ok: boo
     return { ok: false, error: '缺少采集流 ID' };
   }
 
-  if (activeStream || audioCtx) {
-    cleanupAudioGraph();
-  }
+  cleanupAudioGraph();
+  const seq = ++startSeq;
 
   isStopping = false;
   nextChunkIndex = 0;
@@ -209,104 +222,137 @@ async function startRecording(payload: StartRecordingPayload): Promise<{ ok: boo
           }
   ) as unknown as MediaStreamConstraints;
 
-  const stream = await navigator.mediaDevices.getUserMedia(constraints);
-  activeStream = stream;
+  let localStream: MediaStream | null = null;
+  let localCtx: AudioContext | null = null;
 
-  // Desktop capture requires video mandatory constraints in Chrome; stop video tracks immediately.
-  for (const videoTrack of stream.getVideoTracks()) {
-    try {
-      videoTrack.stop();
-    } catch {
-      // ignore
-    }
-  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    localStream = stream;
 
-  const audioTracks = stream.getAudioTracks();
-  if (audioTracks.length === 0) {
-    cleanupAudioGraph();
-    return { ok: false, error: '未捕获到标签页音轨，请确认勾选“分享标签页音频”' };
-  }
-
-  const AudioContextCtor =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioContextCtor) {
-    cleanupAudioGraph();
-    return { ok: false, error: '当前环境不支持 AudioContext' };
-  }
-
-  const ctx = new AudioContextCtor();
-  audioCtx = ctx;
-  if (ctx.state === 'suspended') {
-    await ctx.resume();
-  }
-
-  const acc = new AudioChunkAccumulator({
-    autoStopSilenceSec: payload.autoStopSilenceSec,
-    maxSessionDurationSec: payload.maxSessionDurationSec,
-  });
-
-  const source = ctx.createMediaStreamSource(stream);
-
-  // Monitor branch: plays captured tab audio locally unless muted
-  const monitorGain = ctx.createGain();
-  monitorGain.gain.value = payload.mutedMonitor ? 0 : 1;
-  source.connect(monitorGain);
-  monitorGain.connect(ctx.destination);
-
-  // Capture branch: CSP-safe ScriptProcessorNode -> silent gain -> destination
-  const processor = ctx.createScriptProcessor(4096, 1, 1);
-  const captureSilentGain = ctx.createGain();
-  captureSilentGain.gain.value = 0;
-
-  processor.onaudioprocess = (ev: AudioProcessingEvent) => {
-    if (isStopping || !accumulator) return;
-    const channelData = ev.inputBuffer.getChannelData(0);
-    const frameCopy = new Float32Array(channelData.length);
-    frameCopy.set(channelData);
-
-    const res = accumulator.pushFloat32Frame(frameCopy, ctx.sampleRate);
-    latestRms = res.rms;
-    latestSilenceWarning = res.silenceWarning;
-
-    if (res.emittedChunk) {
-      safeSendRuntimeMessage('OFFSCREEN_AUDIO_CHUNK', serializeChunk(res.emittedChunk));
+    if (seq !== startSeq) {
+      stopStreamTracks(stream);
+      return { ok: false, error: '录音启动已取消' };
     }
 
-    if (res.autoStopReason) {
-      triggerAutoStop(res.autoStopReason);
+    activeStream = stream;
+
+    // Desktop capture requires video mandatory constraints in Chrome; stop video tracks immediately.
+    for (const videoTrack of stream.getVideoTracks()) {
+      try {
+        videoTrack.stop();
+      } catch {
+        // ignore
+      }
     }
-  };
 
-  source.connect(processor);
-  processor.connect(captureSilentGain);
-  captureSilentGain.connect(ctx.destination);
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      cleanupAudioGraph();
+      return { ok: false, error: '未捕获到标签页音轨，请确认勾选“分享标签页音频”' };
+    }
 
-  for (const track of audioTracks) {
-    track.onended = () => {
-      triggerAutoStop('track_ended');
+    const AudioContextCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioContextCtor) {
+      cleanupAudioGraph();
+      return { ok: false, error: '当前环境不支持 AudioContext' };
+    }
+
+    const ctx = new AudioContextCtor();
+    localCtx = ctx;
+    audioCtx = ctx;
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+
+    if (seq !== startSeq) {
+      stopStreamTracks(stream);
+      void ctx.close().catch(() => {});
+      return { ok: false, error: '录音启动已取消' };
+    }
+
+    const acc = new AudioChunkAccumulator({
+      autoStopSilenceSec: payload.autoStopSilenceSec,
+      maxSessionDurationSec: payload.maxSessionDurationSec,
+    });
+
+    const source = ctx.createMediaStreamSource(stream);
+
+    // Monitor branch: plays captured tab audio locally unless muted
+    const monitorGain = ctx.createGain();
+    monitorGain.gain.value = payload.mutedMonitor ? 0 : 1;
+    source.connect(monitorGain);
+    monitorGain.connect(ctx.destination);
+
+    // Capture branch: CSP-safe ScriptProcessorNode -> silent gain -> destination
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const captureSilentGain = ctx.createGain();
+    captureSilentGain.gain.value = 0;
+
+    processor.onaudioprocess = (ev: AudioProcessingEvent) => {
+      if (isStopping || !accumulator || seq !== startSeq) return;
+      const channelData = ev.inputBuffer.getChannelData(0);
+      const frameCopy = new Float32Array(channelData.length);
+      frameCopy.set(channelData);
+
+      const res = accumulator.pushFloat32Frame(frameCopy, ctx.sampleRate);
+      latestRms = res.rms;
+      latestSilenceWarning = res.silenceWarning;
+
+      if (res.emittedChunk) {
+        safeSendRuntimeMessage('OFFSCREEN_AUDIO_CHUNK', serializeChunk(res.emittedChunk));
+      }
+
+      if (res.autoStopReason) {
+        triggerAutoStop(res.autoStopReason);
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(captureSilentGain);
+    captureSilentGain.connect(ctx.destination);
+
+    for (const track of audioTracks) {
+      track.onended = () => {
+        if (seq !== startSeq) return;
+        triggerAutoStop('track_ended');
+      };
+    }
+
+    activeStream = stream;
+    audioCtx = ctx;
+    sourceNode = source;
+    monitorGainNode = monitorGain;
+    processorNode = processor;
+    captureSilentGainNode = captureSilentGain;
+    accumulator = acc;
+
+    levelTimerId = window.setInterval(() => {
+      if (!accumulator || isStopping || seq !== startSeq) return;
+      const stats = accumulator.getStats();
+      safeSendRuntimeMessage('OFFSCREEN_AUDIO_LEVEL', {
+        rmsLevel: latestRms,
+        elapsedSec: stats.totalElapsedSec,
+        silenceWarning: latestSilenceWarning,
+      });
+    }, 400);
+
+    return { ok: true };
+  } catch (err) {
+    if (seq === startSeq) {
+      cleanupAudioGraph();
+    } else {
+      stopStreamTracks(localStream);
+      if (localCtx) {
+        void localCtx.close().catch(() => {});
+      }
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : '启动音频采集失败',
     };
   }
-
-  activeStream = stream;
-  audioCtx = ctx;
-  sourceNode = source;
-  monitorGainNode = monitorGain;
-  processorNode = processor;
-  captureSilentGainNode = captureSilentGain;
-  accumulator = acc;
-
-  levelTimerId = window.setInterval(() => {
-    if (!accumulator || isStopping) return;
-    const stats = accumulator.getStats();
-    safeSendRuntimeMessage('OFFSCREEN_AUDIO_LEVEL', {
-      rmsLevel: latestRms,
-      elapsedSec: stats.totalElapsedSec,
-      silenceWarning: latestSilenceWarning,
-    });
-  }, 400);
-
-  return { ok: true };
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -319,7 +365,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     startRecording((message?.payload || {}) as StartRecordingPayload)
       .then((res) => sendResponse(res))
       .catch((err) => {
-        cleanupAudioGraph();
         sendResponse({
           ok: false,
           error: err instanceof Error ? err.message : '启动音频采集失败',

@@ -59,6 +59,23 @@ function formatYuan(val: number): string {
   return `¥${num.toFixed(0)}`;
 }
 
+function createEmptyGapDraft() {
+  return {
+    name: '',
+    dimensions: '',
+    material: '',
+    colors: '',
+    installationInfo: '',
+    shipFrom: '',
+    shipTime: '',
+    courier: '',
+    freeShipping: '',
+    afterSales: '',
+    priceInfo: '',
+    sellingPoints: '',
+  };
+}
+
 export function DailyDigestView({
   onNotify,
   onPendingCountChange,
@@ -82,20 +99,7 @@ export function DailyDigestView({
 
   const [editingGapLinkNo, setEditingGapLinkNo] = useState<string | null>(null);
   const [gapSaving, setGapSaving] = useState(false);
-  const [gapDraft, setGapDraft] = useState({
-    name: '',
-    dimensions: '',
-    material: '',
-    colors: '',
-    installationInfo: '',
-    shipFrom: '',
-    shipTime: '',
-    courier: '',
-    freeShipping: '',
-    afterSales: '',
-    priceInfo: '',
-    sellingPoints: '',
-  });
+  const [gapDraft, setGapDraft] = useState(createEmptyGapDraft);
 
   const [config, setConfig] = useState<DailyDigestConfig>({
     enabled: true,
@@ -135,20 +139,29 @@ export function DailyDigestView({
             res.digests.some((d) => d.date === prev) ? prev : res.digests[0].date,
           );
         }
+      } else {
+        onNotify(res.error || '加载每日复盘列表失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '加载每日复盘列表失败', true);
     } finally {
       setLoading(false);
     }
-  }, [onPendingCountChange]);
+  }, [onPendingCountChange, onNotify]);
 
   useEffect(() => {
     void loadDigests();
-    void cloudAdminApi.getProductQuickTags().then((res) => {
-      if (res.ok && res.tags) {
-        setQuickTags(normalizeClientQuickTags(res.tags));
+    void (async () => {
+      try {
+        const res = await cloudAdminApi.getProductQuickTags();
+        if (res.ok && res.tags) {
+          setQuickTags(normalizeClientQuickTags(res.tags));
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : '加载商品快捷标签失败', true);
       }
-    });
-  }, [loadDigests]);
+    })();
+  }, [loadDigests, onNotify]);
 
   const handleSaveFieldQuickTags = async (fieldKey: ProductQuickTagFieldKey, nextList: string[]) => {
     setQuickTagsBusy(true);
@@ -160,6 +173,9 @@ export function DailyDigestView({
         return true;
       }
       onNotify(res.error || '保存快捷标签失败', true);
+      return false;
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存快捷标签失败', true);
       return false;
     } finally {
       setQuickTagsBusy(false);
@@ -195,6 +211,9 @@ export function DailyDigestView({
       }
       onNotify(res.error || '恢复默认快捷标签失败', true);
       return false;
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '恢复默认快捷标签失败', true);
+      return false;
     } finally {
       setQuickTagsBusy(false);
     }
@@ -207,18 +226,9 @@ export function DailyDigestView({
     }
     setEditingGapLinkNo(gap.linkNo);
     setGapDraft({
+      ...createEmptyGapDraft(),
       name: gap.liveTitle || `${gap.linkNo}商品`,
-      dimensions: '',
-      material: '',
-      colors: '',
-      installationInfo: '',
-      shipFrom: '',
-      shipTime: '',
-      courier: '',
-      freeShipping: '',
-      afterSales: '',
       priceInfo: gap.priceText ? `直播间到手约 ${gap.priceText}（以小黄车SKU为准）` : '',
-      sellingPoints: '',
     });
   };
 
@@ -256,6 +266,7 @@ export function DailyDigestView({
         if (res.digests) setDigests(res.digests);
         onPendingCountChange?.(res.totalPendingWarmups || 0);
         setEditingGapLinkNo(null);
+        setGapDraft(createEmptyGapDraft());
         onNotify(
           `已补齐「${activeStore.storeName}」${gap.linkNo} 参数并保存入库${
             res.pushedClients ? `，已增量下发至 ${res.pushedClients} 台在线中控` : ''
@@ -264,6 +275,8 @@ export function DailyDigestView({
       } else {
         onNotify(res.error || '快捷补参保存失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '快捷补参保存失败', true);
     } finally {
       setGapSaving(false);
     }
@@ -289,6 +302,8 @@ export function DailyDigestView({
       } else {
         onNotify(res.error || '停用暖场话术失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '停用暖场话术失败', true);
     } finally {
       setSubmitting(false);
     }
@@ -316,6 +331,8 @@ export function DailyDigestView({
       } else {
         onNotify(`测试日报推送失败：${res.error || '请检查 Webhook 地址或机器人关键词安全设置'}`, true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '测试日报推送失败', true);
     } finally {
       setTestingNotify(false);
     }
@@ -346,6 +363,16 @@ export function DailyDigestView({
     [currentDigest, activeStoreId],
   );
 
+  // Reset inline gap drafts and candidate text edits when switching store or date
+  useEffect(() => {
+    setEditingGapLinkNo(null);
+    setGapDraft(createEmptyGapDraft());
+    setWarmupTextEdits({});
+    setWarmupCatEdits({});
+    setFaqAnswerEdits({});
+    setFaqQuestionEdits({});
+  }, [activeStore?.storeId, currentDigest?.date]);
+
   // Reset selected checkboxes when switching date or store
   useEffect(() => {
     if (!activeStore) {
@@ -373,6 +400,8 @@ export function DailyDigestView({
       } else {
         onNotify(res.error || '生成每日复盘失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '生成每日复盘失败', true);
     } finally {
       setGenerating(false);
     }
@@ -393,6 +422,8 @@ export function DailyDigestView({
       } else {
         onNotify(res.error || '保存定时规则失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存定时规则失败', true);
     } finally {
       setSavingConfig(false);
     }
@@ -425,6 +456,8 @@ export function DailyDigestView({
       } else {
         onNotify(res.error || '操作失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '提交暖场审核操作失败', true);
     } finally {
       setSubmitting(false);
     }
@@ -464,6 +497,8 @@ export function DailyDigestView({
       } else {
         onNotify(res.error || '操作失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '提交 FAQ 审核操作失败', true);
     } finally {
       setSubmitting(false);
     }
@@ -1084,6 +1119,38 @@ export function DailyDigestView({
                                     {renderGapQuickField('afterSales', gapDraft.afterSales, (v) =>
                                       setGapDraft((prev) => ({ ...prev, afterSales: v })),
                                     )}
+                                    <div>
+                                      <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
+                                        价格 / 优惠口径
+                                      </div>
+                                      <input
+                                        className="input"
+                                        value={gapDraft.priceInfo}
+                                        onChange={(e) =>
+                                          setGapDraft((prev) => ({
+                                            ...prev,
+                                            priceInfo: e.target.value,
+                                          }))
+                                        }
+                                        placeholder="如：直播间到手约 299 元（以小黄车 SKU 为准）"
+                                      />
+                                    </div>
+                                    <div>
+                                      <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
+                                        核心卖点
+                                      </div>
+                                      <input
+                                        className="input"
+                                        value={gapDraft.sellingPoints}
+                                        onChange={(e) =>
+                                          setGapDraft((prev) => ({
+                                            ...prev,
+                                            sellingPoints: e.target.value,
+                                          }))
+                                        }
+                                        placeholder="如：北美黑胡桃全实木、加粗挂杆承重稳固"
+                                      />
+                                    </div>
                                   </div>
                                   <div className="row wrap" style={{ justifyContent: 'flex-end', gap: 8 }}>
                                     <button

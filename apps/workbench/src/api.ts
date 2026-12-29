@@ -10,6 +10,7 @@ import type {
   LlmDraftResult,
   LlmLogEntry,
   LlmMetricsSummary,
+  LlmProfile,
   LlmTestResult,
   OperatorActionEvent,
   OperatorActionType,
@@ -27,7 +28,29 @@ async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers || {}),
     },
   });
-  return (await resp.json()) as T;
+  const rawText = await resp.text();
+  let parsed: unknown = null;
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!resp.ok) {
+    const serverErr =
+      parsed &&
+      typeof parsed === 'object' &&
+      'error' in parsed &&
+      typeof (parsed as { error?: unknown }).error === 'string'
+        ? (parsed as { error: string }).error
+        : '';
+    throw new Error(serverErr || `HTTP ${resp.status}`);
+  }
+  if (parsed === null) {
+    throw new Error(`服务返回了无效的响应格式 (HTTP ${resp.status})`);
+  }
+  return parsed as T;
 }
 
 export const api = {
@@ -116,10 +139,10 @@ export const api = {
     jsonReq<{ ok: boolean }>(`/api/topics?date=${encodeURIComponent(date)}`, {
       method: 'DELETE',
     }),
-  testLlm: (llmConfig: LlmConfig) =>
+  testLlm: (llmConfig: LlmConfig, llmProfiles?: LlmProfile[]) =>
     jsonReq<LlmTestResult>('/api/llm/test', {
       method: 'POST',
-      body: JSON.stringify({ llmConfig }),
+      body: JSON.stringify({ llmConfig, llmProfiles }),
     }),
   draftReply: (
     comment: CommentItem,
@@ -134,6 +157,7 @@ export const api = {
         products: state.products,
         knowledgeDocs: state.knowledgeDocs,
         llmConfig: state.llmConfig,
+        llmProfiles: state.llmProfiles,
         userContext,
       }),
     }),
@@ -151,6 +175,7 @@ export const api = {
         recentWarmups,
         recentViewerTopics,
         llmConfig: state.llmConfig,
+        llmProfiles: state.llmProfiles,
       }),
     }),
   getLlmLogs: () => jsonReq<LlmLogEntry[]>('/api/llm/logs'),

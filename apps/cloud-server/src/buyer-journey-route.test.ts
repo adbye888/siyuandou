@@ -372,4 +372,103 @@ describe('POST /api/admin/buyer-journey/generate', () => {
       await app.close();
     }
   });
+
+  it('filters forbidden phrases and host-voice steps from generated buyer journey versions and drops empty versions', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-bj-filter-'));
+    cleanupDirs.push(tempRoot);
+
+    const mockChatExecutor = async (): Promise<CloudChatExecutionResult> => ({
+      ok: true,
+      status: 200,
+      latencyMs: 60,
+      thinkingEnabled: false,
+      streamed: false,
+      url: 'https://mock.llm.local/v1/chat/completions',
+      rawText: JSON.stringify({
+        versions: [
+          {
+            title: '全违规版本（应整条被丢弃）',
+            persona: 'price',
+            targetLinkNo: '1号',
+            replies: [
+              '家人们扣1，主播帮你安排1号',
+              '1号今天全网最低价包终身质保吗',
+            ],
+          },
+          {
+            title: '混合版本（应仅保留合规买家短问）',
+            persona: 'style',
+            targetLinkNo: '1号',
+            replies: [
+              '1号还有奶白色吗',
+              '全网最低价是真的吗',
+              '想看1号的家人扣“1号”，主播马上报号',
+              '1号放卧室占地方吗',
+            ],
+          },
+        ],
+      }),
+    });
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: resolve(tempRoot, 'cloud-data'),
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'ext-dist'),
+      jwtSecret: 'test-secret-that-is-long-enough-123456',
+      adminPassword: 'admin-test-pass',
+      buyerJourneyChatExecutor: mockChatExecutor,
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const adminToken = (
+        await rawJsonRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+          method: 'POST',
+          body: JSON.stringify({ username: 'admin', password: 'admin-test-pass' }),
+        })
+      ).data.token;
+
+      const teamState = app.store.getTeamRawState().state;
+      app.store.updateTeamRawState(
+        {
+          state: {
+            ...teamState,
+            llmConfig: {
+              ...teamState.llmConfig,
+              baseUrl: 'https://mock.llm.local/v1',
+              model: 'mock-fast-model',
+              apiKey: 'sk-mock-123456',
+              forbiddenPhrases: ['全网最低价', '包终身质保'],
+            },
+          },
+        },
+        'test',
+      );
+
+      const res = await rawJsonRequest<{
+        ok: boolean;
+        versions?: BuyerJourneyVersion[];
+      }>(`${base}/api/admin/buyer-journey/generate`, {
+        method: 'POST',
+        token: adminToken,
+        body: JSON.stringify({
+          mode: 'ai',
+          targetLinkNo: '1号链接',
+          versionCount: 3,
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(res.data.ok).toBe(true);
+      expect(res.data.versions).toHaveLength(1);
+      expect(res.data.versions?.[0].steps.map((s) => s.item.text)).toEqual([
+        '1号还有奶白色吗',
+        '1号放卧室占地方吗',
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
 });

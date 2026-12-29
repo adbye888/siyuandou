@@ -12,10 +12,12 @@ import {
   applyStoreToState,
   createDefaultStateBundle,
   formatDateKey,
+  normalizeLiveAutomationConfig,
   normalizeStateBundle,
   type AssistantStateBundle,
   type FaqItem,
   type KnowledgeDocItem,
+  type LiveAutomationConfig,
   type ProductItem,
   type QuickScriptItem,
   type ReminderRule,
@@ -119,6 +121,8 @@ export class LocalDataStorage {
         selectors: defaults.selectors,
         streamKeepaliveConfig: defaults.streamKeepaliveConfig,
         streamPauseSamples: defaults.streamPauseSamples,
+        liveAutomationConfig: defaults.liveAutomationConfig,
+        buyerJourneyScripts: defaults.buyerJourneyScripts,
         cloudConfig: defaults.cloudConfig,
         kpiTargets: defaults.kpiTargets,
       });
@@ -147,12 +151,67 @@ export class LocalDataStorage {
       warmups,
       reminders,
       stores,
+      liveAutomationConfig: cfg.liveAutomationConfig,
+      buyerJourneyScripts: cfg.buyerJourneyScripts,
     });
   }
 
-  saveState(next: AssistantStateBundle): AssistantStateBundle {
+  saveState(
+    next: AssistantStateBundle,
+    transform?: (merged: AssistantStateBundle) => AssistantStateBundle,
+  ): AssistantStateBundle {
     const current = this.loadState();
-    const merged = normalizeStateBundle({
+    const mergedLiveAutomationConfig = next.liveAutomationConfig
+      ? normalizeLiveAutomationConfig({
+          ...current.liveAutomationConfig,
+          ...next.liveAutomationConfig,
+          ...(next.liveAutomationConfig.dataPanel
+            ? {
+                dataPanel: {
+                  ...current.liveAutomationConfig?.dataPanel,
+                  ...next.liveAutomationConfig.dataPanel,
+                  qianchuanAavid:
+                    'qianchuanAavid' in next.liveAutomationConfig.dataPanel ||
+                    'primaryMetric' in next.liveAutomationConfig.dataPanel
+                      ? next.liveAutomationConfig.dataPanel.qianchuanAavid
+                      : current.liveAutomationConfig?.dataPanel?.qianchuanAavid,
+                  alerts: next.liveAutomationConfig.dataPanel.alerts
+                    ? {
+                        ...current.liveAutomationConfig?.dataPanel?.alerts,
+                        ...next.liveAutomationConfig.dataPanel.alerts,
+                      }
+                    : current.liveAutomationConfig?.dataPanel?.alerts,
+                },
+              }
+            : {}),
+          ...(next.liveAutomationConfig.autoComment
+            ? {
+                autoComment: {
+                  ...current.liveAutomationConfig?.autoComment,
+                  ...next.liveAutomationConfig.autoComment,
+                },
+              }
+            : {}),
+          ...(next.liveAutomationConfig.explainCarousel
+            ? {
+                explainCarousel: {
+                  ...current.liveAutomationConfig?.explainCarousel,
+                  ...next.liveAutomationConfig.explainCarousel,
+                },
+              }
+            : {}),
+          ...(next.liveAutomationConfig.autoLuckyBag
+            ? {
+                autoLuckyBag: {
+                  ...current.liveAutomationConfig?.autoLuckyBag,
+                  ...next.liveAutomationConfig.autoLuckyBag,
+                },
+              }
+            : {}),
+        } as Partial<LiveAutomationConfig>)
+      : current.liveAutomationConfig;
+
+    let merged = normalizeStateBundle({
       ...current,
       ...next,
       llmConfig: { ...current.llmConfig, ...(next.llmConfig || {}) },
@@ -163,7 +222,12 @@ export class LocalDataStorage {
         ...current.streamKeepaliveConfig,
         ...(next.streamKeepaliveConfig || {}),
       },
+      liveAutomationConfig: mergedLiveAutomationConfig,
+      buyerJourneyScripts: next.buyerJourneyScripts ?? current.buyerJourneyScripts,
     });
+    if (transform) {
+      merged = normalizeStateBundle(transform(merged));
+    }
 
     writeJsonAtomic(this.faqPath, merged.faqs);
     writeJsonAtomic(this.productsPath, merged.products);
@@ -187,6 +251,8 @@ export class LocalDataStorage {
       selectors: merged.selectors,
       streamKeepaliveConfig: merged.streamKeepaliveConfig,
       streamPauseSamples: merged.streamPauseSamples,
+      liveAutomationConfig: merged.liveAutomationConfig,
+      buyerJourneyScripts: merged.buyerJourneyScripts,
       cloudConfig: merged.cloudConfig,
       kpiTargets: merged.kpiTargets,
     });
@@ -254,12 +320,24 @@ export class LocalDataStorage {
     return this.saveState({ ...this.loadState(), reminders }).reminders;
   }
 
+  private evictOldTopicCache(maxDates = 7): void {
+    if (this.topicCache.size <= maxDates) return;
+    const sorted = [...this.topicCache.keys()].sort((a, b) => b.localeCompare(a));
+    for (const date of sorted.slice(maxDates)) {
+      if (!this.dirtyDates.has(date)) {
+        this.topicCache.delete(date);
+      }
+    }
+  }
+
   getTopicsByDate(date = formatDateKey()): TopicRecord[] {
     const safeDate = isValidDateKey(date) ? date : formatDateKey();
     const cached = this.topicCache.get(safeDate);
     if (cached) return [...cached];
-    const fromDisk = readJsonOrNull<TopicRecord[]>(this.topicLogPath(safeDate)) ?? [];
+    const fromDisk = readJsonOrNull<TopicRecord[]>(this.topicLogPath(safeDate));
+    if (!fromDisk) return [];
     this.topicCache.set(safeDate, fromDisk);
+    this.evictOldTopicCache();
     return [...fromDisk];
   }
 
@@ -283,14 +361,21 @@ export class LocalDataStorage {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    this.firstDirtyAt = 0;
+    const failedDates = new Set<string>();
     for (const date of this.dirtyDates) {
       const list = this.topicCache.get(date);
       if (list) {
-        writeJsonAtomic(this.topicLogPath(date), list);
+        try {
+          writeJsonAtomic(this.topicLogPath(date), list);
+        } catch (err) {
+          console.error(`[LocalDataStorage] failed to flush topics-${date}.json:`, err);
+          failedDates.add(date);
+        }
       }
     }
-    this.dirtyDates.clear();
+    this.dirtyDates = failedDates;
+    this.firstDirtyAt = failedDates.size > 0 ? Date.now() : 0;
+    this.evictOldTopicCache();
   }
 
   appendTopicRecord(record: TopicRecord): void {
@@ -304,6 +389,7 @@ export class LocalDataStorage {
     }
     if (list.length > 5000) list.length = 5000;
     this.topicCache.set(date, list);
+    this.evictOldTopicCache();
     this.scheduleFlush(date);
   }
 
@@ -318,6 +404,7 @@ export class LocalDataStorage {
     if (idx === -1) return null;
     list[idx] = { ...list[idx], ...patch };
     this.topicCache.set(safeDate, list);
+    this.evictOldTopicCache();
     this.scheduleFlush(safeDate);
     return list[idx];
   }

@@ -50,6 +50,7 @@ export interface DouyinEcomBridgeSnapshot {
   const cartIndexByProductId = new Map<string, CachedCartEntry>();
   const cartIndexByPromotionId = new Map<string, CachedCartEntry>();
   let lastRoomPath = location.pathname;
+  let scanYellowCartInFlight: Promise<DouyinEcomBridgeSnapshot> | null = null;
 
   function ensureRoomCacheValid(): string {
     const currentPath = location.pathname;
@@ -179,8 +180,9 @@ export interface DouyinEcomBridgeSnapshot {
   }
 
   function parseDomPopcardFallback(ecmoEl: HTMLElement): DouyinPopcardRaw | null {
+    if (!isElementVisible(ecmoEl)) return null;
     try {
-      const rawText = String(ecmoEl.innerText || ecmoEl.textContent || '').trim();
+      const rawText = String(ecmoEl.innerText || '').trim();
       if (!rawText) return null;
       const cleaned = rawText.replace(/全部商品/g, '\n');
       const priceMatch = cleaned.match(/[¥￥]\s*([\d,]+(?:\.\d{1,2})?)/);
@@ -220,7 +222,7 @@ export interface DouyinEcomBridgeSnapshot {
 
   function hasVisiblePopcardDom(ecmoEl: HTMLElement): boolean {
     if (!isElementVisible(ecmoEl)) return false;
-    const rawText = String(ecmoEl.innerText || ecmoEl.textContent || '')
+    const rawText = String(ecmoEl.innerText || '')
       .replace(/全部商品/g, '')
       .replace(/\s+/g, '')
       .trim();
@@ -371,107 +373,145 @@ export interface DouyinEcomBridgeSnapshot {
     cartProducts: DouyinYellowCartItem[];
     explainingCartItem: DouyinYellowCartItem | null;
   } {
-    const candidateSeeds: Element[] = [];
+    const byKey = new Map<string, DouyinYellowCartItem>();
+    const visitedFibers = new Set<object>();
+
+    const collectItemsFromSeeds = (seeds: Element[]): void => {
+      for (const seed of seeds) {
+        let cur = getReactFiber(seed);
+        for (let depth = 0; depth <= 28 && cur; depth += 1) {
+          if (visitedFibers.has(cur)) break;
+          visitedFibers.add(cur);
+          try {
+            const props = cur.memoizedProps || cur.pendingProps;
+            const info = props && typeof props === 'object' ? props.itemInfo : null;
+            if (info && typeof info === 'object' && (info.product_id || info.promotion_id || info.title)) {
+              const rawIdx = Number(info.index);
+              const linkIndex = Number.isFinite(rawIdx) && rawIdx > 0 ? Math.round(rawIdx) : 0;
+              const productId = String(info.product_id || info.promotion_id || '').trim();
+              const promotionId =
+                info.promotion_id !== undefined && info.promotion_id !== null
+                  ? String(info.promotion_id).trim() || undefined
+                  : undefined;
+              const title = typeof info.title === 'string' ? info.title.trim() : '';
+              const minPriceYuan = fenToYuan(info.min_price) ?? fenToYuan(info.price) ?? 0;
+              const maxPriceRaw = fenToYuan(info.max_price);
+              const maxPriceYuan =
+                maxPriceRaw !== undefined && maxPriceRaw > minPriceYuan ? maxPriceRaw : undefined;
+              const priceHeader =
+                typeof info.price_header === 'string' && info.price_header.trim()
+                  ? info.price_header.trim()
+                  : undefined;
+              const cover = extractCoverUrl(info.cover);
+
+              const cardEl =
+                findFirstDomNodeForFiber(cur) ||
+                (seed instanceof HTMLElement ? seed.parentElement : null);
+              const isExplaining = hasExplainingLeafBadge(cardEl);
+
+              const key = productId || promotionId || `${linkIndex}:${title}`;
+              if (key && !byKey.has(key)) {
+                const item: DouyinYellowCartItem = {
+                  linkIndex,
+                  productId: productId || `cart_${linkIndex || byKey.size + 1}`,
+                  promotionId,
+                  title: title || `商品 ${linkIndex > 0 ? `${linkIndex}号` : ''}`.trim(),
+                  minPriceYuan,
+                  maxPriceYuan,
+                  priceHeader,
+                  cover,
+                  status: typeof info.status === 'number' ? info.status : undefined,
+                  explainType:
+                    typeof info.explain_type === 'number' ? info.explain_type : undefined,
+                  isExplaining,
+                };
+                byKey.set(key, item);
+
+                if (linkIndex > 0) {
+                  const cacheEntry: CachedCartEntry = {
+                    linkIndex,
+                    title: item.title,
+                    minPriceYuan: item.minPriceYuan,
+                    maxPriceYuan: item.maxPriceYuan,
+                    cover: item.cover,
+                  };
+                  if (productId) cartIndexByProductId.set(productId, cacheEntry);
+                  if (promotionId) cartIndexByPromotionId.set(promotionId, cacheEntry);
+                }
+              }
+              break;
+            }
+          } catch {
+            // Ignore React fiber read errors
+          }
+          cur = cur.return;
+        }
+      }
+    };
 
     // 1. Known drawer container class .H9XscUc1
     const knownContainers = document.querySelectorAll('.H9XscUc1');
+    const knownSeeds: Element[] = [];
     for (const box of knownContainers) {
       if (!isElementVisible(box)) continue;
       const children = box.querySelectorAll('*');
       const cap = Math.min(children.length, 300);
       for (let i = 0; i < cap; i += 1) {
-        candidateSeeds.push(children[i]);
+        knownSeeds.push(children[i]);
       }
     }
-
-    // 2. Any visible drawer buy CTA ("领券抢购" / "去抢购")
-    const allButtons = document.querySelectorAll('button, [role="button"], span, div');
-    const maxScan = Math.min(allButtons.length, 2500);
-    for (let i = 0; i < maxScan; i += 1) {
-      const el = allButtons[i];
-      if (el.children.length > 2) continue;
-      const txt = (el.textContent || '').trim();
-      if (txt !== '领券抢购' && txt !== '去抢购') continue;
-      if (!isElementVisible(el)) continue;
-      candidateSeeds.push(el);
+    if (knownSeeds.length > 0) {
+      collectItemsFromSeeds(knownSeeds);
     }
 
-    if (candidateSeeds.length === 0) {
-      return { drawerOpen: false, cartProducts: [], explainingCartItem: null };
-    }
+    // 2. Fallback CTA scan ONLY when .H9XscUc1 yields nothing; exclude #EcmoCardLayout
+    //    descendants and scan button/[role="button"] plus tail portals of document.body
+    //    instead of top-of-document span/div sweeps with layout reflows.
+    if (byKey.size === 0) {
+      const ecmoEl = document.getElementById('EcmoCardLayout');
+      const isExcluded = (el: Element): boolean =>
+        Boolean(ecmoEl && (el === ecmoEl || ecmoEl.contains(el)));
+      const fallbackSeeds: Element[] = [];
+      const seenFallback = new Set<Element>();
 
-    const byKey = new Map<string, DouyinYellowCartItem>();
-    const visitedFibers = new Set<object>();
+      const pushIfBuyCta = (el: Element): void => {
+        if (seenFallback.has(el) || isExcluded(el) || el.children.length > 2) return;
+        const txt = (el.textContent || '').trim();
+        if (txt !== '领券抢购' && txt !== '去抢购') return;
+        if (!isElementVisible(el)) return;
+        seenFallback.add(el);
+        fallbackSeeds.push(el);
+      };
 
-    for (const seed of candidateSeeds) {
-      let cur = getReactFiber(seed);
-      for (let depth = 0; depth <= 28 && cur; depth += 1) {
-        if (visitedFibers.has(cur)) break;
-        visitedFibers.add(cur);
-        try {
-          const props = cur.memoizedProps || cur.pendingProps;
-          const info = props && typeof props === 'object' ? props.itemInfo : null;
-          if (info && typeof info === 'object' && (info.product_id || info.promotion_id || info.title)) {
-            const rawIdx = Number(info.index);
-            const linkIndex = Number.isFinite(rawIdx) && rawIdx > 0 ? Math.round(rawIdx) : 0;
-            const productId = String(info.product_id || info.promotion_id || '').trim();
-            const promotionId =
-              info.promotion_id !== undefined && info.promotion_id !== null
-                ? String(info.promotion_id).trim() || undefined
-                : undefined;
-            const title = typeof info.title === 'string' ? info.title.trim() : '';
-            const minPriceYuan = fenToYuan(info.min_price) ?? fenToYuan(info.price) ?? 0;
-            const maxPriceRaw = fenToYuan(info.max_price);
-            const maxPriceYuan =
-              maxPriceRaw !== undefined && maxPriceRaw > minPriceYuan ? maxPriceRaw : undefined;
-            const priceHeader =
-              typeof info.price_header === 'string' && info.price_header.trim()
-                ? info.price_header.trim()
-                : undefined;
-            const cover = extractCoverUrl(info.cover);
+      const actionButtons = document.querySelectorAll('button, [role="button"]');
+      const maxButtons = Math.min(actionButtons.length, 600);
+      for (let i = 0; i < maxButtons; i += 1) {
+        pushIfBuyCta(actionButtons[i]);
+      }
 
-            const cardEl =
-              findFirstDomNodeForFiber(cur) ||
-              (seed instanceof HTMLElement ? seed.parentElement : null);
-            const isExplaining = hasExplainingLeafBadge(cardEl);
-
-            const key = productId || promotionId || `${linkIndex}:${title}`;
-            if (key && !byKey.has(key)) {
-              const item: DouyinYellowCartItem = {
-                linkIndex,
-                productId: productId || `cart_${linkIndex || byKey.size + 1}`,
-                promotionId,
-                title: title || `商品 ${linkIndex > 0 ? `${linkIndex}号` : ''}`.trim(),
-                minPriceYuan,
-                maxPriceYuan,
-                priceHeader,
-                cover,
-                status: typeof info.status === 'number' ? info.status : undefined,
-                explainType:
-                  typeof info.explain_type === 'number' ? info.explain_type : undefined,
-                isExplaining,
-              };
-              byKey.set(key, item);
-
-              if (linkIndex > 0) {
-                const cacheEntry: CachedCartEntry = {
-                  linkIndex,
-                  title: item.title,
-                  minPriceYuan: item.minPriceYuan,
-                  maxPriceYuan: item.maxPriceYuan,
-                  cover: item.cover,
-                };
-                if (productId) cartIndexByProductId.set(productId, cacheEntry);
-                if (promotionId) cartIndexByPromotionId.set(promotionId, cacheEntry);
-              }
-            }
-            break;
+      if (fallbackSeeds.length === 0 && document.body) {
+        const bodyChildren = document.body.children;
+        const tailStart = Math.max(0, bodyChildren.length - 12);
+        let portalBudget = 800;
+        for (let b = bodyChildren.length - 1; b >= tailStart && portalBudget > 0; b -= 1) {
+          const portal = bodyChildren[b];
+          if (isExcluded(portal) || (ecmoEl && portal.contains(ecmoEl))) continue;
+          const nodes = portal.querySelectorAll('button, [role="button"], span, div');
+          const limit = Math.min(nodes.length, portalBudget, 300);
+          for (let i = 0; i < limit; i += 1) {
+            pushIfBuyCta(nodes[i]);
           }
-        } catch {
-          // Ignore React fiber read errors
+          portalBudget -= limit;
         }
-        cur = cur.return;
       }
+
+      if (fallbackSeeds.length > 0) {
+        collectItemsFromSeeds(fallbackSeeds);
+      }
+    }
+
+    if (byKey.size === 0 && knownSeeds.length === 0) {
+      return { drawerOpen: false, cartProducts: [], explainingCartItem: null };
     }
 
     const cartProducts = [...byKey.values()].sort((a, b) => a.linkIndex - b.linkIndex);
@@ -530,7 +570,7 @@ export interface DouyinEcomBridgeSnapshot {
     }
   }
 
-  async function scanYellowCart(): Promise<DouyinEcomBridgeSnapshot> {
+  async function scanYellowCartImpl(): Promise<DouyinEcomBridgeSnapshot> {
     const roomPath = ensureRoomCacheValid();
     let drawer = extractOpenCartDrawer();
     const wasAlreadyOpen = drawer.drawerOpen && drawer.cartProducts.length > 0;
@@ -588,6 +628,19 @@ export interface DouyinEcomBridgeSnapshot {
       count: drawer.cartProducts.length,
       error: drawer.cartProducts.length > 0 ? undefined : '未扫描到小黄车商品列表',
     };
+  }
+
+  function scanYellowCart(): Promise<DouyinEcomBridgeSnapshot> {
+    if (scanYellowCartInFlight) {
+      return scanYellowCartInFlight;
+    }
+    const task = scanYellowCartImpl().finally(() => {
+      if (scanYellowCartInFlight === task) {
+        scanYellowCartInFlight = null;
+      }
+    });
+    scanYellowCartInFlight = task;
+    return task;
   }
 
   window.addEventListener('message', (event: MessageEvent) => {

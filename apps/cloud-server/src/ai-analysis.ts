@@ -27,6 +27,10 @@ import {
 } from '@douyin-assistant/shared';
 import { executeCloudChatCompletion, sleep } from './llm-executor.js';
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function cleanString(value: unknown, max = 500): string {
   return String(value ?? '').trim().slice(0, max);
 }
@@ -292,32 +296,28 @@ function normalizeAnalysisPayload(
 
   const painPoints: AiPainPoint[] = Array.isArray(parsed.buyerPainPoints)
     ? parsed.buyerPainPoints
+        .filter(isPlainObject)
         .slice(0, 8)
-        .map((item) => {
-          const raw = item as Record<string, unknown>;
-          return {
-            topic: cleanString(raw.topic, 40) || '未命名痛点',
-            insight: cleanString(raw.insight, 400),
-            evidence: cleanStringArray(raw.evidence, 5, 120),
-          };
-        })
+        .map((raw) => ({
+          topic: cleanString(raw.topic, 40) || '未命名痛点',
+          insight: cleanString(raw.insight, 400),
+          evidence: cleanStringArray(raw.evidence, 5, 120),
+        }))
         .filter((item) => item.insight)
     : [];
 
   const suggestedFaqs: AiFaqSuggestion[] = Array.isArray(parsed.suggestedFaqs)
     ? parsed.suggestedFaqs
+        .filter(isPlainObject)
         .slice(0, 10)
-        .map((item) => {
-          const raw = item as Record<string, unknown>;
-          return {
-            id: generateId('ai_faq'),
-            category: cleanString(raw.category, 30) || 'AI优化建议',
-            question: cleanString(raw.question, 180),
-            keywords: cleanStringArray(raw.keywords, 10, 30),
-            answer: cleanString(raw.answer, 360),
-            reason: cleanString(raw.reason, 240),
-          };
-        })
+        .map((raw) => ({
+          id: generateId('ai_faq'),
+          category: cleanString(raw.category, 30) || 'AI优化建议',
+          question: cleanString(raw.question, 180),
+          keywords: cleanStringArray(raw.keywords, 10, 30),
+          answer: cleanString(raw.answer, 360),
+          reason: cleanString(raw.reason, 240),
+        }))
         .filter((item) => {
           if (!item.question || !item.answer) return false;
           if (forbidden.length > 0 && findForbiddenPhraseHits(item.answer, forbidden).length > 0) {
@@ -330,16 +330,14 @@ function normalizeAnalysisPayload(
 
   const suggestedWarmups: AiWarmupSuggestion[] = Array.isArray(parsed.suggestedWarmups)
     ? parsed.suggestedWarmups
+        .filter(isPlainObject)
         .slice(0, 10)
-        .map((item) => {
-          const raw = item as Record<string, unknown>;
-          return {
-            id: generateId('ai_warmup'),
-            category: cleanString(raw.category, 30) || 'AI暖场优化',
-            text: cleanString(raw.text, 220),
-            reason: cleanString(raw.reason, 240),
-          };
-        })
+        .map((raw) => ({
+          id: generateId('ai_warmup'),
+          category: cleanString(raw.category, 30) || 'AI暖场优化',
+          text: cleanString(raw.text, 220),
+          reason: cleanString(raw.reason, 240),
+        }))
         .filter((item) => {
           if (!item.text) return false;
           if (forbidden.length > 0 && findForbiddenPhraseHits(item.text, forbidden).length > 0) {
@@ -356,18 +354,16 @@ function normalizeAnalysisPayload(
 
   const improvedReplies: AiReplySuggestion[] = Array.isArray(parsed.improvedReplies)
     ? parsed.improvedReplies
+        .filter(isPlainObject)
         .slice(0, 10)
-        .map((item) => {
-          const raw = item as Record<string, unknown>;
-          return {
-            id: generateId('ai_reply'),
-            faqId: cleanString(raw.faqId, 80) || undefined,
-            question: cleanString(raw.question, 180),
-            originalAnswer: cleanString(raw.originalAnswer, 360) || undefined,
-            improvedAnswer: cleanString(raw.improvedAnswer, 360),
-            reason: cleanString(raw.reason, 240),
-          };
-        })
+        .map((raw) => ({
+          id: generateId('ai_reply'),
+          faqId: cleanString(raw.faqId, 80) || undefined,
+          question: cleanString(raw.question, 180),
+          originalAnswer: cleanString(raw.originalAnswer, 360) || undefined,
+          improvedAnswer: cleanString(raw.improvedAnswer, 360),
+          reason: cleanString(raw.reason, 240),
+        }))
         .filter((item) => {
           if (!item.improvedAnswer) return false;
           if (

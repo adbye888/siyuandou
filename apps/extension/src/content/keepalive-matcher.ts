@@ -172,8 +172,8 @@ export function scoreResumeCandidate<T>(
   const compactText = compactPromptText(effectiveText);
 
   if (!compactText || compactText.length < 2 || effectiveText.length > 28) return null;
-  if (isBlockedPromoText(effectiveText)) return null;
-  if (isBlockedModalActionText(effectiveText, ariaNorm)) return null;
+  if (isBlockedPromoText(textNorm) || isBlockedPromoText(ariaNorm)) return null;
+  if (isBlockedModalActionText(textNorm, ariaNorm)) return null;
 
   const tag = (candidate.tagName || '').toLowerCase();
   const role = (candidate.role || '').toLowerCase();
@@ -228,7 +228,10 @@ export function scoreResumeCandidate<T>(
   }
 
   if (
-    compactText === '刷新' &&
+    (compactText === '刷新' ||
+      (genericKeywordHit && compactPromptText(genericKeywordHit) === '刷新')) &&
+    !strongActionHit &&
+    !exactModalAction &&
     !candidate.dedicatedRecoveryControl &&
     !candidate.insidePauseCard
   ) {

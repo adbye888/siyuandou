@@ -52,6 +52,7 @@ export async function executeCloudChatCompletion(options: {
   config: LlmConfig;
   messages: ChatMessagePayload[];
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<CloudChatExecutionResult> {
   const { kind, config, messages } = options;
   const url = buildChatCompletionUrl(config);
@@ -74,7 +75,23 @@ export async function executeCloudChatCompletion(options: {
   const controller = new AbortController();
   const timeoutMs =
     options.timeoutMs ?? (thinkingEnabled ? 60_000 : 35_000);
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  let externalAborted = false;
+  const onExternalAbort = () => {
+    externalAborted = true;
+    controller.abort(options.signal?.reason ?? new Error('请求已取消'));
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      onExternalAbort();
+    } else {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
 
   try {
     const body = buildChatCompletionBody(kind, config, messages);
@@ -125,8 +142,9 @@ export async function executeCloudChatCompletion(options: {
     };
   } catch (err) {
     const latencyMs = Math.max(1, Date.now() - started);
-    const message =
-      err instanceof Error && err.name === 'AbortError'
+    const message = externalAborted
+      ? '请求已取消'
+      : timedOut || (err instanceof Error && err.name === 'AbortError')
         ? `请求超时（${Math.round(timeoutMs / 1000)} 秒）`
         : err instanceof Error
           ? err.message
@@ -143,9 +161,21 @@ export async function executeCloudChatCompletion(options: {
     };
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
-export function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

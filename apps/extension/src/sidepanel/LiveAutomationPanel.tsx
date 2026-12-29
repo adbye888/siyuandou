@@ -15,14 +15,26 @@ import {
   type LuckyBagTemplateGroup,
 } from '@douyin-assistant/shared';
 
+import type { LiveDataPanelDeepPatch } from './LiveDataPanel.js';
+
+export type LiveAutomationDeepPatch =
+  | {
+      dataPanel?: LiveDataPanelDeepPatch;
+      commentGroups?: AutoCommentGroup[];
+      autoComment?: Partial<LiveAutomationConfig['autoComment']>;
+      explainCarousel?: Partial<LiveAutomationConfig['explainCarousel']>;
+      autoLuckyBag?: Partial<LiveAutomationConfig['autoLuckyBag']>;
+    }
+  | ((current: LiveAutomationConfig) => LiveAutomationConfig);
+
 export interface LiveAutomationPanelProps {
   config: LiveAutomationConfig;
   runtime: LiveAutomationLocalRuntime;
   snap: LiveAutoUiSnapshot | null;
   products: LiveConsoleProductItem[];
   cloudStatus: CloudClientStatus | null;
-  onDispatchCmd: (cmd: LiveAutoCommand) => Promise<void>;
-  onSaveConfigPatch: (patch: Partial<LiveAutomationConfig>) => Promise<void>;
+  onDispatchCmd: (cmd: LiveAutoCommand) => Promise<boolean>;
+  onSaveConfigPatch: (patch: LiveAutomationDeepPatch) => Promise<void>;
   onSaveLocalCommentGroups: (groups: AutoCommentGroup[] | null) => Promise<void>;
   onOpenCloudAdminAutomation: () => void;
 }
@@ -216,7 +228,7 @@ function NumericField({
   );
 }
 
-export function LiveAutomationPanel({
+export const LiveAutomationPanel = React.memo(function LiveAutomationPanel({
   config,
   runtime,
   snap,
@@ -251,6 +263,7 @@ export function LiveAutomationPanel({
   const [copyCountDraft, setCopyCountDraft] = useState('5');
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [optimisticSelectedBagKeys, setOptimisticSelectedBagKeys] = useState<string[] | null>(null);
+  const bagSelectionReqSeqRef = useRef(0);
   const autoRefreshedBagsRef = useRef(false);
 
   // Auto-fetch lucky bag list once on first visit to luckybag sub-tab if never polled yet
@@ -457,7 +470,6 @@ export function LiveAutomationPanel({
     if (existsInCloud) {
       await onSaveConfigPatch({
         autoComment: {
-          ...config.autoComment,
           activeGroupId: targetId,
         },
       });
@@ -513,7 +525,6 @@ export function LiveAutomationPanel({
       if (selectedId && selectedId !== config.autoComment.activeGroupId) {
         await onSaveConfigPatch({
           autoComment: {
-            ...config.autoComment,
             activeGroupId: selectedId,
           },
         });
@@ -531,15 +542,18 @@ export function LiveAutomationPanel({
   };
 
   const handleToggleAutoPinIndex = (idx1Based: number) => {
-    const exists = config.autoComment.autoPinIndices.includes(idx1Based);
-    const next = exists
-      ? config.autoComment.autoPinIndices.filter((n) => n !== idx1Based)
-      : [...config.autoComment.autoPinIndices, idx1Based].sort((a, b) => a - b);
-    void onSaveConfigPatch({
-      autoComment: {
-        ...config.autoComment,
-        autoPinIndices: next,
-      },
+    void onSaveConfigPatch((current) => {
+      const exists = current.autoComment.autoPinIndices.includes(idx1Based);
+      const next = exists
+        ? current.autoComment.autoPinIndices.filter((n) => n !== idx1Based)
+        : [...current.autoComment.autoPinIndices, idx1Based].sort((a, b) => a - b);
+      return {
+        ...current,
+        autoComment: {
+          ...current.autoComment,
+          autoPinIndices: next,
+        },
+      };
     });
   };
 
@@ -645,29 +659,33 @@ export function LiveAutomationPanel({
   };
 
   const handleToggleCarouselIndex = (idx: number) => {
-    const current = config.explainCarousel.selectedIndices;
-    const next = current.includes(idx)
-      ? current.filter((n) => n !== idx)
-      : [...current, idx];
-    void onSaveConfigPatch({
-      explainCarousel: {
-        ...config.explainCarousel,
-        selectedIndices: next,
-      },
+    void onSaveConfigPatch((current) => {
+      const prev = current.explainCarousel.selectedIndices;
+      const next = prev.includes(idx) ? prev.filter((n) => n !== idx) : [...prev, idx];
+      return {
+        ...current,
+        explainCarousel: {
+          ...current.explainCarousel,
+          selectedIndices: next,
+        },
+      };
     });
   };
 
   const handleToggleCarouselProduct = (productId: string) => {
     if (!productId) return;
-    const current = config.explainCarousel.selectedProductIds;
-    const next = current.includes(productId)
-      ? current.filter((id) => id !== productId)
-      : [...current, productId];
-    void onSaveConfigPatch({
-      explainCarousel: {
-        ...config.explainCarousel,
-        selectedProductIds: next,
-      },
+    void onSaveConfigPatch((current) => {
+      const prev = current.explainCarousel.selectedProductIds;
+      const next = prev.includes(productId)
+        ? prev.filter((id) => id !== productId)
+        : [...prev, productId];
+      return {
+        ...current,
+        explainCarousel: {
+          ...current.explainCarousel,
+          selectedProductIds: next,
+        },
+      };
     });
   };
 
@@ -681,7 +699,6 @@ export function LiveAutomationPanel({
           : Array.from({ length: effectiveIndexGridMax }, (_, i) => i + 1);
       void onSaveConfigPatch({
         explainCarousel: {
-          ...config.explainCarousel,
           selectedIndices: allIndices,
         },
       });
@@ -691,7 +708,6 @@ export function LiveAutomationPanel({
       );
       void onSaveConfigPatch({
         explainCarousel: {
-          ...config.explainCarousel,
           selectedProductIds: allIds,
         },
       });
@@ -702,14 +718,12 @@ export function LiveAutomationPanel({
     if (config.explainCarousel.selectionMode === 'by_index') {
       void onSaveConfigPatch({
         explainCarousel: {
-          ...config.explainCarousel,
           selectedIndices: [],
         },
       });
     } else {
       void onSaveConfigPatch({
         explainCarousel: {
-          ...config.explainCarousel,
           selectedProductIds: [],
         },
       });
@@ -793,11 +807,22 @@ export function LiveAutomationPanel({
   }, [selectedTemplateGroups]);
 
   const updateSelectedBagKeys = async (nextKeys: string[]) => {
+    const seq = ++bagSelectionReqSeqRef.current;
     setOptimisticSelectedBagKeys(nextKeys);
-    await onDispatchCmd({
-      type: 'update_session_overrides',
-      patch: { selectedLuckyBagTemplateKeys: nextKeys },
-    });
+    let ok = false;
+    try {
+      ok = Boolean(
+        await onDispatchCmd({
+          type: 'update_session_overrides',
+          patch: { selectedLuckyBagTemplateKeys: nextKeys },
+        }),
+      );
+    } catch {
+      ok = false;
+    }
+    if (!ok && seq === bagSelectionReqSeqRef.current) {
+      setOptimisticSelectedBagKeys(null);
+    }
   };
 
   const handleToggleBagTemplate = (templateKey: string) => {
@@ -998,7 +1023,7 @@ export function LiveAutomationPanel({
                 ariaLabel="定时发评是否常驻"
                 onChange={(next) =>
                   void onSaveConfigPatch({
-                    autoComment: { ...config.autoComment, persistent: next },
+                    autoComment: { persistent: next },
                   })
                 }
               />
@@ -1016,7 +1041,7 @@ export function LiveAutomationPanel({
                   ariaLabel="评论间隔秒数"
                   onCommit={(v) =>
                     void onSaveConfigPatch({
-                      autoComment: { ...config.autoComment, intervalSec: v },
+                      autoComment: { intervalSec: v },
                     })
                   }
                 />
@@ -1031,7 +1056,7 @@ export function LiveAutomationPanel({
                   ariaLabel="循环间隔时长秒数"
                   onCommit={(v) =>
                     void onSaveConfigPatch({
-                      autoComment: { ...config.autoComment, cycleIntervalSec: v },
+                      autoComment: { cycleIntervalSec: v },
                     })
                   }
                 />
@@ -1047,7 +1072,7 @@ export function LiveAutomationPanel({
                   className={`zkb-seg-mini-btn ${config.autoComment.order === 'sequential' ? 'active' : ''}`}
                   onClick={() =>
                     void onSaveConfigPatch({
-                      autoComment: { ...config.autoComment, order: 'sequential' },
+                      autoComment: { order: 'sequential' },
                     })
                   }
                 >
@@ -1058,7 +1083,7 @@ export function LiveAutomationPanel({
                   className={`zkb-seg-mini-btn ${config.autoComment.order === 'random' ? 'active' : ''}`}
                   onClick={() =>
                     void onSaveConfigPatch({
-                      autoComment: { ...config.autoComment, order: 'random' },
+                      autoComment: { order: 'random' },
                     })
                   }
                 >
@@ -1316,7 +1341,7 @@ export function LiveAutomationPanel({
                     className="zkb-link-btn muted"
                     onClick={() =>
                       void onSaveConfigPatch({
-                        autoComment: { ...config.autoComment, autoPinIndices: [] },
+                        autoComment: { autoPinIndices: [] },
                       })
                     }
                   >
@@ -1483,7 +1508,7 @@ export function LiveAutomationPanel({
                 ariaLabel="自动讲解是否常驻"
                 onChange={(next) =>
                   void onSaveConfigPatch({
-                    explainCarousel: { ...config.explainCarousel, persistent: next },
+                    explainCarousel: { persistent: next },
                   })
                 }
               />
@@ -1502,7 +1527,7 @@ export function LiveAutomationPanel({
                     checked={config.explainCarousel.singleMode === 'continuous'}
                     onChange={() =>
                       void onSaveConfigPatch({
-                        explainCarousel: { ...config.explainCarousel, singleMode: 'continuous' },
+                        explainCarousel: { singleMode: 'continuous' },
                       })
                     }
                   />
@@ -1514,7 +1539,7 @@ export function LiveAutomationPanel({
                   onClick={() => {
                     if (config.explainCarousel.singleMode !== 'periodic') {
                       void onSaveConfigPatch({
-                        explainCarousel: { ...config.explainCarousel, singleMode: 'periodic' },
+                        explainCarousel: { singleMode: 'periodic' },
                       });
                     }
                   }}
@@ -1526,7 +1551,7 @@ export function LiveAutomationPanel({
                     checked={config.explainCarousel.singleMode === 'periodic'}
                     onChange={() =>
                       void onSaveConfigPatch({
-                        explainCarousel: { ...config.explainCarousel, singleMode: 'periodic' },
+                        explainCarousel: { singleMode: 'periodic' },
                       })
                     }
                   />
@@ -1544,7 +1569,6 @@ export function LiveAutomationPanel({
                       onCommit={(v) =>
                         void onSaveConfigPatch({
                           explainCarousel: {
-                            ...config.explainCarousel,
                             singleMode: 'periodic',
                             intervalSec: v,
                           },
@@ -1561,7 +1585,6 @@ export function LiveAutomationPanel({
                       onCommit={(v) =>
                         void onSaveConfigPatch({
                           explainCarousel: {
-                            ...config.explainCarousel,
                             singleMode: 'periodic',
                             durationSec: v,
                           },
@@ -1621,7 +1644,7 @@ export function LiveAutomationPanel({
                   ariaLabel="自动提词"
                   onChange={(next) =>
                     void onSaveConfigPatch({
-                      explainCarousel: { ...config.explainCarousel, autoPromptBoard: next },
+                      explainCarousel: { autoPromptBoard: next },
                     })
                   }
                 />
@@ -1633,7 +1656,7 @@ export function LiveAutomationPanel({
                   ariaLabel="自动发送卖点"
                   onChange={(next) =>
                     void onSaveConfigPatch({
-                      explainCarousel: { ...config.explainCarousel, autoSendSellingPoint: next },
+                      explainCarousel: { autoSendSellingPoint: next },
                     })
                   }
                 />
@@ -1645,7 +1668,7 @@ export function LiveAutomationPanel({
                   ariaLabel="卖点自动置顶"
                   onChange={(next) =>
                     void onSaveConfigPatch({
-                      explainCarousel: { ...config.explainCarousel, autoPinSellingPoint: next },
+                      explainCarousel: { autoPinSellingPoint: next },
                     })
                   }
                 />
@@ -1660,7 +1683,6 @@ export function LiveAutomationPanel({
                   onChange={(next) =>
                     void onSaveConfigPatch({
                       explainCarousel: {
-                        ...config.explainCarousel,
                         interleaveWithAiExplain: next,
                       },
                     })
@@ -1683,7 +1705,7 @@ export function LiveAutomationPanel({
                 ariaLabel="多商品自动轮播"
                 onChange={(next) =>
                   void onSaveConfigPatch({
-                    explainCarousel: { ...config.explainCarousel, multiEnabled: next },
+                    explainCarousel: { multiEnabled: next },
                   })
                 }
               />
@@ -1698,7 +1720,7 @@ export function LiveAutomationPanel({
                       className={`zkb-seg-mini-btn ${config.explainCarousel.order === 'sequential' ? 'active' : ''}`}
                       onClick={() =>
                         void onSaveConfigPatch({
-                          explainCarousel: { ...config.explainCarousel, order: 'sequential' },
+                          explainCarousel: { order: 'sequential' },
                         })
                       }
                     >
@@ -1709,7 +1731,7 @@ export function LiveAutomationPanel({
                       className={`zkb-seg-mini-btn ${config.explainCarousel.order === 'random' ? 'active' : ''}`}
                       onClick={() =>
                         void onSaveConfigPatch({
-                          explainCarousel: { ...config.explainCarousel, order: 'random' },
+                          explainCarousel: { order: 'random' },
                         })
                       }
                     >
@@ -1724,7 +1746,6 @@ export function LiveAutomationPanel({
                       onChange={(e) =>
                         void onSaveConfigPatch({
                           explainCarousel: {
-                            ...config.explainCarousel,
                             loopRestart: e.target.checked,
                           },
                         })
@@ -1751,7 +1772,7 @@ export function LiveAutomationPanel({
                     className={`zkb-subtab ${config.explainCarousel.selectionMode === 'by_index' ? 'active' : ''}`}
                     onClick={() =>
                       void onSaveConfigPatch({
-                        explainCarousel: { ...config.explainCarousel, selectionMode: 'by_index' },
+                        explainCarousel: { selectionMode: 'by_index' },
                       })
                     }
                   >
@@ -1765,7 +1786,6 @@ export function LiveAutomationPanel({
                     onClick={() =>
                       void onSaveConfigPatch({
                         explainCarousel: {
-                          ...config.explainCarousel,
                           selectionMode: 'by_product',
                         },
                       })
@@ -2012,7 +2032,7 @@ export function LiveAutomationPanel({
                     ariaLabel="自动发福袋是否常驻"
                     onChange={(next) =>
                       void onSaveConfigPatch({
-                        autoLuckyBag: { ...config.autoLuckyBag, persistent: next },
+                        autoLuckyBag: { persistent: next },
                       })
                     }
                   />
@@ -2028,7 +2048,7 @@ export function LiveAutomationPanel({
                     ariaLabel="发福袋间隔秒数"
                     onCommit={(v) =>
                       void onSaveConfigPatch({
-                        autoLuckyBag: { ...config.autoLuckyBag, intervalSec: v },
+                        autoLuckyBag: { intervalSec: v },
                       })
                     }
                   />
@@ -2055,7 +2075,7 @@ export function LiveAutomationPanel({
                         className={`zkb-mode-card ${config.autoLuckyBag.mode === m.key ? 'active' : ''}`}
                         onClick={() =>
                           void onSaveConfigPatch({
-                            autoLuckyBag: { ...config.autoLuckyBag, mode: m.key },
+                            autoLuckyBag: { mode: m.key },
                           })
                         }
                       >
@@ -2079,7 +2099,7 @@ export function LiveAutomationPanel({
                         className={`zkb-seg-mini-btn ${effectiveMaxLuckyConcurrent === 1 ? 'active' : ''}`}
                         onClick={() =>
                           void onSaveConfigPatch({
-                            autoLuckyBag: { ...config.autoLuckyBag, maxConcurrent: 1 },
+                            autoLuckyBag: { maxConcurrent: 1 },
                           })
                         }
                       >
@@ -2090,7 +2110,7 @@ export function LiveAutomationPanel({
                         className={`zkb-seg-mini-btn ${effectiveMaxLuckyConcurrent === 2 ? 'active' : ''}`}
                         onClick={() =>
                           void onSaveConfigPatch({
-                            autoLuckyBag: { ...config.autoLuckyBag, maxConcurrent: 2 },
+                            autoLuckyBag: { maxConcurrent: 2 },
                           })
                         }
                       >
@@ -2556,4 +2576,4 @@ export function LiveAutomationPanel({
       )}
     </div>
   );
-}
+});

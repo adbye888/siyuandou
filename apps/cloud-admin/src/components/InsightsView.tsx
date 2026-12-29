@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyStoreToState,
   collectAllWarmupAccountNicknames,
@@ -22,7 +22,7 @@ import {
   type TopicMessageKind,
 } from '@douyin-assistant/shared';
 import { Ban, Plus, ShieldAlert, X } from 'lucide-react';
-import { cloudAdminApi, getStoredToken } from '../api';
+import { cloudAdminApi } from '../api';
 import { ForbiddenPhrasesEditor } from './ForbiddenPhrasesEditor';
 
 interface InsightsViewProps {
@@ -111,6 +111,7 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
   const [selectedAnalysis, setSelectedAnalysis] = useState<CloudAiAnalysisResult | null>(null);
   const [scope, setScope] = useState<AiAnalysisScope>('both');
   const [loading, setLoading] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisJob, setAnalysisJob] = useState<CloudAiAnalysisJob | null>(null);
   const [analysisStartedAt, setAnalysisStartedAt] = useState<number | null>(null);
@@ -337,43 +338,70 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
     }
   }, [rangeParams]);
 
+  const loadDataRef = useRef(loadData);
+  loadDataRef.current = loadData;
+
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
+  const effectiveAnalysisStartAt = analysisJob?.createdAt ?? analysisStartedAt;
+
   useEffect(() => {
-    if (!analyzing || !analysisStartedAt) return;
-    setAnalysisElapsed(0);
-    const timer = window.setInterval(() => {
-      setAnalysisElapsed(Math.max(0, Math.floor((Date.now() - analysisStartedAt) / 1000)));
-    }, 1000);
+    if (!analyzing || !effectiveAnalysisStartAt) return;
+    const syncElapsed = () => {
+      setAnalysisElapsed(Math.max(0, Math.floor((Date.now() - effectiveAnalysisStartAt) / 1000)));
+    };
+    syncElapsed();
+    const timer = window.setInterval(syncElapsed, 1000);
     return () => window.clearInterval(timer);
-  }, [analyzing, analysisStartedAt]);
+  }, [analyzing, effectiveAnalysisStartAt]);
 
   useEffect(() => {
     if (!analysisJob || analysisJob.status !== 'running') return;
     const jobId = analysisJob.id;
     let cancelled = false;
+    let timer: number | undefined;
+    let consecutiveErrors = 0;
+
+    const scheduleNext = () => {
+      if (!cancelled) {
+        timer = window.setTimeout(() => {
+          void poll();
+        }, 1000);
+      }
+    };
+
+    const failPolling = (errMsg: string) => {
+      setAnalyzing(false);
+      setAnalysisJob((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: 'failed',
+              stage: '分析任务查询失败',
+              error: errMsg,
+            }
+          : prev,
+      );
+      onNotify(errMsg, true);
+    };
 
     const poll = async () => {
       try {
         const res = await cloudAdminApi.getAiAnalysisJob(jobId);
         if (cancelled) return;
         if (!res.ok || !res.job) {
-          setAnalyzing(false);
-          setAnalysisJob((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  status: 'failed',
-                  stage: '分析任务查询失败',
-                  error: res.error || '任务不存在，可能服务端已重启',
-                }
-              : prev,
-          );
-          onNotify(res.error || 'AI 分析任务查询失败，请重新发起', true);
+          const errMsg = res.error || '任务不存在，可能服务端已重启';
+          consecutiveErrors += 1;
+          if (errMsg.includes('不存在') || consecutiveErrors >= 3) {
+            failPolling(errMsg);
+            return;
+          }
+          scheduleNext();
           return;
         }
+        consecutiveErrors = 0;
         const job = res.job;
         setAnalysisJob(job);
         if (job.status === 'success' && job.result) {
@@ -383,33 +411,51 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
             [job.result!, ...prev.filter((item) => item.id !== job.result!.id)].slice(0, 40),
           );
           onNotify('AI 分析完成，已生成话术优化方案');
-          await loadData();
-        } else if (job.status === 'failed') {
+          await loadDataRef.current();
+          return;
+        }
+        if (job.status === 'failed') {
           setAnalyzing(false);
           onNotify(job.error || 'AI 分析失败', true);
+          return;
         }
+        scheduleNext();
       } catch (err) {
         if (cancelled) return;
-        setAnalyzing(false);
-        onNotify(err instanceof Error ? err.message : 'AI 分析进度查询失败', true);
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 3) {
+          failPolling(
+            err instanceof Error ? err.message : 'AI 分析进度查询连续失败，已停止轮询',
+          );
+          return;
+        }
+        scheduleNext();
       }
     };
 
     void poll();
-    const timer = window.setInterval(() => void poll(), 1000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
     };
-  }, [analysisJob?.id, analysisJob?.status]);
+  }, [analysisJob?.id, analysisJob?.status, onNotify]);
 
-  const exportUrl = useMemo(() => {
-    const q = new URLSearchParams({ token: getStoredToken() });
-    for (const [key, value] of Object.entries(rangeParams)) {
-      if (value !== undefined && value !== '') q.set(key, String(value));
+  const handleExportCsv = async () => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    try {
+      const res = await cloudAdminApi.downloadTopicsCsv(rangeParams);
+      if (!res.ok) {
+        onNotify(res.error || '导出 CSV 失败', true);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '导出 CSV 失败', true);
+    } finally {
+      setExportingCsv(false);
     }
-    return `/api/admin/topics/export?${q.toString()}`;
-  }, [rangeParams]);
+  };
 
   const runAnalysis = async () => {
     setAnalyzing(true);
@@ -423,6 +469,8 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
       });
       if (res.ok && res.job) {
         setAnalysisJob(res.job);
+        setAnalysisStartedAt(res.job.createdAt);
+        setAnalysisElapsed(Math.max(0, Math.floor((Date.now() - res.job.createdAt) / 1000)));
         onNotify('AI 分析任务已启动，下方会实时显示分析进度');
       } else {
         setAnalyzing(false);
@@ -454,12 +502,17 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
       }
       let nextState = JSON.parse(JSON.stringify(cfg.state)) as typeof cfg.state;
       const originalActiveStoreId = nextState.activeStoreId;
-      if (
-        effectiveStoreId &&
-        nextState.stores.some((store) => store.id === effectiveStoreId) &&
-        nextState.activeStoreId !== effectiveStoreId
-      ) {
-        nextState = applyStoreToState(nextState, effectiveStoreId);
+      if (effectiveStoreId) {
+        if (!nextState.stores.some((store) => store.id === effectiveStoreId)) {
+          onNotify(
+            `目标店铺（${effectiveStoreId}）不存在或已被删除，已中止写入以防误改其他店铺话术`,
+            true,
+          );
+          return;
+        }
+        if (nextState.activeStoreId !== effectiveStoreId) {
+          nextState = applyStoreToState(nextState, effectiveStoreId);
+        }
       }
       let addedFaqs = 0;
       let addedWarmups = 0;
@@ -554,12 +607,14 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
     if (!cfg.ok || !cfg.state) return;
     let nextState = JSON.parse(JSON.stringify(cfg.state)) as typeof cfg.state;
     const originalActiveStoreId = nextState.activeStoreId;
-    if (
-      storeId &&
-      nextState.stores.some((s) => s.id === storeId) &&
-      nextState.activeStoreId !== storeId
-    ) {
-      nextState = applyStoreToState(nextState, storeId);
+    if (storeId) {
+      if (!nextState.stores.some((s) => s.id === storeId)) {
+        onNotify(`目标店铺（${storeId}）不存在，已中止加入暖场库`, true);
+        return;
+      }
+      if (nextState.activeStoreId !== storeId) {
+        nextState = applyStoreToState(nextState, storeId);
+      }
     }
     const exists = nextState.warmups.some((w) => normalizeKey(w.text) === normalizeKey(text));
     if (exists) {
@@ -607,12 +662,14 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
     if (!cfg.ok || !cfg.state) return;
     let nextState = JSON.parse(JSON.stringify(cfg.state)) as typeof cfg.state;
     const originalActiveStoreId = nextState.activeStoreId;
-    if (
-      storeId &&
-      nextState.stores.some((s) => s.id === storeId) &&
-      nextState.activeStoreId !== storeId
-    ) {
-      nextState = applyStoreToState(nextState, storeId);
+    if (storeId) {
+      if (!nextState.stores.some((s) => s.id === storeId)) {
+        onNotify(`目标店铺（${storeId}）不存在，已中止保存 FAQ`, true);
+        return;
+      }
+      if (nextState.activeStoreId !== storeId) {
+        nextState = applyStoreToState(nextState, storeId);
+      }
     }
     if (nextState.faqs.some((f) => normalizeKey(f.question) === normalizeKey(faqDraft.question))) {
       onNotify('当前店铺 FAQ 库已有相同问题');
@@ -827,9 +884,14 @@ export function InsightsView({ users, stores, onNotify, onOpenLiveScreen }: Insi
             >
               {loading ? '查询中...' : '查询筛选'}
             </button>
-            <a className="btn" href={exportUrl} download>
-              导出当前筛选 CSV
-            </a>
+            <button
+              type="button"
+              className="btn"
+              disabled={exportingCsv}
+              onClick={() => void handleExportCsv()}
+            >
+              {exportingCsv ? '导出中...' : '导出当前筛选 CSV'}
+            </button>
             <button
               type="button"
               className={`btn ${warmupNicknames.length > 0 ? 'amber' : ''}`}

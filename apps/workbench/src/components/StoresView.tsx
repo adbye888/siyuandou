@@ -11,7 +11,7 @@ import {
 interface StoresViewProps {
   state: AssistantStateBundle;
   roomStatus: RoomStatus;
-  onSaveState: (next: AssistantStateBundle) => Promise<void>;
+  onSaveState: (next: AssistantStateBundle) => Promise<AssistantStateBundle | null | void>;
   onSwitchStore: (storeId: string) => Promise<void>;
   onBindCurrentRoom: (storeId: string, bindBy?: 'roomId' | 'title' | 'both') => Promise<void>;
   onOpenLibrary: () => void;
@@ -79,7 +79,8 @@ export function StoresView({
       stores: [created, ...stores],
     };
     const finalState = switchAfter ? applyStoreToState(nextState, created.id) : nextState;
-    await onSaveState(finalState);
+    const saved = await onSaveState(finalState);
+    if (saved === null) return;
     setName('');
     setNotes('');
     setRoomIdsInput('');
@@ -94,8 +95,10 @@ export function StoresView({
       notes: source.notes,
       cloneFrom: source,
     });
-    await onSaveState({ ...state, stores: [cloned, ...stores] });
-    onNotify(`已复制创建「${cloned.name}」`);
+    const saved = await onSaveState({ ...state, stores: [cloned, ...stores] });
+    if (saved !== null) {
+      onNotify(`已复制创建「${cloned.name}」`);
+    }
   };
 
   return (

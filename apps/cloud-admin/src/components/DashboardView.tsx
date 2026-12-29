@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   compareExtensionVersions,
   formatDateKey,
@@ -16,7 +16,7 @@ import {
   type OperatorKpiSummary,
   type RemoteNoticeDisplayMode,
 } from '@douyin-assistant/shared';
-import { cloudAdminApi, getStoredToken } from '../api';
+import { cloudAdminApi } from '../api';
 import { readStoredJson, writeStoredJson } from '../theme';
 import { HourlyActivityChart } from './HourlyActivityChart';
 
@@ -68,6 +68,8 @@ export function DashboardView({
   const [noticeText, setNoticeText] = useState('');
   const [noticeTargetId, setNoticeTargetId] = useState('');
   const [noticeMode, setNoticeMode] = useState<RemoteNoticeDisplayMode>('modal');
+  const [sendingNotice, setSendingNotice] = useState(false);
+  const [exportingKind, setExportingKind] = useState<'kpi' | 'events' | null>(null);
   const [loading, setLoading] = useState(false);
   const [inspectLoadingKey, setInspectLoadingKey] = useState('');
   const [inspectResult, setInspectResult] = useState<OperatorInspectResult | null>(null);
@@ -75,12 +77,20 @@ export function DashboardView({
   const [onlineSortMode, setOnlineSortMode] = useState<OnlineSortMode>(() =>
     readStoredJson<OnlineSortMode>(ONLINE_SORT_STORAGE_KEY, 'stable_name'),
   );
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
     writeStoredJson(ONLINE_SORT_STORAGE_KEY, onlineSortMode);
   }, [onlineSortMode]);
 
+  useEffect(() => {
+    if (noticeTargetId && !onlineOperators.some((op) => op.userId === noticeTargetId)) {
+      setNoticeTargetId('');
+    }
+  }, [onlineOperators, noticeTargetId]);
+
   const loadData = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
       const params =
@@ -91,38 +101,77 @@ export function DashboardView({
         cloudAdminApi.getKpiReport(params),
         cloudAdminApi.getEvents(params),
       ]);
+      if (seq !== reqSeqRef.current) return;
       if (kpiRes.ok) {
         setSummary(kpiRes.summary);
         setTargets(kpiRes.targets);
         if (kpiRes.dates?.length) setDates(kpiRes.dates);
-        if (selectedRow) {
-          const refreshed = kpiRes.summary.rows.find((r) => r.operatorId === selectedRow.operatorId);
-          setSelectedRow(refreshed || null);
-        }
+        setSelectedRow((prev) =>
+          prev ? kpiRes.summary.rows.find((r) => r.operatorId === prev.operatorId) || null : null,
+        );
+      } else {
+        onNotify('加载业绩考核报表失败', true);
       }
       if (evRes.ok) {
         setEvents(evRes.events);
       }
+    } catch (err) {
+      if (seq === reqSeqRef.current) {
+        onNotify(err instanceof Error ? err.message : '加载仪表盘报表失败', true);
+      }
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [date, startDate, endDate, filterOperatorId, selectedRow]);
+  }, [date, startDate, endDate, filterOperatorId, onNotify]);
 
   useEffect(() => {
     void loadData();
-  }, [date, startDate, endDate, filterOperatorId]);
+  }, [loadData]);
 
-  const token = getStoredToken();
-  const buildExportUrl = (kind: 'kpi' | 'events') => {
-    const q = new URLSearchParams({ kind, format: 'csv', token });
-    if (startDate || endDate) {
-      if (startDate) q.set('startDate', startDate);
-      if (endDate) q.set('endDate', endDate);
-    } else {
-      q.set('date', date);
+  const handleExportCsv = async (kind: 'kpi' | 'events') => {
+    if (exportingKind) return;
+    setExportingKind(kind);
+    try {
+      const res = await cloudAdminApi.downloadReportsCsv({
+        kind,
+        date,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+        operatorId: filterOperatorId || undefined,
+      });
+      if (!res.ok) {
+        onNotify(res.error || '导出 CSV 失败', true);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '导出 CSV 失败', true);
+    } finally {
+      setExportingKind(null);
     }
-    if (filterOperatorId) q.set('operatorId', filterOperatorId);
-    return `/api/admin/reports/export?${q.toString()}`;
+  };
+
+  const handleSendNotice = async () => {
+    if (sendingNotice || !noticeText.trim()) return;
+    setSendingNotice(true);
+    try {
+      const res = await cloudAdminApi.sendNotice({
+        targetUserIds: noticeTargetId ? [noticeTargetId] : undefined,
+        message: noticeText.trim(),
+        level: 'warning',
+        displayMode: noticeMode,
+      });
+      if (res.ok) {
+        setNoticeText('');
+        onNotify(`已向 ${res.sentCount} 个在线客户端弹窗督导提醒`);
+      } else {
+        onNotify(res.error || '发送失败', true);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '发送实时提醒失败', true);
+    } finally {
+      setSendingNotice(false);
+    }
   };
 
   const handleInspectOperator = async (
@@ -138,6 +187,8 @@ export function DashboardView({
       } else {
         onNotify(res.error || `获取「${op.displayName}」画面/标签失败`, true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : `获取「${op.displayName}」画面/标签失败`, true);
     } finally {
       setInspectLoadingKey('');
     }
@@ -204,6 +255,8 @@ export function DashboardView({
       } else {
         onNotify(res.error || '发送升级提醒失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '发送升级提醒失败', true);
     } finally {
       setRemindingUpgrade(false);
     }
@@ -326,24 +379,12 @@ export function DashboardView({
               onChange={(e) => setNoticeText(e.target.value)}
             />
             <button
+              type="button"
               className="btn amber"
-              onClick={async () => {
-                if (!noticeText.trim()) return;
-                const res = await cloudAdminApi.sendNotice({
-                  targetUserIds: noticeTargetId ? [noticeTargetId] : undefined,
-                  message: noticeText.trim(),
-                  level: 'warning',
-                  displayMode: noticeMode,
-                });
-                if (res.ok) {
-                  setNoticeText('');
-                  onNotify(`已向 ${res.sentCount} 个在线客户端弹窗督导提醒`);
-                } else {
-                  onNotify(res.error || '发送失败', true);
-                }
-              }}
+              disabled={sendingNotice || !noticeText.trim()}
+              onClick={() => void handleSendNotice()}
             >
-              发送实时提醒
+              {sendingNotice ? '发送中...' : '发送实时提醒'}
             </button>
           </div>
         </div>
@@ -587,12 +628,22 @@ export function DashboardView({
             <button className="btn" onClick={() => void loadData()} disabled={loading}>
               {loading ? '刷新中...' : '刷新报表'}
             </button>
-            <a className="btn primary" href={buildExportUrl('kpi')} download>
-              导出考核 CSV
-            </a>
-            <a className="btn" href={buildExportUrl('events')} download>
-              导出操作流水 CSV
-            </a>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={exportingKind !== null}
+              onClick={() => void handleExportCsv('kpi')}
+            >
+              {exportingKind === 'kpi' ? '导出中...' : '导出考核 CSV'}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={exportingKind !== null}
+              onClick={() => void handleExportCsv('events')}
+            >
+              {exportingKind === 'events' ? '导出中...' : '导出操作流水 CSV'}
+            </button>
           </div>
         </div>
 

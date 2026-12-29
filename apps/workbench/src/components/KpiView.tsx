@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   formatDateKey,
   formatStatusLabel,
@@ -35,26 +35,43 @@ export function KpiView({ state, cloudStatus, liveEventsCount, onNotify }: KpiVi
   const [summary, setSummary] = useState<OperatorKpiSummary | null>(null);
   const [events, setEvents] = useState<OperatorActionEvent[]>([]);
   const [loading, setLoading] = useState(false);
+  const reqSeqRef = useRef(0);
+  const prevLiveEventsRef = useRef(liveEventsCount);
 
   const loadKpi = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
       const res = await api.getKpiSummary({ date });
+      if (seq !== reqSeqRef.current) return;
       if (res.ok) {
         setSummary(res.summary);
         setEvents(res.events || []);
         if (res.dates?.length) setDates(res.dates);
       }
-    } catch {
-      onNotify('读取考核数据失败', true);
+    } catch (err) {
+      if (seq !== reqSeqRef.current) return;
+      onNotify(err instanceof Error ? `读取考核数据失败：${err.message}` : '读取考核数据失败', true);
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [date, onNotify]);
 
   useEffect(() => {
     void loadKpi();
-  }, [loadKpi, liveEventsCount]);
+  }, [loadKpi]);
+
+  useEffect(() => {
+    if (liveEventsCount === prevLiveEventsRef.current) return;
+    prevLiveEventsRef.current = liveEventsCount;
+    if (date !== formatDateKey()) return;
+    const timer = window.setTimeout(() => {
+      void loadKpi();
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [liveEventsCount, date, loadKpi]);
 
   const firstRow = summary?.rows[0];
   const maxHourlyTotal = Math.max(1, ...(summary?.hourlyBreakdown || []).map((h) => h.total));

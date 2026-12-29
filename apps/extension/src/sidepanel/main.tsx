@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ALL_BUNDLE_SECTION_KEYS,
@@ -53,6 +53,7 @@ import {
   STORE_LIBRARY_SECTIONS,
   wrapAiRepliesAsBuyerJourney,
   type AssistantStateBundle,
+  type AudioExplainingProductMeta,
   type AutoAiQueueStatus,
   type AutoCommentGroup,
   type AutoDraftMode,
@@ -103,16 +104,25 @@ import {
   createDefaultRecordingState,
   type AudioRecordingStartParams,
   type ExtensionAudioRecordingState,
+  type OffscreenAudioChunkPayload,
 } from '../background/audio-recording-controller.js';
 import { AudioRecorderCard } from './AudioRecorderCard.js';
+import {
+  acquireSidePanelAudioStream,
+  releaseAcquiredSidePanelStream,
+  SidePanelAudioCapture,
+} from './sidepanel-audio-capture.js';
 import { AutoExplainPanel } from './AutoExplainPanel.js';
 import {
   LiveConsoleTopStrip,
   type LiveAutoModuleKey,
   type LiveConsoleTabKey,
 } from './LiveConsoleTopStrip.js';
-import { LiveDataPanel } from './LiveDataPanel.js';
-import { LiveAutomationPanel } from './LiveAutomationPanel.js';
+import { LiveDataPanel, type LiveDataPanelDeepPatch } from './LiveDataPanel.js';
+import {
+  LiveAutomationPanel,
+  type LiveAutomationDeepPatch,
+} from './LiveAutomationPanel.js';
 import {
   buildStepStatusesFromSent,
   findNextUnsentStepIdx,
@@ -132,6 +142,21 @@ function sendMessage<T>(type: string, payload?: unknown): Promise<T> {
       resolve(response as T);
     });
   });
+}
+
+function sendRuntimeEvent(type: string, payload?: unknown): void {
+  try {
+    const maybePromise = chrome.runtime.sendMessage({ type, payload });
+    if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+      void (maybePromise as Promise<unknown>).catch(() => {});
+    }
+  } catch {
+    // ignore if service worker temporarily inactive
+  }
+}
+
+function getAudioExplainingProductKey(p?: AudioExplainingProductMeta): string {
+  return p ? `${p.linkNo || ''}|${p.linkIndex ?? 0}|${p.productId || ''}|${p.title || ''}` : '';
 }
 
 function downloadBlob(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
@@ -270,11 +295,21 @@ function SidePanelApp() {
   const stateRef = useRef(state);
   const commentsRef = useRef(comments);
   commentsRef.current = comments;
-  const llmDraftDirtyRef = useRef(false);
+  const llmDraftRevRef = useRef(0);
+  const savedLlmDraftRevRef = useRef(0);
+  const pendingSaveLlmDraftRevRef = useRef<number | null>(null);
+  const latestAuthoritativeStateRef = useRef<AssistantStateBundle | null>(null);
+  const prevPageRef = useRef<PageKey>(page);
   const cloudDraftDirtyRef = useRef(false);
   const configSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const configSaveSeqRef = useRef(0);
   const configSaveInFlightRef = useRef(0);
+
+  const isLlmDraftDirty = () => llmDraftRevRef.current !== savedLlmDraftRevRef.current;
+  const clearLlmDraftDirty = () => {
+    savedLlmDraftRevRef.current = llmDraftRevRef.current;
+    pendingSaveLlmDraftRevRef.current = null;
+  };
 
   const getActiveCommentIdSet = () => new Set(commentsRef.current.map((c) => c.id));
 
@@ -309,10 +344,15 @@ function SidePanelApp() {
     incoming: AssistantStateBundle,
     current: AssistantStateBundle,
   ): AssistantStateBundle => {
-    if (!llmDraftDirtyRef.current) return incoming;
+    if (!isLlmDraftDirty()) return incoming;
     return {
       ...incoming,
-      llmConfig: current.llmConfig,
+      llmConfig: {
+        ...current.llmConfig,
+        autoSendAiReply: incoming.llmConfig.autoSendAiReply,
+        autoSendGuardMode: incoming.llmConfig.autoSendGuardMode,
+        aiMemories: incoming.llmConfig.aiMemories,
+      },
       llmProfiles: current.llmProfiles,
       activeLlmProfileId: current.activeLlmProfileId,
     };
@@ -390,7 +430,7 @@ function SidePanelApp() {
       return false;
     }
   });
-  const toggleTopMenuExpanded = () => {
+  const toggleTopMenuExpanded = useCallback(() => {
     setTopMenuExpanded((prev) => {
       const next = !prev;
       try {
@@ -400,7 +440,7 @@ function SidePanelApp() {
       }
       return next;
     });
-  };
+  }, []);
   const [liveAutoSnap, setLiveAutoSnap] = useState<LiveAutoUiSnapshot | null>(null);
   const [localAutoRuntimeMap, setLocalAutoRuntimeMap] = useState<
     Record<string, LiveAutomationLocalRuntime>
@@ -413,6 +453,17 @@ function SidePanelApp() {
   const [audioRecState, setAudioRecState] = useState<ExtensionAudioRecordingState>(() =>
     createDefaultRecordingState(),
   );
+  const audioRecStateRef = useRef(audioRecState);
+  audioRecStateRef.current = audioRecState;
+  const sidePanelCaptureRef = useRef<SidePanelAudioCapture | null>(null);
+  const sidePanelDisposedRef = useRef(false);
+  const sidePanelPickSeqRef = useRef(0);
+  const [sidePanelCaptureActive, setSidePanelCaptureActive] = useState(false);
+  const [sidePanelCanToggleMute, setSidePanelCanToggleMute] = useState(true);
+  const lastAudioExplainingKeyRef = useRef<string>('');
+  const prevAudioExplainingRef = useRef<AudioExplainingProductMeta | undefined>(undefined);
+  const explainingTrackingReadyRef = useRef(false);
+  const prevAudioPhaseRef = useRef(audioRecState.phase);
   const [consoleSubTab, setConsoleSubTab] = useState<'comments' | 'products'>('comments');
   const [replyToCommentEnabled, setReplyToCommentEnabled] = useState(true);
   const [autoKeepLatestEnabled, setAutoKeepLatestEnabled] = useState(true);
@@ -525,7 +576,325 @@ function SidePanelApp() {
     [explainingDetection, liveProducts],
   );
 
-  const notify = (msg: string, err = false) => setToast({ msg, err });
+  const notify = useCallback((msg: string, err = false) => setToast({ msg, err }), []);
+
+  // Reset unsaved LLM draft when leaving settings page so inspecting a profile chip never poisons later syncs.
+  useEffect(() => {
+    const prevPage = prevPageRef.current;
+    prevPageRef.current = page;
+    if (
+      prevPage === 'settings' &&
+      page !== 'settings' &&
+      isLlmDraftDirty() &&
+      pendingSaveLlmDraftRevRef.current !== llmDraftRevRef.current
+    ) {
+      clearLlmDraftDirty();
+      const auth = latestAuthoritativeStateRef.current;
+      if (auth && configSaveInFlightRef.current === 0) {
+        setState((prev) => {
+          const synced: AssistantStateBundle = {
+            ...prev,
+            llmConfig: auth.llmConfig,
+            llmProfiles: auth.llmProfiles,
+            activeLlmProfileId: auth.activeLlmProfileId,
+          };
+          stateRef.current = synced;
+          return synced;
+        });
+      }
+    }
+  }, [page]);
+
+  // Sync mute state into root-owned SidePanelAudioCapture
+  useEffect(() => {
+    sidePanelCaptureRef.current?.setMuted(audioRecState.mutedMonitor);
+  }, [audioRecState.mutedMonitor]);
+
+  // Tear down local sidepanel capture if SW stops recording (e.g. quota_exhausted or permission_revoked)
+  useEffect(() => {
+    const prevPhase = prevAudioPhaseRef.current;
+    prevAudioPhaseRef.current = audioRecState.phase;
+    if (
+      prevPhase !== 'idle' &&
+      audioRecState.phase === 'idle' &&
+      sidePanelCaptureRef.current?.isActive()
+    ) {
+      sidePanelCaptureRef.current.stop(false);
+      setSidePanelCaptureActive(false);
+      setSidePanelCanToggleMute(true);
+      explainingTrackingReadyRef.current = false;
+      lastAudioExplainingKeyRef.current = '';
+      prevAudioExplainingRef.current = undefined;
+    }
+  }, [audioRecState.phase]);
+
+  // Flush chunk on explaining product switch when capturing directly in sidepanel (root-owned so tab switches stay alive)
+  useEffect(() => {
+    if (
+      audioRecState.phase !== 'recording' ||
+      audioRecState.captureHost !== 'sidepanel' ||
+      !sidePanelCaptureRef.current?.isActive()
+    ) {
+      explainingTrackingReadyRef.current = false;
+      lastAudioExplainingKeyRef.current = '';
+      prevAudioExplainingRef.current = undefined;
+      return;
+    }
+    const p = audioRecState.explainingProduct;
+    const key = getAudioExplainingProductKey(p);
+    if (!explainingTrackingReadyRef.current) {
+      lastAudioExplainingKeyRef.current = key;
+      prevAudioExplainingRef.current = p;
+      explainingTrackingReadyRef.current = true;
+      return;
+    }
+    if (lastAudioExplainingKeyRef.current !== key) {
+      const prevExplaining = prevAudioExplainingRef.current;
+      lastAudioExplainingKeyRef.current = key;
+      prevAudioExplainingRef.current = p;
+      const chunk = sidePanelCaptureRef.current.flushProductSwitch();
+      if (chunk) {
+        sendRuntimeEvent('OFFSCREEN_AUDIO_CHUNK', {
+          ...chunk,
+          ...(prevExplaining ? { explainingProduct: prevExplaining } : {}),
+        });
+      }
+    }
+  }, [
+    audioRecState.phase,
+    audioRecState.captureHost,
+    audioRecState.mode,
+    audioRecState.explainingProduct,
+    sidePanelCaptureActive,
+  ]);
+
+  // Flush & release root-owned SidePanelAudioCapture ONLY when the entire sidepanel page hides or unmounts
+  useEffect(() => {
+    sidePanelDisposedRef.current = false;
+    const handlePageHide = () => {
+      sidePanelPickSeqRef.current += 1;
+      if (sidePanelCaptureRef.current?.isActive()) {
+        const flushed = sidePanelCaptureRef.current.stop(true);
+        setSidePanelCaptureActive(false);
+        setSidePanelCanToggleMute(true);
+        explainingTrackingReadyRef.current = false;
+        sendRuntimeEvent('AUDIO_RECORDING_STOP', {
+          reason: 'track_ended',
+          flushedChunk: flushed,
+        });
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      sidePanelDisposedRef.current = true;
+      sidePanelPickSeqRef.current += 1;
+      window.removeEventListener('pagehide', handlePageHide);
+      if (sidePanelCaptureRef.current?.isActive()) {
+        const flushed = sidePanelCaptureRef.current.stop(true);
+        sendRuntimeEvent('AUDIO_RECORDING_STOP', {
+          reason: 'track_ended',
+          flushedChunk: flushed,
+        });
+      }
+    };
+  }, []);
+
+  const handleStartAudioRecording = useCallback(
+    async (params: AudioRecordingStartParams) => {
+      const res = await sendMessage<{
+        ok: boolean;
+        error?: string;
+        needsDesktopPicker?: boolean;
+        state?: ExtensionAudioRecordingState;
+      }>('AUDIO_RECORDING_START', params);
+      if (res?.state) setAudioRecState(res.state);
+      if (!res?.ok && res?.error && !res?.needsDesktopPicker) notify(res.error, true);
+      return {
+        ok: Boolean(res?.ok),
+        error: res?.error,
+        needsDesktopPicker: res?.needsDesktopPicker,
+        quotaSummary: res?.state?.quotaSummary,
+        maxDurationSec: res?.state?.maxDurationSec,
+      };
+    },
+    [notify],
+  );
+
+  const startSidePanelCapture = useCallback(
+    (
+      params: AudioRecordingStartParams,
+      selectedMaxDurationMin?: number,
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const pickSeq = ++sidePanelPickSeqRef.current;
+      const mutedMonitor = Boolean(params.mutedMonitor);
+      // Must call getDisplayMedia / chooseDesktopMedia synchronously inside the click gesture.
+      return acquireSidePanelAudioStream(mutedMonitor).then(async (acquireRes) => {
+        if (sidePanelDisposedRef.current || pickSeq !== sidePanelPickSeqRef.current) {
+          if (acquireRes.acquired) {
+            releaseAcquiredSidePanelStream(acquireRes.acquired);
+          }
+          return { ok: false, error: '录制已取消' };
+        }
+        if (!acquireRes.ok || !acquireRes.acquired) {
+          const msg = acquireRes.error || '未完成标签页选择';
+          notify(msg, true);
+          return { ok: false, error: msg };
+        }
+
+        const acquired = acquireRes.acquired;
+        let startRes: {
+          ok: boolean;
+          error?: string;
+          state?: ExtensionAudioRecordingState;
+        };
+        try {
+          startRes = await sendMessage<typeof startRes>('AUDIO_RECORDING_START', {
+            ...params,
+            captureHost: 'sidepanel',
+          });
+        } catch (err) {
+          releaseAcquiredSidePanelStream(acquired);
+          const msg = err instanceof Error ? err.message : '启动录音会话失败，请重试';
+          notify(msg, true);
+          return { ok: false, error: msg };
+        }
+
+        if (sidePanelDisposedRef.current || pickSeq !== sidePanelPickSeqRef.current) {
+          releaseAcquiredSidePanelStream(acquired);
+          if (startRes?.ok) {
+            sendRuntimeEvent('AUDIO_RECORDING_STOP', {
+              reason: 'track_ended',
+              flushedChunk: null,
+            });
+          }
+          return { ok: false, error: '录制已取消' };
+        }
+
+        if (startRes?.state) {
+          setAudioRecState(startRes.state);
+        }
+
+        if (!startRes?.ok) {
+          releaseAcquiredSidePanelStream(acquired);
+          const msg = startRes?.error || '启动录音会话失败';
+          if (startRes?.error) notify(startRes.error, true);
+          return { ok: false, error: msg };
+        }
+
+        if (!sidePanelCaptureRef.current) {
+          sidePanelCaptureRef.current = new SidePanelAudioCapture();
+        }
+        const effectiveQuota =
+          startRes.state?.quotaSummary ?? audioRecStateRef.current.quotaSummary;
+        const effectiveMaxDurationSec =
+          startRes.state?.maxDurationSec ??
+          (selectedMaxDurationMin !== undefined
+            ? selectedMaxDurationMin * 60
+            : Math.max(60, (effectiveQuota?.maxSessionDurationMin ?? 180) * 60));
+
+        const captureRes = await sidePanelCaptureRef.current.start(
+          acquired,
+          {
+            autoStopSilenceSec: Math.max(60, (effectiveQuota?.autoStopSilenceMin ?? 10) * 60),
+            maxSessionDurationSec: effectiveMaxDurationSec,
+          },
+          {
+            onChunk: (chunk) => sendRuntimeEvent('OFFSCREEN_AUDIO_CHUNK', chunk),
+            onLevel: (level) => sendRuntimeEvent('OFFSCREEN_AUDIO_LEVEL', level),
+            onAutoStop: (reason, flushedChunk) => {
+              setSidePanelCaptureActive(false);
+              setSidePanelCanToggleMute(true);
+              explainingTrackingReadyRef.current = false;
+              lastAudioExplainingKeyRef.current = '';
+              prevAudioExplainingRef.current = undefined;
+              sendRuntimeEvent('OFFSCREEN_AUTO_STOP', { reason, flushedChunk });
+            },
+          },
+        );
+
+        if (sidePanelDisposedRef.current || pickSeq !== sidePanelPickSeqRef.current) {
+          if (sidePanelCaptureRef.current?.isActive()) {
+            sidePanelCaptureRef.current.stop(false);
+          }
+          setSidePanelCaptureActive(false);
+          setSidePanelCanToggleMute(true);
+          explainingTrackingReadyRef.current = false;
+          sendRuntimeEvent('AUDIO_RECORDING_STOP', {
+            reason: 'track_ended',
+            flushedChunk: null,
+          });
+          return { ok: false, error: '录制已取消' };
+        }
+
+        if (!captureRes.ok) {
+          setSidePanelCaptureActive(false);
+          setSidePanelCanToggleMute(true);
+          explainingTrackingReadyRef.current = false;
+          const msg = captureRes.error || '启动侧边栏音频处理失败';
+          notify(msg, true);
+          const stopRes = await sendMessage<{
+            ok: boolean;
+            state?: ExtensionAudioRecordingState;
+          }>('AUDIO_RECORDING_STOP', { reason: 'manual', flushedChunk: null });
+          if (stopRes?.state) setAudioRecState(stopRes.state);
+          return { ok: false, error: msg };
+        }
+
+        // Initialize explaining product refs immediately after capture start so the very first switch flushes Product A accurately.
+        const initialExplaining = startRes.state?.explainingProduct;
+        lastAudioExplainingKeyRef.current = getAudioExplainingProductKey(initialExplaining);
+        prevAudioExplainingRef.current = initialExplaining;
+        explainingTrackingReadyRef.current = true;
+
+        setSidePanelCaptureActive(true);
+        setSidePanelCanToggleMute(captureRes.canToggleMute ?? true);
+        return { ok: true };
+      });
+    },
+    [notify],
+  );
+
+  const stopSidePanelCapture = useCallback(async () => {
+    sidePanelPickSeqRef.current += 1;
+    let flushedChunk: OffscreenAudioChunkPayload | null = null;
+    if (sidePanelCaptureRef.current?.isActive()) {
+      flushedChunk = sidePanelCaptureRef.current.stop(true);
+    }
+    setSidePanelCaptureActive(false);
+    setSidePanelCanToggleMute(true);
+    explainingTrackingReadyRef.current = false;
+    lastAudioExplainingKeyRef.current = '';
+    prevAudioExplainingRef.current = undefined;
+    const res = await sendMessage<{
+      ok: boolean;
+      state?: ExtensionAudioRecordingState;
+    }>('AUDIO_RECORDING_STOP', {
+      reason: 'manual',
+      ...(flushedChunk ? { flushedChunk } : {}),
+    });
+    if (res?.state) setAudioRecState(res.state);
+  }, []);
+
+  const toggleSidePanelMute = useCallback(async (muted: boolean) => {
+    if (sidePanelCaptureRef.current?.isActive() && sidePanelCaptureRef.current.canToggleMute()) {
+      sidePanelCaptureRef.current.setMuted(muted);
+    }
+    const res = await sendMessage<{
+      ok: boolean;
+      state?: ExtensionAudioRecordingState;
+    }>('AUDIO_RECORDING_SET_MUTE', { muted });
+    if (res?.state) setAudioRecState(res.state);
+  }, []);
+
+  const handleRefreshAudioQuota = useCallback(async () => {
+    const res = await sendMessage<{
+      ok: boolean;
+      quotaSummary?: ExtensionAudioRecordingState['quotaSummary'];
+    }>('AUDIO_RECORDING_QUOTA_SUMMARY');
+    if (res?.ok && res.quotaSummary) {
+      setAudioRecState((prev) => ({ ...prev, quotaSummary: res.quotaSummary }));
+    }
+  }, []);
 
   const handleScanYellowCart = async () => {
     if (scanningCart) return;
@@ -556,13 +925,15 @@ function SidePanelApp() {
   const handleCloudOverwriteCalibration = async () => {
     setCloudBusy(true);
     try {
-      const res = await runSerializedStateAction(() =>
-        sendMessage<{
-          ok: boolean;
-          status?: CloudClientStatus;
-          state?: AssistantStateBundle;
-          error?: string;
-        }>('CLOUD_SYNC_NOW', { forceOverwrite: true }),
+      const res = await runSerializedStateAction(
+        () =>
+          sendMessage<{
+            ok: boolean;
+            status?: CloudClientStatus;
+            state?: AssistantStateBundle;
+            error?: string;
+          }>('CLOUD_SYNC_NOW', { forceOverwrite: true }),
+        { replaceAuthoritative: true },
       );
       if (res?.ok) {
         if (res.status) setCloudStatus(res.status);
@@ -711,22 +1082,25 @@ function SidePanelApp() {
         audioRecordingState?: ExtensionAudioRecordingState;
       }>('GET_INIT_DATA');
       if (disposed) return;
-      if (init?.state && configSaveInFlightRef.current === 0) {
-        const merged = mergeIncomingStateWithDraft(init.state, stateRef.current);
-        stateRef.current = merged;
-        setState(merged);
-        setWarmupList(
-          pickWarmupSuggestions(
-            merged.warmups,
-            merged.faqs,
-            [],
-            3,
-            merged.idleWarmupConfig.activeWarmupGroup,
-          ),
-        );
-        if (!cloudDraftDirtyRef.current) {
-          if (init.state.cloudConfig?.serverUrl) setCloudUrlIn(init.state.cloudConfig.serverUrl);
-          if (init.state.cloudConfig?.username) setCloudUserIn(init.state.cloudConfig.username);
+      if (init?.state) {
+        latestAuthoritativeStateRef.current = init.state;
+        if (configSaveInFlightRef.current === 0) {
+          const merged = mergeIncomingStateWithDraft(init.state, stateRef.current);
+          stateRef.current = merged;
+          setState(merged);
+          setWarmupList(
+            pickWarmupSuggestions(
+              merged.warmups,
+              merged.faqs,
+              [],
+              3,
+              merged.idleWarmupConfig.activeWarmupGroup,
+            ),
+          );
+          if (!cloudDraftDirtyRef.current) {
+            if (init.state.cloudConfig?.serverUrl) setCloudUrlIn(init.state.cloudConfig.serverUrl);
+            if (init.state.cloudConfig?.username) setCloudUserIn(init.state.cloudConfig.username);
+          }
         }
       }
       if (init?.cloudStatus) setCloudStatus(init.cloudStatus);
@@ -822,8 +1196,12 @@ function SidePanelApp() {
         if (disposed) return;
         reconnectAttempt = 0;
         if (msg.type === 'STATE_CHANGED') {
-          if (configSaveInFlightRef.current > 0) return;
           const incoming = msg.payload as AssistantStateBundle;
+          latestAuthoritativeStateRef.current = incoming;
+          if (configSaveInFlightRef.current > 0) return;
+          if (incoming.activeStoreId !== stateRef.current.activeStoreId) {
+            clearLlmDraftDirty();
+          }
           const next = mergeIncomingStateWithDraft(incoming, stateRef.current);
           stateRef.current = next;
           setState(next);
@@ -923,14 +1301,12 @@ function SidePanelApp() {
     };
 
     connect(false);
-    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => {
       disposed = true;
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
-      window.clearInterval(timer);
       port?.disconnect();
     };
   }, []);
@@ -1036,6 +1412,10 @@ function SidePanelApp() {
     options?: { clearLlmDraftDirty?: boolean },
   ): Promise<void> => {
     const seq = ++configSaveSeqRef.current;
+    const savedLlmRev = options?.clearLlmDraftDirty ? llmDraftRevRef.current : null;
+    if (savedLlmRev !== null) {
+      pendingSaveLlmDraftRevRef.current = savedLlmRev;
+    }
     stateRef.current = next;
     setState(next);
     configSaveInFlightRef.current += 1;
@@ -1052,16 +1432,22 @@ function SidePanelApp() {
             notify('保存失败，请重试', true);
             return;
           }
-          if (options?.clearLlmDraftDirty) {
-            llmDraftDirtyRef.current = false;
+          if (savedLlmRev !== null && savedLlmRev === llmDraftRevRef.current) {
+            savedLlmDraftRevRef.current = savedLlmRev;
           }
-          if (resp.state && seq === configSaveSeqRef.current) {
-            const merged = mergeIncomingStateWithDraft(resp.state, stateRef.current);
-            stateRef.current = merged;
-            setState(merged);
+          if (resp.state) {
+            latestAuthoritativeStateRef.current = resp.state;
+            if (seq === configSaveSeqRef.current) {
+              const merged = mergeIncomingStateWithDraft(resp.state, stateRef.current);
+              stateRef.current = merged;
+              setState(merged);
+            }
           }
           if (showMsg) notify(showMsg);
         } finally {
+          if (savedLlmRev !== null && pendingSaveLlmDraftRevRef.current === savedLlmRev) {
+            pendingSaveLlmDraftRevRef.current = null;
+          }
           configSaveInFlightRef.current = Math.max(0, configSaveInFlightRef.current - 1);
         }
       });
@@ -1071,6 +1457,7 @@ function SidePanelApp() {
 
   const runSerializedStateAction = <T extends { ok?: boolean; state?: AssistantStateBundle }>(
     action: () => Promise<T | undefined>,
+    options?: { replaceAuthoritative?: boolean },
   ): Promise<T | undefined> => {
     const seq = ++configSaveSeqRef.current;
     configSaveInFlightRef.current += 1;
@@ -1080,10 +1467,18 @@ function SidePanelApp() {
       .then(async () => {
         try {
           result = await action();
-          if (result?.ok && result.state && seq === configSaveSeqRef.current) {
-            const merged = mergeIncomingStateWithDraft(result.state, stateRef.current);
-            stateRef.current = merged;
-            setState(merged);
+          if (result?.ok && result.state) {
+            latestAuthoritativeStateRef.current = result.state;
+            if (options?.replaceAuthoritative) {
+              clearLlmDraftDirty();
+            }
+            if (seq === configSaveSeqRef.current) {
+              const nextState = options?.replaceAuthoritative
+                ? result.state
+                : mergeIncomingStateWithDraft(result.state, stateRef.current);
+              stateRef.current = nextState;
+              setState(nextState);
+            }
           }
         } finally {
           configSaveInFlightRef.current = Math.max(0, configSaveInFlightRef.current - 1);
@@ -1094,7 +1489,7 @@ function SidePanelApp() {
   };
 
   const updateLlmDraft = (patch: Partial<AssistantStateBundle['llmConfig']>) => {
-    llmDraftDirtyRef.current = true;
+    llmDraftRevRef.current += 1;
     setState((prev) => {
       const nextLlm = { ...prev.llmConfig, ...patch };
       const syncedProfiles = (prev.llmProfiles || []).map((p) =>
@@ -1107,7 +1502,7 @@ function SidePanelApp() {
   };
 
   const switchProfileDraft = (targetId: string) => {
-    llmDraftDirtyRef.current = true;
+    llmDraftRevRef.current += 1;
     setState((prev) => {
       const synced = (prev.llmProfiles || []).map((p) =>
         p.id === prev.activeLlmProfileId ? extractProfileFromConfig(prev.llmConfig, p) : p,
@@ -1126,10 +1521,12 @@ function SidePanelApp() {
   };
 
   const handleSwitchStore = async (storeId: string) => {
-    const res = await runSerializedStateAction(() =>
-      sendMessage<{ ok: boolean; state?: AssistantStateBundle }>('SWITCH_STORE', {
-        storeId,
-      }),
+    const res = await runSerializedStateAction(
+      () =>
+        sendMessage<{ ok: boolean; state?: AssistantStateBundle }>('SWITCH_STORE', {
+          storeId,
+        }),
+      { replaceAuthoritative: true },
     );
     if (res?.ok && res.state) {
       void sendMessage('SYNC_CLOUD_LIVE_PRODUCTS');
@@ -1221,13 +1618,15 @@ function SidePanelApp() {
   }) => {
     setSavingMemory(true);
     try {
-      const res = await runSerializedStateAction(() =>
-        sendMessage<{
-          ok: boolean;
-          cloudSynced?: boolean;
-          error?: string;
-          state?: AssistantStateBundle;
-        }>('SAVE_AI_MEMORY', payload),
+      const res = await runSerializedStateAction(
+        () =>
+          sendMessage<{
+            ok: boolean;
+            cloudSynced?: boolean;
+            error?: string;
+            state?: AssistantStateBundle;
+          }>('SAVE_AI_MEMORY', payload),
+        { replaceAuthoritative: true },
       );
       if (res?.ok) {
         setMemoryEditState(null);
@@ -2151,40 +2550,43 @@ function SidePanelApp() {
       ? page
       : lastConsoleTabRef.current;
 
-  const handleSelectConsoleTab = (tab: LiveConsoleTabKey) => {
+  const handleSelectConsoleTab = useCallback((tab: LiveConsoleTabKey) => {
     lastConsoleTabRef.current = tab;
     setPage(tab);
-  };
+  }, []);
 
-  const mergeLocalRuntimeForActiveStore = (
-    mutator: (existing: LiveAutomationLocalRuntime) => LiveAutomationLocalRuntime,
-  ): Promise<LiveAutomationLocalRuntime> => {
-    const storeKey = stateRef.current.activeStoreId || 'default';
-    let result = normalizeLiveAutomationLocalRuntime(null);
-    const task = localRuntimeWriteChainRef.current
-      .catch(() => undefined)
-      .then(async () => {
-        const rawRes = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_KEY);
-        const rawMap =
-          rawRes?.[LIVE_AUTOMATION_RUNTIME_KEY] &&
-          typeof rawRes[LIVE_AUTOMATION_RUNTIME_KEY] === 'object'
-            ? {
-                ...(rawRes[LIVE_AUTOMATION_RUNTIME_KEY] as Record<
-                  string,
-                  Partial<LiveAutomationLocalRuntime> | undefined
-                >),
-              }
-            : {};
-        const existing = normalizeLiveAutomationLocalRuntime(rawMap[storeKey] ?? null);
-        const updated = normalizeLiveAutomationLocalRuntime(mutator(existing));
-        rawMap[storeKey] = updated;
-        await chrome.storage.local.set({ [LIVE_AUTOMATION_RUNTIME_KEY]: rawMap });
-        setLocalAutoRuntimeMap((prev) => ({ ...prev, [storeKey]: updated }));
-        result = updated;
-      });
-    localRuntimeWriteChainRef.current = task.catch(() => undefined);
-    return task.then(() => result);
-  };
+  const mergeLocalRuntimeForActiveStore = useCallback(
+    (
+      mutator: (existing: LiveAutomationLocalRuntime) => LiveAutomationLocalRuntime,
+    ): Promise<LiveAutomationLocalRuntime> => {
+      const storeKey = stateRef.current.activeStoreId || 'default';
+      let result = normalizeLiveAutomationLocalRuntime(null);
+      const task = localRuntimeWriteChainRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          const rawRes = await chrome.storage.local.get(LIVE_AUTOMATION_RUNTIME_KEY);
+          const rawMap =
+            rawRes?.[LIVE_AUTOMATION_RUNTIME_KEY] &&
+            typeof rawRes[LIVE_AUTOMATION_RUNTIME_KEY] === 'object'
+              ? {
+                  ...(rawRes[LIVE_AUTOMATION_RUNTIME_KEY] as Record<
+                    string,
+                    Partial<LiveAutomationLocalRuntime> | undefined
+                  >),
+                }
+              : {};
+          const existing = normalizeLiveAutomationLocalRuntime(rawMap[storeKey] ?? null);
+          const updated = normalizeLiveAutomationLocalRuntime(mutator(existing));
+          rawMap[storeKey] = updated;
+          await chrome.storage.local.set({ [LIVE_AUTOMATION_RUNTIME_KEY]: rawMap });
+          setLocalAutoRuntimeMap((prev) => ({ ...prev, [storeKey]: updated }));
+          result = updated;
+        });
+      localRuntimeWriteChainRef.current = task.catch(() => undefined);
+      return task.then(() => result);
+    },
+    [],
+  );
 
   const handleUpdateDefaultConsoleTab = async (tab: LiveConsoleTabKey) => {
     try {
@@ -2200,171 +2602,202 @@ function SidePanelApp() {
     }
   };
 
-  const handleDispatchLiveAutoCmd = async (cmd: LiveAutoCommand) => {
-    let res:
-      | {
-          ok?: boolean;
-          snapshot?: LiveAutoUiSnapshot;
-          error?: string;
-        }
-      | undefined;
-    try {
-      res = await sendMessage<typeof res>('LIVE_AUTO_CMD', cmd);
-    } catch {
-      res = undefined;
-    }
-    if (res?.snapshot) {
-      setLiveAutoSnap(res.snapshot);
-    }
-    if (!res?.ok) {
-      if (cmd.type === 'update_session_overrides') {
-        try {
-          await mergeLocalRuntimeForActiveStore((existing) => ({
-            ...existing,
-            sessionOverrides: {
-              ...existing.sessionOverrides,
-              ...cmd.patch,
-            },
-          }));
-        } catch {
-          notify('保存本机现场选项失败', true);
-        }
-        return;
-      }
-      notify(res?.error || '中控自动化通道暂未就绪', true);
-      return;
-    }
-    if (cmd.type === 'toggle_module') {
-      const labelMap: Record<LiveAutoModuleKey, string> = {
-        autoComment: '自动发评',
-        explainCarousel: '自动讲解',
-        autoLuckyBag: '自动发福袋',
-      };
-      notify(`${labelMap[cmd.module]}已${cmd.running ? '开启' : '暂停'}`);
-    } else if (cmd.type === 'restart_carousel') {
-      notify('已重置轮播游标并重新开始');
-    } else if (cmd.type === 'resume_carousel_now') {
-      notify('已请求立即恢复自动讲解轮播');
-    } else if (cmd.type === 'abort_batch_copy_lucky_bags') {
-      notify('已发送中止批量复制指令');
-    }
-  };
-
-  const handleToggleAutoModule = async (mod: LiveAutoModuleKey, next: boolean) => {
-    await handleDispatchLiveAutoCmd({ type: 'toggle_module', module: mod, running: next });
-  };
-
-  const handleSaveLiveAutomationConfigPatch = (patch: Partial<LiveAutomationConfig>): Promise<void> => {
-    const seq = ++configSaveSeqRef.current;
-    configSaveInFlightRef.current += 1;
-
-    const run = configSaveChainRef.current
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          const latest = stateRef.current;
-          const activeStore = (latest.stores || []).find((s) => s.id === latest.activeStoreId);
-          const currentCfg = normalizeLiveAutomationConfig(
-            latest.liveAutomationConfig || activeStore?.liveAutomationConfig,
-          );
-          const nextCfg = normalizeLiveAutomationConfig({
-            ...currentCfg,
-            ...patch,
-            dataPanel: patch.dataPanel
-              ? { ...currentCfg.dataPanel, ...patch.dataPanel }
-              : currentCfg.dataPanel,
-            autoComment: patch.autoComment
-              ? { ...currentCfg.autoComment, ...patch.autoComment }
-              : currentCfg.autoComment,
-            explainCarousel: patch.explainCarousel
-              ? { ...currentCfg.explainCarousel, ...patch.explainCarousel }
-              : currentCfg.explainCarousel,
-            autoLuckyBag: patch.autoLuckyBag
-              ? { ...currentCfg.autoLuckyBag, ...patch.autoLuckyBag }
-              : currentCfg.autoLuckyBag,
-            commentGroups: patch.commentGroups ?? currentCfg.commentGroups,
-          });
-          const nextStores = (latest.stores || []).map((store) =>
-            store.id === latest.activeStoreId ? { ...store, liveAutomationConfig: nextCfg } : store,
-          );
-          const nextState: AssistantStateBundle = {
-            ...latest,
-            liveAutomationConfig: nextCfg,
-            stores: nextStores,
-          };
-          stateRef.current = nextState;
-          setState(nextState);
-
-          const resp = await sendMessage<{ ok?: boolean; state?: AssistantStateBundle }>(
-            'SAVE_STATE',
-            nextState,
-          );
-          if (!resp?.ok) {
-            notify('保存失败，请重试', true);
-            return;
+  const handleDispatchLiveAutoCmd = useCallback(
+    async (cmd: LiveAutoCommand): Promise<boolean> => {
+      let res:
+        | {
+            ok?: boolean;
+            snapshot?: LiveAutoUiSnapshot;
+            error?: string;
           }
-          if (resp.state && seq === configSaveSeqRef.current) {
-            const merged = mergeIncomingStateWithDraft(resp.state, stateRef.current);
-            stateRef.current = merged;
-            setState(merged);
-          }
-        } finally {
-          configSaveInFlightRef.current = Math.max(0, configSaveInFlightRef.current - 1);
-        }
-      });
-    configSaveChainRef.current = run;
-    return run;
-  };
-
-  const handleSaveLocalCommentGroups = async (groups: AutoCommentGroup[] | null) => {
-    const baseCloudVersion = stateRef.current.cloudConfig?.appliedConfigVersion ?? 0;
-    let res:
-      | {
-          ok?: boolean;
-          snapshot?: LiveAutoUiSnapshot;
-          error?: string;
-        }
-      | undefined;
-    try {
-      res = await sendMessage<typeof res>('LIVE_AUTO_CMD', {
-        type: 'update_local_comment_groups',
-        groups,
-        baseCloudVersion,
-      } satisfies LiveAutoCommand);
-    } catch {
-      res = undefined;
-    }
-
-    if (res?.snapshot) {
-      setLiveAutoSnap(res.snapshot);
-    }
-
-    if (!res?.ok) {
-      // Offline / live_control tab not connected: fall back to single local write on Side Panel chain
+        | undefined;
       try {
-        await mergeLocalRuntimeForActiveStore((existing) => {
-          if (groups === null) {
-            const { localCommentGroupsOverride: _removed, ...rest } = existing;
-            return rest;
-          }
-          return {
-            ...existing,
-            localCommentGroupsOverride: {
-              baseCloudVersion,
-              groups,
-            },
-          };
-        });
+        res = await sendMessage<typeof res>('LIVE_AUTO_CMD', cmd);
       } catch {
-        notify('保存本机发评话术组失败', true);
-        return;
+        res = undefined;
       }
-    }
+      if (res?.snapshot) {
+        setLiveAutoSnap(res.snapshot);
+      }
+      if (!res?.ok) {
+        if (cmd.type === 'update_session_overrides') {
+          try {
+            await mergeLocalRuntimeForActiveStore((existing) => ({
+              ...existing,
+              sessionOverrides: {
+                ...existing.sessionOverrides,
+                ...cmd.patch,
+              },
+            }));
+            return true;
+          } catch {
+            notify('保存本机现场选项失败', true);
+            return false;
+          }
+        }
+        notify(res?.error || '中控自动化通道暂未就绪', true);
+        return false;
+      }
+      if (cmd.type === 'toggle_module') {
+        const labelMap: Record<LiveAutoModuleKey, string> = {
+          autoComment: '自动发评',
+          explainCarousel: '自动讲解',
+          autoLuckyBag: '自动发福袋',
+        };
+        notify(`${labelMap[cmd.module]}已${cmd.running ? '开启' : '暂停'}`);
+      } else if (cmd.type === 'restart_carousel') {
+        notify('已重置轮播游标并重新开始');
+      } else if (cmd.type === 'resume_carousel_now') {
+        notify('已请求立即恢复自动讲解轮播');
+      } else if (cmd.type === 'abort_batch_copy_lucky_bags') {
+        notify('已发送中止批量复制指令');
+      }
+      return true;
+    },
+    [mergeLocalRuntimeForActiveStore, notify],
+  );
 
-    notify(groups === null ? '已恢复云端默认发评话术组' : '已保存本机临时发评话术组');
-  };
+  const handleToggleAutoModule = useCallback(
+    (mod: LiveAutoModuleKey, next: boolean) => {
+      void handleDispatchLiveAutoCmd({ type: 'toggle_module', module: mod, running: next });
+    },
+    [handleDispatchLiveAutoCmd],
+  );
 
-  const handleOpenCloudAdminAutomation = () => {
+  const handleSaveLiveAutomationConfigPatch = useCallback(
+    (patch: LiveAutomationDeepPatch): Promise<void> => {
+      const seq = ++configSaveSeqRef.current;
+      configSaveInFlightRef.current += 1;
+
+      const run = configSaveChainRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            const latest = stateRef.current;
+            const activeStore = (latest.stores || []).find((s) => s.id === latest.activeStoreId);
+            const currentCfg = normalizeLiveAutomationConfig(
+              latest.liveAutomationConfig || activeStore?.liveAutomationConfig,
+            );
+            const nextCfg =
+              typeof patch === 'function'
+                ? normalizeLiveAutomationConfig(patch(currentCfg))
+                : normalizeLiveAutomationConfig({
+                    ...currentCfg,
+                    dataPanel: patch.dataPanel
+                      ? {
+                          ...currentCfg.dataPanel,
+                          ...patch.dataPanel,
+                          alerts: patch.dataPanel.alerts
+                            ? {
+                                ...DEFAULT_LIVE_DATA_ALERT_CONFIG,
+                                ...(currentCfg.dataPanel.alerts || {}),
+                                ...patch.dataPanel.alerts,
+                              }
+                            : currentCfg.dataPanel.alerts,
+                        }
+                      : currentCfg.dataPanel,
+                    autoComment: patch.autoComment
+                      ? { ...currentCfg.autoComment, ...patch.autoComment }
+                      : currentCfg.autoComment,
+                    explainCarousel: patch.explainCarousel
+                      ? { ...currentCfg.explainCarousel, ...patch.explainCarousel }
+                      : currentCfg.explainCarousel,
+                    autoLuckyBag: patch.autoLuckyBag
+                      ? { ...currentCfg.autoLuckyBag, ...patch.autoLuckyBag }
+                      : currentCfg.autoLuckyBag,
+                    commentGroups: patch.commentGroups ?? currentCfg.commentGroups,
+                  });
+            const nextStores = (latest.stores || []).map((store) =>
+              store.id === latest.activeStoreId
+                ? { ...store, liveAutomationConfig: nextCfg }
+                : store,
+            );
+            const nextState: AssistantStateBundle = {
+              ...latest,
+              liveAutomationConfig: nextCfg,
+              stores: nextStores,
+            };
+            stateRef.current = nextState;
+            setState(nextState);
+
+            const resp = await sendMessage<{ ok?: boolean; state?: AssistantStateBundle }>(
+              'SAVE_STATE',
+              nextState,
+            );
+            if (!resp?.ok) {
+              notify('保存失败，请重试', true);
+              return;
+            }
+            if (resp.state) {
+              latestAuthoritativeStateRef.current = resp.state;
+              if (seq === configSaveSeqRef.current) {
+                const merged = mergeIncomingStateWithDraft(resp.state, stateRef.current);
+                stateRef.current = merged;
+                setState(merged);
+              }
+            }
+          } finally {
+            configSaveInFlightRef.current = Math.max(0, configSaveInFlightRef.current - 1);
+          }
+        });
+      configSaveChainRef.current = run;
+      return run;
+    },
+    [notify],
+  );
+
+  const handleSaveLocalCommentGroups = useCallback(
+    async (groups: AutoCommentGroup[] | null) => {
+      const baseCloudVersion = stateRef.current.cloudConfig?.appliedConfigVersion ?? 0;
+      let res:
+        | {
+            ok?: boolean;
+            snapshot?: LiveAutoUiSnapshot;
+            error?: string;
+          }
+        | undefined;
+      try {
+        res = await sendMessage<typeof res>('LIVE_AUTO_CMD', {
+          type: 'update_local_comment_groups',
+          groups,
+          baseCloudVersion,
+        } satisfies LiveAutoCommand);
+      } catch {
+        res = undefined;
+      }
+
+      if (res?.snapshot) {
+        setLiveAutoSnap(res.snapshot);
+      }
+
+      if (!res?.ok) {
+        // Offline / live_control tab not connected: fall back to single local write on Side Panel chain
+        try {
+          await mergeLocalRuntimeForActiveStore((existing) => {
+            if (groups === null) {
+              const { localCommentGroupsOverride: _removed, ...rest } = existing;
+              return rest;
+            }
+            return {
+              ...existing,
+              localCommentGroupsOverride: {
+                baseCloudVersion,
+                groups,
+              },
+            };
+          });
+        } catch {
+          notify('保存本机发评话术组失败', true);
+          return;
+        }
+      }
+
+      notify(groups === null ? '已恢复云端默认发评话术组' : '已保存本机临时发评话术组');
+    },
+    [mergeLocalRuntimeForActiveStore, notify],
+  );
+
+  const handleOpenCloudAdminAutomation = useCallback(() => {
     const baseUrl = (cloudStatus?.serverUrl || stateRef.current.cloudConfig?.serverUrl || '')
       .trim()
       .replace(/\/+$/, '');
@@ -2378,96 +2811,112 @@ function SidePanelApp() {
       return;
     }
     notify('当前未登录云端，已打开本机临时发评组编辑器');
-  };
+  }, [cloudStatus?.loggedIn, cloudStatus?.serverUrl, notify]);
 
-  const handleUpdateDataPanelConfig = async (patch: Partial<LiveDataPanelDefaults>) => {
-    const latest = stateRef.current;
-    const activeStore = (latest.stores || []).find((s) => s.id === latest.activeStoreId);
-    const currentDataPanel = normalizeLiveAutomationConfig(
-      latest.liveAutomationConfig || activeStore?.liveAutomationConfig,
-    ).dataPanel;
-    await handleSaveLiveAutomationConfigPatch({
-      dataPanel: {
-        ...currentDataPanel,
-        ...patch,
-      },
-    });
-  };
+  const handleUpdateDataPanelConfig = useCallback(
+    (patch: LiveDataPanelDeepPatch) => {
+      void handleSaveLiveAutomationConfigPatch({ dataPanel: patch });
+    },
+    [handleSaveLiveAutomationConfigPatch],
+  );
 
-  const handleOpenLiveDataScreen = async (target: 'compass' | 'qianchuan') => {
-    const targetRoomId = roomStatus.roomId || liveAggregatedData?.roomId || '';
-    if (!targetRoomId) {
-      notify('暂未获取到直播间 roomId，请先打开中控台页面', true);
-      return;
-    }
-    try {
-      const res = await sendMessage<{ ok?: boolean; reused?: boolean; error?: string }>(
+  const handleOpenLiveDataScreen = useCallback(
+    (target: 'compass' | 'qianchuan') => {
+      const targetRoomId = roomStatus.roomId || liveAggregatedData?.roomId || '';
+      if (!targetRoomId) {
+        notify('暂未获取到直播间 roomId，请先打开中控台页面', true);
+        return;
+      }
+      void sendMessage<{ ok?: boolean; reused?: boolean; error?: string }>(
         'OPEN_LIVE_DATA_SCREEN',
         {
           target,
           roomId: targetRoomId,
           aavid: activeDataPanelConfig.qianchuanAavid,
         },
-      );
-      if (res?.ok) {
-        const label = target === 'compass' ? '罗盘大屏' : '千川大屏';
-        notify(res.reused ? `已复用已打开的${label}标签页` : `已在后台打开${label}`);
-      } else {
-        notify(res?.error || '打开大屏失败', true);
-      }
-    } catch {
-      notify('打开大屏失败', true);
-    }
-  };
+      )
+        .then((res) => {
+          if (res?.ok) {
+            const label = target === 'compass' ? '罗盘大屏' : '千川大屏';
+            notify(res.reused ? `已复用已打开的${label}标签页` : `已在后台打开${label}`);
+          } else {
+            notify(res?.error || '打开大屏失败', true);
+          }
+        })
+        .catch(() => {
+          notify('打开大屏失败', true);
+        });
+    },
+    [roomStatus.roomId, liveAggregatedData?.roomId, activeDataPanelConfig.qianchuanAavid, notify],
+  );
 
-  const handleRefreshLiveAggregatedData = async () => {
+  const handleRefreshLiveAggregatedData = useCallback(() => {
     const targetRoomId = roomStatus.roomId || liveAggregatedData?.roomId || '';
     setLiveDataRefreshing(true);
-    try {
-      const res = await sendMessage<{
-        ok?: boolean;
-        data?: LiveAggregatedScreenData | null;
-        error?: string;
-      }>('REFRESH_LIVE_AGGREGATED_DATA', {
-        roomId: targetRoomId,
-        aavid: activeDataPanelConfig.qianchuanAavid,
+    void sendMessage<{
+      ok?: boolean;
+      data?: LiveAggregatedScreenData | null;
+      error?: string;
+    }>('REFRESH_LIVE_AGGREGATED_DATA', {
+      roomId: targetRoomId,
+      aavid: activeDataPanelConfig.qianchuanAavid,
+    })
+      .then((res) => {
+        if (res?.data) {
+          setLiveAggregatedData(res.data);
+          notify(
+            res.data.updatedAt
+              ? `已同步最新实时数据（${formatClock(res.data.updatedAt)}）`
+              : '已刷新实时聚合数据',
+          );
+        } else if (res && res.ok === false && res.error) {
+          notify(res.error, true);
+        } else {
+          notify('已触发刷新，等待数据回传');
+        }
+      })
+      .catch(() => {
+        notify('刷新实时数据失败', true);
+      })
+      .finally(() => {
+        setLiveDataRefreshing(false);
       });
-      if (res?.data) {
-        setLiveAggregatedData(res.data);
-        notify(
-          res.data.updatedAt
-            ? `已同步最新实时数据（${formatClock(res.data.updatedAt)}）`
-            : '已刷新实时聚合数据',
-        );
-      } else if (res && res.ok === false && res.error) {
-        notify(res.error, true);
-      } else {
-        notify('已触发刷新，等待数据回传');
-      }
-    } catch {
-      notify('刷新实时数据失败', true);
-    } finally {
-      setLiveDataRefreshing(false);
-    }
-  };
+  }, [roomStatus.roomId, liveAggregatedData?.roomId, activeDataPanelConfig.qianchuanAavid, notify]);
 
-  const handleManualExplainFromDataPanel = async (linkIndex: number) => {
-    try {
-      const res = await sendMessage<{
+  const handleManualExplainFromDataPanel = useCallback(
+    (linkIndex: number) => {
+      void sendMessage<{
         snapshot?: AutoExplainUiSnapshot;
         error?: string;
         ok?: boolean;
-      }>('AUTO_EXPLAIN_COMMAND', { action: 'manual_explain', linkIndex });
-      if (res?.snapshot) {
-        setAutoExplainSnap(res.snapshot);
-        notify(`已触发第 ${linkIndex} 号链接讲解`);
-      } else if (res && res.ok === false && res.error) {
-        notify(res.error, true);
-      }
-    } catch {
-      notify('触发讲解失败', true);
-    }
-  };
+      }>('AUTO_EXPLAIN_COMMAND', { action: 'manual_explain', linkIndex })
+        .then((res) => {
+          if (res?.snapshot) {
+            setAutoExplainSnap(res.snapshot);
+            notify(`已触发第 ${linkIndex} 号链接讲解`);
+          } else if (res && res.ok === false && res.error) {
+            notify(res.error, true);
+          }
+        })
+        .catch(() => {
+          notify('触发讲解失败', true);
+        });
+    },
+    [notify],
+  );
+
+  const handleAutoExplainCommand = useCallback(
+    async (cmd: Record<string, unknown>) => {
+      const res = await sendMessage<{
+        ok?: boolean;
+        snapshot?: AutoExplainUiSnapshot;
+        error?: string;
+      }>('AUTO_EXPLAIN_COMMAND', cmd);
+      if (res?.snapshot) setAutoExplainSnap(res.snapshot);
+      else if (res && res.ok === false && res.error) notify(res.error, true);
+    },
+    [notify],
+  );
 
   const { tagCounts, taggedTotal } = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -2540,6 +2989,43 @@ function SidePanelApp() {
       ...pendingHighIntentComments.map((c) => Math.floor((nowTick - c.timestamp) / 1000)),
     );
   }, [pendingHighIntentComments, nowTick]);
+
+  const filteredLiveProducts = useMemo(() => {
+    const q = productSearchQuery.trim().toLowerCase();
+    if (!q) return liveProducts;
+    return liveProducts.filter(
+      (p) =>
+        p.title.toLowerCase().includes(q) ||
+        p.linkNo.toLowerCase().includes(q) ||
+        p.productId.toLowerCase().includes(q),
+    );
+  }, [liveProducts, productSearchQuery]);
+
+  // Gate 1Hz root nowTick timer strictly to workspace when a live timer/countdown/high-intent badge actually needs it.
+  const hasActiveAutoExplainCountdown = Boolean(
+    autoExplainSnap?.task &&
+      (autoExplainSnap.task.phase === 'holding' ||
+        (autoExplainSnap.task.phase === 'countdown' &&
+          autoExplainSnap.config.actionMode !== 'manual_only')),
+  );
+  const needsWorkspaceNowTick =
+    page === 'workspace' &&
+    ((!isConsoleMode && state.idleWarmupConfig.enabled) ||
+      hasActiveAutoExplainCountdown ||
+      pendingHighIntentComments.length > 0);
+
+  useEffect(() => {
+    if (page === 'workspace') {
+      setNowTick(Date.now());
+    }
+  }, [page, lastInteractionAt]);
+
+  useEffect(() => {
+    if (!needsWorkspaceNowTick) return;
+    setNowTick(Date.now());
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [needsWorkspaceNowTick]);
 
   const threshold = Math.max(
     15,
@@ -2834,7 +3320,7 @@ function SidePanelApp() {
                 autoSnap={liveAutoSnap}
                 activeConsoleTab={activeConsoleTab}
                 onSelectTab={handleSelectConsoleTab}
-                onToggleModule={(mod, next) => void handleToggleAutoModule(mod, next)}
+                onToggleModule={handleToggleAutoModule}
                 compact={showCompactConsoleChrome}
                 storeName={activeStoreName}
                 hasPendingUpdate={hasPendingUpdate}
@@ -2955,15 +3441,7 @@ function SidePanelApp() {
                   snap={autoExplainSnap}
                   products={liveProducts}
                   nowTick={nowTick}
-                  onCommand={async (cmd) => {
-                    const res = await sendMessage<{
-                      ok?: boolean;
-                      snapshot?: AutoExplainUiSnapshot;
-                      error?: string;
-                    }>('AUTO_EXPLAIN_COMMAND', cmd);
-                    if (res?.snapshot) setAutoExplainSnap(res.snapshot);
-                    else if (res && res.ok === false && res.error) notify(res.error, true);
-                  }}
+                  onCommand={handleAutoExplainCommand}
                 />
                 <div className="sp-console-subtabs">
                   <button
@@ -3025,49 +3503,13 @@ function SidePanelApp() {
               cloudStatus={cloudStatus}
               stores={state.stores}
               activeStoreId={state.activeStoreId}
-              onStart={async (params: AudioRecordingStartParams) => {
-                const res = await sendMessage<{
-                  ok: boolean;
-                  error?: string;
-                  needsDesktopPicker?: boolean;
-                  state?: ExtensionAudioRecordingState;
-                }>('AUDIO_RECORDING_START', params);
-                if (res?.state) setAudioRecState(res.state);
-                if (!res?.ok && res?.error && !res?.needsDesktopPicker) notify(res.error, true);
-                return {
-                  ok: Boolean(res?.ok),
-                  error: res?.error,
-                  needsDesktopPicker: res?.needsDesktopPicker,
-                  quotaSummary: res?.state?.quotaSummary,
-                  maxDurationSec: res?.state?.maxDurationSec,
-                };
-              }}
-              onStop={async (flushedChunk) => {
-                const res = await sendMessage<{
-                  ok: boolean;
-                  state?: ExtensionAudioRecordingState;
-                }>('AUDIO_RECORDING_STOP', {
-                  reason: 'manual',
-                  ...(flushedChunk ? { flushedChunk } : {}),
-                });
-                if (res?.state) setAudioRecState(res.state);
-              }}
-              onToggleMute={async (muted: boolean) => {
-                const res = await sendMessage<{
-                  ok: boolean;
-                  state?: ExtensionAudioRecordingState;
-                }>('AUDIO_RECORDING_SET_MUTE', { muted });
-                if (res?.state) setAudioRecState(res.state);
-              }}
-              onRefreshQuota={async () => {
-                const res = await sendMessage<{
-                  ok: boolean;
-                  quotaSummary?: ExtensionAudioRecordingState['quotaSummary'];
-                }>('AUDIO_RECORDING_QUOTA_SUMMARY');
-                if (res?.ok && res.quotaSummary) {
-                  setAudioRecState((prev) => ({ ...prev, quotaSummary: res.quotaSummary }));
-                }
-              }}
+              onStart={handleStartAudioRecording}
+              startSidePanelCapture={startSidePanelCapture}
+              stopSidePanelCapture={stopSidePanelCapture}
+              toggleSidePanelMute={toggleSidePanelMute}
+              sidePanelCanToggleMute={sidePanelCanToggleMute}
+              sidePanelCaptureActive={sidePanelCaptureActive}
+              onRefreshQuota={handleRefreshAudioQuota}
               onNotify={notify}
             />
             <div className="sp-room">
@@ -3171,10 +3613,10 @@ function SidePanelApp() {
             alerts={liveDataAlerts}
             productHistoryRef={productHistoryRef}
             productHistoryRoomRef={productHistoryRoomRef}
-            onUpdateDataPanelConfig={(patch) => void handleUpdateDataPanelConfig(patch)}
-            onOpenScreen={(target) => void handleOpenLiveDataScreen(target)}
-            onRefreshNow={() => void handleRefreshLiveAggregatedData()}
-            onManualExplain={(linkIndex) => void handleManualExplainFromDataPanel(linkIndex)}
+            onUpdateDataPanelConfig={handleUpdateDataPanelConfig}
+            onOpenScreen={handleOpenLiveDataScreen}
+            onRefreshNow={handleRefreshLiveAggregatedData}
+            onManualExplain={handleManualExplainFromDataPanel}
           />
         )}
 
@@ -3195,13 +3637,6 @@ function SidePanelApp() {
 
         {page === 'workspace' && showAdminPane && consoleSubTab === 'products' && (() => {
           const q = productSearchQuery.trim().toLowerCase();
-          const filteredLiveProducts = liveProducts.filter(
-            (p) =>
-              !q ||
-              p.title.toLowerCase().includes(q) ||
-              p.linkNo.toLowerCase().includes(q) ||
-              p.productId.toLowerCase().includes(q),
-          );
           return (
             <>
               <div className="sp-row">
@@ -5583,17 +6018,19 @@ function SidePanelApp() {
                 <button
                   className="sp-btn primary"
                   onClick={async () => {
-                    const res = await runSerializedStateAction(() =>
-                      sendMessage<{
-                        ok: boolean;
-                        summary?: { totalAdded: number; totalUpdated: number };
-                        state?: AssistantStateBundle;
-                        error?: string;
-                      }>('IMPORT_BUNDLE', {
-                        rawText: bundleRawIn,
-                        mode: bundleModeIn,
-                        preserveLocalApiKeys: true,
-                      }),
+                    const res = await runSerializedStateAction(
+                      () =>
+                        sendMessage<{
+                          ok: boolean;
+                          summary?: { totalAdded: number; totalUpdated: number };
+                          state?: AssistantStateBundle;
+                          error?: string;
+                        }>('IMPORT_BUNDLE', {
+                          rawText: bundleRawIn,
+                          mode: bundleModeIn,
+                          preserveLocalApiKeys: true,
+                        }),
+                      { replaceAuthoritative: true },
                     );
                     if (res?.ok && res.state && res.summary) {
                       setBundleRawIn('');
@@ -5729,17 +6166,19 @@ function SidePanelApp() {
                   disabled={cloudBusy}
                   onClick={async () => {
                     setCloudBusy(true);
-                    const res = await runSerializedStateAction(() =>
-                      sendMessage<{
-                        ok: boolean;
-                        status?: CloudClientStatus;
-                        state?: AssistantStateBundle;
-                        error?: string;
-                      }>('CLOUD_LOGIN', {
-                        serverUrl: cloudUrlIn,
-                        username: cloudUserIn,
-                        password: cloudPwdIn,
-                      }),
+                    const res = await runSerializedStateAction(
+                      () =>
+                        sendMessage<{
+                          ok: boolean;
+                          status?: CloudClientStatus;
+                          state?: AssistantStateBundle;
+                          error?: string;
+                        }>('CLOUD_LOGIN', {
+                          serverUrl: cloudUrlIn,
+                          username: cloudUserIn,
+                          password: cloudPwdIn,
+                        }),
+                      { replaceAuthoritative: true },
                     );
                     setCloudBusy(false);
                     if (res?.ok) {
@@ -5759,13 +6198,15 @@ function SidePanelApp() {
                     <button
                       className="sp-btn success"
                       onClick={async () => {
-                        const res = await runSerializedStateAction(() =>
-                          sendMessage<{
-                            ok: boolean;
-                            status?: CloudClientStatus;
-                            state?: AssistantStateBundle;
-                            error?: string;
-                          }>('CLOUD_SYNC_NOW'),
+                        const res = await runSerializedStateAction(
+                          () =>
+                            sendMessage<{
+                              ok: boolean;
+                              status?: CloudClientStatus;
+                              state?: AssistantStateBundle;
+                              error?: string;
+                            }>('CLOUD_SYNC_NOW'),
+                          { replaceAuthoritative: true },
                         );
                         if (res?.ok) {
                           if (res.status) setCloudStatus(res.status);

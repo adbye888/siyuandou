@@ -48,4 +48,38 @@ describe('benchmarkLlmChannels', () => {
     expect(result.channels.every((item) => typeof item.avgLatencyMs === 'number')).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
+
+  it('strictly matches activeLlmProfileId before field fallback and stops cleanly on AbortSignal', async () => {
+    const state = createDefaultStateBundle();
+    const baseProfile = state.llmProfiles[0];
+    state.llmProfiles = [
+      { ...baseProfile, id: 'dup_earlier', label: 'Earlier Duplicate' },
+      { ...baseProfile, id: 'target_active', label: 'Selected Active Profile' },
+    ];
+    state.activeLlmProfileId = 'target_active';
+    state.llmConfig = {
+      ...state.llmConfig,
+      preset: baseProfile.preset,
+      baseUrl: baseProfile.baseUrl,
+      model: baseProfile.model,
+      apiKey: 'primary-key',
+    };
+
+    const controller = new AbortController();
+    const fetchMock = vi.fn(async () => {
+      controller.abort();
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content: '测试返回内容' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await benchmarkLlmChannels(state, 'primary', 3, { signal: controller.signal });
+    expect(result.channels[0].profileId).toBe('target_active');
+    expect(result.channels[0].label).toContain('Selected Active Profile');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

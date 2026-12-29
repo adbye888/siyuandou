@@ -18,6 +18,10 @@ import {
   type LiveDataTrafficChannel,
 } from '@douyin-assistant/shared';
 
+export type LiveDataPanelDeepPatch = Omit<Partial<LiveDataPanelDefaults>, 'alerts'> & {
+  alerts?: Partial<LiveDataAlertConfig>;
+};
+
 export interface LiveDataPanelProps {
   data: LiveAggregatedScreenData | null;
   products: LiveConsoleProductItem[];
@@ -29,7 +33,7 @@ export interface LiveDataPanelProps {
     Map<string, Array<{ ts: number; orders: number; gmv: number }>>
   >;
   productHistoryRoomRef?: React.MutableRefObject<string>;
-  onUpdateDataPanelConfig: (patch: Partial<LiveDataPanelDefaults>) => void;
+  onUpdateDataPanelConfig: (patch: LiveDataPanelDeepPatch) => void;
   onOpenScreen: (target: 'compass' | 'qianchuan') => void;
   onRefreshNow: () => void;
   onManualExplain: (linkIndex: number) => void;
@@ -153,7 +157,7 @@ interface OnlineSparklineProps {
   onChangeChartMode: (mode: TrendChartMode) => void;
 }
 
-function OnlineSparkline({
+const OnlineSparkline = React.memo(function OnlineSparkline({
   points,
   latestFallback,
   chartMode,
@@ -385,7 +389,7 @@ function OnlineSparkline({
       )}
     </div>
   );
-}
+});
 
 interface QianchuanTrendChartProps {
   points: LiveDataQianchuanTrendPoint[];
@@ -394,7 +398,7 @@ interface QianchuanTrendChartProps {
   onChangeChartMode: (mode: TrendChartMode) => void;
 }
 
-function QianchuanTrendChart({
+const QianchuanTrendChart = React.memo(function QianchuanTrendChart({
   points,
   minRoiThreshold,
   chartMode,
@@ -672,9 +676,90 @@ function QianchuanTrendChart({
       )}
     </div>
   );
+});
+
+interface FreshnessBadgeProps {
+  refreshing: boolean;
+  updatedAt?: number;
+  refreshIntervalSec: number;
+  justUpdated: boolean;
+  title: string;
 }
 
-export function LiveDataPanel({
+const FreshnessBadge = React.memo(function FreshnessBadge({
+  refreshing,
+  updatedAt,
+  refreshIntervalSec,
+  justUpdated,
+  title,
+}: FreshnessBadgeProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (refreshing || !updatedAt || !Number.isFinite(updatedAt)) return;
+    setNowMs(Date.now());
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      const ageSec = Math.max(0, Math.floor((Date.now() - updatedAt) / 1000));
+      const delay = ageSec < 60 ? 1000 : 15_000;
+      timerId = window.setTimeout(() => {
+        setNowMs(Date.now());
+        scheduleNext();
+      }, delay);
+    };
+    scheduleNext();
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [refreshing, updatedAt]);
+
+  let tone: 'syncing' | 'idle' | 'fresh' | 'stale';
+  let text: string;
+  if (refreshing) {
+    tone = 'syncing';
+    text = '↻ 同步中...';
+  } else if (!updatedAt || !Number.isFinite(updatedAt)) {
+    tone = 'idle';
+    text = '等待同步';
+  } else {
+    const ageSec = Math.max(0, Math.floor((nowMs - updatedAt) / 1000));
+    if (ageSec <= 5) {
+      tone = 'fresh';
+      text = '● 刚刚更新';
+    } else if (ageSec < 60) {
+      const freshLimit = Math.max(refreshIntervalSec + 15, 45);
+      tone = ageSec <= freshLimit ? 'fresh' : 'stale';
+      text = `● ${ageSec}秒前`;
+    } else {
+      tone = 'stale';
+      text = `● ${Math.floor(ageSec / 60)}分前`;
+    }
+  }
+
+  return (
+    <span
+      className={`zkb-fresh-badge tone-${tone} ${justUpdated ? 'updated' : ''}`}
+      title={title}
+    >
+      {text}
+    </span>
+  );
+});
+
+function shallowEqualNumberMap(
+  a: Record<string, number>,
+  b: Record<string, number>,
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+export const LiveDataPanel = React.memo(function LiveDataPanel({
   data,
   products,
   config,
@@ -704,7 +789,6 @@ export function LiveDataPanel({
   const [channelSortBy, setChannelSortBy] = useState<'traffic' | 'gmv'>('traffic');
   const [detailTab, setDetailTab] = useState<DetailTabKey>(config.defaultDetailTab || 'traffic');
   const [expandedChannels, setExpandedChannels] = useState<Record<string, boolean>>({});
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [justUpdated, setJustUpdated] = useState(false);
   const prevUpdatedAtRef = useRef<number | undefined>(data?.updatedAt);
 
@@ -773,11 +857,6 @@ export function LiveDataPanel({
   const [productDelta5m, setProductDelta5m] = useState<Record<string, number>>({});
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
     const nextTs = data?.updatedAt;
     if (
       typeof nextTs === 'number' &&
@@ -785,7 +864,6 @@ export function LiveDataPanel({
       (prevUpdatedAtRef.current === undefined || nextTs > prevUpdatedAtRef.current)
     ) {
       prevUpdatedAtRef.current = nextTs;
-      setNowMs(Date.now());
       setJustUpdated(true);
       const timer = window.setTimeout(() => setJustUpdated(false), 700);
       return () => window.clearTimeout(timer);
@@ -806,55 +884,61 @@ export function LiveDataPanel({
     data?.roomId ||
     '';
   const isPayUsersEstimated = data?.sources.payUsersSource === 'qianchuan_est';
-  const deltaTickBucket = Math.floor(nowMs / 5000);
 
   useEffect(() => {
-    const validRoomId = !isPlaceholderRoomId(effectiveRoomId) ? effectiveRoomId : '';
-    if (
-      validRoomId &&
-      productHistoryRoomRef.current &&
-      productHistoryRoomRef.current !== validRoomId
-    ) {
-      productHistoryRef.current.clear();
-    }
-    if (validRoomId) {
-      productHistoryRoomRef.current = validRoomId;
-    }
+    const computeDeltas = () => {
+      const validRoomId = !isPlaceholderRoomId(effectiveRoomId) ? effectiveRoomId : '';
+      if (
+        validRoomId &&
+        productHistoryRoomRef.current &&
+        productHistoryRoomRef.current !== validRoomId
+      ) {
+        productHistoryRef.current.clear();
+      }
+      if (validRoomId) {
+        productHistoryRoomRef.current = validRoomId;
+      }
 
-    const now = Date.now();
-    const cutoff = now - 5 * 60 * 1000;
-    const nextDeltas: Record<string, number> = {};
+      const now = Date.now();
+      const cutoff = now - 5 * 60 * 1000;
+      const nextDeltas: Record<string, number> = {};
 
-    for (const p of products) {
-      const key = p.productId || p.linkNo || String(p.linkIndex);
-      const prevSamples = productHistoryRef.current.get(key) || [];
-      let latestBeforeOrAtCutoff: { ts: number; orders: number; gmv: number } | undefined;
-      const inWindow: Array<{ ts: number; orders: number; gmv: number }> = [];
-      for (const s of prevSamples) {
-        if (s.ts <= cutoff) {
-          if (!latestBeforeOrAtCutoff || s.ts >= latestBeforeOrAtCutoff.ts) {
-            latestBeforeOrAtCutoff = s;
+      for (const p of products) {
+        const key = p.productId || p.linkNo || String(p.linkIndex);
+        const prevSamples = productHistoryRef.current.get(key) || [];
+        let latestBeforeOrAtCutoff: { ts: number; orders: number; gmv: number } | undefined;
+        const inWindow: Array<{ ts: number; orders: number; gmv: number }> = [];
+        for (const s of prevSamples) {
+          if (s.ts <= cutoff) {
+            if (!latestBeforeOrAtCutoff || s.ts >= latestBeforeOrAtCutoff.ts) {
+              latestBeforeOrAtCutoff = s;
+            }
+          } else {
+            inWindow.push(s);
           }
-        } else {
-          inWindow.push(s);
+        }
+        const pruned = latestBeforeOrAtCutoff ? [latestBeforeOrAtCutoff, ...inWindow] : inWindow;
+        const last = pruned[pruned.length - 1];
+        if (!last || last.orders !== p.payOrderNum || last.gmv !== p.payOrderGmvYuan) {
+          pruned.push({ ts: now, orders: p.payOrderNum, gmv: p.payOrderGmvYuan });
+        }
+        productHistoryRef.current.set(key, pruned);
+        const baseline = pruned[0];
+        if (baseline) {
+          const delta = p.payOrderNum - baseline.orders;
+          if (delta > 0) {
+            nextDeltas[key] = delta;
+          }
         }
       }
-      const pruned = latestBeforeOrAtCutoff ? [latestBeforeOrAtCutoff, ...inWindow] : inWindow;
-      const last = pruned[pruned.length - 1];
-      if (!last || last.orders !== p.payOrderNum || last.gmv !== p.payOrderGmvYuan) {
-        pruned.push({ ts: now, orders: p.payOrderNum, gmv: p.payOrderGmvYuan });
-      }
-      productHistoryRef.current.set(key, pruned);
-      const baseline = pruned[0];
-      if (baseline) {
-        const delta = p.payOrderNum - baseline.orders;
-        if (delta > 0) {
-          nextDeltas[key] = delta;
-        }
-      }
-    }
-    setProductDelta5m(nextDeltas);
-  }, [products, effectiveRoomId, deltaTickBucket, productHistoryRef, productHistoryRoomRef]);
+      setProductDelta5m((prev) => (shallowEqualNumberMap(prev, nextDeltas) ? prev : nextDeltas));
+    };
+
+    computeDeltas();
+    if (products.length === 0) return;
+    const timer = window.setInterval(computeDeltas, 5000);
+    return () => window.clearInterval(timer);
+  }, [products, effectiveRoomId, productHistoryRef, productHistoryRoomRef]);
   const selectedSecondaryMetrics = useMemo<LiveDataMetricKey[]>(() => {
     const seen = new Set<LiveDataMetricKey>();
     const result: LiveDataMetricKey[] = [];
@@ -1058,33 +1142,6 @@ export function LiveDataPanel({
 
   const sourceClockTooltip = `中控台: ${formatClock(data?.sources.liveControlUpdatedAt)} · 千川: ${formatClock(data?.sources.qianchuanUpdatedAt)} · 罗盘: ${data?.sources.compassTabOpen ? formatClock(data?.sources.compassUpdatedAt) : '未连接'}`;
 
-  const freshnessBadge = useMemo<{
-    tone: 'syncing' | 'idle' | 'fresh' | 'stale';
-    text: string;
-  }>(() => {
-    if (refreshing) {
-      return { tone: 'syncing', text: '↻ 同步中...' };
-    }
-    if (!data?.updatedAt || !Number.isFinite(data.updatedAt)) {
-      return { tone: 'idle', text: '等待同步' };
-    }
-    const ageSec = Math.max(0, Math.floor((nowMs - data.updatedAt) / 1000));
-    if (ageSec <= 5) {
-      return { tone: 'fresh', text: '● 刚刚更新' };
-    }
-    if (ageSec < 60) {
-      const freshLimit = Math.max(refreshIntervalSec + 15, 45);
-      return {
-        tone: ageSec <= freshLimit ? 'fresh' : 'stale',
-        text: `● ${ageSec}秒前`,
-      };
-    }
-    return {
-      tone: 'stale',
-      text: `● ${Math.floor(ageSec / 60)}分前`,
-    };
-  }, [refreshing, data?.updatedAt, nowMs, refreshIntervalSec]);
-
   return (
     <div className="zkb-data-panel">
       {/* Hero Primary Metric Card */}
@@ -1154,12 +1211,13 @@ export function LiveDataPanel({
             <span className="zkb-hero-room">
               {effectiveRoomId ? `房号 ${effectiveRoomId.slice(-8)}` : '等待连接直播间'}
             </span>
-            <span
-              className={`zkb-fresh-badge tone-${freshnessBadge.tone} ${justUpdated ? 'updated' : ''}`}
+            <FreshnessBadge
+              refreshing={Boolean(refreshing)}
+              updatedAt={data?.updatedAt}
+              refreshIntervalSec={refreshIntervalSec}
+              justUpdated={justUpdated}
               title={sourceClockTooltip}
-            >
-              {freshnessBadge.text}
-            </span>
+            />
           </div>
           <span className="zkb-hero-sources" title={sourceClockTooltip}>
             <span className={data?.sources.compassTabOpen ? 'on' : ''}>
@@ -2005,4 +2063,4 @@ export function LiveDataPanel({
       </div>
     </div>
   );
-}
+});

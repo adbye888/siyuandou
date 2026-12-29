@@ -19,12 +19,16 @@ function collectFiles(rootDir: string, currentDir = rootDir): string[] {
 }
 
 function normalizeOrigin(serverUrl: string): string {
+  let url: URL;
   try {
-    const url = new URL(serverUrl);
-    return `${url.origin}/*`;
+    url = new URL(serverUrl);
   } catch {
     throw new Error('云端访问地址格式不正确，无法生成插件包');
   }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.origin === 'null') {
+    throw new Error('云端访问地址必须使用有效的 http/https 协议，无法生成插件包');
+  }
+  return `${url.origin}/*`;
 }
 
 export function computeExtensionBuildId(extensionDistDir: string): string {

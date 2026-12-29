@@ -251,6 +251,7 @@ export class AudioRecordingController {
               loaded = {
                 ...loaded,
                 phase: 'idle',
+                captureHost: undefined,
                 sessionId: undefined,
                 targetTabId: undefined,
                 rmsLevel: 0,
@@ -479,6 +480,7 @@ export class AudioRecordingController {
 
       await this.persistState({
         phase: 'starting',
+        captureHost: params.captureHost,
         mode: params.mode,
         storeId: resolvedStoreId,
         storeName: resolvedStoreName,
@@ -495,7 +497,11 @@ export class AudioRecordingController {
 
       if (!activeTab?.id && params.captureHost !== 'sidepanel') {
         const msg = '未检测到可录制的浏览器标签页';
-        const state = await this.persistState({ phase: 'idle', lastError: msg });
+        const state = await this.persistState({
+          phase: 'idle',
+          captureHost: undefined,
+          lastError: msg,
+        });
         return { ok: false, error: msg, state };
       }
       acquiredTabId = activeTab?.id;
@@ -551,6 +557,7 @@ export class AudioRecordingController {
             createResp.status === 429 || createData.code === 'ASR_POOL_EXHAUSTED';
           const state = await this.persistState({
             phase: 'idle',
+            captureHost: undefined,
             lastError: msg,
             ...(isExhausted ? { lastAlert: msg, stopReason: 'quota_exhausted' } : {}),
             ...(createData.quotaSummary ? { quotaSummary: createData.quotaSummary } : {}),

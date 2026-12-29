@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { parsePopcardFromLayoutText } from './douyin-ecom-observer.js';
+import {
+  computeSnapshotSignature,
+  isEcmoElementVisible,
+  parsePopcardFromLayoutText,
+  type DouyinEcomSnapshot,
+} from './douyin-ecom-observer.js';
 
 describe('parsePopcardFromLayoutText', () => {
   it('parses title and price from multiline EcmoCardLayout text excluding 全部商品', () => {
@@ -38,5 +43,112 @@ describe('parsePopcardFromLayoutText', () => {
 
   it('returns null for short UI noise without price', () => {
     expect(parsePopcardFromLayoutText('去抢购\n讲解中')).toBeNull();
+  });
+});
+
+describe('computeSnapshotSignature', () => {
+  const makeSnap = (overrides: Partial<DouyinEcomSnapshot> = {}): DouyinEcomSnapshot => ({
+    popcard: null,
+    cartProducts: [
+      {
+        linkIndex: 1,
+        productId: 'p1',
+        title: '商品1',
+        minPriceYuan: 99,
+        isExplaining: false,
+      },
+      {
+        linkIndex: 2,
+        productId: 'p2',
+        title: '商品2',
+        minPriceYuan: 199,
+        isExplaining: false,
+      },
+    ],
+    explainingCartItem: null,
+    cartCacheSize: 2,
+    roomPath: '/123456',
+    ...overrides,
+  });
+
+  it('changes signature when virtualized cart scrolls to different products of equal length', () => {
+    const page1 = makeSnap();
+    const page2 = makeSnap({
+      cartProducts: [
+        {
+          linkIndex: 11,
+          productId: 'p11',
+          title: '商品11',
+          minPriceYuan: 299,
+          isExplaining: false,
+        },
+        {
+          linkIndex: 12,
+          productId: 'p12',
+          title: '商品12',
+          minPriceYuan: 399,
+          isExplaining: false,
+        },
+      ],
+    });
+    expect(computeSnapshotSignature(page1)).not.toBe(computeSnapshotSignature(page2));
+  });
+
+  it('changes signature when cartCacheSize grows even with same visible window length', () => {
+    const s1 = makeSnap({ cartCacheSize: 2 });
+    const s2 = makeSnap({ cartCacheSize: 15 });
+    expect(computeSnapshotSignature(s1)).not.toBe(computeSnapshotSignature(s2));
+  });
+
+  it('returns identical signature for identical snapshots', () => {
+    expect(computeSnapshotSignature(makeSnap())).toBe(computeSnapshotSignature(makeSnap()));
+  });
+});
+
+describe('isEcmoElementVisible', () => {
+  it('returns false for hidden or zero-sized EcmoCardLayout elements and true when visible', () => {
+    const prevHTMLElement = globalThis.HTMLElement;
+    const prevWindow = globalThis.window;
+    class FakeHTMLElement {
+      constructor(
+        public styleObj: { display: string; visibility: string; opacity: string },
+        public rectObj: { width: number; height: number },
+      ) {}
+      getBoundingClientRect() {
+        return this.rectObj;
+      }
+    }
+    try {
+      (globalThis as unknown as { HTMLElement: unknown }).HTMLElement = FakeHTMLElement;
+      (globalThis as unknown as { window: unknown }).window = {
+        getComputedStyle: (el: FakeHTMLElement) => el.styleObj,
+      };
+
+      const hiddenByDisplay = new FakeHTMLElement(
+        { display: 'none', visibility: 'visible', opacity: '1' },
+        { width: 200, height: 100 },
+      );
+      const hiddenByOpacity = new FakeHTMLElement(
+        { display: 'block', visibility: 'visible', opacity: '0' },
+        { width: 200, height: 100 },
+      );
+      const zeroSized = new FakeHTMLElement(
+        { display: 'block', visibility: 'visible', opacity: '1' },
+        { width: 0, height: 100 },
+      );
+      const visible = new FakeHTMLElement(
+        { display: 'block', visibility: 'visible', opacity: '1' },
+        { width: 240, height: 120 },
+      );
+
+      expect(isEcmoElementVisible(hiddenByDisplay as unknown as Element)).toBe(false);
+      expect(isEcmoElementVisible(hiddenByOpacity as unknown as Element)).toBe(false);
+      expect(isEcmoElementVisible(zeroSized as unknown as Element)).toBe(false);
+      expect(isEcmoElementVisible(visible as unknown as Element)).toBe(true);
+      expect(isEcmoElementVisible(null)).toBe(false);
+    } finally {
+      (globalThis as unknown as { HTMLElement: unknown }).HTMLElement = prevHTMLElement;
+      (globalThis as unknown as { window: unknown }).window = prevWindow;
+    }
   });
 });

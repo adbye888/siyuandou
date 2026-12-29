@@ -128,7 +128,7 @@ function resolveModulePillState(
   };
 }
 
-export function LiveConsoleTopStrip({
+export const LiveConsoleTopStrip = React.memo(function LiveConsoleTopStrip({
   data,
   autoSnap,
   activeConsoleTab,
@@ -337,4 +337,4 @@ export function LiveConsoleTopStrip({
       </div>
     </div>
   );
-}
+});

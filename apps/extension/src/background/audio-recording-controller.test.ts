@@ -1877,4 +1877,39 @@ describe('AudioRecordingController', () => {
       title: '商品A',
     });
   });
+
+  it('persists captureHost: sidepanel while in phase: starting and clears it if session creation fails', async () => {
+    let releaseCreate!: (resp: Response) => void;
+    let markCreateStarted!: () => void;
+    const waitForCreate = new Promise<void>((resolve) => {
+      markCreateStarted = resolve;
+    });
+
+    const fetchSpy = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/client/audio/sessions')) {
+        markCreateStarted();
+        return new Promise<Response>((resolve) => {
+          releaseCreate = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    }) as unknown as typeof fetch;
+
+    const h = createHarness({ fetchImpl: fetchSpy });
+    const startPromise = h.controller.start({ mode: 'own_review', captureHost: 'sidepanel' });
+
+    await waitForCreate;
+    const startingState = h.controller.getState();
+    expect(startingState.phase).toBe('starting');
+    expect(startingState.captureHost).toBe('sidepanel');
+
+    releaseCreate(
+      new Response(JSON.stringify({ ok: false, error: '云端创建失败' }), { status: 500 }),
+    );
+    const res = await startPromise;
+    expect(res.ok).toBe(false);
+    expect(h.controller.getState().phase).toBe('idle');
+    expect(h.controller.getState().captureHost).toBeUndefined();
+  });
 });

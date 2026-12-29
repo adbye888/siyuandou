@@ -851,6 +851,7 @@ let lastCommentAt = Date.now();
 const swSessionId = generateId('ext_sess');
 const sidepanelPorts = new Set<chrome.runtime.Port>();
 let sidepanelAudioDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let lastOffscreenAudioLevelAt = 0;
 const pendingSelectRequests = new Map<
   string,
   (res: {
@@ -5270,13 +5271,19 @@ chrome.runtime.onConnect.addListener((port) => {
         sidepanelAudioDisconnectTimer = setTimeout(() => {
           sidepanelAudioDisconnectTimer = null;
           if (sidepanelPorts.size > 0) return;
+          if (Date.now() - lastOffscreenAudioLevelAt < 2500) return;
           void audioRecordingController.ensureHydrated().then(() => {
+            if (sidepanelPorts.size > 0) return;
+            if (Date.now() - lastOffscreenAudioLevelAt < 2500) return;
             const snap = audioRecordingController.getState();
-            if (snap.phase === 'recording' && snap.captureHost === 'sidepanel') {
+            if (
+              (snap.phase === 'recording' || snap.phase === 'starting') &&
+              snap.captureHost === 'sidepanel'
+            ) {
               void audioRecordingController.stop('track_ended');
             }
           });
-        }, 1500);
+        }, 3000);
       }
     });
   }
@@ -6260,6 +6267,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'OFFSCREEN_AUDIO_LEVEL') {
+      lastOffscreenAudioLevelAt = Date.now();
       void audioRecordingController.handleLevelFromOffscreen(payload as OffscreenAudioLevelPayload);
       sendResponse({ ok: true });
       return;

@@ -35,6 +35,52 @@ import './styles.css';
 
 type NavKey = 'console' | 'library' | 'stores' | 'topics' | 'kpi' | 'settings';
 
+const MAX_COMMENT_MAP_ENTRIES = 400;
+
+function pruneRecordByComments<T>(
+  record: Record<string, T>,
+  activeIds: Set<string>,
+  maxEntries = MAX_COMMENT_MAP_ENTRIES,
+): Record<string, T> {
+  const keys = Object.keys(record);
+  if (keys.length <= maxEntries) return record;
+  const next: Record<string, T> = {};
+  let kept = 0;
+  for (const k of keys) {
+    if (activeIds.has(k)) {
+      next[k] = record[k];
+      kept += 1;
+    }
+  }
+  for (let i = keys.length - 1; i >= 0 && kept < maxEntries; i -= 1) {
+    const k = keys[i];
+    if (!(k in next)) {
+      next[k] = record[k];
+      kept += 1;
+    }
+  }
+  return next;
+}
+
+function pruneAutoDraftedIds(
+  set: Set<string>,
+  activeIds: Set<string>,
+  maxEntries = MAX_COMMENT_MAP_ENTRIES,
+): void {
+  if (set.size <= maxEntries) return;
+  for (const id of set) {
+    if (set.size <= maxEntries) break;
+    if (!activeIds.has(id)) {
+      set.delete(id);
+    }
+  }
+  while (set.size > maxEntries) {
+    const first = set.values().next().value;
+    if (first === undefined) break;
+    set.delete(first);
+  }
+}
+
 function App() {
   const [nav, setNav] = useState<NavKey>('console');
   const [state, setState] = useState<AssistantStateBundle>(createDefaultStateBundle);
@@ -80,6 +126,10 @@ function App() {
   commentsRef.current = comments;
   const filledRef = useRef(filledRepliesByComment);
   filledRef.current = filledRepliesByComment;
+  const lastInteractionAtRef = useRef(lastInteractionAt);
+  lastInteractionAtRef.current = lastInteractionAt;
+  const recentWarmupsRef = useRef(recentWarmups);
+  recentWarmupsRef.current = recentWarmups;
   const autoDraftedIdsRef = useRef(new Set<string>());
   const lastAlertAtRef = useRef(0);
   const lastAutoDraftAtRef = useRef(0);
@@ -217,41 +267,52 @@ function App() {
   const handleAiDraft = useCallback(
     async (c: CommentItem, explicitContext?: UserContextTurn[], isAuto = false) => {
       setLoadingCommentId(c.id);
-      const historyWithReplies = commentsRef.current.map((item) => ({
-        ...item,
-        filledText: filledRef.current[item.id],
-      }));
-      const ctx =
-        explicitContext ??
-        extractUserContext(
-          c,
-          historyWithReplies,
-          stateRef.current.llmConfig.contextWindowSize || 5,
-        );
-      const res = await api.draftReply(c, stateRef.current, ctx);
-      setLoadingCommentId(null);
-
-      if (res.ok && res.replies.length > 0) {
-        setDraftsByComment((prev) => ({ ...prev, [c.id]: res.replies }));
-        if (!isAuto) {
-          setComposerText(res.replies[0]);
-          notify(
-            `AI 生成 ${res.replies.length} 条回复${ctx.length > 0 ? '（已结合上下文）' : ''} (首字 ${res.ttftMs ?? res.latencyMs}ms · ${res.tokensPerSec ?? 0} tok/s)`,
+      try {
+        const historyWithReplies = commentsRef.current.map((item) => ({
+          ...item,
+          filledText: filledRef.current[item.id],
+        }));
+        const ctx =
+          explicitContext ??
+          extractUserContext(
+            c,
+            historyWithReplies,
+            stateRef.current.llmConfig.contextWindowSize || 5,
           );
-        }
-        if (
-          isAuto &&
-          stateRef.current.roleMode === 'admin' &&
-          stateRef.current.llmConfig.autoPrefillAiReply
-        ) {
-          handleFillInput(res.replies[0], {
-            commentId: c.id,
-            source: 'ai-auto',
-            onlyIfEmpty: true,
+        const res = await api.draftReply(c, stateRef.current, ctx);
+
+        if (res.ok && res.replies.length > 0) {
+          setDraftsByComment((prev) => {
+            const activeIds = new Set(commentsRef.current.map((item) => item.id));
+            activeIds.add(c.id);
+            return pruneRecordByComments({ ...prev, [c.id]: res.replies }, activeIds);
           });
+          if (!isAuto) {
+            setComposerText(res.replies[0]);
+            notify(
+              `AI 生成 ${res.replies.length} 条回复${ctx.length > 0 ? '（已结合上下文）' : ''} (首字 ${res.ttftMs ?? res.latencyMs}ms · ${res.tokensPerSec ?? 0} tok/s)`,
+            );
+          }
+          if (
+            isAuto &&
+            (stateRef.current.roleMode === 'admin' || stateRef.current.roleMode === 'dual') &&
+            stateRef.current.llmConfig.autoPrefillAiReply
+          ) {
+            handleFillInput(res.replies[0], {
+              commentId: c.id,
+              source: 'ai-auto',
+              onlyIfEmpty: true,
+            });
+          }
+        } else if (!isAuto) {
+          notify(res.error || 'AI 起草失败', true);
         }
-      } else if (!isAuto) {
-        notify(res.error || 'AI 起草失败', true);
+      } catch (err) {
+        if (!isAuto) {
+          notify(err instanceof Error ? `AI 起草失败：${err.message}` : 'AI 起草失败', true);
+        }
+      } finally {
+        setLoadingCommentId((prev) => (prev === c.id ? null : prev));
       }
     },
     [notify, handleFillInput],
@@ -259,31 +320,36 @@ function App() {
 
   const handleAiWarmup = useCallback(async () => {
     setLoadingWarmup(true);
-    const recentTopics = [
-      ...new Set(commentsRef.current.slice(0, 20).flatMap((c) => c.topics)),
-    ].slice(0, 6);
-    const res = await api.draftWarmup(recentWarmups, recentTopics, stateRef.current);
-    setLoadingWarmup(false);
-    if (res.ok && res.replies.length > 0) {
-      setWarmupSuggestions(
-        res.replies.map((text, idx) => ({
-          id: `wb_ai_${Date.now()}_${idx}`,
-          category: 'AI暖场',
-          text,
-          enabled: true,
-        })),
-      );
-      setWarmupBannerOpen(true);
-      notify(
-        `AI 已生成 ${res.replies.length} 条暖场话题 (${res.ttftMs ?? res.latencyMs}ms · ${res.tokensPerSec ?? 0} tok/s)`,
-      );
-      if (stateRef.current.idleWarmupConfig.autoPrefillWhenEmpty) {
-        handleFillInput(res.replies[0], { source: 'warmup', onlyIfEmpty: true });
+    try {
+      const recentTopics = [
+        ...new Set(commentsRef.current.slice(0, 20).flatMap((c) => c.topics)),
+      ].slice(0, 6);
+      const res = await api.draftWarmup(recentWarmupsRef.current, recentTopics, stateRef.current);
+      if (res.ok && res.replies.length > 0) {
+        setWarmupSuggestions(
+          res.replies.map((text, idx) => ({
+            id: `wb_ai_${Date.now()}_${idx}`,
+            category: 'AI暖场',
+            text,
+            enabled: true,
+          })),
+        );
+        setWarmupBannerOpen(true);
+        notify(
+          `AI 已生成 ${res.replies.length} 条暖场话题 (${res.ttftMs ?? res.latencyMs}ms · ${res.tokensPerSec ?? 0} tok/s)`,
+        );
+        if (stateRef.current.idleWarmupConfig.autoPrefillWhenEmpty) {
+          handleFillInput(res.replies[0], { source: 'warmup', onlyIfEmpty: true });
+        }
+      } else {
+        notify(res.error || 'AI 暖场生成失败', true);
       }
-    } else {
-      notify(res.error || 'AI 暖场生成失败', true);
+    } catch (err) {
+      notify(err instanceof Error ? `AI 暖场生成失败：${err.message}` : 'AI 暖场生成失败', true);
+    } finally {
+      setLoadingWarmup(false);
     }
-  }, [recentWarmups, notify, handleFillInput]);
+  }, [notify, handleFillInput]);
 
   useEffect(() => {
     let closed = false;
@@ -291,17 +357,26 @@ function App() {
     let pingTimer: number | null = null;
 
     const connectWs = () => {
+      if (closed) return;
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${location.host}/ws?role=workbench`);
       wsRef.current = ws;
 
       ws.addEventListener('open', () => {
+        if (closed || wsRef.current !== ws) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
         setWsConnected(true);
         wsBackoffRef.current = 1500;
         wsLastPongRef.current = Date.now();
         if (pingTimer !== null) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(() => {
-          if (ws.readyState !== WebSocket.OPEN) return;
+          if (closed || wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
           if (Date.now() - wsLastPongRef.current > 45_000) {
             ws.close();
             return;
@@ -311,6 +386,7 @@ function App() {
       });
 
       ws.addEventListener('message', (ev) => {
+        if (closed || wsRef.current !== ws) return;
         wsLastPongRef.current = Date.now();
         try {
           const msg = JSON.parse(String(ev.data)) as BridgeWsMessage;
@@ -342,12 +418,32 @@ function App() {
           } else if (msg.type === 'INTERACTION_RESET') {
             setLastInteractionAt(Date.now());
             setWarmupBannerOpen(false);
+          } else if (msg.type === 'TOPIC_RECORD_UPDATED') {
+            const rec = msg.payload;
+            if (rec?.id) {
+              const activeIds = new Set(commentsRef.current.map((item) => item.id));
+              activeIds.add(rec.id);
+              if (rec.aiDrafts?.length) {
+                setDraftsByComment((prev) =>
+                  pruneRecordByComments({ ...prev, [rec.id]: rec.aiDrafts! }, activeIds),
+                );
+              }
+              if (rec.filledText) {
+                setFilledRepliesByComment((prev) =>
+                  pruneRecordByComments({ ...prev, [rec.id]: rec.filledText! }, activeIds),
+                );
+              }
+            }
           } else if (msg.type === 'FILL_RESULT') {
             const { result, commentId, text } = msg.payload;
             if (result.ok) {
               setLastInteractionAt(Date.now());
               if (commentId) {
-                setFilledRepliesByComment((prev) => ({ ...prev, [commentId]: text }));
+                setFilledRepliesByComment((prev) => {
+                  const activeIds = new Set(commentsRef.current.map((item) => item.id));
+                  activeIds.add(commentId);
+                  return pruneRecordByComments({ ...prev, [commentId]: text }, activeIds);
+                });
               }
               notify(result.message);
             } else if (result.method !== 'skipped-not-empty') {
@@ -355,13 +451,14 @@ function App() {
             }
           } else if (msg.type === 'COMMENT_NEW') {
             const { comment } = msg.payload;
+            const maxComments = Math.max(50, stateRef.current.filterConfig.maxDisplayComments || 200);
             if (!pauseRef.current) {
-              setComments((prev) =>
-                [comment, ...prev].slice(
-                  0,
-                  Math.max(50, stateRef.current.filterConfig.maxDisplayComments || 200),
-                ),
-              );
+              setComments((prev) => {
+                const nextList = [comment, ...prev].slice(0, maxComments);
+                const activeIds = new Set(nextList.map((item) => item.id));
+                pruneAutoDraftedIds(autoDraftedIdsRef.current, activeIds);
+                return nextList;
+              });
             }
             if (!comment.isSystem && !comment.isAnchor) {
               setLastInteractionAt(Date.now());
@@ -379,7 +476,7 @@ function App() {
                 autoDraftMode: autoMode,
               });
               if (
-                stateRef.current.roleMode === 'admin' &&
+                (stateRef.current.roleMode === 'admin' || stateRef.current.roleMode === 'dual') &&
                 autoMode !== 'off' &&
                 verdict.eligibleForAutoAi &&
                 llm.apiKey.trim() &&
@@ -395,6 +492,9 @@ function App() {
                 if (shouldRun && now - lastAutoDraftAtRef.current >= cooldown) {
                   lastAutoDraftAtRef.current = now;
                   autoDraftedIdsRef.current.add(comment.id);
+                  const activeIds = new Set(commentsRef.current.map((item) => item.id));
+                  activeIds.add(comment.id);
+                  pruneAutoDraftedIds(autoDraftedIdsRef.current, activeIds);
                   void handleAiDraft(comment, ctx, true);
                 }
               }
@@ -406,6 +506,7 @@ function App() {
       });
 
       ws.addEventListener('close', () => {
+        if (wsRef.current !== ws) return;
         setWsConnected(false);
         wsRef.current = null;
         if (pingTimer !== null) {
@@ -421,90 +522,126 @@ function App() {
     };
 
     connectWs();
-    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
 
     return () => {
       closed = true;
-      window.clearInterval(timer);
       if (pingTimer !== null) window.clearInterval(pingTimer);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      wsRef.current?.close();
+      const activeWs = wsRef.current;
+      wsRef.current = null;
+      activeWs?.close();
     };
   }, [notify, handleAiDraft]);
 
-  const idleElapsedSec = Math.floor((nowTick - lastInteractionAt) / 1000);
+  // Prune comment-keyed caches periodically as comments roll over in long sessions
   useEffect(() => {
-    const cfg = state.idleWarmupConfig;
-    if (
-      cfg.enabled &&
-      idleElapsedSec >= cfg.idleSeconds &&
-      (nowTick - lastAlertAtRef.current) / 1000 >= cfg.cooldownSeconds
-    ) {
-      lastAlertAtRef.current = nowTick;
-      const next = pickWarmupSuggestions(
-        state.warmups,
-        state.faqs,
-        recentWarmups,
-        3,
-        state.idleWarmupConfig.activeWarmupGroup,
-      );
-      setWarmupSuggestions(next);
-      setWarmupBannerOpen(true);
+    const activeIds = new Set(comments.map((c) => c.id));
+    pruneAutoDraftedIds(autoDraftedIdsRef.current, activeIds);
+    setDraftsByComment((prev) => pruneRecordByComments(prev, activeIds));
+    setFilledRepliesByComment((prev) => pruneRecordByComments(prev, activeIds));
+  }, [comments]);
 
-      if (state.roleMode === 'warmup') {
-        if (cfg.useAiWhenIdle && state.llmConfig.apiKey.trim()) {
+  const needsLiveIdleTicker =
+    nav === 'console' && (state.roleMode === 'warmup' || state.roleMode === 'dual');
+
+  // Gate 1s nowTick timer so admin mode and inactive views do not re-render every second
+  useEffect(() => {
+    if (!needsLiveIdleTicker) return;
+    setNowTick(Date.now());
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [needsLiveIdleTicker]);
+
+  // Background check for minute-scale reminders & off-tab idle warmup triggers without 1s re-renders
+  useEffect(() => {
+    const runScheduledChecks = () => {
+      const now = Date.now();
+      const st = stateRef.current;
+      const cfg = st.idleWarmupConfig;
+      const elapsedSec = Math.floor((now - lastInteractionAtRef.current) / 1000);
+      if (
+        (st.roleMode === 'warmup' || st.roleMode === 'dual') &&
+        cfg.enabled &&
+        elapsedSec >= cfg.idleSeconds &&
+        (now - lastAlertAtRef.current) / 1000 >= cfg.cooldownSeconds
+      ) {
+        lastAlertAtRef.current = now;
+        const next = pickWarmupSuggestions(
+          st.warmups,
+          st.faqs,
+          recentWarmupsRef.current,
+          3,
+          cfg.activeWarmupGroup,
+        );
+        setWarmupSuggestions(next);
+        setWarmupBannerOpen(true);
+
+        if (cfg.useAiWhenIdle && st.llmConfig.apiKey.trim()) {
           void handleAiWarmup();
         } else if (cfg.autoPrefillWhenEmpty && next[0]) {
           handleFillInput(next[0].text, { source: 'warmup', onlyIfEmpty: true });
         }
       }
-    }
 
-    for (const rule of state.reminders) {
-      if (!rule.enabled) continue;
-      const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
-      const last = reminderFiredRef.current[rule.id] || 0;
-      if (last === 0) {
-        reminderFiredRef.current[rule.id] = nowTick;
-      } else if (nowTick - last >= intervalMs) {
-        reminderFiredRef.current[rule.id] = nowTick;
-        setActiveReminder(rule);
-        break;
+      for (const rule of st.reminders) {
+        if (!rule.enabled) continue;
+        const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
+        const last = reminderFiredRef.current[rule.id] || 0;
+        if (last === 0) {
+          reminderFiredRef.current[rule.id] = now;
+        } else if (now - last >= intervalMs) {
+          reminderFiredRef.current[rule.id] = now;
+          setActiveReminder(rule);
+          break;
+        }
       }
-    }
-  }, [
-    idleElapsedSec,
-    nowTick,
-    state.roleMode,
-    state.idleWarmupConfig,
-    state.warmups,
-    state.faqs,
-    state.llmConfig.apiKey,
-    state.reminders,
-    recentWarmups,
-    handleAiWarmup,
-    handleFillInput,
-  ]);
+    };
 
-  const handleSaveState = async (next: AssistantStateBundle) => {
-    const saved = await api.saveState(next);
-    setState(saved);
-  };
+    const intervalMs = needsLiveIdleTicker ? 1000 : 10_000;
+    const timer = window.setInterval(runScheduledChecks, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [needsLiveIdleTicker, handleAiWarmup, handleFillInput]);
+
+  const idleElapsedSec = needsLiveIdleTicker
+    ? Math.max(0, Math.floor((nowTick - lastInteractionAt) / 1000))
+    : 0;
+
+  const handleSaveState = useCallback(
+    async (next: AssistantStateBundle): Promise<AssistantStateBundle | null> => {
+      try {
+        const saved = await api.saveState(next);
+        setState(saved);
+        return saved;
+      } catch (err) {
+        notify(err instanceof Error ? `保存配置失败：${err.message}` : '保存配置失败', true);
+        return null;
+      }
+    },
+    [notify],
+  );
 
   const handleSwitchStore = async (storeId: string) => {
-    const saved = await api.switchStore(storeId);
-    setState(saved);
-    const active = saved.stores.find((s) => s.id === saved.activeStoreId);
-    notify(`已切换到店铺「${active?.name || storeId}」`);
+    try {
+      const saved = await api.switchStore(storeId);
+      setState(saved);
+      const active = saved.stores.find((s) => s.id === saved.activeStoreId);
+      notify(`已切换到店铺「${active?.name || storeId}」`);
+    } catch (err) {
+      notify(err instanceof Error ? `切换店铺失败：${err.message}` : '切换店铺失败', true);
+    }
   };
 
   const handleBindCurrentRoom = async (
     storeId: string,
     bindBy: 'roomId' | 'title' | 'both' = 'both',
   ) => {
-    const saved = await api.bindCurrentRoomToStore(storeId, bindBy);
-    setState(saved);
-    notify('已将当前直播间绑定到店铺规则');
+    try {
+      const saved = await api.bindCurrentRoomToStore(storeId, bindBy);
+      setState(saved);
+      notify('已将当前直播间绑定到店铺规则');
+    } catch (err) {
+      notify(err instanceof Error ? `绑定直播间失败：${err.message}` : '绑定直播间失败', true);
+    }
   };
 
   const handleAddToWarmup = async (text: string, topics: string[] = []) => {
@@ -513,19 +650,25 @@ function App() {
       return;
     }
     const item = createWarmupFromQuestion(text, topics);
-    await handleSaveState({ ...state, warmups: [item, ...state.warmups] });
-    notify(`已将「${item.text.slice(0, 18)}…」加入暖场话术库`);
+    const saved = await handleSaveState({ ...state, warmups: [item, ...state.warmups] });
+    if (saved) {
+      notify(`已将「${item.text.slice(0, 18)}…」加入暖场话术库`);
+    }
   };
 
   const handleSwitchRole = (roleMode: WorkspaceRoleMode) => {
     if (state.roleMode === roleMode) return;
     setNav('console');
-    void handleSaveState({ ...state, roleMode });
-    notify(
-      roleMode === 'admin'
-        ? '已切换为【管理员 · 答疑模式】（自动过滤刷屏并起草上下文回复）'
-        : '已切换为【暖场 · 提问模式】（聚焦客户兴趣话题与冷场暖场）',
-    );
+    void handleSaveState({ ...state, roleMode }).then((saved) => {
+      if (!saved) return;
+      notify(
+        roleMode === 'admin'
+          ? '已切换为【管理员 · 答疑模式】（自动过滤刷屏并起草上下文回复）'
+          : roleMode === 'dual'
+            ? '已切换为【双工模式 · 答疑+暖场】（同时启用管理员答疑与冷场暖场辅助）'
+            : '已切换为【暖场 · 提问模式】（聚焦客户兴趣话题与冷场暖场）',
+      );
+    });
   };
 
   const handleSwapWarmups = () => {
@@ -584,6 +727,12 @@ function App() {
             onClick={() => handleSwitchRole('warmup')}
           >
             暖场 · 提问
+          </button>
+          <button
+            className={`role-btn ${state.roleMode === 'dual' ? 'dual-active' : ''}`}
+            onClick={() => handleSwitchRole('dual')}
+          >
+            双工 · 全能
           </button>
         </div>
 
@@ -723,11 +872,13 @@ function App() {
             }}
             onSelectWarmupGroup={handleSelectWarmupGroup}
             onManualCopy={(text) => {
-              void api.recordKpiEvent({
-                actionType: 'manual_copy',
-                source: 'manual_copy',
-                textPreview: text.slice(0, 80),
-              });
+              void api
+                .recordKpiEvent({
+                  actionType: 'manual_copy',
+                  source: 'manual_copy',
+                  textPreview: text.slice(0, 80),
+                })
+                .catch(() => {});
             }}
             activeReminder={activeReminder}
             onDismissReminder={() => setActiveReminder(null)}
@@ -787,9 +938,13 @@ function App() {
             onKeepaliveCmd={handleKeepaliveCmd}
             onRefreshLogs={() => void refreshLogs()}
             onClearLogs={async () => {
-              await api.clearLlmLogs();
-              setLlmLogs([]);
-              notify('已清空日志');
+              try {
+                await api.clearLlmLogs();
+                setLlmLogs([]);
+                notify('已清空日志');
+              } catch (err) {
+                notify(err instanceof Error ? `清空日志失败：${err.message}` : '清空日志失败', true);
+              }
             }}
             onSaveState={handleSaveState}
             onNotify={notify}

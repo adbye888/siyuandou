@@ -38,10 +38,18 @@ export function createZip(entries: ZipEntryInput[]): Buffer {
   const centralParts: Buffer[] = [];
   const { time, date } = dosDateTime();
   let offset = 0;
+  let writtenCount = 0;
 
   for (const entry of entries) {
-    const name = entry.path.replace(/\\/g, '/').replace(/^\/+/, '');
+    const rawSegments = entry.path.replace(/\\/g, '/').split('/');
+    if (rawSegments.some((seg) => seg === '..')) {
+      throw new Error(`Invalid ZIP entry path (path traversal): ${entry.path}`);
+    }
+    const name = rawSegments.filter((seg) => seg && seg !== '.').join('/');
     if (!name) continue;
+    if (writtenCount >= 0xffff) {
+      throw new Error('ZIP entry count exceeds 65535 limit');
+    }
     const nameBuf = Buffer.from(name, 'utf8');
     const raw = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8');
     const compressed = deflateRawSync(raw);
@@ -85,6 +93,7 @@ export function createZip(entries: ZipEntryInput[]): Buffer {
     centralParts.push(central, nameBuf);
 
     offset += local.length + nameBuf.length + payload.length;
+    writtenCount += 1;
   }
 
   const centralSize = centralParts.reduce((sum, buf) => sum + buf.length, 0);
@@ -92,8 +101,8 @@ export function createZip(entries: ZipEntryInput[]): Buffer {
   end.writeUInt32LE(0x06054b50, 0);
   end.writeUInt16LE(0, 4);
   end.writeUInt16LE(0, 6);
-  end.writeUInt16LE(entries.length, 8);
-  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt16LE(writtenCount, 8);
+  end.writeUInt16LE(writtenCount, 10);
   end.writeUInt32LE(centralSize, 12);
   end.writeUInt32LE(offset, 16);
   end.writeUInt16LE(0, 20);

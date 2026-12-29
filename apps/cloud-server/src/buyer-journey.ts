@@ -3,6 +3,9 @@ import {
   buildBuyerJourneyVersions,
   buildLlmAttemptPlan,
   buildWarmupMessages,
+  detectHostVoiceWarmupReason,
+  findForbiddenPhraseHits,
+  normalizeForbiddenPhrases,
   parseBuyerJourneyVersions,
   parseDraftReplies,
   wrapAiRepliesAsBuyerJourney,
@@ -34,6 +37,34 @@ export interface GenerateBuyerJourneyResult {
 function extractLinkDigits(raw?: string): string {
   const m = String(raw || '').match(/(\d+)/);
   return m ? m[1] : '';
+}
+
+function filterBuyerJourneyVersions(
+  versions: BuyerJourneyVersion[],
+  forbiddenPhrases?: string[],
+): BuyerJourneyVersion[] {
+  const forbidden = normalizeForbiddenPhrases(forbiddenPhrases);
+  const filtered: BuyerJourneyVersion[] = [];
+  for (const version of versions) {
+    const safeSteps = version.steps.filter((step) => {
+      const text = String(step?.item?.text || '').trim();
+      if (!text) return false;
+      if (forbidden.length > 0 && findForbiddenPhraseHits(text, forbidden).length > 0) {
+        return false;
+      }
+      if (detectHostVoiceWarmupReason(text)) {
+        return false;
+      }
+      return true;
+    });
+    if (safeSteps.length > 0) {
+      filtered.push({
+        ...version,
+        steps: safeSteps,
+      });
+    }
+  }
+  return filtered;
 }
 
 export async function generateBuyerJourneyScripts(
@@ -68,18 +99,21 @@ export async function generateBuyerJourneyScripts(
     : undefined;
 
   const buildLocalFallback = (): BuyerJourneyVersion[] =>
-    buildBuyerJourneyVersions(
-      storeState.warmups,
-      storeState.faqs,
-      storeState.products,
-      [],
-      storeState.idleWarmupConfig?.activeWarmupGroup,
-      targetLinkNo || undefined,
-      versionCount,
-      {
-        focusPreferredLink: focusTargetLink,
-        preferredProductTitle: matchedProduct?.name,
-      },
+    filterBuyerJourneyVersions(
+      buildBuyerJourneyVersions(
+        storeState.warmups,
+        storeState.faqs,
+        storeState.products,
+        [],
+        storeState.idleWarmupConfig?.activeWarmupGroup,
+        targetLinkNo || undefined,
+        versionCount,
+        {
+          focusPreferredLink: focusTargetLink,
+          preferredProductTitle: matchedProduct?.name,
+        },
+      ),
+      storeState.llmConfig.forbiddenPhrases,
     );
 
   if (mode === 'local') {
@@ -177,6 +211,11 @@ export async function generateBuyerJourneyScripts(
         }
       }
 
+      const rawParsedCount = versions.length;
+      if (rawParsedCount > 0) {
+        versions = filterBuyerJourneyVersions(versions, storeState.llmConfig.forbiddenPhrases);
+      }
+
       if (versions.length > 0) {
         const enriched: BuyerJourneyVersion[] = versions.map((v) => {
           const resolvedLinkNo = v.targetLinkNo || targetLinkNo || undefined;
@@ -208,9 +247,11 @@ export async function generateBuyerJourneyScripts(
       }
 
       lastError =
-        result.finishReason === 'length'
-          ? `模型输出达到长度上限被截断（${result.rawText.length}字），无法解析连贯剧本`
-          : `模型未返回可解析的连贯剧本 JSON（${result.rawText.slice(0, 60).replace(/\s+/g, ' ')}）`;
+        rawParsedCount > 0
+          ? '模型生成的剧本全部命中禁用词红线或主播口吻，已被合规过滤'
+          : result.finishReason === 'length'
+            ? `模型输出达到长度上限被截断（${result.rawText.length}字），无法解析连贯剧本`
+            : `模型未返回可解析的连贯剧本 JSON（${result.rawText.slice(0, 60).replace(/\s+/g, ' ')}）`;
     } else {
       lastError = result.error || `HTTP ${result.status}`;
     }

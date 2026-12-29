@@ -79,9 +79,28 @@ export function parsePopcardFromLayoutText(text: string): DouyinPopcardRaw | nul
   };
 }
 
-function computeSnapshotSignature(snapshot: DouyinEcomSnapshot): string {
+export function isEcmoElementVisible(el: Element | null): el is HTMLElement {
+  if (!(el instanceof HTMLElement)) return false;
+  try {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function computeSnapshotSignature(snapshot: DouyinEcomSnapshot): string {
   const p = snapshot.popcard;
   const exp = snapshot.explainingCartItem;
+  const firstProductId = snapshot.cartProducts[0]?.productId || '';
+  const lastProductId =
+    snapshot.cartProducts.length > 0
+      ? snapshot.cartProducts[snapshot.cartProducts.length - 1]?.productId || ''
+      : '';
   return [
     snapshot.roomPath || '',
     p?.productId || '',
@@ -89,6 +108,9 @@ function computeSnapshotSignature(snapshot: DouyinEcomSnapshot): string {
     p?.priceYuan ?? '',
     p?.linkIndex ?? '',
     snapshot.cartProducts.length,
+    snapshot.cartCacheSize,
+    firstProductId,
+    lastProductId,
     exp?.productId || '',
     exp?.linkIndex ?? '',
   ].join('|');
@@ -212,8 +234,8 @@ export class DouyinEcomObserver {
     let popcard = res?.popcard ?? null;
     if (!popcard) {
       const ecmoEl = document.getElementById('EcmoCardLayout');
-      if (ecmoEl) {
-        const parsed = parsePopcardFromLayoutText(ecmoEl.innerText || ecmoEl.textContent || '');
+      if (ecmoEl && isEcmoElementVisible(ecmoEl)) {
+        const parsed = parsePopcardFromLayoutText(ecmoEl.innerText || '');
         if (parsed) {
           popcard = { ...parsed, capturedAt: Date.now() };
         }

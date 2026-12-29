@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   classifyAnchorMessageRole,
   classifyTopicMessage,
@@ -56,6 +56,7 @@ interface LiveTimelineChartProps {
   onSelectBucket: (bucketStart: number | null) => void;
   onLocateLink?: (linkNo: string) => void;
   onMarkWarmupAccount?: (author: string) => Promise<void> | void;
+  onNotify?: (msg: string, err?: boolean) => void;
   reloadNonce?: number;
 }
 
@@ -157,6 +158,7 @@ export function LiveTimelineChart({
   onSelectBucket,
   onLocateLink,
   onMarkWarmupAccount,
+  onNotify,
   reloadNonce = 0,
 }: LiveTimelineChartProps) {
   const [initialPrefs] = useState<StoredWarChartPrefs>(() => {
@@ -200,7 +202,9 @@ export function LiveTimelineChart({
   const [drillExcludeStaff, setDrillExcludeStaff] = useState(true);
   const [drillKeyword, setDrillKeyword] = useState('');
   const [drillLoading, setDrillLoading] = useState(false);
+  const [drillError, setDrillError] = useState<string | null>(null);
   const [drillRecords, setDrillRecords] = useState<CloudTopicRecord[]>([]);
+  const drillReqSeqRef = useRef(0);
 
   const buckets = analytics?.buckets || [];
   const breakdown = analytics?.messageBreakdown;
@@ -261,35 +265,57 @@ export function LiveTimelineChart({
   );
 
   useEffect(() => {
+    const seq = ++drillReqSeqRef.current;
     if (!lockedItem) {
       setDrillRecords([]);
+      setDrillError(null);
+      setDrillLoading(false);
       return;
     }
     let cancelled = false;
     setDrillLoading(true);
-    void cloudAdminApi
-      .getTopicInsights({
-        startTime: lockedItem.bucket.bucketStart,
-        endTime: lockedItem.bucket.bucketEnd,
-        storeId: storeId || undefined,
-        roomId: roomId || undefined,
-        dedupe: true,
-      })
-      .then((res) => {
-        if (cancelled) return;
+    setDrillError(null);
+    void (async () => {
+      try {
+        const res = await cloudAdminApi.getTopicInsights({
+          startTime: lockedItem.bucket.bucketStart,
+          endTime: lockedItem.bucket.bucketEnd,
+          storeId: storeId || undefined,
+          roomId: roomId || undefined,
+          dedupe: true,
+        });
+        if (cancelled || seq !== drillReqSeqRef.current) return;
         if (res.ok && Array.isArray(res.records)) {
           setDrillRecords(res.records);
         } else {
           setDrillRecords([]);
+          const errMsg = '加载该时段弹幕明细失败';
+          setDrillError(errMsg);
+          onNotify?.(errMsg, true);
         }
-      })
-      .finally(() => {
-        if (!cancelled) setDrillLoading(false);
-      });
+      } catch (err) {
+        if (cancelled || seq !== drillReqSeqRef.current) return;
+        const errMsg = err instanceof Error ? err.message : '加载该时段弹幕明细失败';
+        setDrillRecords([]);
+        setDrillError(errMsg);
+        onNotify?.(errMsg, true);
+      } finally {
+        if (!cancelled && seq === drillReqSeqRef.current) {
+          setDrillLoading(false);
+        }
+      }
+    })();
     return () => {
       cancelled = true;
     };
-  }, [lockedItem?.bucket.bucketStart, lockedItem?.bucket.bucketEnd, storeId, roomId, reloadNonce]);
+  }, [
+    lockedItem?.bucket.bucketStart,
+    lockedItem?.bucket.bucketEnd,
+    storeId,
+    roomId,
+    reloadNonce,
+    onNotify,
+  ]);
 
   const geom = useMemo(() => {
     const plotW = 800;
@@ -1376,6 +1402,10 @@ export function LiveTimelineChart({
           {drillLoading ? (
             <div className="muted" style={{ padding: '16px 4px' }}>
               正在加载该时段去重后的完整弹幕明细...
+            </div>
+          ) : drillError ? (
+            <div className="tone-danger" style={{ padding: '14px 4px' }}>
+              {drillError}
             </div>
           ) : drillFilteredRecords.length === 0 ? (
             <div className="muted" style={{ padding: '14px 4px' }}>

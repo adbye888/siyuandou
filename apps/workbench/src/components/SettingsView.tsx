@@ -42,7 +42,7 @@ interface SettingsViewProps {
   onKeepaliveCmd: (action: 'pulse_now' | 'recover_now') => void;
   onRefreshLogs: () => void;
   onClearLogs: () => void;
-  onSaveState: (next: AssistantStateBundle) => Promise<void>;
+  onSaveState: (next: AssistantStateBundle) => Promise<AssistantStateBundle | null | void>;
   onNotify: (msg: string, err?: boolean) => void;
 }
 
@@ -102,6 +102,13 @@ export function SettingsView({
     }
   }, [state, dirty]);
 
+  useEffect(() => {
+    if (!dirty) {
+      setCloudUrlInput(state.cloudConfig?.serverUrl || 'http://127.0.0.1:3900');
+      setCloudUserInput(state.cloudConfig?.username || '');
+    }
+  }, [state.cloudConfig?.serverUrl, state.cloudConfig?.username, dirty]);
+
   const llm = draft.llmConfig;
   const idle = draft.idleWarmupConfig;
   const fc = draft.filterConfig;
@@ -138,8 +145,14 @@ export function SettingsView({
     setDraft(updater);
   };
 
-  const updateLlm = (patch: Partial<typeof llm>) =>
+  const updateLlm = (
+    patchOrUpdater:
+      | Partial<typeof llm>
+      | ((prevLlm: typeof llm) => Partial<typeof llm>),
+  ) =>
     updateDraft((prev) => {
+      const patch =
+        typeof patchOrUpdater === 'function' ? patchOrUpdater(prev.llmConfig) : patchOrUpdater;
       const nextLlm = { ...prev.llmConfig, ...patch };
       const syncedProfiles = (prev.llmProfiles || []).map((p) =>
         p.id === prev.activeLlmProfileId ? extractProfileFromConfig(nextLlm, p) : p,
@@ -175,49 +188,73 @@ export function SettingsView({
       autoDraftUnmatched: llm.autoDraftMode !== 'off',
       customHeaders: cleanedHeaders,
     };
+    const nextProfiles = (draft.llmProfiles || []).map((p) =>
+      p.id === draft.activeLlmProfileId ? extractProfileFromConfig(nextLlm, p) : p,
+    );
+    // Merge ONLY Settings-owned slices onto the latest `state` so concurrent edits elsewhere are preserved
     const next: AssistantStateBundle = {
-      ...draft,
+      ...state,
       llmConfig: nextLlm,
-      llmProfiles: (draft.llmProfiles || []).map((p) =>
-        p.id === draft.activeLlmProfileId ? extractProfileFromConfig(nextLlm, p) : p,
-      ),
+      llmProfiles: nextProfiles,
+      activeLlmProfileId: draft.activeLlmProfileId,
+      filterConfig: draft.filterConfig,
+      idleWarmupConfig: draft.idleWarmupConfig,
+      streamKeepaliveConfig: draft.streamKeepaliveConfig,
+      streamPauseSamples: draft.streamPauseSamples,
+      selectors: draft.selectors,
+      cloudConfig: draft.cloudConfig,
+      kpiTargets: draft.kpiTargets,
     };
-    await onSaveState(next);
-    setDraft(next);
-    setDirty(false);
-    setExternalChanged(false);
-    onNotify('配置与协议头已保存并同步');
+    try {
+      const saved = await onSaveState(next);
+      if (saved === null) return;
+      setDraft(saved || next);
+      setDirty(false);
+      setExternalChanged(false);
+      onNotify('配置与协议头已保存并同步');
+    } catch (err) {
+      onNotify(err instanceof Error ? `保存设置失败：${err.message}` : '保存设置失败', true);
+    }
   };
 
   const handleTest = async () => {
     setTesting(true);
     setTestResult(null);
-    const res = await api.testLlm(llm);
-    setTestResult(res);
-    setTesting(false);
-    onRefreshLogs();
-    onNotify(
-      res.ok
-        ? `测试成功 · 首字 ${res.ttftMs ?? res.latencyMs}ms · ${res.tokensPerSec ?? 0} tok/s`
-        : `测试失败：${res.error}`,
-      !res.ok,
-    );
+    try {
+      const res = await api.testLlm(llm, draft.llmProfiles);
+      setTestResult(res);
+      onRefreshLogs();
+      onNotify(
+        res.ok
+          ? `测试成功 · 首字 ${res.ttftMs ?? res.latencyMs}ms · ${res.tokensPerSec ?? 0} tok/s`
+          : `测试失败：${res.error}`,
+        !res.ok,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? `测试连接失败：${err.message}` : '测试连接失败', true);
+    } finally {
+      setTesting(false);
+    }
   };
 
   const togglePromptVariable = (key: PromptVariableKey, enabled: boolean) => {
-    const cur = new Set(llm.promptVariables || []);
-    if (enabled) {
-      cur.add(key);
-    } else {
-      cur.delete(key);
-    }
-    updateLlm({ promptVariables: [...cur] });
+    updateLlm((prevLlm) => {
+      const cur = new Set(prevLlm.promptVariables || []);
+      if (enabled) {
+        cur.add(key);
+      } else {
+        cur.delete(key);
+      }
+      return { promptVariables: [...cur] };
+    });
   };
 
   const insertVariableToken = (token: string) => {
-    const existing = llm[activeTemplateField] || '';
-    const sep = existing && !existing.endsWith('\n') && !existing.endsWith(' ') ? ' ' : '';
-    updateLlm({ [activeTemplateField]: `${existing}${sep}${token}` });
+    updateLlm((prevLlm) => {
+      const existing = prevLlm[activeTemplateField] || '';
+      const sep = existing && !existing.endsWith('\n') && !existing.endsWith(' ') ? ' ' : '';
+      return { [activeTemplateField]: `${existing}${sep}${token}` };
+    });
   };
 
   return (
@@ -501,7 +538,13 @@ export function SettingsView({
                       min={0}
                       max={1.5}
                       value={llm.temperature}
-                      onChange={(e) => updateLlm({ temperature: Number(e.target.value) ?? 0.4 })}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        const clamped = Number.isFinite(raw)
+                          ? Math.max(0, Math.min(1.5, raw))
+                          : 0.4;
+                        updateLlm({ temperature: clamped });
+                      }}
                     />
                   </div>
                 </div>
@@ -513,9 +556,12 @@ export function SettingsView({
                       type="checkbox"
                       checked={h.enabled}
                       onChange={(e) => {
-                        const next = [...llm.customHeaders];
-                        next[idx] = { ...h, enabled: e.target.checked };
-                        updateLlm({ customHeaders: next });
+                        const checked = e.target.checked;
+                        updateLlm((prevLlm) => ({
+                          customHeaders: prevLlm.customHeaders.map((item, i) =>
+                            i === idx ? { ...item, enabled: checked } : item,
+                          ),
+                        }));
                       }}
                     />
                     <input
@@ -523,9 +569,12 @@ export function SettingsView({
                       placeholder="Header 名称"
                       value={h.name}
                       onChange={(e) => {
-                        const next = [...llm.customHeaders];
-                        next[idx] = { ...h, name: e.target.value };
-                        updateLlm({ customHeaders: next });
+                        const value = e.target.value;
+                        updateLlm((prevLlm) => ({
+                          customHeaders: prevLlm.customHeaders.map((item, i) =>
+                            i === idx ? { ...item, name: value } : item,
+                          ),
+                        }));
                       }}
                     />
                     <input
@@ -533,17 +582,20 @@ export function SettingsView({
                       placeholder="Header 值"
                       value={h.value}
                       onChange={(e) => {
-                        const next = [...llm.customHeaders];
-                        next[idx] = { ...h, value: e.target.value };
-                        updateLlm({ customHeaders: next });
+                        const value = e.target.value;
+                        updateLlm((prevLlm) => ({
+                          customHeaders: prevLlm.customHeaders.map((item, i) =>
+                            i === idx ? { ...item, value } : item,
+                          ),
+                        }));
                       }}
                     />
                     <button
                       className="btn danger"
                       onClick={() =>
-                        updateLlm({
-                          customHeaders: llm.customHeaders.filter((x) => x.id !== h.id),
-                        })
+                        updateLlm((prevLlm) => ({
+                          customHeaders: prevLlm.customHeaders.filter((x) => x.id !== h.id),
+                        }))
                       }
                     >
                       ×
@@ -553,12 +605,12 @@ export function SettingsView({
                 <button
                   className="btn"
                   onClick={() =>
-                    updateLlm({
+                    updateLlm((prevLlm) => ({
                       customHeaders: [
-                        ...llm.customHeaders,
+                        ...prevLlm.customHeaders,
                         { id: generateId('hdr'), name: '', value: '', enabled: true },
                       ],
-                    })
+                    }))
                   }
                 >
                   + 添加自定义请求头
@@ -814,12 +866,13 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={fc.enableBlockRules !== false}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      filterConfig: { ...fc, enableBlockRules: e.target.checked },
-                    }))
-                  }
+                      filterConfig: { ...prev.filterConfig, enableBlockRules: checked },
+                    }));
+                  }}
                 />
                 启用屏蔽词/屏蔽短语过滤
               </label>
@@ -827,12 +880,13 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={fc.hideNumericOnly !== false}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      filterConfig: { ...fc, hideNumericOnly: e.target.checked },
-                    }))
-                  }
+                      filterConfig: { ...prev.filterConfig, hideNumericOnly: checked },
+                    }));
+                  }}
                 />
                 自动隐藏纯数字/符号刷屏（如 1、2、666）
               </label>
@@ -849,7 +903,7 @@ export function SettingsView({
                     onClick={() =>
                       updateDraft((prev) => ({
                         ...prev,
-                        filterConfig: { ...fc, minDisplayChars: n },
+                        filterConfig: { ...prev.filterConfig, minDisplayChars: n },
                       }))
                     }
                   >
@@ -864,15 +918,16 @@ export function SettingsView({
                 min={0}
                 max={30}
                 value={fc.minDisplayChars ?? 2}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = Math.max(0, Number(e.target.value) || 0);
                   updateDraft((prev) => ({
                     ...prev,
                     filterConfig: {
-                      ...fc,
-                      minDisplayChars: Math.max(0, Number(e.target.value) || 0),
+                      ...prev.filterConfig,
+                      minDisplayChars: val,
                     },
-                  }))
-                }
+                  }));
+                }}
               />
               <span>最少词数：</span>
               <input
@@ -882,15 +937,16 @@ export function SettingsView({
                 min={0}
                 max={20}
                 value={fc.minDisplayWords ?? 0}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = Math.max(0, Number(e.target.value) || 0);
                   updateDraft((prev) => ({
                     ...prev,
                     filterConfig: {
-                      ...fc,
-                      minDisplayWords: Math.max(0, Number(e.target.value) || 0),
+                      ...prev.filterConfig,
+                      minDisplayWords: val,
                     },
-                  }))
-                }
+                  }));
+                }}
               />
 
               <span>自动 AI 起草最少字数：</span>
@@ -903,7 +959,7 @@ export function SettingsView({
                     onClick={() =>
                       updateDraft((prev) => ({
                         ...prev,
-                        filterConfig: { ...fc, minAiDraftChars: n },
+                        filterConfig: { ...prev.filterConfig, minAiDraftChars: n },
                       }))
                     }
                   >
@@ -918,15 +974,16 @@ export function SettingsView({
                 min={0}
                 max={30}
                 value={fc.minAiDraftChars ?? 3}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = Math.max(0, Number(e.target.value) || 0);
                   updateDraft((prev) => ({
                     ...prev,
                     filterConfig: {
-                      ...fc,
-                      minAiDraftChars: Math.max(0, Number(e.target.value) || 0),
+                      ...prev.filterConfig,
+                      minAiDraftChars: val,
                     },
-                  }))
-                }
+                  }));
+                }}
               />
               <span>最少词数：</span>
               <input
@@ -936,15 +993,16 @@ export function SettingsView({
                 min={0}
                 max={20}
                 value={fc.minAiDraftWords ?? 0}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = Math.max(0, Number(e.target.value) || 0);
                   updateDraft((prev) => ({
                     ...prev,
                     filterConfig: {
-                      ...fc,
-                      minAiDraftWords: Math.max(0, Number(e.target.value) || 0),
+                      ...prev.filterConfig,
+                      minAiDraftWords: val,
                     },
-                  }))
-                }
+                  }));
+                }}
               />
             </div>
 
@@ -984,8 +1042,8 @@ export function SettingsView({
                   updateDraft((prev) => ({
                     ...prev,
                     filterConfig: {
-                      ...fc,
-                      blockRules: [...newRules, ...(fc.blockRules || [])],
+                      ...prev.filterConfig,
+                      blockRules: [...newRules, ...(prev.filterConfig.blockRules || [])],
                     },
                   }));
                 }}
@@ -1028,36 +1086,36 @@ export function SettingsView({
                   <input
                     type="checkbox"
                     checked={rule.enabled}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const checked = e.target.checked;
                       updateDraft((prev) => ({
                         ...prev,
                         filterConfig: {
-                          ...fc,
-                          blockRules: (fc.blockRules || []).map((r) =>
-                            r.id === rule.id ? { ...r, enabled: e.target.checked } : r,
+                          ...prev.filterConfig,
+                          blockRules: (prev.filterConfig.blockRules || []).map((r) =>
+                            r.id === rule.id ? { ...r, enabled: checked } : r,
                           ),
                         },
-                      }))
-                    }
+                      }));
+                    }}
                   />
                   <strong>{rule.pattern}</strong>
                   <select
                     className="select"
                     style={{ width: 92, padding: '2px 4px', fontSize: 11 }}
                     value={rule.mode}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const mode = e.target.value as BlockMatchMode;
                       updateDraft((prev) => ({
                         ...prev,
                         filterConfig: {
-                          ...fc,
-                          blockRules: (fc.blockRules || []).map((r) =>
-                            r.id === rule.id
-                              ? { ...r, mode: e.target.value as BlockMatchMode }
-                              : r,
+                          ...prev.filterConfig,
+                          blockRules: (prev.filterConfig.blockRules || []).map((r) =>
+                            r.id === rule.id ? { ...r, mode } : r,
                           ),
                         },
-                      }))
-                    }
+                      }));
+                    }}
                   >
                     <option value="core">中心词</option>
                     <option value="exact">精准</option>
@@ -1070,8 +1128,10 @@ export function SettingsView({
                       updateDraft((prev) => ({
                         ...prev,
                         filterConfig: {
-                          ...fc,
-                          blockRules: (fc.blockRules || []).filter((r) => r.id !== rule.id),
+                          ...prev.filterConfig,
+                          blockRules: (prev.filterConfig.blockRules || []).filter(
+                            (r) => r.id !== rule.id,
+                          ),
                         },
                       }))
                     }
@@ -1090,12 +1150,13 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={idle.enabled}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      idleWarmupConfig: { ...idle, enabled: e.target.checked },
-                    }))
-                  }
+                      idleWarmupConfig: { ...prev.idleWarmupConfig, enabled: checked },
+                    }));
+                  }}
                 />
                 启用冷场监测
               </label>
@@ -1103,12 +1164,13 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={idle.useAiWhenIdle}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      idleWarmupConfig: { ...idle, useAiWhenIdle: e.target.checked },
-                    }))
-                  }
+                      idleWarmupConfig: { ...prev.idleWarmupConfig, useAiWhenIdle: checked },
+                    }));
+                  }}
                 />
                 冷场时自动调用 AI 生成暖场问题
               </label>
@@ -1116,12 +1178,16 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={idle.autoPrefillWhenEmpty}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      idleWarmupConfig: { ...idle, autoPrefillWhenEmpty: e.target.checked },
-                    }))
-                  }
+                      idleWarmupConfig: {
+                        ...prev.idleWarmupConfig,
+                        autoPrefillWhenEmpty: checked,
+                      },
+                    }));
+                  }}
                 />
                 空框自动预填暖场话术（仍由人工确认回车发送）
               </label>
@@ -1137,7 +1203,7 @@ export function SettingsView({
                     onClick={() =>
                       updateDraft((prev) => ({
                         ...prev,
-                        idleWarmupConfig: { ...idle, idleSeconds: sec },
+                        idleWarmupConfig: { ...prev.idleWarmupConfig, idleSeconds: sec },
                       }))
                     }
                   >
@@ -1152,21 +1218,19 @@ export function SettingsView({
                 min={15}
                 max={MAX_IDLE_WARMUP_SECONDS}
                 value={idle.idleSeconds}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = Math.max(
+                    15,
+                    Math.min(MAX_IDLE_WARMUP_SECONDS, Number(e.target.value) || 60),
+                  );
                   updateDraft((prev) => ({
                     ...prev,
                     idleWarmupConfig: {
-                      ...idle,
-                      idleSeconds: Math.max(
-                        15,
-                        Math.min(
-                          MAX_IDLE_WARMUP_SECONDS,
-                          Number(e.target.value) || 60,
-                        ),
-                      ),
+                      ...prev.idleWarmupConfig,
+                      idleSeconds: val,
                     },
-                  }))
-                }
+                  }));
+                }}
               />
               <span>冷却时间(秒)：</span>
               <input
@@ -1176,15 +1240,16 @@ export function SettingsView({
                 min={15}
                 max={600}
                 value={idle.cooldownSeconds}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = Math.max(15, Number(e.target.value) || 60);
                   updateDraft((prev) => ({
                     ...prev,
                     idleWarmupConfig: {
-                      ...idle,
-                      cooldownSeconds: Math.max(15, Number(e.target.value) || 60),
+                      ...prev.idleWarmupConfig,
+                      cooldownSeconds: val,
                     },
-                  }))
-                }
+                  }));
+                }}
               />
             </div>
           </div>
@@ -1242,12 +1307,13 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={keepalive.enabled}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      streamKeepaliveConfig: { ...keepalive, enabled: e.target.checked },
-                    }))
-                  }
+                      streamKeepaliveConfig: { ...prev.streamKeepaliveConfig, enabled: checked },
+                    }));
+                  }}
                 />
                 启用防断流守护
               </label>
@@ -1255,15 +1321,16 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={keepalive.autoClickBottomLeftPrompt}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
                       streamKeepaliveConfig: {
-                        ...keepalive,
-                        autoClickBottomLeftPrompt: e.target.checked,
+                        ...prev.streamKeepaliveConfig,
+                        autoClickBottomLeftPrompt: checked,
                       },
-                    }))
-                  }
+                    }));
+                  }}
                 />
                 自动点击左下角「继续播放 / 重新加载」提示恢复
               </label>
@@ -1271,15 +1338,16 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={keepalive.autoClickPlayerReload}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
                       streamKeepaliveConfig: {
-                        ...keepalive,
-                        autoClickPlayerReload: e.target.checked,
+                        ...prev.streamKeepaliveConfig,
+                        autoClickPlayerReload: checked,
                       },
-                    }))
-                  }
+                    }));
+                  }}
                 />
                 未恢复时点击播放器刷新
               </label>
@@ -1287,15 +1355,16 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={keepalive.periodicPulseEnabled}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
                       streamKeepaliveConfig: {
-                        ...keepalive,
-                        periodicPulseEnabled: e.target.checked,
+                        ...prev.streamKeepaliveConfig,
+                        periodicPulseEnabled: checked,
                       },
-                    }))
-                  }
+                    }));
+                  }}
                 />
                 公屏静默后自动“播几秒再暂停”保活
               </label>
@@ -1303,12 +1372,16 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={keepalive.muteDuringPulse}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      streamKeepaliveConfig: { ...keepalive, muteDuringPulse: e.target.checked },
-                    }))
-                  }
+                      streamKeepaliveConfig: {
+                        ...prev.streamKeepaliveConfig,
+                        muteDuringPulse: checked,
+                      },
+                    }));
+                  }}
                 />
                 保活播放期间静音（恢复后还原）
               </label>
@@ -1316,12 +1389,16 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={keepalive.measureOnlyMode}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      streamKeepaliveConfig: { ...keepalive, measureOnlyMode: e.target.checked },
-                    }))
-                  }
+                      streamKeepaliveConfig: {
+                        ...prev.streamKeepaliveConfig,
+                        measureOnlyMode: checked,
+                      },
+                    }));
+                  }}
                 />
                 仅测算模式（暂不自动点恢复，精准测抖音暂停几分钟断开）
               </label>
@@ -1329,15 +1406,16 @@ export function SettingsView({
                 <input
                   type="checkbox"
                   checked={keepalive.allowPageReloadFallback}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
                       streamKeepaliveConfig: {
-                        ...keepalive,
-                        allowPageReloadFallback: e.target.checked,
+                        ...prev.streamKeepaliveConfig,
+                        allowPageReloadFallback: checked,
                       },
-                    }))
-                  }
+                    }));
+                  }}
                 />
                 兜底整页刷新（最后手段，防刷屏掉线）
               </label>
@@ -1354,7 +1432,10 @@ export function SettingsView({
                     onClick={() =>
                       updateDraft((prev) => ({
                         ...prev,
-                        streamKeepaliveConfig: { ...keepalive, pulseIntervalMinutes: min },
+                        streamKeepaliveConfig: {
+                          ...prev.streamKeepaliveConfig,
+                          pulseIntervalMinutes: min,
+                        },
                       }))
                     }
                   >
@@ -1369,15 +1450,16 @@ export function SettingsView({
                 min={1}
                 max={60}
                 value={keepalive.pulseIntervalMinutes}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = Math.max(1, Number(e.target.value) || 4);
                   updateDraft((prev) => ({
                     ...prev,
                     streamKeepaliveConfig: {
-                      ...keepalive,
-                      pulseIntervalMinutes: Math.max(1, Number(e.target.value) || 4),
+                      ...prev.streamKeepaliveConfig,
+                      pulseIntervalMinutes: val,
                     },
-                  }))
-                }
+                  }));
+                }}
               />
               <span>分触发播放</span>
               <input
@@ -1387,15 +1469,16 @@ export function SettingsView({
                 min={2}
                 max={20}
                 value={keepalive.pulsePlaySeconds}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = Math.max(2, Number(e.target.value) || 4);
                   updateDraft((prev) => ({
                     ...prev,
                     streamKeepaliveConfig: {
-                      ...keepalive,
-                      pulsePlaySeconds: Math.max(2, Number(e.target.value) || 4),
+                      ...prev.streamKeepaliveConfig,
+                      pulsePlaySeconds: val,
                     },
-                  }))
-                }
+                  }));
+                }}
               />
               <span>秒后再暂停 · 暂停公屏停更判定(秒)：</span>
               <input
@@ -1405,15 +1488,16 @@ export function SettingsView({
                 min={30}
                 max={600}
                 value={keepalive.commentStallSeconds}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = Math.max(30, Number(e.target.value) || 90);
                   updateDraft((prev) => ({
                     ...prev,
                     streamKeepaliveConfig: {
-                      ...keepalive,
-                      commentStallSeconds: Math.max(30, Number(e.target.value) || 90),
+                      ...prev.streamKeepaliveConfig,
+                      commentStallSeconds: val,
                     },
-                  }))
-                }
+                  }));
+                }}
               />
             </div>
 
@@ -1423,18 +1507,19 @@ export function SettingsView({
                 <input
                   className="input"
                   value={(keepalive.promptKeywords || []).join('|')}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const keywords = e.target.value
+                      .split(/[|,\s，]+/)
+                      .map((s) => s.trim())
+                      .filter(Boolean);
                     updateDraft((prev) => ({
                       ...prev,
                       streamKeepaliveConfig: {
-                        ...keepalive,
-                        promptKeywords: e.target.value
-                          .split(/[|,\s，]+/)
-                          .map((s) => s.trim())
-                          .filter(Boolean),
+                        ...prev.streamKeepaliveConfig,
+                        promptKeywords: keywords,
                       },
-                    }))
-                  }
+                    }));
+                  }}
                 />
               </div>
               <div>
@@ -1443,15 +1528,16 @@ export function SettingsView({
                   className="input"
                   placeholder="例如：.xgplayer-pause-tip button"
                   value={keepalive.customPromptSelector || ''}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const selector = e.target.value;
                     updateDraft((prev) => ({
                       ...prev,
                       streamKeepaliveConfig: {
-                        ...keepalive,
-                        customPromptSelector: e.target.value,
+                        ...prev.streamKeepaliveConfig,
+                        customPromptSelector: selector,
                       },
-                    }))
-                  }
+                    }));
+                  }}
                 />
               </div>
             </div>
@@ -1479,7 +1565,7 @@ export function SettingsView({
                       updateDraft((prev) => ({
                         ...prev,
                         streamKeepaliveConfig: {
-                          ...keepalive,
+                          ...prev.streamKeepaliveConfig,
                           pulseIntervalMinutes: pauseSummary.recommendedPulseMinutes,
                         },
                       }))
@@ -1624,23 +1710,28 @@ export function SettingsView({
                 disabled={cloudBusy}
                 onClick={async () => {
                   setCloudBusy(true);
-                  const res = await api.cloudLogin(cloudUrlInput, cloudUserInput, cloudPwdInput);
-                  setCloudBusy(false);
-                  if (res.ok) {
-                    const freshStatus = res.status.connected
-                      ? res.status
-                      : (await api.getCloudStatus().catch(() => null))?.status || res.status;
-                    onCloudStatusChange(freshStatus);
-                    setCloudPwdInput('');
-                    const synced = await api.getState();
-                    onStateSynced(synced);
-                    setDraft(synced);
-                    setDirty(false);
-                    onNotify(
-                      `登录成功：${freshStatus.user?.displayName}，已同步团队配置并开启自动上报`,
-                    );
-                  } else {
-                    onNotify(res.error || '登录失败', true);
+                  try {
+                    const res = await api.cloudLogin(cloudUrlInput, cloudUserInput, cloudPwdInput);
+                    if (res.ok) {
+                      const freshStatus = res.status.connected
+                        ? res.status
+                        : (await api.getCloudStatus().catch(() => null))?.status || res.status;
+                      onCloudStatusChange(freshStatus);
+                      setCloudPwdInput('');
+                      const synced = await api.getState();
+                      onStateSynced(synced);
+                      setDraft(synced);
+                      setDirty(false);
+                      onNotify(
+                        `登录成功：${freshStatus.user?.displayName}，已同步团队配置并开启自动上报`,
+                      );
+                    } else {
+                      onNotify(res.error || '登录失败', true);
+                    }
+                  } catch (err) {
+                    onNotify(err instanceof Error ? `登录失败：${err.message}` : '登录失败', true);
+                  } finally {
+                    setCloudBusy(false);
                   }
                 }}
               >
@@ -1654,18 +1745,26 @@ export function SettingsView({
                     disabled={cloudBusy}
                     onClick={async () => {
                       setCloudBusy(true);
-                      const res = await api.cloudSyncNow();
-                      setCloudBusy(false);
-                      if (res.ok) {
-                        onCloudStatusChange(res.status);
-                        if (res.state) {
-                          onStateSynced(res.state);
-                          setDraft(res.state);
-                          setDirty(false);
+                      try {
+                        const res = await api.cloudSyncNow();
+                        if (res.ok) {
+                          onCloudStatusChange(res.status);
+                          if (res.state) {
+                            onStateSynced(res.state);
+                            setDraft(res.state);
+                            setDirty(false);
+                          }
+                          onNotify('已从云端拉取并应用最新团队与个人专属配置');
+                        } else {
+                          onNotify(res.error || '同步失败', true);
                         }
-                        onNotify('已从云端拉取并应用最新团队与个人专属配置');
-                      } else {
-                        onNotify(res.error || '同步失败', true);
+                      } catch (err) {
+                        onNotify(
+                          err instanceof Error ? `同步失败：${err.message}` : '同步失败',
+                          true,
+                        );
+                      } finally {
+                        setCloudBusy(false);
                       }
                     }}
                   >
@@ -1673,10 +1772,21 @@ export function SettingsView({
                   </button>
                   <button
                     className="btn danger"
+                    disabled={cloudBusy}
                     onClick={async () => {
-                      const res = await api.cloudLogout();
-                      onCloudStatusChange(res.status);
-                      onNotify('已退出云端账号');
+                      setCloudBusy(true);
+                      try {
+                        const res = await api.cloudLogout();
+                        onCloudStatusChange(res.status);
+                        onNotify('已退出云端账号');
+                      } catch (err) {
+                        onNotify(
+                          err instanceof Error ? `退出登录失败：${err.message}` : '退出登录失败',
+                          true,
+                        );
+                      } finally {
+                        setCloudBusy(false);
+                      }
                     }}
                   >
                     退出云端账号
@@ -1701,10 +1811,13 @@ export function SettingsView({
                   type="checkbox"
                   checked={draft.cloudConfig?.autoLogin !== false}
                   onChange={(e) => {
-                    const base = draft.cloudConfig || createDefaultCloudSyncConfig();
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      cloudConfig: { ...base, autoLogin: e.target.checked },
+                      cloudConfig: {
+                        ...(prev.cloudConfig || createDefaultCloudSyncConfig()),
+                        autoLogin: checked,
+                      },
                     }));
                   }}
                 />
@@ -1715,10 +1828,13 @@ export function SettingsView({
                   type="checkbox"
                   checked={draft.cloudConfig?.autoSyncConfig !== false}
                   onChange={(e) => {
-                    const base = draft.cloudConfig || createDefaultCloudSyncConfig();
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      cloudConfig: { ...base, autoSyncConfig: e.target.checked },
+                      cloudConfig: {
+                        ...(prev.cloudConfig || createDefaultCloudSyncConfig()),
+                        autoSyncConfig: checked,
+                      },
                     }));
                   }}
                 />
@@ -1729,10 +1845,13 @@ export function SettingsView({
                   type="checkbox"
                   checked={draft.cloudConfig?.autoReportKpi !== false}
                   onChange={(e) => {
-                    const base = draft.cloudConfig || createDefaultCloudSyncConfig();
+                    const checked = e.target.checked;
                     updateDraft((prev) => ({
                       ...prev,
-                      cloudConfig: { ...base, autoReportKpi: e.target.checked },
+                      cloudConfig: {
+                        ...(prev.cloudConfig || createDefaultCloudSyncConfig()),
+                        autoReportKpi: checked,
+                      },
                     }));
                   }}
                 />
@@ -1752,12 +1871,12 @@ export function SettingsView({
                 min={1}
                 value={(draft.kpiTargets || createDefaultKpiTargets()).minOpsPerHour}
                 onChange={(e) => {
-                  const base = draft.kpiTargets || createDefaultKpiTargets();
+                  const val = Math.max(1, Number(e.target.value) || 20);
                   updateDraft((prev) => ({
                     ...prev,
                     kpiTargets: {
-                      ...base,
-                      minOpsPerHour: Math.max(1, Number(e.target.value) || 20),
+                      ...(prev.kpiTargets || createDefaultKpiTargets()),
+                      minOpsPerHour: val,
                     },
                   }));
                 }}
@@ -1770,12 +1889,12 @@ export function SettingsView({
                 min={2}
                 value={(draft.kpiTargets || createDefaultKpiTargets()).slackingIdleMinutes}
                 onChange={(e) => {
-                  const base = draft.kpiTargets || createDefaultKpiTargets();
+                  const val = Math.max(2, Number(e.target.value) || 10);
                   updateDraft((prev) => ({
                     ...prev,
                     kpiTargets: {
-                      ...base,
-                      slackingIdleMinutes: Math.max(2, Number(e.target.value) || 10),
+                      ...(prev.kpiTargets || createDefaultKpiTargets()),
+                      slackingIdleMinutes: val,
                     },
                   }));
                 }}

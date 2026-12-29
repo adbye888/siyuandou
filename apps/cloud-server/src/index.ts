@@ -303,6 +303,10 @@ export function createCloudServer(options: CloudServerOptions = {}) {
   );
   const audioSessionsStore = new AudioSessionsStore(dataDir);
   const audioAnalysisJobs = new Map<string, AudioScriptAnalysisJob>();
+  const inFlightAudioChunks = new Map<
+    string,
+    Promise<{ status: number; body: Record<string, unknown> }>
+  >();
   const startedAt = Date.now();
 
   const resolvePublicServerUrl = (req: IncomingMessage): string => {
@@ -469,6 +473,8 @@ export function createCloudServer(options: CloudServerOptions = {}) {
   };
 
   const aiAnalysisJobs = new Map<string, CloudAiAnalysisJob>();
+  const aiAnalysisJobScopes = new Map<string, string>();
+  const MAX_AI_ANALYSIS_JOBS = 100;
 
   const resolveAnalysisRecords = (body: {
     date?: string;
@@ -2489,9 +2495,37 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           storeId?: string;
           scope?: AiAnalysisScope;
         }>(req);
+        const scopeKey = JSON.stringify({
+          scope: body.scope || 'both',
+          storeId: body.storeId || '',
+          date: body.date || '',
+          startDate: body.startDate || '',
+          endDate: body.endDate || '',
+          startTime: typeof body.startTime === 'number' ? body.startTime : 0,
+          endTime: typeof body.endTime === 'number' ? body.endTime : 0,
+        });
+        for (const existing of aiAnalysisJobs.values()) {
+          if (existing.status === 'running' && aiAnalysisJobScopes.get(existing.id) === scopeKey) {
+            sendJson(res, 202, { ok: true, job: { ...existing }, deduplicated: true });
+            return;
+          }
+        }
         const now = Date.now();
         for (const [id, existing] of aiAnalysisJobs.entries()) {
-          if (now - existing.createdAt > 60 * 60_000) aiAnalysisJobs.delete(id);
+          if (existing.status !== 'running' && now - existing.createdAt > 60 * 60_000) {
+            aiAnalysisJobs.delete(id);
+            aiAnalysisJobScopes.delete(id);
+          }
+        }
+        if (aiAnalysisJobs.size >= MAX_AI_ANALYSIS_JOBS) {
+          const finishedOldest = [...aiAnalysisJobs.entries()]
+            .filter(([, existing]) => existing.status !== 'running')
+            .sort((a, b) => a[1].createdAt - b[1].createdAt);
+          while (aiAnalysisJobs.size >= MAX_AI_ANALYSIS_JOBS && finishedOldest.length > 0) {
+            const [oldestId] = finishedOldest.shift()!;
+            aiAnalysisJobs.delete(oldestId);
+            aiAnalysisJobScopes.delete(oldestId);
+          }
         }
         const job: CloudAiAnalysisJob = {
           id: generateId('aijob'),
@@ -2502,6 +2536,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           updatedAt: now,
         };
         aiAnalysisJobs.set(job.id, job);
+        aiAnalysisJobScopes.set(job.id, scopeKey);
         sendJson(res, 202, { ok: true, job: { ...job } });
 
         void (async () => {
@@ -2572,12 +2607,28 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           body.mode === 'primary' || body.mode === 'fallback' || body.mode === 'both'
             ? body.mode
             : 'both';
-        const benchmark = await benchmarkLlmChannels(
-          store.getTeamRawState().state,
-          mode,
-          Number(body.runs) || 3,
-        );
-        sendJson(res, 200, { ok: true, benchmark });
+        const abortController = new AbortController();
+        const onClientClose = () => {
+          if (!res.writableEnded) {
+            abortController.abort(new Error('客户端已断开连接'));
+          }
+        };
+        req.on('aborted', onClientClose);
+        res.on('close', onClientClose);
+        try {
+          const benchmark = await benchmarkLlmChannels(
+            store.getTeamRawState().state,
+            mode,
+            Number(body.runs) || 3,
+            { signal: abortController.signal },
+          );
+          if (!res.writableEnded) {
+            sendJson(res, 200, { ok: true, benchmark });
+          }
+        } finally {
+          req.off('aborted', onClientClose);
+          res.off('close', onClientClose);
+        }
         return;
       }
 
@@ -3275,6 +3326,7 @@ export function createCloudServer(options: CloudServerOptions = {}) {
           asrPool,
           audioSessionsStore,
           audioAnalysisJobs,
+          inFlightAudioChunks,
           audioChatExecutor: options.audioChatExecutor,
           authenticateRequest,
           sendJson,

@@ -16,6 +16,45 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+let activeLightboxCleanup: (() => void) | null = null;
+
+function openAeLightbox(
+  container: HTMLDivElement,
+  buildContent: (overlay: HTMLDivElement, closeLb: () => void) => void,
+): void {
+  activeLightboxCleanup?.();
+  const rootNode = container.getRootNode() as ShadowRoot | Document;
+  const mountTarget = rootNode instanceof ShadowRoot ? rootNode : document.body;
+  mountTarget.querySelectorAll('.ae-lightbox').forEach((n) => n.remove());
+
+  const overlay = el('div', 'ae-lightbox');
+  let cleaned = false;
+  const closeLb = () => {
+    if (cleaned) return;
+    cleaned = true;
+    overlay.remove();
+    window.removeEventListener('keydown', onEsc);
+    if (activeLightboxCleanup === closeLb) {
+      activeLightboxCleanup = null;
+    }
+  };
+  const onEsc = (ev: KeyboardEvent) => {
+    if (!overlay.isConnected) {
+      closeLb();
+      return;
+    }
+    if (ev.key === 'Escape') closeLb();
+  };
+  activeLightboxCleanup = closeLb;
+  window.addEventListener('keydown', onEsc);
+  overlay.addEventListener('click', (ev) => {
+    if (ev.target === overlay) closeLb();
+  });
+
+  buildContent(overlay, closeLb);
+  mountTarget.appendChild(overlay);
+}
+
 export interface AutoExplainUiHandlers {
   panelOpen: boolean;
   alsoSwitch: boolean;
@@ -63,7 +102,9 @@ export function renderAutoExplainSlotDom(
   const statusText = snap.verifyingVision
     ? 'AI核对画面中...'
     : snap.task?.phase === 'countdown'
-      ? `⏳ ${Math.max(0, Math.ceil((snap.task.executeAt - now) / 1000))}s 后切 ${snap.task.targetLinkIndex}号`
+      ? cfg.actionMode === 'manual_only'
+        ? `💡 求讲 ${snap.task.targetLinkIndex}号`
+        : `⏳ ${Math.max(0, Math.ceil((snap.task.executeAt - now) / 1000))}s 后切 ${snap.task.targetLinkIndex}号`
       : snap.task?.phase === 'holding'
         ? `🎯 ${snap.task.targetLinkIndex}号 · 剩 ${Math.max(0, Math.ceil(((snap.task.expiresAt || now) - now) / 1000))}s`
         : cfg.enabled
@@ -150,50 +191,34 @@ export function renderAutoExplainSlotDom(
       img.alt = '画面变动截帧';
       img.title = '点击查看大图';
       img.addEventListener('click', () => {
-        const rootNode = container.getRootNode() as ShadowRoot | Document;
-        const mountTarget = rootNode instanceof ShadowRoot ? rootNode : document.body;
-        mountTarget.querySelectorAll('.ae-lightbox').forEach((n) => n.remove());
+        openAeLightbox(container, (overlay, closeLb) => {
+          const bigImg = document.createElement('img');
+          bigImg.className = 'ae-lightbox-img';
+          bigImg.src = p.frameDataUrl;
+          bigImg.alt = '放大查看当前截帧';
 
-        const overlay = el('div', 'ae-lightbox');
-        const bigImg = document.createElement('img');
-        bigImg.className = 'ae-lightbox-img';
-        bigImg.src = p.frameDataUrl;
-        bigImg.alt = '放大查看当前截帧';
+          const bar = el('div', 'ae-lightbox-bar');
+          for (const c of p.candidates.slice(0, 4)) {
+            const isExp = p.kind === 'confirm_danmaku' && c.linkIndex === p.expectedLinkIndex;
+            const b = el(
+              'button',
+              `btn ${isExp ? 'btn-success' : c.linkIndex === p.detectedLinkIndex ? 'btn-amber' : 'btn-primary'}`,
+              isExp
+                ? `✅ 确认 ${c.linkIndex}号`
+                : `选 ${c.linkIndex}号${c.priceYuan ? ` ¥${c.priceYuan}` : ''}`,
+            ) as HTMLButtonElement;
+            b.addEventListener('click', () => {
+              closeLb();
+              void handlers.onConfirmProposal?.(p.id, c.linkIndex, handlers.alsoSwitch);
+            });
+            bar.appendChild(b);
+          }
+          const closeBtn = el('button', 'btn', '关闭大图 (ESC)') as HTMLButtonElement;
+          closeBtn.addEventListener('click', closeLb);
+          bar.appendChild(closeBtn);
 
-        const bar = el('div', 'ae-lightbox-bar');
-        const closeLb = () => {
-          overlay.remove();
-          window.removeEventListener('keydown', onEsc);
-        };
-        const onEsc = (ev: KeyboardEvent) => {
-          if (ev.key === 'Escape') closeLb();
-        };
-        window.addEventListener('keydown', onEsc);
-        overlay.addEventListener('click', (ev) => {
-          if (ev.target === overlay) closeLb();
+          overlay.append(bigImg, bar);
         });
-
-        for (const c of p.candidates.slice(0, 4)) {
-          const isExp = p.kind === 'confirm_danmaku' && c.linkIndex === p.expectedLinkIndex;
-          const b = el(
-            'button',
-            `btn ${isExp ? 'btn-success' : c.linkIndex === p.detectedLinkIndex ? 'btn-amber' : 'btn-primary'}`,
-            isExp
-              ? `✅ 确认 ${c.linkIndex}号`
-              : `选 ${c.linkIndex}号${c.priceYuan ? ` ¥${c.priceYuan}` : ''}`,
-          ) as HTMLButtonElement;
-          b.addEventListener('click', () => {
-            closeLb();
-            void handlers.onConfirmProposal?.(p.id, c.linkIndex, handlers.alsoSwitch);
-          });
-          bar.appendChild(b);
-        }
-        const closeBtn = el('button', 'btn', '关闭大图 (ESC)') as HTMLButtonElement;
-        closeBtn.addEventListener('click', closeLb);
-        bar.appendChild(closeBtn);
-
-        overlay.append(bigImg, bar);
-        mountTarget.appendChild(overlay);
       });
       thumbWrap.appendChild(img);
       const hint = el('span', 'muted', '点图放大');
@@ -454,35 +479,21 @@ export function renderAutoExplainSlotDom(
       img.style.border = '1px solid rgba(255,255,255,0.22)';
       img.style.cursor = 'zoom-in';
       img.addEventListener('click', () => {
-        const rootNode = container.getRootNode() as ShadowRoot | Document;
-        const mountTarget = rootNode instanceof ShadowRoot ? rootNode : document.body;
-        mountTarget.querySelectorAll('.ae-lightbox').forEach((n) => n.remove());
-        const overlay = el('div', 'ae-lightbox');
-        const bigImg = document.createElement('img');
-        bigImg.className = 'ae-lightbox-img';
-        bigImg.src = ref.dataUrl;
-        const bar = el('div', 'ae-lightbox-bar');
-        const closeLb = () => {
-          overlay.remove();
-          window.removeEventListener('keydown', onEsc);
-        };
-        const onEsc = (ev: KeyboardEvent) => {
-          if (ev.key === 'Escape') closeLb();
-        };
-        window.addEventListener('keydown', onEsc);
-        overlay.addEventListener('click', (ev) => {
-          if (ev.target === overlay) closeLb();
+        openAeLightbox(container, (overlay, closeLb) => {
+          const bigImg = document.createElement('img');
+          bigImg.className = 'ae-lightbox-img';
+          bigImg.src = ref.dataUrl;
+          const bar = el('div', 'ae-lightbox-bar');
+          const delBtn = el('button', 'btn btn-danger', `删除此 ${ref.linkIndex}号 错图`) as HTMLButtonElement;
+          delBtn.addEventListener('click', () => {
+            closeLb();
+            void handlers.onDeleteRef?.(ref.id);
+          });
+          const closeBtn = el('button', 'btn', '关闭 (ESC)') as HTMLButtonElement;
+          closeBtn.addEventListener('click', closeLb);
+          bar.append(el('span', 'tag q', `${ref.linkIndex}号 (${ref.source})`), delBtn, closeBtn);
+          overlay.append(bigImg, bar);
         });
-        const delBtn = el('button', 'btn btn-danger', `删除此 ${ref.linkIndex}号 错图`) as HTMLButtonElement;
-        delBtn.addEventListener('click', () => {
-          closeLb();
-          void handlers.onDeleteRef?.(ref.id);
-        });
-        const closeBtn = el('button', 'btn', '关闭 (ESC)') as HTMLButtonElement;
-        closeBtn.addEventListener('click', closeLb);
-        bar.append(el('span', 'tag q', `${ref.linkIndex}号 (${ref.source})`), delBtn, closeBtn);
-        overlay.append(bigImg, bar);
-        mountTarget.appendChild(overlay);
       });
       const meta = el('div', 'row');
       meta.style.gap = '2px';

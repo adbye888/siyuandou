@@ -22,6 +22,7 @@ import {
   type LlmProfile,
   type LlmTestResult,
   type ProductItem,
+  type ProductSelectionOptions,
   type UserContextTurn,
 } from '@douyin-assistant/shared';
 
@@ -311,7 +312,7 @@ export class NodeLlmClient {
       reasoningPreview: res.reasoningPreview,
       streamed: res.streamed,
       url: res.url,
-      model: config.model,
+      model: res.logEntry.model || config.model,
       appliedHeaders: res.redactedHeaders,
       rawReply: res.rawText,
       error: res.error,
@@ -323,13 +324,17 @@ export class NodeLlmClient {
   }
 
   async draftReplies(
-    comment: Pick<CommentItem, 'author' | 'text' | 'topics'>,
+    comment: Pick<CommentItem, 'author' | 'text' | 'topics' | 'userTags'>,
     faqs: FaqItem[],
     products: ProductItem[],
     config: LlmConfig,
     userContext: UserContextTurn[] = [],
     knowledgeDocs: KnowledgeDocItem[] = [],
     profiles: LlmProfile[] = [],
+    options?: Omit<ProductSelectionOptions, 'maxProducts'> & {
+      recentAnchorAnnouncements?: string[];
+      explainingSummary?: string;
+    },
   ): Promise<LlmDraftResult> {
     const messages = buildModeratorMessages(
       comment,
@@ -338,6 +343,7 @@ export class NodeLlmClient {
       config,
       userContext,
       knowledgeDocs,
+      options,
     );
     const res = await this.postChatCompletionRouted('draft', config, messages, profiles);
     const rawReplies = parseDraftReplies(res.rawText, config.maxReplyChars);

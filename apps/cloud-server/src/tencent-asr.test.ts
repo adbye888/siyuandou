@@ -320,4 +320,104 @@ describe('tencent-asr crypto, signatures, wav validation, and dual engines', () 
       errorCode: 'REQUEST_TIMEOUT',
     });
   });
+
+  it('rejects crafted WAV headers (byteRate=1, non-PCM format, over-cap duration for overall and flash)', async () => {
+    // 1. Crafted byteRate = 1 (inconsistent with 16kHz * 1ch * 16bit = 32000)
+    const fakeByteRateWav = Buffer.from(generateSilentWav16k(1));
+    fakeByteRateWav.writeUInt32LE(1, 28);
+    const badByteRateRes = validateWavBuffer(fakeByteRateWav);
+    expect(badByteRateRes.ok).toBe(false);
+    if (!badByteRateRes.ok) {
+      expect(badByteRateRes.error).toContain('byteRate');
+    }
+
+    // 2. Non-PCM audioFormat (3 = IEEE float)
+    const nonPcmWav = Buffer.from(generateSilentWav16k(1));
+    nonPcmWav.writeUInt16LE(3, 20);
+    const nonPcmRes = validateWavBuffer(nonPcmWav);
+    expect(nonPcmRes.ok).toBe(false);
+    if (!nonPcmRes.ok) {
+      expect(nonPcmRes.error).toContain('PCM');
+    }
+
+    // 3. Valid PCM WAV > 300s overall (8kHz * 1ch * 8bit -> 8000 B/s, 301s = 2,408,000 bytes < 5MB)
+    const sampleRate8k = 8000;
+    const dataSize301s = 301 * sampleRate8k;
+    const longWav = Buffer.alloc(44 + dataSize301s);
+    longWav.write('RIFF', 0, 'ascii');
+    longWav.writeUInt32LE(36 + dataSize301s, 4);
+    longWav.write('WAVE', 8, 'ascii');
+    longWav.write('fmt ', 12, 'ascii');
+    longWav.writeUInt32LE(16, 16);
+    longWav.writeUInt16LE(1, 20); // PCM
+    longWav.writeUInt16LE(1, 22); // mono
+    longWav.writeUInt32LE(sampleRate8k, 24);
+    longWav.writeUInt32LE(sampleRate8k, 28); // exact byteRate = 8000 * 1 * 1
+    longWav.writeUInt16LE(1, 32); // blockAlign
+    longWav.writeUInt16LE(8, 34); // 8-bit
+    longWav.write('data', 36, 'ascii');
+    longWav.writeUInt32LE(dataSize301s, 40);
+    expect(validateWavBuffer(longWav).ok).toBe(false);
+
+    // 4. Valid 70s PCM WAV: allowed overall (<=300s), rejected by Flash (>65s)
+    const wav70s = generateSilentWav16k(70);
+    expect(validateWavBuffer(wav70s)).toEqual({ ok: true, durationSec: 70 });
+    expect(validateWavBuffer(wav70s, undefined, { engine: 'flash' }).ok).toBe(false);
+
+    const creds = { appId: '1250000001', secretId: 'AKIDTEST1234', secretKey: 'SECRETKEY5678' };
+    const neverFetch = vi.fn();
+    const flashLongRes = await callTencentFlashAsr(creds, wav70s, neverFetch as unknown as typeof fetch);
+    expect(flashLongRes).toMatchObject({ ok: false, engine: 'flash', errorClass: 'invalid_audio' });
+    expect(neverFetch).not.toHaveBeenCalled();
+  });
+
+  it('retries transient/rate-limited DescribeTaskStatus errors up to 3 consecutive attempts before aborting', async () => {
+    const creds = { appId: '1250000001', secretId: 'AKIDTEST1234', secretKey: 'SECRETKEY5678' };
+    const wav = generateSilentWav16k(1);
+
+    // 2 consecutive transient/rate-limited poll errors then success -> succeeds without abandoning billed task
+    const recoverFetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ Response: { Data: { TaskId: 7701 } } })))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ Response: { Error: { Code: 'RequestLimitExceeded', Message: '限频' } } }), {
+          status: 429,
+        }),
+      )
+      .mockRejectedValueOnce(new Error('ECONNRESET'))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            Response: {
+              Data: { Status: 2, Result: '[0:0.0,0:1.0] 重试后恢复成功', AudioDuration: 1.5 },
+            },
+          }),
+        ),
+      );
+    const recoverRes = await callTencentRecFileAsr(creds, wav, {
+      fetchImpl: recoverFetch as unknown as typeof fetch,
+      pollIntervalMs: 1,
+      maxWaitMs: 2000,
+    });
+    expect(recoverRes).toMatchObject({ ok: true, engine: 'rec_file', text: '重试后恢复成功' });
+    expect(recoverFetch).toHaveBeenCalledTimes(4);
+
+    // 3 consecutive transient poll errors -> aborts cleanly
+    const fail3Fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ Response: { Data: { TaskId: 7702 } } })))
+      .mockRejectedValueOnce(new Error('network glitch 1'))
+      .mockRejectedValueOnce(new Error('network glitch 2'))
+      .mockRejectedValueOnce(new Error('network glitch 3'));
+    const fail3Res = await callTencentRecFileAsr(creds, wav, {
+      fetchImpl: fail3Fetch as unknown as typeof fetch,
+      pollIntervalMs: 1,
+      maxWaitMs: 2000,
+    });
+    expect(fail3Res).toMatchObject({
+      ok: false,
+      engine: 'rec_file',
+      errorClass: 'transient',
+      errorCode: 'NETWORK_ERROR',
+    });
+    expect(fail3Fetch).toHaveBeenCalledTimes(4);
+  });
 });

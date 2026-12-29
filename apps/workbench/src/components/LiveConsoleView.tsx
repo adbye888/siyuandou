@@ -37,7 +37,7 @@ interface LiveConsoleViewProps {
     text: string,
     opts?: { commentId?: string; source?: string; onlyIfEmpty?: boolean },
   ) => void;
-  onSaveState: (next: AssistantStateBundle) => Promise<void> | void;
+  onSaveState: (next: AssistantStateBundle) => Promise<AssistantStateBundle | null | void> | void;
   pauseScroll: boolean;
   onTogglePauseScroll: (v: boolean) => void;
   idleElapsedSec: number;
@@ -157,6 +157,21 @@ export function LiveConsoleView(props: LiveConsoleViewProps) {
     () => (selectedComment ? matchFaqs(selectedComment.text, state.faqs, 3) : []),
     [selectedComment, state.faqs],
   );
+
+  const commentMetaById = useMemo(() => {
+    const ctxWindow = state.llmConfig.contextWindowSize || 5;
+    const map: Record<
+      string,
+      { ctxCount: number; topMatch?: ReturnType<typeof matchFaqs>[number] }
+    > = {};
+    for (const c of filteredComments) {
+      map[c.id] = {
+        ctxCount: extractUserContext(c, historyWithReplies, ctxWindow).length,
+        topMatch: matchFaqs(c.text, state.faqs, 1)[0],
+      };
+    }
+    return map;
+  }, [filteredComments, historyWithReplies, state.faqs, state.llmConfig.contextWindowSize]);
 
   const warmupGroups = useMemo(() => getWarmupGroups(state.warmups), [state.warmups]);
 
@@ -611,8 +626,14 @@ export function LiveConsoleView(props: LiveConsoleViewProps) {
     );
   }
 
-  // ================= ADMIN ROLE VIEW (DEFAULT) =================
+  // ================= ADMIN & DUAL ROLE VIEW =================
   const autoMode = state.llmConfig.autoDraftMode;
+  const isDualMode = state.roleMode === 'dual';
+  const dualIdleThreshold = Math.max(
+    15,
+    Math.min(MAX_IDLE_WARMUP_SECONDS, state.idleWarmupConfig.idleSeconds || 60),
+  );
+  const dualIdlePct = Math.min(100, Math.round((idleElapsedSec / dualIdleThreshold) * 100));
 
   return (
     <>
@@ -638,6 +659,71 @@ export function LiveConsoleView(props: LiveConsoleViewProps) {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {isDualMode && (
+        <div
+          className={`card ${warmupBannerOpen ? 'amber' : ''}`}
+          style={{ padding: '8px 12px', gap: 8 }}
+        >
+          <div className="between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div className="row wrap">
+              <strong>双工暖场条</strong>
+              <span className="tag amber">
+                静默 {idleElapsedSec}s / {dualIdleThreshold}s
+              </span>
+              {warmupBannerOpen && (
+                <span className="tag amber">已达冷场阈值，可一键填入暖场话术</span>
+              )}
+            </div>
+            <div className="row wrap">
+              <button className="btn" onClick={onResetIdle}>
+                重置计时
+              </button>
+              <button
+                className="btn"
+                disabled={filteredWarmups.length === 0}
+                onClick={() => {
+                  if (filteredWarmups.length === 0) return;
+                  const pick =
+                    filteredWarmups[Math.floor(Math.random() * filteredWarmups.length)];
+                  onFillInput(pick.text, { source: 'warmup' });
+                }}
+              >
+                🎲 随机填暖场
+              </button>
+              <button className="btn" onClick={onSwapWarmups}>
+                换一批
+              </button>
+              <button className="btn amber" disabled={loadingWarmup} onClick={onAiWarmup}>
+                {loadingWarmup ? 'AI 生成中...' : 'AI 暖场'}
+              </button>
+              {warmupBannerOpen && (
+                <button className="btn" onClick={onDismissWarmup}>
+                  收起提醒
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="progress-track">
+            <div className="progress-fill" style={{ width: `${dualIdlePct}%` }} />
+          </div>
+          {warmupSuggestions.length > 0 && (
+            <div className="chip-row">
+              {warmupSuggestions.map((w) => (
+                <button
+                  key={w.id}
+                  type="button"
+                  className="chip amber"
+                  title="点击直接填入直播间输入框"
+                  onClick={() => onFillInput(w.text, { source: 'warmup' })}
+                >
+                  [{w.category}] {w.text}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -742,13 +828,10 @@ export function LiveConsoleView(props: LiveConsoleViewProps) {
             )}
             {filteredComments.map((c) => {
               const verdict = verdictsById[c.id];
-              const ctxCount = extractUserContext(
-                c,
-                historyWithReplies,
-                state.llmConfig.contextWindowSize || 5,
-              ).length;
+              const meta = commentMetaById[c.id];
+              const ctxCount = meta?.ctxCount ?? 0;
               const hasAi = (draftsByComment[c.id] || []).length > 0;
-              const topMatch = matchFaqs(c.text, state.faqs, 1)[0];
+              const topMatch = meta?.topMatch;
               const isSelected = selectedComment?.id === c.id;
               const isFilled = Boolean(filledRepliesByComment[c.id]);
 

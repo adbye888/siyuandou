@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AsrPoolExhaustedError, AsrPoolManager, AsrTransientError } from './asr-pool.js';
+import { AsrPoolExhaustedError, AsrPoolManager, AsrTransientError, type AsrExecutorFn } from './asr-pool.js';
 import { generateSilentWav16k } from './tencent-asr.js';
 
 const tempDirs: string[] = [];
@@ -533,5 +533,180 @@ describe('AsrPoolManager multi-account routing, monthly reset, and failover', ()
       recFileRemainingSec: overview.summary.totalRecFileRemainingSec,
       activeAccountCount: overview.summary.healthyAccounts + overview.summary.warningAccounts,
     });
+  });
+
+  it('reserves in-flight quota to prevent concurrent overrun, validates updateAccount string fields, and clears stale exhausted flags on testAccount/quota raise', async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), 'asr-pool-r3-'));
+    tempDirs.push(dir);
+    let nowMs = Date.UTC(2026, 11, 25, 10, 0, 0);
+
+    let firstEntered: (() => void) | null = null;
+    let releaseFirst: (() => void) | null = null;
+    const seenAccounts: string[] = [];
+
+    const executor = vi.fn<AsrExecutorFn>(async (engine, creds) => {
+      seenAccounts.push(`${creds.appId}:${engine}`);
+      if (seenAccounts.length === 1) {
+        firstEntered?.();
+        await new Promise<void>((resolveGate) => {
+          releaseFirst = resolveGate;
+        });
+      }
+      return {
+        ok: true,
+        engine,
+        text: `ok-${creds.appId}`,
+        audioDurationSec: 15,
+        latencyMs: 20,
+      };
+    });
+
+    const mgr = new AsrPoolManager(dir, 'master-secret', { now: () => nowMs, executor });
+    // Account 1: flash has 70s total, reserveBuffer=60s -> only 10s above reserve; 1st 15s chunk reserves 15s -> remaining drops to 55 <= 60!
+    const a1 = mgr.createAccount({
+      name: '小额主号',
+      appId: '1001',
+      secretId: 'AKIDSMALL1111',
+      secretKey: 'SECRET_1',
+      priority: 1,
+      engines: { flash: true, recFile: false },
+      quotas: { flashMonthlyFreeSec: 70, flashExtraPackSec: 0, recFileMonthlyFreeSec: 0, recFileExtraPackSec: 0 },
+    });
+    const a2 = mgr.createAccount({
+      name: '备选号',
+      appId: '1002',
+      secretId: 'AKIDBACK2222',
+      secretKey: 'SECRET_2',
+      priority: 2,
+      engines: { flash: true, recFile: true },
+    });
+    expect(a1.ok && a2.ok).toBe(true);
+    if (!a1.ok || !a2.ok) return;
+
+    const wav15s = generateSilentWav16k(15);
+    const enteredPromise = new Promise<void>((r) => {
+      firstEntered = r;
+    });
+    const p1 = mgr.transcribeWithFailover(wav15s, {
+      sessionId: 's-conc',
+      userId: 'u1',
+      displayName: '运营',
+      mode: 'own_review',
+      chunkIndex: 0,
+    });
+    await enteredPromise;
+
+    // Concurrent second request must NOT overrun Account 1; it routes directly to Account 2
+    const p2 = mgr.transcribeWithFailover(wav15s, {
+      sessionId: 's-conc',
+      userId: 'u1',
+      displayName: '运营',
+      mode: 'own_review',
+      chunkIndex: 1,
+    });
+    const res2 = await p2;
+    expect(res2.accountId).toBe(a2.account.id);
+
+    releaseFirst!();
+    const res1 = await p1;
+    expect(res1.accountId).toBe(a1.account.id);
+    expect(seenAccounts).toEqual(['1001:flash', '1002:flash']);
+
+    // updateAccount rejects non-string fields cleanly without throwing TypeError
+    const badName = mgr.updateAccount(a1.account.id, { name: 123 as unknown as string });
+    expect(badName.ok).toBe(false);
+    const badAppId = mgr.updateAccount(a1.account.id, { appId: null as unknown as string });
+    expect(badAppId.ok).toBe(false);
+    const badNotes = mgr.updateAccount(a1.account.id, { notes: { bad: true } as unknown as string });
+    expect(badNotes.ok).toBe(false);
+
+    // Exhaust Account 2 flash, verify testAccount clears stale flashExhausted on success
+    executor.mockResolvedValueOnce({
+      ok: false,
+      engine: 'flash',
+      errorClass: 'quota_exhausted',
+      errorCode: '4004',
+      errorMessage: '资源包耗尽',
+      latencyMs: 10,
+    });
+    const failedTest = await mgr.testAccount(a2.account.id, 'flash');
+    expect(failedTest.ok).toBe(false);
+    expect(mgr.listPublicAccounts().find((x) => x.id === a2.account.id)?.monthly.flashExhausted).toBe(true);
+
+    executor.mockResolvedValueOnce({
+      ok: true,
+      engine: 'flash',
+      text: '',
+      audioDurationSec: 1,
+      latencyMs: 12,
+    });
+    const recoveredTest = await mgr.testAccount(a2.account.id, 'flash');
+    expect(recoveredTest.ok).toBe(true);
+    expect(mgr.listPublicAccounts().find((x) => x.id === a2.account.id)?.monthly.flashExhausted).toBe(false);
+
+    // Raising quota via updateAccount clears stale flashExhausted
+    executor.mockResolvedValueOnce({
+      ok: false,
+      engine: 'flash',
+      errorClass: 'quota_exhausted',
+      errorCode: '4004',
+      errorMessage: '资源包耗尽',
+      latencyMs: 10,
+    });
+    await mgr.testAccount(a2.account.id, 'flash');
+    expect(mgr.listPublicAccounts().find((x) => x.id === a2.account.id)?.monthly.flashExhausted).toBe(true);
+    const raised = mgr.updateAccount(a2.account.id, {
+      quotas: { flashExtraPackSec: 36000 },
+    });
+    expect(raised.ok).toBe(true);
+    if (raised.ok) {
+      expect(raised.account.monthly.flashExhausted).toBe(false);
+    }
+
+    // Flash-only 4003 error must NOT set account-wide authError, keeping rec_file usable on the same account
+    executor
+      .mockResolvedValueOnce({
+        ok: false,
+        engine: 'flash',
+        errorClass: 'auth_error',
+        errorCode: '4003',
+        errorMessage: 'AppID 服务未开通',
+        latencyMs: 10,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        engine: 'rec_file',
+        text: '标准版依然可用',
+        audioDurationSec: 5,
+        latencyMs: 25,
+      });
+    const failoverRes = await mgr.transcribeWithFailover(generateSilentWav16k(1), {
+      sessionId: 's-4003',
+      userId: 'u1',
+      displayName: '运营',
+      mode: 'own_review',
+      chunkIndex: 0,
+    });
+    expect(failoverRes).toMatchObject({
+      accountId: a2.account.id,
+      engine: 'rec_file',
+      text: '标准版依然可用',
+    });
+    const acc2After = mgr.listPublicAccounts().find((x) => x.id === a2.account.id);
+    expect(acc2After?.monthly.authError).toBeUndefined();
+    expect(acc2After?.health).not.toBe('auth_error');
+
+    // getOverview caches monthly JSONL and avoids re-reading disk on subsequent calls in same month
+    mgr.getOverview();
+    const readLogsSpy = vi.spyOn(
+      mgr as unknown as { readMonthlyLogs: (monthKey: string) => unknown[] },
+      'readMonthlyLogs',
+    );
+    const ov1 = mgr.getOverview();
+    const ov2 = mgr.getOverview();
+    expect(readLogsSpy).not.toHaveBeenCalled();
+    expect(ov1.summary.todayUsedSec).toBe(ov2.summary.todayUsedSec);
+    expect(ov1.summary.todayUsedSec).toBeGreaterThanOrEqual(35);
+    nowMs += 1000;
   });
 });

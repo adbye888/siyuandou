@@ -37,7 +37,7 @@ interface AccountFormState {
   secretId: string;
   secretIdMasked?: string;
   secretKey: string;
-  priority: number;
+  priority: string;
   enabled: boolean;
   flashEnabled: boolean;
   recFileEnabled: boolean;
@@ -46,6 +46,14 @@ interface AccountFormState {
   recFileMonthlyFreeHours: string;
   recFileExtraPackHours: string;
   notes: string;
+}
+
+interface RoutingFormDraft {
+  strategy: AsrRoutingStrategy;
+  warningThresholdPct: string;
+  reserveBufferSec: string;
+  maxSessionDurationMin: string;
+  autoStopSilenceMin: string;
 }
 
 interface CalibrateFormState {
@@ -105,6 +113,27 @@ function hoursInputToSec(raw: string): number | undefined {
   return Math.round(num * 3600);
 }
 
+function parseClampedInt(raw: string, fallback: number, min: number, max?: number): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return fallback;
+  let rounded = Math.round(num);
+  if (rounded < min) rounded = min;
+  if (max !== undefined && rounded > max) rounded = max;
+  return rounded;
+}
+
+function routingToDraft(cfg: AsrRoutingConfig): RoutingFormDraft {
+  return {
+    strategy: cfg.strategy,
+    warningThresholdPct: String(cfg.warningThresholdPct),
+    reserveBufferSec: String(cfg.reserveBufferSec),
+    maxSessionDurationMin: String(cfg.maxSessionDurationMin),
+    autoStopSilenceMin: String(cfg.autoStopSilenceMin),
+  };
+}
+
 function createEmptyAccountForm(nextPriority: number): AccountFormState {
   const defaults = createDefaultAsrAccountQuotas();
   return {
@@ -113,7 +142,7 @@ function createEmptyAccountForm(nextPriority: number): AccountFormState {
     appId: '',
     secretId: '',
     secretKey: '',
-    priority: nextPriority,
+    priority: String(Math.max(1, Math.round(nextPriority))),
     enabled: true,
     flashEnabled: true,
     recFileEnabled: true,
@@ -133,7 +162,7 @@ function accountToForm(acc: AsrAccountPublic): AccountFormState {
     secretId: '',
     secretIdMasked: acc.secretIdMasked,
     secretKey: '',
-    priority: acc.priority,
+    priority: String(acc.priority),
     enabled: acc.enabled,
     flashEnabled: acc.engines.flash,
     recFileEnabled: acc.engines.recFile,
@@ -148,13 +177,14 @@ function accountToForm(acc: AsrAccountPublic): AccountFormState {
 export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTabProps) {
   const [overview, setOverview] = useState<AsrPoolOverview | null>(null);
   const [loading, setLoading] = useState(false);
-  const [routingDraft, setRoutingDraft] = useState<AsrRoutingConfig | null>(null);
+  const [routingDraft, setRoutingDraft] = useState<RoutingFormDraft | null>(null);
   const [savingRouting, setSavingRouting] = useState(false);
   const [accountForm, setAccountForm] = useState<AccountFormState | null>(null);
   const [savingAccount, setSavingAccount] = useState(false);
   const [calibrateForm, setCalibrateForm] = useState<CalibrateFormState | null>(null);
   const [savingCalibrate, setSavingCalibrate] = useState(false);
   const [testingKey, setTestingKey] = useState<string | null>(null);
+  const [togglingIds, setTogglingIds] = useState<Record<string, boolean>>({});
   const [testFeedbackById, setTestFeedbackById] = useState<Record<string, TestFeedback>>({});
   const [confirmRequest, setConfirmRequest] = useState<ConfirmActionRequest | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -168,7 +198,7 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
       const res = await cloudAdminApi.getAsrOverview(50);
       if (res.ok && res.overview) {
         setOverview(res.overview);
-        setRoutingDraft(res.overview.routing);
+        setRoutingDraft(routingToDraft(res.overview.routing));
       } else {
         onNotify(res.error || '读取腾讯云 ASR 池状态失败', true);
       }
@@ -199,12 +229,38 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
   const handleSaveRouting = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!routingDraft) return;
+    const base = overview?.routing;
+    const parsedRouting: AsrRoutingConfig = {
+      strategy: routingDraft.strategy,
+      warningThresholdPct: parseClampedInt(
+        routingDraft.warningThresholdPct,
+        base?.warningThresholdPct ?? 85,
+        1,
+        100,
+      ),
+      reserveBufferSec: parseClampedInt(
+        routingDraft.reserveBufferSec,
+        base?.reserveBufferSec ?? 60,
+        0,
+      ),
+      maxSessionDurationMin: parseClampedInt(
+        routingDraft.maxSessionDurationMin,
+        base?.maxSessionDurationMin ?? 180,
+        1,
+      ),
+      autoStopSilenceMin: parseClampedInt(
+        routingDraft.autoStopSilenceMin,
+        base?.autoStopSilenceMin ?? 10,
+        1,
+      ),
+    };
+    setRoutingDraft(routingToDraft(parsedRouting));
     setSavingRouting(true);
     try {
-      const res = await cloudAdminApi.updateAsrRouting(routingDraft);
+      const res = await cloudAdminApi.updateAsrRouting(parsedRouting);
       if (res.ok && res.overview) {
         setOverview(res.overview);
-        setRoutingDraft(res.overview.routing);
+        setRoutingDraft(routingToDraft(res.overview.routing));
         onNotify('已保存 ASR 多账号调度策略与录屏自动停录保护参数');
       } else {
         onNotify(res.error || '保存调度配置失败', true);
@@ -219,6 +275,7 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
   const handleSaveAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!accountForm) return;
+    const priority = parseClampedInt(accountForm.priority, 1, 1);
     const flashMonthlyFreeSec = hoursInputToSec(accountForm.flashMonthlyFreeHours);
     const flashExtraPackSec = hoursInputToSec(accountForm.flashExtraPackHours);
     const recFileMonthlyFreeSec = hoursInputToSec(accountForm.recFileMonthlyFreeHours);
@@ -247,7 +304,7 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
         const payload: Parameters<typeof cloudAdminApi.updateAsrAccount>[1] = {
           name: accountForm.name.trim(),
           appId: accountForm.appId.trim(),
-          priority: accountForm.priority,
+          priority,
           enabled: accountForm.enabled,
           engines: {
             flash: accountForm.flashEnabled,
@@ -278,7 +335,7 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
           appId: accountForm.appId.trim(),
           secretId: accountForm.secretId.trim(),
           secretKey: accountForm.secretKey.trim(),
-          priority: accountForm.priority,
+          priority,
           enabled: accountForm.enabled,
           engines: {
             flash: accountForm.flashEnabled,
@@ -303,6 +360,8 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
   };
 
   const handleToggleEnabled = async (acc: AsrAccountPublic) => {
+    if (togglingIds[acc.id]) return;
+    setTogglingIds((prev) => ({ ...prev, [acc.id]: true }));
     try {
       const res = await cloudAdminApi.updateAsrAccount(acc.id, { enabled: !acc.enabled });
       if (res.ok && res.overview) {
@@ -313,6 +372,12 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '切换账号状态失败', true);
+    } finally {
+      setTogglingIds((prev) => {
+        const next = { ...prev };
+        delete next[acc.id];
+        return next;
+      });
     }
   };
 
@@ -520,8 +585,25 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
                 onChange={(e) =>
                   setRoutingDraft({
                     ...routingDraft,
-                    warningThresholdPct: Number(e.target.value) || 85,
+                    warningThresholdPct: e.target.value,
                   })
+                }
+                onBlur={() =>
+                  setRoutingDraft((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          warningThresholdPct: String(
+                            parseClampedInt(
+                              prev.warningThresholdPct,
+                              overview?.routing.warningThresholdPct ?? 85,
+                              1,
+                              100,
+                            ),
+                          ),
+                        }
+                      : prev,
+                  )
                 }
               />
             </label>
@@ -535,8 +617,24 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
                 onChange={(e) =>
                   setRoutingDraft({
                     ...routingDraft,
-                    reserveBufferSec: Math.max(0, Number(e.target.value) || 0),
+                    reserveBufferSec: e.target.value,
                   })
+                }
+                onBlur={() =>
+                  setRoutingDraft((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          reserveBufferSec: String(
+                            parseClampedInt(
+                              prev.reserveBufferSec,
+                              overview?.routing.reserveBufferSec ?? 60,
+                              0,
+                            ),
+                          ),
+                        }
+                      : prev,
+                  )
                 }
               />
             </label>
@@ -550,8 +648,24 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
                 onChange={(e) =>
                   setRoutingDraft({
                     ...routingDraft,
-                    maxSessionDurationMin: Math.max(1, Number(e.target.value) || 1),
+                    maxSessionDurationMin: e.target.value,
                   })
+                }
+                onBlur={() =>
+                  setRoutingDraft((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          maxSessionDurationMin: String(
+                            parseClampedInt(
+                              prev.maxSessionDurationMin,
+                              overview?.routing.maxSessionDurationMin ?? 180,
+                              1,
+                            ),
+                          ),
+                        }
+                      : prev,
+                  )
                 }
               />
             </label>
@@ -565,8 +679,24 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
                 onChange={(e) =>
                   setRoutingDraft({
                     ...routingDraft,
-                    autoStopSilenceMin: Math.max(1, Number(e.target.value) || 1),
+                    autoStopSilenceMin: e.target.value,
                   })
+                }
+                onBlur={() =>
+                  setRoutingDraft((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          autoStopSilenceMin: String(
+                            parseClampedInt(
+                              prev.autoStopSilenceMin,
+                              overview?.routing.autoStopSilenceMin ?? 10,
+                              1,
+                            ),
+                          ),
+                        }
+                      : prev,
+                  )
                 }
               />
             </label>
@@ -660,8 +790,18 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
                   onChange={(e) =>
                     setAccountForm({
                       ...accountForm,
-                      priority: Math.max(1, Number(e.target.value) || 1),
+                      priority: e.target.value,
                     })
+                  }
+                  onBlur={() =>
+                    setAccountForm((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            priority: String(parseClampedInt(prev.priority, 1, 1)),
+                          }
+                        : prev,
+                    )
                   }
                 />
               </label>
@@ -852,6 +992,7 @@ export function AsrQuotaMonitorTab({ currentUser, onNotify }: AsrQuotaMonitorTab
                       <input
                         type="checkbox"
                         checked={acc.enabled}
+                        disabled={Boolean(togglingIds[acc.id])}
                         onChange={() => void handleToggleEnabled(acc)}
                       />
                       <span>{acc.enabled ? '已启用' : '已停用'}</span>

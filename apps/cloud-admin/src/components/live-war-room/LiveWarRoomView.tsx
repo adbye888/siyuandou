@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   collectAllWarmupAccountNicknames,
   formatDateKey,
@@ -162,6 +162,11 @@ export function LiveWarRoomView({
     'mentions' | 'potential' | 'gmv' | 'index' | 'unmatched'
   >(initialPrefs.productSort);
   const [productKeyword, setProductKeyword] = useState('');
+  const [debouncedProductKeyword, setDebouncedProductKeyword] = useState('');
+  const debouncedKeywordRef = useRef('');
+  const lastFetchedKeywordRef = useRef('');
+  const metricsReqSeqRef = useRef(0);
+  const productsReqSeqRef = useRef(0);
 
   const [analytics, setAnalytics] = useState<CloudLiveTimelineAnalytics | null>(null);
   const [productSummary, setProductSummary] = useState<CloudLiveProductSummary | null>(null);
@@ -184,8 +189,45 @@ export function LiveWarRoomView({
     });
   }, [storeId, bucketMinutes, autoRefresh, productSort, rightTab]);
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const trimmed = productKeyword.trim();
+      debouncedKeywordRef.current = trimmed;
+      setDebouncedProductKeyword(trimmed);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [productKeyword]);
+
+  const loadProductsOnly = useCallback(
+    async (keyword: string) => {
+      const pSeq = ++productsReqSeqRef.current;
+      try {
+        const productsRes = await cloudAdminApi.getLiveProducts({
+          date,
+          storeId: storeId || undefined,
+          roomId: roomId || undefined,
+          keyword: keyword || undefined,
+          sortBy: productSort,
+        });
+        if (pSeq !== productsReqSeqRef.current) return;
+        if (productsRes.ok) {
+          setProductSummary(productsRes.summary);
+        } else {
+          onNotify('加载直播商品列表失败', true);
+        }
+      } catch (err) {
+        if (pSeq === productsReqSeqRef.current) {
+          onNotify(err instanceof Error ? err.message : '加载直播商品列表失败', true);
+        }
+      }
+    },
+    [date, storeId, roomId, productSort, onNotify],
+  );
+
   const loadData = useCallback(
     async (silent = false) => {
+      const mSeq = ++metricsReqSeqRef.current;
+      const pSeq = ++productsReqSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const [metricsRes, productsRes] = await Promise.all([
@@ -199,27 +241,38 @@ export function LiveWarRoomView({
             date,
             storeId: storeId || undefined,
             roomId: roomId || undefined,
-            keyword: productKeyword.trim() || undefined,
+            keyword: debouncedKeywordRef.current || undefined,
             sortBy: productSort,
           }),
         ]);
-        if (metricsRes.ok) {
+        if (mSeq === metricsReqSeqRef.current && metricsRes.ok) {
           setAnalytics(metricsRes.analytics);
           if (metricsRes.dates?.length) {
-            setDates([...new Set([formatDateKey(), ...metricsRes.dates])].sort((a, b) => b.localeCompare(a)));
+            setDates(
+              [...new Set([formatDateKey(), ...metricsRes.dates])].sort((a, b) =>
+                b.localeCompare(a),
+              ),
+            );
           }
         }
-        if (productsRes.ok) {
+        if (pSeq === productsReqSeqRef.current && productsRes.ok) {
           setProductSummary(productsRes.summary);
         }
-        if (metricsRes.ok || productsRes.ok) {
+        if (
+          (mSeq === metricsReqSeqRef.current && metricsRes.ok) ||
+          (pSeq === productsReqSeqRef.current && productsRes.ok)
+        ) {
           setLastSyncedAt(Date.now());
         }
+      } catch (err) {
+        if (!silent && mSeq === metricsReqSeqRef.current) {
+          onNotify(err instanceof Error ? err.message : '加载运营大屏数据失败', true);
+        }
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && mSeq === metricsReqSeqRef.current) setLoading(false);
       }
     },
-    [date, storeId, roomId, bucketMinutes, productKeyword, productSort],
+    [date, storeId, roomId, bucketMinutes, productSort, onNotify],
   );
 
   useEffect(() => {
@@ -227,12 +280,23 @@ export function LiveWarRoomView({
   }, [loadData]);
 
   useEffect(() => {
-    void cloudAdminApi.getTeamConfig().then((res) => {
-      if (res.ok && res.state) {
-        setWarmupNicknames(collectAllWarmupAccountNicknames(res.state));
+    if (debouncedProductKeyword === lastFetchedKeywordRef.current) return;
+    lastFetchedKeywordRef.current = debouncedProductKeyword;
+    void loadProductsOnly(debouncedProductKeyword);
+  }, [debouncedProductKeyword, loadProductsOnly]);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await cloudAdminApi.getTeamConfig();
+        if (res.ok && res.state) {
+          setWarmupNicknames(collectAllWarmupAccountNicknames(res.state));
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : '读取小号过滤名单失败', true);
       }
-    });
-  }, []);
+    })();
+  }, [onNotify]);
 
   const handleSaveWarmupNicknames = async (listToSave?: string[]) => {
     const cleaned = sanitizeWarmupAccountNicknames(listToSave ?? warmupNicknames);
@@ -249,6 +313,8 @@ export function LiveWarRoomView({
       } else {
         onNotify(res.error || '保存小号过滤名单失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存小号过滤名单失败', true);
     } finally {
       setSavingWarmup(false);
     }
@@ -269,10 +335,25 @@ export function LiveWarRoomView({
 
   useEffect(() => {
     if (!autoRefresh) return undefined;
-    const timer = window.setInterval(() => {
-      void loadData(true);
-    }, 15_000);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | undefined;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled) return;
+        if (typeof document === 'undefined' || !document.hidden) {
+          await loadData(true);
+        }
+        scheduleNext();
+      }, 15_000);
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
   }, [autoRefresh, loadData]);
 
   const handleImportProducts = async (
@@ -303,6 +384,8 @@ export function LiveWarRoomView({
       } else {
         onNotify(res.error || '导入商品库失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '导入商品库失败', true);
     } finally {
       setImporting(false);
     }
@@ -392,6 +475,7 @@ export function LiveWarRoomView({
             value={date}
             onChange={(e) => {
               setDate(e.target.value);
+              setRoomId('');
               setSelectedBucketStart(null);
             }}
           >
@@ -407,6 +491,7 @@ export function LiveWarRoomView({
             className="btn"
             onClick={() => {
               setDate(formatDateKey());
+              setRoomId('');
               setSelectedBucketStart(null);
             }}
           >
@@ -859,6 +944,7 @@ export function LiveWarRoomView({
         onSelectBucket={setSelectedBucketStart}
         onLocateLink={jumpToLink}
         onMarkWarmupAccount={handleQuickMarkWarmupAccount}
+        onNotify={onNotify}
         reloadNonce={drillReloadNonce}
       />
 

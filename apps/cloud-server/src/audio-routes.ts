@@ -33,7 +33,15 @@ import { validateWavBuffer } from './tencent-asr.js';
 
 const MAX_AUDIO_CHUNK_JSON_BYTES = 6 * 1024 * 1024;
 const MAX_AUDIO_CHUNK_WAV_BYTES = 5 * 1024 * 1024;
+const MAX_AUDIO_ANALYSIS_JOBS = 100;
 const BASE64_STRICT_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export interface InFlightAudioChunkOutcome {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+const fallbackInFlightAudioChunks = new Map<string, Promise<InFlightAudioChunkOutcome>>();
 
 const VALID_RECORDING_MODES = new Set<AudioRecordingMode>([
   'own_review',
@@ -57,6 +65,7 @@ export interface AudioRoutesContext {
   asrPool: AsrPoolManager;
   audioSessionsStore: AudioSessionsStore;
   audioAnalysisJobs: Map<string, AudioScriptAnalysisJob>;
+  inFlightAudioChunks?: Map<string, Promise<InFlightAudioChunkOutcome>>;
   audioChatExecutor?: typeof executeCloudChatCompletion;
   authenticateRequest: (
     req: IncomingMessage,
@@ -336,6 +345,51 @@ async function handleClientAudioRoutes(ctx: AudioRoutesContext): Promise<boolean
       return true;
     }
 
+    const chunkIndex = body.chunkIndex;
+    const existingChunk = session.chunks.find(
+      (c) => c.chunkIndex === chunkIndex && c.status !== 'failed',
+    );
+    if (existingChunk) {
+      sendJson(res, 200, {
+        ok: true,
+        chunk: existingChunk,
+        deduplicated: true,
+        quotaSummary: asrPool.getClientQuotaSummary(),
+      });
+      return true;
+    }
+
+    const inFlightMap = ctx.inFlightAudioChunks ?? fallbackInFlightAudioChunks;
+    const chunkKey = `${session.id}:${chunkIndex}`;
+    const existingInFlight = inFlightMap.get(chunkKey);
+    if (existingInFlight) {
+      const shared = await existingInFlight;
+      sendJson(
+        res,
+        shared.status,
+        shared.status === 200 ? { ...shared.body, deduplicated: true } : shared.body,
+      );
+      return true;
+    }
+
+    const maxSessionDurationMin = asrPool.getRoutingConfig().maxSessionDurationMin;
+    const maxSessionDurationSec = maxSessionDurationMin * 60;
+    if (session.totalDurationSec >= maxSessionDurationSec) {
+      const finished = audioSessionsStore.finishSession(
+        session.id,
+        'stopped_max_duration',
+        `已达到单场最长录屏上限（${maxSessionDurationMin} 分钟），服务端自动结束录制`,
+      );
+      sendJson(res, 409, {
+        ok: false,
+        code: 'MAX_SESSION_DURATION_REACHED',
+        error: `已达到单场最长录屏上限（${maxSessionDurationMin} 分钟），录音已自动结束`,
+        session: finished,
+        quotaSummary: asrPool.getClientQuotaSummary(),
+      });
+      return true;
+    }
+
     const wavBuffer = decodeStrictWavBase64(body.wavBase64);
     if (!wavBuffer) {
       sendJson(res, 400, { ok: false, error: 'wavBase64 格式无效或为空' });
@@ -348,99 +402,118 @@ async function handleClientAudioRoutes(ctx: AudioRoutesContext): Promise<boolean
       return true;
     }
 
+    const workPromise: Promise<InFlightAudioChunkOutcome> = (async () => {
+      try {
+        const asrResult = await asrPool.transcribeWithFailover(wavBuffer, {
+          sessionId: session.id,
+          userId: actor.user.id,
+          displayName: actor.user.displayName,
+          mode: session.mode,
+          chunkIndex,
+        });
+
+        const latestSession = audioSessionsStore.getSession(session.id);
+        if (!latestSession) {
+          return { status: 404, body: { ok: false, error: '录音会话不存在或已被删除' } };
+        }
+        const finishedAtTs = latestSession.endedAt ?? latestSession.updatedAt;
+        const withinCompletionGraceWindow =
+          latestSession.status === 'completed' &&
+          typeof finishedAtTs === 'number' &&
+          Date.now() - finishedAtTs <= 30_000;
+        if (latestSession.status !== 'recording' && !withinCompletionGraceWindow) {
+          return { status: 409, body: { ok: false, error: '录音会话已结束，无法追加切片' } };
+        }
+
+        const startOffsetSec =
+          typeof body.startOffsetSec === 'number' &&
+          Number.isFinite(body.startOffsetSec) &&
+          body.startOffsetSec >= 0
+            ? body.startOffsetSec
+            : 0;
+        const durationSec =
+          typeof body.durationSec === 'number' &&
+          Number.isFinite(body.durationSec) &&
+          body.durationSec > 0
+            ? body.durationSec
+            : asrResult.audioDurationSec || wavCheck.durationSec;
+        const endOffsetSec =
+          typeof body.endOffsetSec === 'number' &&
+          Number.isFinite(body.endOffsetSec) &&
+          body.endOffsetSec >= startOffsetSec
+            ? body.endOffsetSec
+            : Number((startOffsetSec + durationSec).toFixed(3));
+        const explainingProduct = sanitizeExplainingProduct(body.explainingProduct);
+
+        const chunk: AudioChunkRecord = {
+          chunkIndex,
+          startOffsetSec,
+          endOffsetSec,
+          durationSec,
+          transcriptText: asrResult.text,
+          ...(explainingProduct ? { explainingProduct } : {}),
+          asrAccountId: asrResult.accountId,
+          asrAccountName: asrResult.accountName,
+          asrEngine: asrResult.engine,
+          failoverCount: asrResult.failoverCount,
+          ...(asrResult.failoverReason ? { failoverReason: asrResult.failoverReason } : {}),
+          latencyMs: asrResult.latencyMs,
+          status: 'transcribed',
+          createdAt: Date.now(),
+        };
+
+        const updatedSession = audioSessionsStore.appendChunk(session.id, chunk);
+        if (!updatedSession) {
+          return { status: 404, body: { ok: false, error: '录音会话不存在或已被删除' } };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            chunk,
+            quotaSummary: asrPool.getClientQuotaSummary(),
+          },
+        };
+      } catch (err) {
+        if (err instanceof AsrPoolExhaustedError) {
+          return {
+            status: 429,
+            body: {
+              ok: false,
+              code: err.code,
+              error: err.message,
+              quotaSummary: asrPool.getClientQuotaSummary(),
+            },
+          };
+        }
+        if (err instanceof AsrTransientError) {
+          return {
+            status: 503,
+            body: {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            },
+          };
+        }
+        return {
+          status: 500,
+          body: {
+            ok: false,
+            error: err instanceof Error ? err.message : '音频识别失败',
+          },
+        };
+      }
+    })();
+
+    inFlightMap.set(chunkKey, workPromise);
     try {
-      const asrResult = await asrPool.transcribeWithFailover(wavBuffer, {
-        sessionId: session.id,
-        userId: actor.user.id,
-        displayName: actor.user.displayName,
-        mode: session.mode,
-        chunkIndex: body.chunkIndex,
-      });
-
-      const latestSession = audioSessionsStore.getSession(session.id);
-      if (!latestSession) {
-        sendJson(res, 404, { ok: false, error: '录音会话不存在或已被删除' });
-        return true;
+      const outcome = await workPromise;
+      sendJson(res, outcome.status, outcome.body);
+    } finally {
+      if (inFlightMap.get(chunkKey) === workPromise) {
+        inFlightMap.delete(chunkKey);
       }
-      const finishedAtTs = latestSession.endedAt ?? latestSession.updatedAt;
-      const withinCompletionGraceWindow =
-        latestSession.status === 'completed' &&
-        typeof finishedAtTs === 'number' &&
-        Date.now() - finishedAtTs <= 30_000;
-      if (latestSession.status !== 'recording' && !withinCompletionGraceWindow) {
-        sendJson(res, 409, { ok: false, error: '录音会话已结束，无法追加切片' });
-        return true;
-      }
-
-      const startOffsetSec =
-        typeof body.startOffsetSec === 'number' &&
-        Number.isFinite(body.startOffsetSec) &&
-        body.startOffsetSec >= 0
-          ? body.startOffsetSec
-          : 0;
-      const durationSec =
-        typeof body.durationSec === 'number' &&
-        Number.isFinite(body.durationSec) &&
-        body.durationSec > 0
-          ? body.durationSec
-          : asrResult.audioDurationSec || wavCheck.durationSec;
-      const endOffsetSec =
-        typeof body.endOffsetSec === 'number' &&
-        Number.isFinite(body.endOffsetSec) &&
-        body.endOffsetSec >= startOffsetSec
-          ? body.endOffsetSec
-          : Number((startOffsetSec + durationSec).toFixed(3));
-      const explainingProduct = sanitizeExplainingProduct(body.explainingProduct);
-
-      const chunk: AudioChunkRecord = {
-        chunkIndex: body.chunkIndex,
-        startOffsetSec,
-        endOffsetSec,
-        durationSec,
-        transcriptText: asrResult.text,
-        ...(explainingProduct ? { explainingProduct } : {}),
-        asrAccountId: asrResult.accountId,
-        asrAccountName: asrResult.accountName,
-        asrEngine: asrResult.engine,
-        failoverCount: asrResult.failoverCount,
-        ...(asrResult.failoverReason ? { failoverReason: asrResult.failoverReason } : {}),
-        latencyMs: asrResult.latencyMs,
-        status: 'transcribed',
-        createdAt: Date.now(),
-      };
-
-      const updatedSession = audioSessionsStore.appendChunk(session.id, chunk);
-      if (!updatedSession) {
-        sendJson(res, 404, { ok: false, error: '录音会话不存在或已被删除' });
-        return true;
-      }
-      sendJson(res, 200, {
-        ok: true,
-        chunk,
-        quotaSummary: asrPool.getClientQuotaSummary(),
-      });
-    } catch (err) {
-      if (err instanceof AsrPoolExhaustedError) {
-        sendJson(res, 429, {
-          ok: false,
-          code: err.code,
-          error: err.message,
-          quotaSummary: asrPool.getClientQuotaSummary(),
-        });
-        return true;
-      }
-      if (err instanceof AsrTransientError) {
-        sendJson(res, 503, {
-          ok: false,
-          code: err.code,
-          error: err.message,
-        });
-        return true;
-      }
-      sendJson(res, 500, {
-        ok: false,
-        error: err instanceof Error ? err.message : '音频识别失败',
-      });
     }
     return true;
   }
@@ -723,10 +796,27 @@ async function handleAdminAudioRoutes(ctx: AudioRoutesContext): Promise<boolean>
     }
     const targetStoreId = requestedStoreId || session.storeId || teamState.activeStoreId;
 
+    const existingRunning = [...audioAnalysisJobs.values()].find(
+      (existing) => existing.status === 'running' && existing.sessionId === session.id,
+    );
+    if (existingRunning) {
+      sendJson(res, 202, { ok: true, job: { ...existingRunning }, deduplicated: true });
+      return true;
+    }
+
     const now = Date.now();
     for (const [id, existing] of audioAnalysisJobs.entries()) {
-      if (now - existing.createdAt > 60 * 60_000) {
+      if (existing.status !== 'running' && now - existing.createdAt > 60 * 60_000) {
         audioAnalysisJobs.delete(id);
+      }
+    }
+    if (audioAnalysisJobs.size >= MAX_AUDIO_ANALYSIS_JOBS) {
+      const finishedOldest = [...audioAnalysisJobs.entries()]
+        .filter(([, existing]) => existing.status !== 'running')
+        .sort((a, b) => a[1].createdAt - b[1].createdAt);
+      while (audioAnalysisJobs.size >= MAX_AUDIO_ANALYSIS_JOBS && finishedOldest.length > 0) {
+        const [oldestId] = finishedOldest.shift()!;
+        audioAnalysisJobs.delete(oldestId);
       }
     }
 

@@ -27,6 +27,7 @@ async function benchmarkChannel(options: {
   label: string;
   config: LlmConfig;
   runCount: number;
+  signal?: AbortSignal;
 }): Promise<LlmChannelBenchmarkResult> {
   const config: LlmConfig = {
     ...options.config,
@@ -36,11 +37,13 @@ async function benchmarkChannel(options: {
   const runs = [];
 
   for (let index = 0; index < options.runCount; index += 1) {
+    if (options.signal?.aborted) break;
     const result = await executeCloudChatCompletion({
       kind: 'draft',
       config,
       messages: BENCHMARK_MESSAGES,
       timeoutMs: 65_000,
+      signal: options.signal,
     });
     runs.push({
       ok: result.ok,
@@ -53,7 +56,8 @@ async function benchmarkChannel(options: {
       finishReason: result.finishReason,
       error: result.error,
     });
-    if (index < options.runCount - 1) await sleep(200);
+    if (options.signal?.aborted) break;
+    if (index < options.runCount - 1) await sleep(200, options.signal);
   }
 
   const successful = runs.filter((run) => run.ok);
@@ -80,21 +84,26 @@ export async function benchmarkLlmChannels(
   state: AssistantStateBundle,
   mode: LlmBenchmarkMode,
   requestedRuns: number,
+  options?: { signal?: AbortSignal },
 ): Promise<LlmBenchmarkResponse> {
+  const signal = options?.signal;
   const runCount = Math.max(1, Math.min(5, Math.round(Number(requestedRuns) || 3)));
   const primaryConfig = state.llmConfig;
   const primaryProfile =
+    (state.activeLlmProfileId
+      ? state.llmProfiles.find((profile) => profile.id === state.activeLlmProfileId)
+      : undefined) ||
     state.llmProfiles.find(
       (profile) =>
-        profile.id === state.activeLlmProfileId ||
-        (profile.preset === primaryConfig.preset &&
-          profile.baseUrl.trim() === primaryConfig.baseUrl.trim() &&
-          profile.model.trim() === primaryConfig.model.trim()),
-    ) || state.llmProfiles[0];
+        profile.preset === primaryConfig.preset &&
+        profile.baseUrl.trim() === primaryConfig.baseUrl.trim() &&
+        profile.model.trim() === primaryConfig.model.trim(),
+    ) ||
+    state.llmProfiles[0];
   const fallback = resolveFallbackLlmConfig(primaryConfig, state.llmProfiles);
   const channels: LlmChannelBenchmarkResult[] = [];
 
-  if (mode === 'primary' || mode === 'both') {
+  if ((mode === 'primary' || mode === 'both') && !signal?.aborted) {
     if (!primaryConfig.apiKey.trim()) {
       throw new Error('默认模型通道尚未配置 API Key');
     }
@@ -105,11 +114,12 @@ export async function benchmarkLlmChannels(
         label: `默认通道 · ${primaryProfile?.label || primaryConfig.model}`,
         config: primaryConfig,
         runCount,
+        signal,
       }),
     );
   }
 
-  if (mode === 'fallback' || mode === 'both') {
+  if ((mode === 'fallback' || mode === 'both') && !signal?.aborted) {
     if (!fallback) {
       throw new Error('未选择有效的兜底模型通道，或兜底通道与默认通道完全相同');
     }
@@ -123,6 +133,7 @@ export async function benchmarkLlmChannels(
         label: `兜底通道 · ${fallback.profile.label}`,
         config: fallback.config,
         runCount,
+        signal,
       }),
     );
   }

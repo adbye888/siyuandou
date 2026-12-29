@@ -277,7 +277,11 @@ export function AudioScriptStudioView({
   const [editingChunkIndex, setEditingChunkIndex] = useState<number | null>(null);
   const [editingChunkText, setEditingChunkText] = useState('');
   const [savingChunk, setSavingChunk] = useState(false);
+  const sessionsSeqRef = useRef(0);
   const detailRequestSeqRef = useRef(0);
+  const selectedSessionIdRef = useRef(selectedSessionId);
+  selectedSessionIdRef.current = selectedSessionId;
+  const loadSessionDetailRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
   const defaultFallbackStoreIdRef = useRef(stores[0]?.id || '');
 
   // AI Analysis Launcher State
@@ -329,6 +333,7 @@ export function AudioScriptStudioView({
 
   const loadSessions = useCallback(async () => {
     if (!canScripts) return;
+    const seq = ++sessionsSeqRef.current;
     setLoadingSessions(true);
     try {
       const res = await cloudAdminApi.getAudioSessions({
@@ -337,22 +342,29 @@ export function AudioScriptStudioView({
         userId: filterUserId || undefined,
         date: filterDate || undefined,
       });
+      if (seq !== sessionsSeqRef.current) return;
       if (res.ok) {
         setSessions(res.sessions);
-        setSelectedSessionId((prev) => {
-          if (res.sessions.length === 0) return '';
-          return res.sessions.some((s) => s.id === prev) ? prev : res.sessions[0].id;
-        });
+        const currentSelectedId = selectedSessionIdRef.current;
         if (res.sessions.length === 0) {
+          setSelectedSessionId('');
           setActiveSession(null);
+        } else if (currentSelectedId && res.sessions.some((s) => s.id === currentSelectedId)) {
+          void loadSessionDetailRef.current(currentSelectedId);
+        } else {
+          setSelectedSessionId(res.sessions[0].id);
         }
       } else {
         onNotify(res.error || '加载录音记录失败', true);
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '加载录音记录失败', true);
+      if (seq === sessionsSeqRef.current) {
+        onNotify(err instanceof Error ? err.message : '加载录音记录失败', true);
+      }
     } finally {
-      setLoadingSessions(false);
+      if (seq === sessionsSeqRef.current) {
+        setLoadingSessions(false);
+      }
     }
   }, [canScripts, filterMode, filterStoreId, filterUserId, filterDate, onNotify]);
 
@@ -403,6 +415,7 @@ export function AudioScriptStudioView({
     },
     [canScripts, onNotify],
   );
+  loadSessionDetailRef.current = loadSessionDetail;
 
   const loadAnalyses = useCallback(async () => {
     if (!canScripts) return;
@@ -755,7 +768,7 @@ export function AudioScriptStudioView({
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleDownloadSessionTranscript = (
@@ -791,16 +804,15 @@ export function AudioScriptStudioView({
 
   const handleDownloadMarkdown = (analysis: AudioScriptAnalysisResult) => {
     const md = buildMarkdownReport(analysis);
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
     const dateTag = new Date(analysis.createdAt).toISOString().slice(0, 10);
-    a.href = url;
-    a.download = `主播口播脚本-${analysis.targetStoreName}-${dateTag}.md`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    const safeStoreName = (analysis.targetStoreName || '店铺')
+      .replace(/[\\/:*?"<>|\s]+/g, '_')
+      .slice(0, 40);
+    downloadTextFile(
+      `主播口播脚本-${safeStoreName}-${dateTag}.md`,
+      md,
+      'text/markdown;charset=utf-8',
+    );
     onNotify('已导出 Markdown 提词稿');
   };
 

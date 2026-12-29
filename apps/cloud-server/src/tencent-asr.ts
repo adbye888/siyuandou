@@ -39,6 +39,9 @@ export type TencentAsrResult =
     };
 
 const DEFAULT_MAX_WAV_BYTES = 5 * 1024 * 1024;
+const DEFAULT_MAX_WAV_DURATION_SEC = 300;
+const FLASH_MAX_WAV_DURATION_SEC = 65;
+const MAX_CONSECUTIVE_POLL_ERRORS = 3;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const FLASH_ASR_HOST = 'asr.cloud.tencent.com';
 const TC3_ASR_HOST = 'asr.tencentcloudapi.com';
@@ -254,6 +257,7 @@ export function generateSilentWav16k(durationSec = 1): Buffer {
 export function validateWavBuffer(
   buf: Buffer,
   maxBytes = DEFAULT_MAX_WAV_BYTES,
+  options?: { maxDurationSec?: number; engine?: AsrEngineKind },
 ): { ok: true; durationSec: number } | { ok: false; error: string } {
   if (!Buffer.isBuffer(buf)) {
     return { ok: false, error: '音频数据必须是 Buffer' };
@@ -293,8 +297,24 @@ export function validateWavBuffer(
       const sampleRate = buf.readUInt32LE(payloadStart + 4);
       byteRate = buf.readUInt32LE(payloadStart + 8);
       const bitsPerSample = buf.readUInt16LE(payloadStart + 14);
-      if (audioFormat <= 0 || numChannels <= 0 || sampleRate <= 0 || byteRate <= 0 || bitsPerSample <= 0) {
+      if (audioFormat !== 1) {
+        return { ok: false, error: `仅支持 PCM (audioFormat=1) WAV 音频，当前格式为 ${audioFormat}` };
+      }
+      if (
+        numChannels <= 0 ||
+        sampleRate <= 0 ||
+        byteRate <= 0 ||
+        bitsPerSample <= 0 ||
+        bitsPerSample % 8 !== 0
+      ) {
         return { ok: false, error: 'WAV fmt 参数无效' };
+      }
+      const expectedByteRate = sampleRate * numChannels * (bitsPerSample / 8);
+      if (byteRate !== expectedByteRate) {
+        return {
+          ok: false,
+          error: `WAV byteRate (${byteRate}) 与 PCM 参数期望值 (${expectedByteRate}) 不一致`,
+        };
       }
       foundFmt = true;
     } else if (chunkId === 'data') {
@@ -313,6 +333,19 @@ export function validateWavBuffer(
   }
 
   const durationSec = Number((dataSize / byteRate).toFixed(3));
+  const rawCap =
+    options?.maxDurationSec ??
+    (options?.engine === 'flash' ? FLASH_MAX_WAV_DURATION_SEC : DEFAULT_MAX_WAV_DURATION_SEC);
+  const maxDurationSec =
+    typeof rawCap === 'number' && Number.isFinite(rawCap) && rawCap > 0
+      ? Math.min(DEFAULT_MAX_WAV_DURATION_SEC, rawCap)
+      : DEFAULT_MAX_WAV_DURATION_SEC;
+  if (durationSec > maxDurationSec) {
+    return {
+      ok: false,
+      error: `WAV 音频时长 (${durationSec}s) 超过单切片上限 (${maxDurationSec}s)`,
+    };
+  }
   return { ok: true, durationSec };
 }
 
@@ -497,7 +530,7 @@ export async function callTencentFlashAsr(
   options?: { timeoutMs?: number },
 ): Promise<TencentAsrResult> {
   const startedAt = Date.now();
-  const wavCheck = validateWavBuffer(wavBuffer);
+  const wavCheck = validateWavBuffer(wavBuffer, DEFAULT_MAX_WAV_BYTES, { engine: 'flash' });
   if (!wavCheck.ok) {
     return failureResult('flash', 'invalid_audio', 'INVALID_WAV', wavCheck.error, startedAt);
   }
@@ -671,11 +704,16 @@ export async function callTencentRecFileAsr(
   }
 
   const statusPayloadJson = JSON.stringify({ TaskId: taskId });
+  let consecutivePollErrors = 0;
 
   while (Date.now() < deadline) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    await sleep(Math.min(pollIntervalMs, remaining));
+    const waitMs =
+      consecutivePollErrors > 0
+        ? Math.min(pollIntervalMs * (1 << consecutivePollErrors), 5_000)
+        : pollIntervalMs;
+    await sleep(Math.min(waitMs, remaining));
 
     const remainingAfterSleep = deadline - Date.now();
     if (remainingAfterSleep <= 0) break;
@@ -695,25 +733,42 @@ export async function callTencentRecFileAsr(
       if (!parsedStatus?.Response) {
         const code = `HTTP_${statusRes.status}`;
         const msg = rawStatus.slice(0, 200) || `DescribeTaskStatus 返回非 JSON 响应 (${statusRes.status})`;
-        return failureResult('rec_file', classifyTencentAsrError(code, msg), code, msg, startedAt);
+        const errorClass = classifyTencentAsrError(code, msg);
+        if (errorClass === 'transient' || errorClass === 'rate_limited') {
+          consecutivePollErrors += 1;
+          if (consecutivePollErrors < MAX_CONSECUTIVE_POLL_ERRORS && Date.now() < deadline) {
+            continue;
+          }
+        }
+        return failureResult('rec_file', errorClass, code, msg, startedAt);
       }
 
       if (parsedStatus.Response.Error) {
         const code = parsedStatus.Response.Error.Code || 'TC3_ERROR';
         const msg = parsedStatus.Response.Error.Message || code;
-        return failureResult(
-          'rec_file',
-          classifyWithHttpFallback(code, msg, statusRes.status),
-          code,
-          msg,
-          startedAt,
-        );
+        const errorClass = classifyWithHttpFallback(code, msg, statusRes.status);
+        if (errorClass === 'transient' || errorClass === 'rate_limited') {
+          consecutivePollErrors += 1;
+          if (consecutivePollErrors < MAX_CONSECUTIVE_POLL_ERRORS && Date.now() < deadline) {
+            continue;
+          }
+        }
+        return failureResult('rec_file', errorClass, code, msg, startedAt);
       }
 
       if (!statusRes.ok) {
         const code = `HTTP_${statusRes.status}`;
-        return failureResult('rec_file', classifyTencentAsrError(code, rawStatus), code, rawStatus || code, startedAt);
+        const errorClass = classifyTencentAsrError(code, rawStatus);
+        if (errorClass === 'transient' || errorClass === 'rate_limited') {
+          consecutivePollErrors += 1;
+          if (consecutivePollErrors < MAX_CONSECUTIVE_POLL_ERRORS && Date.now() < deadline) {
+            continue;
+          }
+        }
+        return failureResult('rec_file', errorClass, code, rawStatus || code, startedAt);
       }
+
+      consecutivePollErrors = 0;
 
       const data = parsedStatus.Response.Data;
       if (!data) continue;
@@ -749,6 +804,10 @@ export async function callTencentRecFileAsr(
         if (Date.now() >= deadline) {
           break;
         }
+        consecutivePollErrors += 1;
+        if (consecutivePollErrors < MAX_CONSECUTIVE_POLL_ERRORS && Date.now() < deadline) {
+          continue;
+        }
         return failureResult(
           'rec_file',
           'transient',
@@ -758,6 +817,10 @@ export async function callTencentRecFileAsr(
         );
       }
       const msg = err instanceof Error ? err.message : String(err);
+      consecutivePollErrors += 1;
+      if (consecutivePollErrors < MAX_CONSECUTIVE_POLL_ERRORS && Date.now() < deadline) {
+        continue;
+      }
       return failureResult('rec_file', 'transient', 'NETWORK_ERROR', msg, startedAt);
     } finally {
       pollAbort.cleanup();

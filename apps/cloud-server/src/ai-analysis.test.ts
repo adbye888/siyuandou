@@ -260,6 +260,77 @@ describe('parseAnalysisJson', () => {
     expect(result.suggestedWarmups[0].text).toBe('主播镜头前这款是几号呀？卧室墙宽1米2拍3号还是4号合适？');
     expect(result.summary).toContain('已自动剔除 5 条主播/场控口吻的暖场建议');
   });
+
+  it('safely ignores null and non-object items in LLM output arrays without throwing TypeError', async () => {
+    const state = createDefaultStateBundle();
+    state.llmConfig.baseUrl = 'https://mock.example.com/v1';
+    state.llmConfig.model = 'mock-model';
+    state.llmConfig.apiKey = 'sk-test-123456';
+
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: '包含空数组元素的容错测试',
+                  buyerPainPoints: [
+                    null,
+                    'bad-string',
+                    { topic: '尺寸', insight: '关心玄关占地宽度', evidence: ['多宽'] },
+                  ],
+                  suggestedFaqs: [
+                    null,
+                    123,
+                    {
+                      category: '尺寸',
+                      question: '衣帽架多宽',
+                      keywords: ['宽度'],
+                      answer: '亲，这款底部宽度40厘米，玄关小空间也能放下',
+                      reason: '高频提问',
+                    },
+                  ],
+                  suggestedWarmups: [
+                    null,
+                    [],
+                    { category: '尺寸', text: '玄关放得下吗', reason: '真实买家口吻' },
+                  ],
+                  improvedReplies: [
+                    null,
+                    false,
+                    {
+                      question: '包邮吗',
+                      improvedAnswer: '亲，全国大部地区包邮，偏远地区以小黄车为准',
+                      reason: '更准确',
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const result = await analyzeScriptsWithLlm({
+      records: [],
+      state,
+      scope: 'both',
+      createdBy: 'admin',
+    });
+
+    expect(result.buyerPainPoints).toHaveLength(1);
+    expect(result.buyerPainPoints[0].topic).toBe('尺寸');
+    expect(result.suggestedFaqs).toHaveLength(1);
+    expect(result.suggestedFaqs[0].question).toBe('衣帽架多宽');
+    expect(result.suggestedWarmups).toHaveLength(1);
+    expect(result.suggestedWarmups[0].text).toBe('玄关放得下吗');
+    expect(result.improvedReplies).toHaveLength(1);
+    expect(result.improvedReplies[0].question).toBe('包邮吗');
+  });
 });
 
 describe('analyzeScriptsWithLlm failover and retry capping', () => {

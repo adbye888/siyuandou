@@ -17,6 +17,7 @@ export interface AcquiredSidePanelStream {
   stream: MediaStream;
   sourceKind: SidePanelStreamSourceKind;
   mutedMonitor: boolean;
+  localPlaybackSuppressed: boolean;
 }
 
 export interface AcquireStreamResult {
@@ -120,6 +121,7 @@ function pickLegacyDesktopStreamViaSidePanel(
                 stream,
                 sourceKind: 'desktop_legacy',
                 mutedMonitor,
+                localPlaybackSuppressed: true,
               },
             });
           })
@@ -157,9 +159,9 @@ export async function acquireSidePanelAudioStream(
 
   let stream: MediaStream;
   try {
-    const preferredAudioConstraint = mutedMonitor
-      ? ({ suppressLocalAudioPlayback: true } as MediaTrackConstraints)
-      : true;
+    const preferredAudioConstraint = {
+      suppressLocalAudioPlayback: true,
+    } as MediaTrackConstraints;
     try {
       stream = await navigator.mediaDevices.getDisplayMedia({
         video: true,
@@ -167,7 +169,7 @@ export async function acquireSidePanelAudioStream(
       });
     } catch (firstErr) {
       const firstErrName = firstErr instanceof Error ? firstErr.name : '';
-      if (mutedMonitor && (firstErrName === 'TypeError' || firstErrName === 'OverconstrainedError')) {
+      if (firstErrName === 'TypeError' || firstErrName === 'OverconstrainedError') {
         stream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
           audio: true,
@@ -201,7 +203,8 @@ export async function acquireSidePanelAudioStream(
     }
   }
 
-  if (stream.getAudioTracks().length === 0) {
+  const audioTracks = stream.getAudioTracks();
+  if (audioTracks.length === 0) {
     stopMediaStreamTracks(stream);
     return {
       ok: false,
@@ -209,12 +212,19 @@ export async function acquireSidePanelAudioStream(
     };
   }
 
+  const audioSettings =
+    typeof audioTracks[0]?.getSettings === 'function'
+      ? (audioTracks[0].getSettings() as Record<string, unknown>)
+      : undefined;
+  const localPlaybackSuppressed = audioSettings?.suppressLocalAudioPlayback === true;
+
   return {
     ok: true,
     acquired: {
       stream,
       sourceKind: 'display_media',
       mutedMonitor,
+      localPlaybackSuppressed,
     },
   };
 }
@@ -237,10 +247,16 @@ export class SidePanelAudioCapture {
   private latestRms = 0;
   private latestSilenceWarning = false;
   private isStopping = false;
+  private startSeq = 0;
+  private canToggleMuteFlag = false;
   private callbacks: SidePanelCaptureCallbacks | null = null;
 
   isActive(): boolean {
     return this.accumulator !== null && this.activeStream !== null;
+  }
+
+  canToggleMute(): boolean {
+    return this.canToggleMuteFlag;
   }
 
   private serializeChunk(chunk: FlushedAudioChunk): OffscreenAudioChunkPayload {
@@ -259,8 +275,9 @@ export class SidePanelAudioCapture {
     acquired: AcquiredSidePanelStream,
     limits: SidePanelCaptureLimits,
     callbacks: SidePanelCaptureCallbacks,
-  ): Promise<{ ok: boolean; error?: string }> {
+  ): Promise<{ ok: boolean; error?: string; canToggleMute?: boolean }> {
     this.stop(false);
+    const seq = ++this.startSeq;
 
     const AudioContextCtor =
       window.AudioContext ||
@@ -275,6 +292,7 @@ export class SidePanelAudioCapture {
     this.nextChunkIndex = 0;
     this.latestRms = 0;
     this.latestSilenceWarning = false;
+    this.canToggleMuteFlag = false;
 
     const ctx = new AudioContextCtor();
     this.activeStream = acquired.stream;
@@ -283,6 +301,12 @@ export class SidePanelAudioCapture {
     try {
       if (ctx.state === 'suspended') {
         await ctx.resume();
+      }
+
+      if (seq !== this.startSeq) {
+        stopMediaStreamTracks(acquired.stream);
+        void ctx.close().catch(() => {});
+        return { ok: false, error: '录音启动已取消' };
       }
 
       const audioTracks = acquired.stream.getAudioTracks();
@@ -298,10 +322,13 @@ export class SidePanelAudioCapture {
 
       const source = ctx.createMediaStreamSource(acquired.stream);
 
-      // `getDisplayMedia` leaves tab audio playing natively unless suppressed,
-      // so only pipe audio back to speakers for legacy `desktopCapture` streams.
+      // Route local speaker monitoring through WebAudio whenever native tab playback is suppressed
+      // (either via `suppressLocalAudioPlayback: true` or legacy `desktopCapture`), so live mute
+      // toggling works cleanly in both directions without echo.
+      const canMonitorViaWebAudio =
+        acquired.localPlaybackSuppressed || acquired.sourceKind === 'desktop_legacy';
       let monitorGain: GainNode | null = null;
-      if (acquired.sourceKind === 'desktop_legacy') {
+      if (canMonitorViaWebAudio) {
         monitorGain = ctx.createGain();
         monitorGain.gain.value = acquired.mutedMonitor ? 0 : 1;
         source.connect(monitorGain);
@@ -313,7 +340,7 @@ export class SidePanelAudioCapture {
       captureSilentGain.gain.value = 0;
 
       processor.onaudioprocess = (ev: AudioProcessingEvent) => {
-        if (this.isStopping || !this.accumulator) return;
+        if (this.isStopping || !this.accumulator || seq !== this.startSeq) return;
         const channelData = ev.inputBuffer.getChannelData(0);
         const frameCopy = new Float32Array(channelData.length);
         frameCopy.set(channelData);
@@ -337,6 +364,7 @@ export class SidePanelAudioCapture {
 
       for (const track of audioTracks) {
         track.onended = () => {
+          if (seq !== this.startSeq) return;
           this.triggerAutoStop('track_ended');
         };
       }
@@ -346,9 +374,10 @@ export class SidePanelAudioCapture {
       this.processorNode = processor;
       this.captureSilentGainNode = captureSilentGain;
       this.accumulator = acc;
+      this.canToggleMuteFlag = canMonitorViaWebAudio;
 
       this.levelTimerId = window.setInterval(() => {
-        if (!this.accumulator || this.isStopping) return;
+        if (!this.accumulator || this.isStopping || seq !== this.startSeq) return;
         const stats = this.accumulator.getStats();
         this.callbacks?.onLevel({
           rmsLevel: this.latestRms,
@@ -357,9 +386,14 @@ export class SidePanelAudioCapture {
         });
       }, 400);
 
-      return { ok: true };
+      return { ok: true, canToggleMute: canMonitorViaWebAudio };
     } catch (err) {
-      this.stop(false);
+      if (seq === this.startSeq) {
+        this.stop(false);
+      } else {
+        stopMediaStreamTracks(acquired.stream);
+        void ctx.close().catch(() => {});
+      }
       return {
         ok: false,
         error: err instanceof Error ? err.message : '启动侧边栏音频处理失败',
@@ -380,6 +414,7 @@ export class SidePanelAudioCapture {
   }
 
   stop(flush: boolean): OffscreenAudioChunkPayload | null {
+    this.startSeq += 1;
     this.isStopping = true;
     let flushedChunk: OffscreenAudioChunkPayload | null = null;
     try {
@@ -399,6 +434,7 @@ export class SidePanelAudioCapture {
   private triggerAutoStop(reason: AudioAutoStopReason | 'track_ended'): void {
     if (this.isStopping || !this.accumulator) return;
     const cb = this.callbacks;
+    this.startSeq += 1;
     this.isStopping = true;
     let flushedChunk: OffscreenAudioChunkPayload | null = null;
     try {
@@ -463,6 +499,7 @@ export class SidePanelAudioCapture {
     this.accumulator = null;
     this.latestRms = 0;
     this.latestSilenceWarning = false;
+    this.canToggleMuteFlag = false;
     this.callbacks = null;
   }
 }

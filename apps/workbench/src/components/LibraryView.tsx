@@ -33,7 +33,7 @@ import { BundleTransferView } from './BundleTransferView';
 interface LibraryViewProps {
   state: AssistantStateBundle;
   initialSection?: LibSection;
-  onSaveState: (next: AssistantStateBundle) => Promise<void>;
+  onSaveState: (next: AssistantStateBundle) => Promise<AssistantStateBundle | null | void>;
   onApplySyncedState: (next: AssistantStateBundle) => void;
   onNotify: (msg: string, err?: boolean) => void;
 }
@@ -160,6 +160,17 @@ export function LibraryView({
     }
   }, [section]);
 
+  useEffect(() => {
+    setCopySourceStoreId('');
+    setWarmupGroupFilter('');
+    setEditingFaq(null);
+    setEditingProd(null);
+    setEditingDoc(null);
+    setEditingWarmup(null);
+    setEditingScript(null);
+    setEditingReminder(null);
+  }, [state.activeStoreId]);
+
   const warmupGroups = getWarmupGroups(state.warmups);
   const displayedWarmups = warmupGroupFilter
     ? state.warmups.filter((w) => (w.category || '默认分组').trim() === warmupGroupFilter)
@@ -170,10 +181,15 @@ export function LibraryView({
 
   const handleSwitchActiveStore = async (storeId: string) => {
     if (!storeId || storeId === state.activeStoreId) return;
-    const next = applyStoreToState(state, storeId);
-    await onSaveState(next);
-    const target = next.stores.find((store) => store.id === storeId);
-    onNotify(`已切换到「${target?.name || storeId}」，当前话术库已同步切换`);
+    try {
+      const next = applyStoreToState(state, storeId);
+      const saved = await onSaveState(next);
+      if (saved === null) return;
+      const target = (saved || next).stores.find((store) => store.id === storeId);
+      onNotify(`已切换到「${target?.name || storeId}」，当前话术库已同步切换`);
+    } catch (err) {
+      onNotify(err instanceof Error ? `切换店铺失败：${err.message}` : '切换店铺失败', true);
+    }
   };
 
   const handleCopyStoreLibrary = async () => {
@@ -193,7 +209,8 @@ export function LibraryView({
         sections: copySections,
         mode: copyMode,
       });
-      await onSaveState(result.nextState);
+      const saved = await onSaveState(result.nextState);
+      if (saved === null) return;
       const copiedTotal = Object.values(result.copied).reduce((sum, count) => sum + count, 0);
       const skippedTotal = Object.values(result.skipped).reduce((sum, count) => sum + count, 0);
       onNotify(
@@ -201,6 +218,8 @@ export function LibraryView({
           skippedTotal > 0 ? `，跳过 ${skippedTotal} 条重复内容` : ''
         }`,
       );
+    } catch (err) {
+      onNotify(err instanceof Error ? `复制店铺资料失败：${err.message}` : '复制店铺资料失败', true);
     } finally {
       setCopyBusy(false);
     }
@@ -211,14 +230,18 @@ export function LibraryView({
       onNotify('请先粘贴或上传 FAQ 内容', true);
       return;
     }
-    const format = importContent.trim().startsWith('[') ? 'json' : undefined;
-    const res = await api.importFaqs(importContent, importMode, format);
-    if (res.ok && res.faqs) {
-      await onSaveState({ ...state, faqs: res.faqs });
-      setImportContent('');
-      onNotify(`成功导入 ${res.importedCount} 条 FAQ`);
-    } else {
-      onNotify(res.error || '导入失败，请检查格式', true);
+    try {
+      const format = importContent.trim().startsWith('[') ? 'json' : undefined;
+      const res = await api.importFaqs(importContent, importMode, format);
+      if (res.ok && res.faqs) {
+        onApplySyncedState({ ...state, faqs: res.faqs });
+        setImportContent('');
+        onNotify(`成功导入 ${res.importedCount} 条 FAQ`);
+      } else {
+        onNotify(res.error || '导入失败，请检查格式', true);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? `导入失败：${err.message}` : '导入失败，请检查格式', true);
     }
   };
 
@@ -228,8 +251,10 @@ export function LibraryView({
       return;
     }
     const item = createWarmupFromQuestion(questionText, topics, category);
-    await onSaveState({ ...state, warmups: [item, ...state.warmups] });
-    onNotify(`已将「${item.text.slice(0, 18)}…」加入暖场话术库`);
+    const saved = await onSaveState({ ...state, warmups: [item, ...state.warmups] });
+    if (saved !== null) {
+      onNotify(`已将「${item.text.slice(0, 18)}…」加入暖场话术库`);
+    }
   };
 
   const renderProductFields = (

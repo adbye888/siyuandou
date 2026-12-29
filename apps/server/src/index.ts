@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { dirname, extname, resolve } from 'node:path';
+import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
@@ -46,7 +46,7 @@ import {
   type UserContextTurn,
   type WarmupTopicItem,
 } from '@douyin-assistant/shared';
-import { CloudBridgeManager } from './cloud-bridge.js';
+import { CloudBridgeManager, sanitizeUnauthorizedAutoSend } from './cloud-bridge.js';
 import { KpiLocalStorage } from './kpi-storage.js';
 import { NodeLlmClient } from './llm-client.js';
 import { LocalDataStorage } from './storage.js';
@@ -64,22 +64,49 @@ const MIME_MAP: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
-function setCors(req: IncomingMessage, res: ServerResponse): void {
-  const origin = req.headers.origin;
-  if (
-    origin &&
-    (origin.startsWith('chrome-extension://') ||
-      /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin))
-  ) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-  } else {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+class PayloadTooLargeError extends Error {
+  constructor(message = 'Payload too large') {
+    super(message);
+    this.name = 'PayloadTooLargeError';
   }
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+}
+
+function isAllowedOrigin(origin: string): boolean {
+  return (
+    origin.startsWith('chrome-extension://') ||
+    /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin)
+  );
+}
+
+function sanitizeDateParam(raw: string | null): string {
+  return raw && /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : formatDateKey();
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return existsSync(filePath) && statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function setCors(req: IncomingMessage, res: ServerResponse): { originAllowed: boolean } {
+  const origin = req.headers.origin;
+  if (!origin) {
+    return { originAllowed: true };
+  }
+  res.setHeader('Vary', 'Origin');
+  if (isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    return { originAllowed: true };
+  }
+  return { originAllowed: false };
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.headersSent) return;
   const payload = JSON.stringify(body);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(payload);
@@ -92,7 +119,7 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > 5 * 1024 * 1024) {
-      throw new Error('Payload too large');
+      throw new PayloadTooLargeError('请求体超过 5MB 大小限制');
     }
     chunks.push(buf);
   }
@@ -137,12 +164,19 @@ export function createAppServer(options: ServerOptions = {}) {
   const extensionSockets = new Set<WebSocket>();
   const workbenchSockets = new Set<WebSocket>();
 
+  const safeWsSend = (sock: WebSocket, raw: string) => {
+    if (sock.readyState !== sock.OPEN) return;
+    try {
+      sock.send(raw);
+    } catch {
+      // ignore send errors on closing sockets
+    }
+  };
+
   const broadcastTo = (targets: Set<WebSocket>, msg: BridgeWsMessage) => {
     const raw = JSON.stringify(msg);
     for (const sock of targets) {
-      if (sock.readyState === sock.OPEN) {
-        sock.send(raw);
-      }
+      safeWsSend(sock, raw);
     }
   };
 
@@ -207,15 +241,30 @@ export function createAppServer(options: ServerOptions = {}) {
   };
 
   const server = createServer(async (req, res) => {
-    setCors(req, res);
+    const { originAllowed } = setCors(req, res);
     if (req.method === 'OPTIONS') {
+      if (!originAllowed) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden origin' });
+        return;
+      }
       res.writeHead(204);
       res.end();
       return;
     }
 
-    const reqUrl = new URL(req.url || '/', `http://${host}:${port}`);
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url || '/', `http://${host}:${port}`);
+    } catch {
+      sendJson(res, 400, { ok: false, error: '无效的请求 URL' });
+      return;
+    }
     const pathname = reqUrl.pathname;
+
+    if (pathname.startsWith('/api/') && !originAllowed) {
+      sendJson(res, 403, { ok: false, error: '不允许的请求来源 (Origin)' });
+      return;
+    }
 
     try {
       // --- API Routes ---
@@ -282,7 +331,10 @@ export function createAppServer(options: ServerOptions = {}) {
 
       if (pathname === '/api/state' && req.method === 'PUT') {
         const body = await readJsonBody<AssistantStateBundle>(req);
-        const saved = storage.saveState(body);
+        const saved = storage.saveState(
+          body,
+          (merged) => sanitizeUnauthorizedAutoSend(merged, cloudBridge.getCurrentUser()).state,
+        );
         broadcastTo(extensionSockets, { type: 'STATE_UPDATED', payload: saved });
         broadcastTo(workbenchSockets, { type: 'STATE_UPDATED', payload: saved });
         sendJson(res, 200, saved);
@@ -296,6 +348,10 @@ export function createAppServer(options: ServerOptions = {}) {
 
       if (pathname === '/api/faqs' && req.method === 'PUT') {
         const faqs = await readJsonBody<FaqItem[]>(req);
+        if (!Array.isArray(faqs)) {
+          sendJson(res, 400, { ok: false, error: 'faqs 必须是数组' });
+          return;
+        }
         storage.saveFaqs(faqs);
         const nextState = storage.loadState();
         broadcastTo(extensionSockets, { type: 'STATE_UPDATED', payload: nextState });
@@ -353,6 +409,10 @@ export function createAppServer(options: ServerOptions = {}) {
 
       if (pathname === '/api/products' && req.method === 'PUT') {
         const products = await readJsonBody<ProductItem[]>(req);
+        if (!Array.isArray(products)) {
+          sendJson(res, 400, { ok: false, error: 'products 必须是数组' });
+          return;
+        }
         storage.saveProducts(products);
         const nextState = storage.loadState();
         broadcastTo(extensionSockets, { type: 'STATE_UPDATED', payload: nextState });
@@ -368,6 +428,10 @@ export function createAppServer(options: ServerOptions = {}) {
 
       if (pathname === '/api/knowledge' && req.method === 'PUT') {
         const docs = await readJsonBody<KnowledgeDocItem[]>(req);
+        if (!Array.isArray(docs)) {
+          sendJson(res, 400, { ok: false, error: 'knowledgeDocs 必须是数组' });
+          return;
+        }
         storage.saveKnowledgeDocs(docs);
         const nextState = storage.loadState();
         broadcastTo(extensionSockets, { type: 'STATE_UPDATED', payload: nextState });
@@ -383,6 +447,10 @@ export function createAppServer(options: ServerOptions = {}) {
 
       if (pathname === '/api/scripts' && req.method === 'PUT') {
         const scripts = await readJsonBody<QuickScriptItem[]>(req);
+        if (!Array.isArray(scripts)) {
+          sendJson(res, 400, { ok: false, error: 'scripts 必须是数组' });
+          return;
+        }
         storage.saveScripts(scripts);
         const nextState = storage.loadState();
         broadcastTo(extensionSockets, { type: 'STATE_UPDATED', payload: nextState });
@@ -398,6 +466,10 @@ export function createAppServer(options: ServerOptions = {}) {
 
       if (pathname === '/api/warmups' && req.method === 'PUT') {
         const warmups = await readJsonBody<WarmupTopicItem[]>(req);
+        if (!Array.isArray(warmups)) {
+          sendJson(res, 400, { ok: false, error: 'warmups 必须是数组' });
+          return;
+        }
         storage.saveWarmups(warmups);
         const nextState = storage.loadState();
         broadcastTo(extensionSockets, { type: 'STATE_UPDATED', payload: nextState });
@@ -413,6 +485,10 @@ export function createAppServer(options: ServerOptions = {}) {
 
       if (pathname === '/api/reminders' && req.method === 'PUT') {
         const reminders = await readJsonBody<ReminderRule[]>(req);
+        if (!Array.isArray(reminders)) {
+          sendJson(res, 400, { ok: false, error: 'reminders 必须是数组' });
+          return;
+        }
         storage.saveReminders(reminders);
         const nextState = storage.loadState();
         broadcastTo(extensionSockets, { type: 'STATE_UPDATED', payload: nextState });
@@ -434,7 +510,10 @@ export function createAppServer(options: ServerOptions = {}) {
 
       if (pathname === '/api/config' && req.method === 'PUT') {
         const body = await readJsonBody<Partial<AssistantStateBundle>>(req);
-        const saved = storage.saveState({ ...storage.loadState(), ...body });
+        const saved = storage.saveState(
+          { ...storage.loadState(), ...body },
+          (merged) => sanitizeUnauthorizedAutoSend(merged, cloudBridge.getCurrentUser()).state,
+        );
         broadcastTo(extensionSockets, { type: 'STATE_UPDATED', payload: saved });
         broadcastTo(workbenchSockets, { type: 'STATE_UPDATED', payload: saved });
         sendJson(res, 200, saved);
@@ -480,7 +559,7 @@ export function createAppServer(options: ServerOptions = {}) {
       }
 
       if (pathname === '/api/topics/export' && req.method === 'GET') {
-        const date = reqUrl.searchParams.get('date') || formatDateKey();
+        const date = sanitizeDateParam(reqUrl.searchParams.get('date'));
         const format = reqUrl.searchParams.get('format') || 'csv';
         const records = storage.getTopicsByDate(date);
         const summary = summarizeTopics(records, date);
@@ -569,7 +648,10 @@ export function createAppServer(options: ServerOptions = {}) {
           selectedSections: body.selectedSections,
           preserveLocalApiKeys: body.preserveLocalApiKeys !== false,
         });
-        const saved = storage.saveState(nextState);
+        const saved = storage.saveState(
+          nextState,
+          (merged) => sanitizeUnauthorizedAutoSend(merged, cloudBridge.getCurrentUser()).state,
+        );
         broadcastTo(extensionSockets, { type: 'STATE_UPDATED', payload: saved });
         broadcastTo(workbenchSockets, { type: 'STATE_UPDATED', payload: saved });
         sendJson(res, 200, { ok: true, summary, state: saved });
@@ -624,7 +706,7 @@ export function createAppServer(options: ServerOptions = {}) {
       }
 
       if (pathname === '/api/kpi/export' && req.method === 'GET') {
-        const date = reqUrl.searchParams.get('date') || formatDateKey();
+        const date = sanitizeDateParam(reqUrl.searchParams.get('date'));
         const kind = reqUrl.searchParams.get('kind') || 'kpi';
         const events = kpiStorage.queryEvents({ date });
         const summary = computeOperatorKpi(events, storage.loadState().kpiTargets);
@@ -702,7 +784,8 @@ export function createAppServer(options: ServerOptions = {}) {
         const body = await readJsonBody<{ llmConfig?: LlmConfig; llmProfiles?: LlmProfile[] }>(req);
         const st = storage.loadState();
         const cfg = body.llmConfig || st.llmConfig;
-        const result = await llmClient.testConnection(cfg, body.llmProfiles || st.llmProfiles);
+        const profiles = Array.isArray(body.llmProfiles) ? body.llmProfiles : st.llmProfiles;
+        const result = await llmClient.testConnection(cfg, profiles);
         if (result.logEntry) {
           broadcastTo(workbenchSockets, { type: 'LLM_LOG_NEW', payload: result.logEntry });
         }
@@ -719,6 +802,12 @@ export function createAppServer(options: ServerOptions = {}) {
           llmConfig?: LlmConfig;
           llmProfiles?: LlmProfile[];
           userContext?: UserContextTurn[];
+          recentAnchorAnnouncements?: string[];
+          explainingSummary?: string;
+          explainingProductIds?: string[];
+          explainingLinkIndices?: number[];
+          hotProductIds?: string[];
+          skipKpi?: boolean;
         }>(req);
         if (!body.comment?.text) {
           sendJson(res, 400, { ok: false, error: '缺少 comment.text' });
@@ -741,9 +830,18 @@ export function createAppServer(options: ServerOptions = {}) {
           llmCfg,
           derivedContext,
           body.knowledgeDocs || st.knowledgeDocs,
-          body.llmProfiles || st.llmProfiles,
+          Array.isArray(body.llmProfiles) ? body.llmProfiles : st.llmProfiles,
+          {
+            recentAnchorAnnouncements: body.recentAnchorAnnouncements,
+            explainingSummary: body.explainingSummary,
+            explainingProductIds: body.explainingProductIds,
+            explainingLinkIndices: body.explainingLinkIndices,
+            hotProductIds: body.hotProductIds,
+          },
         );
-        if (result.ok && result.replies.length > 0 && body.comment.id) {
+        const isSyntheticTest =
+          Boolean(body.skipKpi) || Boolean(body.comment.id?.startsWith('cache_test'));
+        if (!isSyntheticTest && result.ok && result.replies.length > 0 && body.comment.id) {
           const updated = storage.updateTopicRecordAcrossRecentDates(body.comment.id, {
             aiDrafts: result.replies,
           });
@@ -813,19 +911,19 @@ export function createAppServer(options: ServerOptions = {}) {
 
       // --- Static Workbench Frontend ---
       if (req.method === 'GET' && !pathname.startsWith('/api/') && pathname !== '/ws') {
+        const distRoot = resolve(workbenchDistDir);
         const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-        const resolved = resolve(workbenchDistDir, relPath);
-        if (!resolved.startsWith(resolve(workbenchDistDir))) {
+        const resolved = resolve(distRoot, relPath);
+        if (resolved !== distRoot && !resolved.startsWith(distRoot + sep)) {
           res.writeHead(403);
           res.end('Forbidden');
           return;
         }
 
-        const fileToServe = existsSync(resolved)
-          ? resolved
-          : resolve(workbenchDistDir, 'index.html');
+        const indexFallback = resolve(distRoot, 'index.html');
+        const fileToServe = isExistingFile(resolved) ? resolved : indexFallback;
 
-        if (!existsSync(fileToServe)) {
+        if (!isExistingFile(fileToServe)) {
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end(
             '<html><body><h3>工作台前端尚未构建</h3><p>请运行 <code>pnpm build:workbench</code> 后刷新页面。</p></body></html>',
@@ -843,14 +941,37 @@ export function createAppServer(options: ServerOptions = {}) {
 
       sendJson(res, 404, { error: 'Not Found' });
     } catch (err) {
+      if (res.headersSent) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (err instanceof PayloadTooLargeError) {
+        sendJson(res, 413, { ok: false, error: err.message });
+        return;
+      }
+      if (err instanceof SyntaxError) {
+        sendJson(res, 400, { ok: false, error: '无效的 JSON 请求体' });
+        return;
+      }
       sendJson(res, 500, {
         error: err instanceof Error ? err.message : 'Internal Server Error',
       });
     }
   });
 
+  server.on('error', (err) => {
+    console.error('[local-server] http server error:', err);
+  });
+
   // --- WebSocket Bridge ---
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    maxPayload: 2 * 1024 * 1024,
+  });
+  wss.on('error', (err) => {
+    console.error('[local-server] wss error:', err);
+  });
   const aliveMap = new WeakMap<WebSocket, boolean>();
 
   const wsHeartbeatTimer = setInterval(() => {
@@ -869,12 +990,29 @@ export function createAppServer(options: ServerOptions = {}) {
   }, 25_000);
 
   wss.on('connection', (socket, req) => {
+    socket.on('error', () => {
+      // handled on close
+    });
+
+    const wsOrigin = req.headers.origin;
+    if (wsOrigin && !isAllowedOrigin(wsOrigin)) {
+      socket.close(4003, 'Forbidden origin');
+      return;
+    }
+
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url || '/ws', `http://${host}:${port}`);
+    } catch {
+      socket.close(1008, 'Invalid URL');
+      return;
+    }
+
     aliveMap.set(socket, true);
     socket.on('pong', () => {
       aliveMap.set(socket, true);
     });
 
-    const reqUrl = new URL(req.url || '/ws', `http://${host}:${port}`);
     const role = reqUrl.searchParams.get('role') || 'workbench';
 
     if (role === 'extension') {
@@ -882,15 +1020,17 @@ export function createAppServer(options: ServerOptions = {}) {
       broadcastTo(workbenchSockets, { type: 'ROOM_STATUS', payload: latestRoomStatus });
     } else {
       workbenchSockets.add(socket);
-      socket.send(JSON.stringify({ type: 'ROOM_STATUS', payload: latestRoomStatus }));
-      socket.send(
+      safeWsSend(socket, JSON.stringify({ type: 'ROOM_STATUS', payload: latestRoomStatus }));
+      safeWsSend(
+        socket,
         JSON.stringify({
           type: 'CLOUD_STATUS',
           payload: cloudBridge.getStatus(),
         } satisfies BridgeWsMessage),
       );
       if (latestKeepaliveStatus) {
-        socket.send(
+        safeWsSend(
+          socket,
           JSON.stringify({
             type: 'STREAM_KEEPALIVE_STATUS',
             payload: latestKeepaliveStatus,
@@ -904,7 +1044,7 @@ export function createAppServer(options: ServerOptions = {}) {
       try {
         const msg = JSON.parse(String(raw)) as BridgeWsMessage;
         if (msg.type === 'PING') {
-          socket.send(JSON.stringify({ type: 'PONG', payload: Date.now() }));
+          safeWsSend(socket, JSON.stringify({ type: 'PONG', payload: Date.now() }));
           return;
         }
 
@@ -981,7 +1121,8 @@ export function createAppServer(options: ServerOptions = {}) {
         } else if (role === 'workbench') {
           if (msg.type === 'FILL_INPUT') {
             if (extensionSockets.size === 0) {
-              socket.send(
+              safeWsSend(
+                socket,
                 JSON.stringify({
                   type: 'FILL_RESULT',
                   payload: {

@@ -86,11 +86,34 @@ interface StoredAsrPoolState {
 }
 
 const COOLDOWN_MS = 60_000;
+const MAX_CACHED_RECENT_LOGS = 200;
 const VALID_STRATEGIES = new Set<AsrRoutingStrategy>([
   'priority_cascade',
   'flash_first_round_robin',
   'balanced_round_robin',
 ]);
+
+interface MonthlyUsageCache {
+  monthKey: string;
+  recentLogs: AsrUsageLogEntry[];
+  usedSecByDate: Map<string, number>;
+}
+
+function isFlashOnlyAuthError(
+  engine: AsrEngineKind,
+  errorCode: string,
+  errorMessage: string,
+): boolean {
+  if (engine !== 'flash') return false;
+  const code = String(errorCode || '').trim();
+  const combined = `${code} ${String(errorMessage || '')}`.toLowerCase();
+  return (
+    code === '4003' ||
+    combined.includes('appid') ||
+    combined.includes('服务未开通') ||
+    combined.includes('未开通')
+  );
+}
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -247,6 +270,8 @@ export class AsrPoolManager {
   private routing: AsrRoutingConfig;
   private accounts: StoredAsrAccount[];
   private rrCursor = 0;
+  private readonly inFlightReservedSec = new Map<string, number>();
+  private usageCache: MonthlyUsageCache | null = null;
 
   constructor(
     dataDir: string,
@@ -387,6 +412,33 @@ export class AsrPoolManager {
     return changed;
   }
 
+  private reservationKey(accountId: string, engine: AsrEngineKind): string {
+    return `${accountId}:${engine}`;
+  }
+
+  private getReservedSec(accountId: string, engine: AsrEngineKind): number {
+    return this.inFlightReservedSec.get(this.reservationKey(accountId, engine)) ?? 0;
+  }
+
+  private reserveInFlight(accountId: string, engine: AsrEngineKind, sec: number): () => void {
+    const key = this.reservationKey(accountId, engine);
+    const amount = Math.max(0, sec);
+    if (amount > 0) {
+      this.inFlightReservedSec.set(key, (this.inFlightReservedSec.get(key) ?? 0) + amount);
+    }
+    let released = false;
+    return () => {
+      if (released || amount <= 0) return;
+      released = true;
+      const next = (this.inFlightReservedSec.get(key) ?? 0) - amount;
+      if (next <= 0) {
+        this.inFlightReservedSec.delete(key);
+      } else {
+        this.inFlightReservedSec.set(key, next);
+      }
+    };
+  }
+
   private computeMetrics(acc: StoredAsrAccount): {
     flashTotalSec: number;
     flashUsedTotalSec: number;
@@ -400,17 +452,19 @@ export class AsrPoolManager {
     recFileEligible: boolean;
     health: AsrAccountHealth;
   } {
+    const flashReservedSec = this.getReservedSec(acc.id, 'flash');
     const flashTotalSec = Math.max(0, acc.quotas.flashMonthlyFreeSec + acc.quotas.flashExtraPackSec);
     const flashUsedTotalSec = Math.max(0, acc.monthly.flashUsedSec + acc.monthly.flashManualOffsetSec);
     const flashRemainingSec = acc.monthly.flashExhausted
       ? 0
-      : Math.max(0, flashTotalSec - flashUsedTotalSec);
+      : Math.max(0, flashTotalSec - flashUsedTotalSec - flashReservedSec);
     const flashUsagePct = acc.monthly.flashExhausted
       ? 100
       : flashTotalSec > 0
         ? Math.min(100, Math.round((flashUsedTotalSec / flashTotalSec) * 1000) / 10)
         : 100;
 
+    const recFileReservedSec = this.getReservedSec(acc.id, 'rec_file');
     const recFileTotalSec = Math.max(
       0,
       acc.quotas.recFileMonthlyFreeSec + acc.quotas.recFileExtraPackSec,
@@ -421,7 +475,7 @@ export class AsrPoolManager {
     );
     const recFileRemainingSec = acc.monthly.recFileExhausted
       ? 0
-      : Math.max(0, recFileTotalSec - recFileUsedTotalSec);
+      : Math.max(0, recFileTotalSec - recFileUsedTotalSec - recFileReservedSec);
     const recFileUsagePct = acc.monthly.recFileExhausted
       ? 100
       : recFileTotalSec > 0
@@ -507,6 +561,49 @@ export class AsrPoolManager {
   private appendUsageLog(entry: AsrUsageLogEntry): void {
     mkdirSync(this.usageDir, { recursive: true });
     appendFileSync(this.usageFilePath(entry.monthKey), `${JSON.stringify(entry)}\n`, 'utf8');
+    if (this.usageCache && this.usageCache.monthKey === entry.monthKey) {
+      this.usageCache.recentLogs.push(entry);
+      if (this.usageCache.recentLogs.length > MAX_CACHED_RECENT_LOGS) {
+        this.usageCache.recentLogs.splice(
+          0,
+          this.usageCache.recentLogs.length - MAX_CACHED_RECENT_LOGS,
+        );
+      }
+      if (entry.ok) {
+        const dateKey = formatChinaDateKey(entry.timestamp);
+        this.usageCache.usedSecByDate.set(
+          dateKey,
+          (this.usageCache.usedSecByDate.get(dateKey) ?? 0) + entry.audioDurationSec,
+        );
+      }
+    }
+  }
+
+  private ensureUsageCache(monthKey: string): MonthlyUsageCache {
+    if (this.usageCache && this.usageCache.monthKey === monthKey) {
+      return this.usageCache;
+    }
+    const allLogs = this.readMonthlyLogs(monthKey);
+    const usedSecByDate = new Map<string, number>();
+    for (const entry of allLogs) {
+      if (entry.ok) {
+        const dateKey = formatChinaDateKey(entry.timestamp);
+        usedSecByDate.set(
+          dateKey,
+          (usedSecByDate.get(dateKey) ?? 0) + entry.audioDurationSec,
+        );
+      }
+    }
+    const recentLogs =
+      allLogs.length > MAX_CACHED_RECENT_LOGS
+        ? allLogs.slice(-MAX_CACHED_RECENT_LOGS)
+        : allLogs;
+    this.usageCache = {
+      monthKey,
+      recentLogs,
+      usedSecByDate,
+    };
+    return this.usageCache;
   }
 
   private readMonthlyLogs(monthKey: string): AsrUsageLogEntry[] {
@@ -581,6 +678,10 @@ export class AsrPoolManager {
     if (!secretId) return { ok: false, error: '腾讯云 SecretId 不能为空' };
     if (!secretKey) return { ok: false, error: '腾讯云 SecretKey 不能为空' };
 
+    if (input.notes !== undefined && typeof input.notes !== 'string') {
+      return { ok: false, error: '备注必须是字符串' };
+    }
+
     const account: StoredAsrAccount = {
       id: generateId('asr'),
       name,
@@ -589,7 +690,7 @@ export class AsrPoolManager {
         typeof input.priority === 'number' && Number.isFinite(input.priority)
           ? Math.round(input.priority)
           : this.accounts.length + 1,
-      ...(input.notes !== undefined ? { notes: input.notes.trim() } : {}),
+      ...(typeof input.notes === 'string' ? { notes: input.notes.trim() } : {}),
       appId,
       secretId,
       secretKeyEncrypted: encryptSecretKey(secretKey, this.masterSecret),
@@ -629,26 +730,40 @@ export class AsrPoolManager {
     if (!acc) return { ok: false, error: 'ASR 账号不存在' };
 
     if (patch.name !== undefined) {
+      if (typeof patch.name !== 'string') {
+        return { ok: false, error: '账号名称必须是字符串' };
+      }
       const name = patch.name.trim();
       if (!name) return { ok: false, error: '账号名称不能为空' };
       acc.name = name;
     }
     let credentialsChanged = false;
     if (patch.appId !== undefined) {
+      if (typeof patch.appId !== 'string') {
+        return { ok: false, error: '腾讯云 AppId 必须是字符串' };
+      }
       const appId = patch.appId.trim();
       if (!appId) return { ok: false, error: '腾讯云 AppId 不能为空' };
       if (appId !== acc.appId) credentialsChanged = true;
       acc.appId = appId;
     }
     if (patch.secretId !== undefined) {
+      if (typeof patch.secretId !== 'string') {
+        return { ok: false, error: '腾讯云 SecretId 必须是字符串' };
+      }
       const secretId = patch.secretId.trim();
       if (!secretId) return { ok: false, error: '腾讯云 SecretId 不能为空' };
       if (secretId !== acc.secretId) credentialsChanged = true;
       acc.secretId = secretId;
     }
-    if (patch.secretKey !== undefined && patch.secretKey.trim() !== '') {
-      acc.secretKeyEncrypted = encryptSecretKey(patch.secretKey.trim(), this.masterSecret);
-      credentialsChanged = true;
+    if (patch.secretKey !== undefined) {
+      if (typeof patch.secretKey !== 'string') {
+        return { ok: false, error: '腾讯云 SecretKey 必须是字符串' };
+      }
+      if (patch.secretKey.trim() !== '') {
+        acc.secretKeyEncrypted = encryptSecretKey(patch.secretKey.trim(), this.masterSecret);
+        credentialsChanged = true;
+      }
     }
     if (credentialsChanged) {
       acc.monthly.authError = undefined;
@@ -666,9 +781,35 @@ export class AsrPoolManager {
       };
     }
     if (patch.quotas) {
+      const prevFlashTotal = acc.quotas.flashMonthlyFreeSec + acc.quotas.flashExtraPackSec;
+      const prevRecFileTotal = acc.quotas.recFileMonthlyFreeSec + acc.quotas.recFileExtraPackSec;
       acc.quotas = normalizeQuotas(patch.quotas, acc.quotas);
+      const reserve = this.routing.reserveBufferSec;
+      const nextFlashTotal = acc.quotas.flashMonthlyFreeSec + acc.quotas.flashExtraPackSec;
+      const flashUsed = acc.monthly.flashUsedSec + acc.monthly.flashManualOffsetSec;
+      if (
+        acc.monthly.flashExhausted &&
+        nextFlashTotal > prevFlashTotal &&
+        nextFlashTotal - flashUsed > reserve
+      ) {
+        acc.monthly.flashExhausted = false;
+        acc.monthly.flashCooldownUntil = undefined;
+      }
+      const nextRecFileTotal = acc.quotas.recFileMonthlyFreeSec + acc.quotas.recFileExtraPackSec;
+      const recFileUsed = acc.monthly.recFileUsedSec + acc.monthly.recFileManualOffsetSec;
+      if (
+        acc.monthly.recFileExhausted &&
+        nextRecFileTotal > prevRecFileTotal &&
+        nextRecFileTotal - recFileUsed > reserve
+      ) {
+        acc.monthly.recFileExhausted = false;
+        acc.monthly.recFileCooldownUntil = undefined;
+      }
     }
     if (patch.notes !== undefined) {
+      if (typeof patch.notes !== 'string') {
+        return { ok: false, error: '备注必须是字符串' };
+      }
       acc.notes = patch.notes.trim();
     }
 
@@ -811,6 +952,13 @@ export class AsrPoolManager {
     if (result.ok) {
       if (liveAcc) {
         liveAcc.monthly.authError = undefined;
+        if (targetEngine === 'flash') {
+          liveAcc.monthly.flashExhausted = false;
+          liveAcc.monthly.flashCooldownUntil = undefined;
+        } else {
+          liveAcc.monthly.recFileExhausted = false;
+          liveAcc.monthly.recFileCooldownUntil = undefined;
+        }
         liveAcc.monthly.lastSuccessAt = afterMs;
         liveAcc.updatedAt = afterMs;
         this.persistState();
@@ -830,7 +978,11 @@ export class AsrPoolManager {
         at: afterMs,
       };
       if (result.errorClass === 'auth_error') {
-        liveAcc.monthly.authError = result.errorMessage || result.errorCode;
+        if (isFlashOnlyAuthError(targetEngine, result.errorCode, result.errorMessage)) {
+          liveAcc.monthly.flashCooldownUntil = afterMs + COOLDOWN_MS;
+        } else {
+          liveAcc.monthly.authError = result.errorMessage || result.errorCode;
+        }
       } else if (result.errorClass === 'quota_exhausted' && afterMonthKey === startedMonthKey) {
         if (targetEngine === 'flash') {
           liveAcc.monthly.flashExhausted = true;
@@ -922,16 +1074,11 @@ export class AsrPoolManager {
     );
     const stats = this.computePoolMetricsSummary();
 
-    const allLogs = this.readMonthlyLogs(monthKey);
-    let todayUsedSec = 0;
-    for (const entry of allLogs) {
-      if (entry.ok && formatChinaDateKey(entry.timestamp) === todayKey) {
-        todayUsedSec += entry.audioDurationSec;
-      }
-    }
+    const cache = this.ensureUsageCache(monthKey);
+    const todayUsedSec = cache.usedSecByDate.get(todayKey) ?? 0;
 
-    const safeLimit = Math.max(0, Math.round(recentLimit));
-    const recentLogs = safeLimit > 0 ? allLogs.slice(-safeLimit).reverse() : [];
+    const safeLimit = Math.max(0, Math.min(MAX_CACHED_RECENT_LOGS, Math.round(recentLimit)));
+    const recentLogs = safeLimit > 0 ? cache.recentLogs.slice(-safeLimit).reverse() : [];
 
     return {
       monthKey,
@@ -1107,6 +1254,7 @@ export class AsrPoolManager {
     }
 
     const skippedAuthAccounts = new Set<string>();
+    const estimatedDurationSec = Math.max(1, Math.ceil(wavCheck.durationSec));
     let failoverCount = 0;
     let lastFailoverReason: string | undefined;
 
@@ -1118,8 +1266,23 @@ export class AsrPoolManager {
         continue;
       }
 
+      const preNowMs = this.now();
       const preAcc = this.accounts.find((a) => a.id === accId);
       if (!preAcc || !preAcc.enabled || preAcc.monthly.authError) {
+        continue;
+      }
+      const engineEnabled = engine === 'flash' ? preAcc.engines.flash : preAcc.engines.recFile;
+      if (!engineEnabled) {
+        continue;
+      }
+      const preMetrics = this.computeMetrics(preAcc);
+      const engineEligible =
+        engine === 'flash' ? preMetrics.flashEligible : preMetrics.recFileEligible;
+      const cooldownUntil =
+        engine === 'flash'
+          ? preAcc.monthly.flashCooldownUntil
+          : preAcc.monthly.recFileCooldownUntil;
+      if (!engineEligible || (typeof cooldownUntil === 'number' && cooldownUntil > preNowMs)) {
         continue;
       }
 
@@ -1173,6 +1336,7 @@ export class AsrPoolManager {
         continue;
       }
 
+      const releaseReservation = this.reserveInFlight(accId, engine, estimatedDurationSec);
       let result: TencentAsrResult;
       try {
         result = await this.executor(
@@ -1189,6 +1353,8 @@ export class AsrPoolManager {
           errorMessage: err instanceof Error ? err.message : String(err),
           latencyMs: 0,
         };
+      } finally {
+        releaseReservation();
       }
 
       const afterMs = this.now();
@@ -1290,8 +1456,12 @@ export class AsrPoolManager {
             }
           }
         } else if (result.errorClass === 'auth_error') {
-          liveAcc.monthly.authError = result.errorMessage || result.errorCode;
-          skippedAuthAccounts.add(accId);
+          if (isFlashOnlyAuthError(engine, result.errorCode, result.errorMessage)) {
+            liveAcc.monthly.flashCooldownUntil = afterMs + COOLDOWN_MS;
+          } else {
+            liveAcc.monthly.authError = result.errorMessage || result.errorCode;
+            skippedAuthAccounts.add(accId);
+          }
         } else {
           // rate_limited or transient -> 60s cooldown on (account, engine)
           if (engine === 'flash') {
@@ -1303,7 +1473,10 @@ export class AsrPoolManager {
 
         liveAcc.updatedAt = afterMs;
         this.persistState();
-      } else if (result.errorClass === 'auth_error') {
+      } else if (
+        result.errorClass === 'auth_error' &&
+        !isFlashOnlyAuthError(engine, result.errorCode, result.errorMessage)
+      ) {
         skippedAuthAccounts.add(accId);
       }
 

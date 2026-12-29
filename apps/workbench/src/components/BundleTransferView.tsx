@@ -30,7 +30,9 @@ export function BundleTransferView({ state, onApplyState, onNotify }: BundleTran
   const [rawImportText, setRawImportText] = useState('');
   const [importMode, setImportMode] = useState<ConfigBundleImportMode>('merge');
   const [preserveLocalKeys, setPreserveLocalKeys] = useState(true);
-  const [selectedImportSections, setSelectedImportSections] = useState<ConfigBundleSectionKey[]>([]);
+  const [selectedImportSections, setSelectedImportSections] = useState<
+    ConfigBundleSectionKey[] | null
+  >(null);
   const [importing, setImporting] = useState(false);
 
   const parsedResult = useMemo(() => {
@@ -40,10 +42,10 @@ export function BundleTransferView({ state, onApplyState, onNotify }: BundleTran
 
   const effectiveImportSections = useMemo(() => {
     if (!parsedResult || !parsedResult.ok) return [];
-    if (selectedImportSections.length > 0) {
-      return selectedImportSections.filter((s) => parsedResult.bundle.sections.includes(s));
+    if (selectedImportSections === null) {
+      return parsedResult.bundle.sections;
     }
-    return parsedResult.bundle.sections;
+    return selectedImportSections.filter((s) => parsedResult.bundle.sections.includes(s));
   }, [parsedResult, selectedImportSections]);
 
   const previewSummary = useMemo(() => {
@@ -83,7 +85,11 @@ export function BundleTransferView({ state, onApplyState, onNotify }: BundleTran
         onNotify(
           `已导出 ${exportSections.length} 个模块的配置包${includeApiKeys ? '（含 API Key）' : '（已脱敏）'}`,
         );
+      } else {
+        onNotify('导出配置包失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? `导出配置包失败：${err.message}` : '导出配置包失败', true);
     } finally {
       setExporting(false);
     }
@@ -109,13 +115,15 @@ export function BundleTransferView({ state, onApplyState, onNotify }: BundleTran
       if (res.ok && res.state && res.summary) {
         onApplyState(res.state);
         setRawImportText('');
-        setSelectedImportSections([]);
+        setSelectedImportSections(null);
         onNotify(
           `配置包导入成功（${importMode === 'merge' ? '增量合并' : '全量覆盖'}）：新增 ${res.summary.totalAdded} 条 · 更新 ${res.summary.totalUpdated} 项`,
         );
       } else {
         onNotify(res.error || '导入失败', true);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? `导入失败：${err.message}` : '导入失败', true);
     } finally {
       setImporting(false);
     }
@@ -204,7 +212,7 @@ export function BundleTransferView({ state, onApplyState, onNotify }: BundleTran
           value={rawImportText}
           onChange={(e) => {
             setRawImportText(e.target.value);
-            setSelectedImportSections([]);
+            setSelectedImportSections(null);
           }}
         />
 
@@ -216,7 +224,7 @@ export function BundleTransferView({ state, onApplyState, onNotify }: BundleTran
               const f = e.target.files?.[0];
               if (f) {
                 setRawImportText(await f.text());
-                setSelectedImportSections([]);
+                setSelectedImportSections(null);
               }
             }}
           />
@@ -272,9 +280,9 @@ export function BundleTransferView({ state, onApplyState, onNotify }: BundleTran
                     className={`chip ${active ? 'active' : ''}`}
                     onClick={() => {
                       const baseList =
-                        selectedImportSections.length > 0
-                          ? selectedImportSections
-                          : parsedResult.bundle.sections;
+                        selectedImportSections === null
+                          ? parsedResult.bundle.sections
+                          : selectedImportSections;
                       const next = baseList.includes(secKey)
                         ? baseList.filter((x) => x !== secKey)
                         : [...baseList, secKey];

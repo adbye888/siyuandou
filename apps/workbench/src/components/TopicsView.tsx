@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   createWarmupFromQuestion,
   formatDateKey,
@@ -13,7 +13,7 @@ import { api } from '../api';
 
 interface TopicsViewProps {
   state: AssistantStateBundle;
-  onSaveState: (next: AssistantStateBundle) => Promise<void>;
+  onSaveState: (next: AssistantStateBundle) => Promise<AssistantStateBundle | null | void>;
   onNotify: (msg: string, err?: boolean) => void;
 }
 
@@ -29,6 +29,8 @@ export function TopicsView({ state, onSaveState, onNotify }: TopicsViewProps) {
   const [unmatchedOnly, setUnmatchedOnly] = useState(false);
   const [records, setRecords] = useState<TopicRecord[]>([]);
   const [summary, setSummary] = useState<TopicSummary | null>(null);
+  const [loading, setLoading] = useState(false);
+  const reqSeqRef = useRef(0);
 
   const [warmupDraft, setWarmupDraft] = useState<{ category: string; text: string } | null>(null);
   const [faqDraft, setFaqDraft] = useState<{
@@ -38,13 +40,28 @@ export function TopicsView({ state, onSaveState, onNotify }: TopicsViewProps) {
   } | null>(null);
 
   const loadData = async (dateVal = selectedDate, qOnly = questionOnly, uOnly = unmatchedOnly) => {
-    const [datesRes, dataRes] = await Promise.all([
-      api.getTopicDates(),
-      api.getTopics(dateVal, qOnly, uOnly),
-    ]);
-    if (datesRes.dates?.length) setDates(datesRes.dates);
-    setRecords(dataRes.records || []);
-    setSummary(dataRes.summary || null);
+    const seq = ++reqSeqRef.current;
+    setLoading(true);
+    try {
+      const [datesRes, dataRes] = await Promise.all([
+        api.getTopicDates(),
+        api.getTopics(dateVal, qOnly, uOnly),
+      ]);
+      if (seq !== reqSeqRef.current) return;
+      if (datesRes.dates?.length) setDates(datesRes.dates);
+      setRecords(dataRes.records || []);
+      setSummary(dataRes.summary || null);
+    } catch (err) {
+      if (seq !== reqSeqRef.current) return;
+      onNotify(
+        err instanceof Error ? `读取话题数据失败：${err.message}` : '读取话题数据失败',
+        true,
+      );
+    } finally {
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
+    }
   };
 
   useEffect(() => {
@@ -63,9 +80,15 @@ export function TopicsView({ state, onSaveState, onNotify }: TopicsViewProps) {
       onNotify('暖场库中已存在相同或相近问题');
       return;
     }
-    const item = createWarmupFromQuestion(questionText, topics, category);
-    await onSaveState({ ...state, warmups: [item, ...state.warmups] });
-    onNotify(`已将「${item.text.slice(0, 18)}…」加入暖场话术库`);
+    try {
+      const item = createWarmupFromQuestion(questionText, topics, category);
+      const saved = await onSaveState({ ...state, warmups: [item, ...state.warmups] });
+      if (saved !== null) {
+        onNotify(`已将「${item.text.slice(0, 18)}…」加入暖场话术库`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? `加入暖场失败：${err.message}` : '加入暖场失败', true);
+    }
   };
 
   const batchAddTopWarmups = async () => {
@@ -83,8 +106,14 @@ export function TopicsView({ state, onSaveState, onNotify }: TopicsViewProps) {
       onNotify('Top 5 高频问题均已在暖场库中');
       return;
     }
-    await onSaveState({ ...state, warmups: [...additions, ...state.warmups] });
-    onNotify(`已将 ${additions.length} 条高频观众问题批量加入暖场库`);
+    try {
+      const saved = await onSaveState({ ...state, warmups: [...additions, ...state.warmups] });
+      if (saved !== null) {
+        onNotify(`已将 ${additions.length} 条高频观众问题批量加入暖场库`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? `批量加入暖场失败：${err.message}` : '批量加入暖场失败', true);
+    }
   };
 
   return (
@@ -105,8 +134,8 @@ export function TopicsView({ state, onSaveState, onNotify }: TopicsViewProps) {
                 </option>
               ))}
             </select>
-            <button className="btn" onClick={() => void loadData()}>
-              刷新数据
+            <button className="btn" disabled={loading} onClick={() => void loadData()}>
+              {loading ? '刷新中...' : '刷新数据'}
             </button>
           </div>
           <div className="row wrap">
@@ -135,9 +164,16 @@ export function TopicsView({ state, onSaveState, onNotify }: TopicsViewProps) {
               className="btn danger"
               onClick={async () => {
                 if (!window.confirm(`确定清空 ${selectedDate} 的观众话题记录吗？`)) return;
-                await api.clearTopics(selectedDate);
-                await loadData();
-                onNotify('已清空当日记录');
+                try {
+                  await api.clearTopics(selectedDate);
+                  await loadData();
+                  onNotify('已清空当日记录');
+                } catch (err) {
+                  onNotify(
+                    err instanceof Error ? `清空记录失败：${err.message}` : '清空记录失败',
+                    true,
+                  );
+                }
               }}
             >
               清空当日
@@ -230,8 +266,17 @@ export function TopicsView({ state, onSaveState, onNotify }: TopicsViewProps) {
                   enabled: true,
                 };
                 setFaqDraft(null);
-                await onSaveState({ ...state, faqs: [nextFaq, ...state.faqs] });
-                onNotify('已转为正式 FAQ 话术');
+                try {
+                  const saved = await onSaveState({ ...state, faqs: [nextFaq, ...state.faqs] });
+                  if (saved !== null) {
+                    onNotify('已转为正式 FAQ 话术');
+                  }
+                } catch (err) {
+                  onNotify(
+                    err instanceof Error ? `保存 FAQ 失败：${err.message}` : '保存 FAQ 失败',
+                    true,
+                  );
+                }
               }}
             >
               确认保存 FAQ

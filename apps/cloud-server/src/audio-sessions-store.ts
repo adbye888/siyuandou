@@ -127,7 +127,7 @@ function extractSummary(record: AudioSessionRecord): AudioSessionSummary {
 function sanitizeSummaryEntry(raw: unknown): AudioSessionSummary | null {
   if (!isPlainObject(raw)) return null;
   const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-  if (!id || !VALID_SESSION_ID_RE.test(id)) return null;
+  if (!id || !VALID_SESSION_ID_RE.test(id) || id.toLowerCase() === 'index') return null;
   if (raw.mode !== 'own_review' && raw.mode !== 'competitor_deconstruct') return null;
 
   return {
@@ -198,8 +198,14 @@ export class AudioSessionsStore {
 
   private sessionFilePath(sessionId: string): string | null {
     const clean = String(sessionId ?? '').trim();
-    if (!clean || !VALID_SESSION_ID_RE.test(clean)) return null;
-    return resolve(this.sessionsDir, `${clean}.json`);
+    if (!clean || !VALID_SESSION_ID_RE.test(clean) || clean.toLowerCase() === 'index') {
+      return null;
+    }
+    const filePath = resolve(this.sessionsDir, `${clean}.json`);
+    if (resolve(filePath) === resolve(this.indexPath)) {
+      return null;
+    }
+    return filePath;
   }
 
   private quarantineCorruptFile(filePath: string, label: string, reason: string): void {
@@ -276,7 +282,7 @@ export class AudioSessionsStore {
 
   private persistSessionAndIndex(record: AudioSessionRecord): AudioSessionRecord {
     const filePath = this.sessionFilePath(record.id);
-    if (!filePath) {
+    if (!filePath || resolve(filePath) === resolve(this.indexPath)) {
       throw new Error(`Invalid audio session id: ${record.id}`);
     }
     const summary = extractSummary(record);
@@ -293,7 +299,13 @@ export class AudioSessionsStore {
   createSession(input: CreateAudioSessionInput): AudioSessionRecord {
     const now = Date.now();
     const rawId = input.id?.trim();
-    const id = rawId && VALID_SESSION_ID_RE.test(rawId) ? rawId : generateId('audio_sess');
+    if (rawId && rawId.toLowerCase() === 'index') {
+      throw new Error('Invalid audio session id: "index" is reserved');
+    }
+    const id =
+      rawId && VALID_SESSION_ID_RE.test(rawId) && rawId.toLowerCase() !== 'index'
+        ? rawId
+        : generateId('audio_sess');
     const startedAt = typeof input.startedAt === 'number' && Number.isFinite(input.startedAt)
       ? input.startedAt
       : now;
@@ -326,6 +338,9 @@ export class AudioSessionsStore {
     filePath: string,
     reason: string,
   ): void {
+    if (resolve(filePath) === resolve(this.indexPath)) {
+      throw new Error('Refusing to quarantine audio-sessions index file as a session');
+    }
     this.quarantineCorruptFile(filePath, `audio-sessions/${sessionId}.json`, reason);
     if (this.summaries.some((s) => s.id === sessionId)) {
       this.summaries = this.summaries.filter((s) => s.id !== sessionId);
@@ -458,11 +473,14 @@ export class AudioSessionsStore {
 
   deleteSession(sessionId: string): boolean {
     const filePath = this.sessionFilePath(sessionId);
-    if (!filePath) return false;
+    if (!filePath || resolve(filePath) === resolve(this.indexPath)) return false;
     const inIndex = this.summaries.some((s) => s.id === sessionId);
     const onDisk = existsSync(filePath);
     if (!inIndex && !onDisk) return false;
     if (onDisk) {
+      if (resolve(filePath) === resolve(this.indexPath)) {
+        throw new Error('Refusing to delete audio-sessions index file as a session');
+      }
       rmSync(filePath, { force: true });
     }
     this.summaries = this.summaries.filter((s) => s.id !== sessionId);

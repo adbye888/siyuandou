@@ -64,6 +64,57 @@ export function setStoredToken(token: string): void {
   else localStorage.removeItem(TOKEN_STORAGE_KEY);
 }
 
+export async function downloadAuthenticatedFile(
+  url: string,
+  fallbackFilename: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const token = getStoredToken();
+  const resp = await fetch(url, {
+    method: 'GET',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (resp.status === 401) {
+    setStoredToken('');
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('jjzl-auth-expired'));
+    }
+    return { ok: false, error: '登录状态已失效，请重新登录' };
+  }
+  if (!resp.ok) {
+    let errMsg = `导出失败 (HTTP ${resp.status})`;
+    try {
+      const parsed = (await resp.json()) as { error?: string };
+      if (parsed.error) errMsg = parsed.error;
+    } catch {
+      // ignore non-JSON body
+    }
+    return { ok: false, error: errMsg };
+  }
+  const blob = await resp.blob();
+  const disposition = resp.headers.get('Content-Disposition') || '';
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  const asciiMatch = disposition.match(/filename="?([^";]+)"?/i);
+  let filename = fallbackFilename;
+  if (utf8Match?.[1]) {
+    try {
+      filename = decodeURIComponent(utf8Match[1]);
+    } catch {
+      filename = utf8Match[1];
+    }
+  } else if (asciiMatch?.[1]) {
+    filename = asciiMatch[1];
+  }
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  return { ok: true };
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const token = getStoredToken();
   const resp = await fetch(url, {
@@ -159,6 +210,28 @@ export const cloudAdminApi = {
     if (params.operatorId) q.set('operatorId', params.operatorId);
     return apiFetch<{ ok: boolean; total: number; events: OperatorActionEvent[] }>(
       `/api/admin/reports/events?${q.toString()}`,
+    );
+  },
+
+  downloadReportsCsv: (params: {
+    kind: 'kpi' | 'events';
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+    operatorId?: string;
+  }) => {
+    const q = new URLSearchParams({ kind: params.kind, format: 'csv' });
+    if (params.startDate || params.endDate) {
+      if (params.startDate) q.set('startDate', params.startDate);
+      if (params.endDate) q.set('endDate', params.endDate);
+    } else if (params.date) {
+      q.set('date', params.date);
+    }
+    if (params.operatorId) q.set('operatorId', params.operatorId);
+    const dateTag = params.date || params.startDate || params.endDate || 'export';
+    return downloadAuthenticatedFile(
+      `/api/admin/reports/export?${q.toString()}`,
+      `operator-${params.kind}-${dateTag}.csv`,
     );
   },
 
@@ -395,6 +468,30 @@ export const cloudAdminApi = {
       insights: CloudTopicInsights;
       records: CloudTopicRecord[];
     }>(`/api/admin/topics/insights?${q.toString()}`);
+  },
+
+  downloadTopicsCsv: (params: {
+    date?: string;
+    startDate?: string;
+    endDate?: string;
+    startTime?: number;
+    endTime?: number;
+    operatorId?: string;
+    storeId?: string;
+    roomId?: string;
+    senderType?: string;
+    messageKind?: string;
+    keyword?: string;
+  }) => {
+    const q = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== '') q.set(key, String(value));
+    }
+    const dateTag = params.date || params.startDate || params.endDate || 'export';
+    return downloadAuthenticatedFile(
+      `/api/admin/topics/export?${q.toString()}`,
+      `buyer-questions-${dateTag}.csv`,
+    );
   },
 
   getLiveProducts: (params: {

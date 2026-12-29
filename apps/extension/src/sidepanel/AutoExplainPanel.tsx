@@ -23,7 +23,7 @@ function readInitialSceneOpen(): boolean {
   }
 }
 
-export function AutoExplainPanel({
+export const AutoExplainPanel = React.memo(function AutoExplainPanel({
   snap,
   products,
   nowTick,
@@ -644,4 +644,4 @@ export function AutoExplainPanel({
       )}
     </div>
   );
-}
+});

@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   canUserRecordLiveAudio,
-  type AudioExplainingProductMeta,
   type AudioRecordingMode,
   type ClientAudioQuotaSummary,
   type CloudClientStatus,
@@ -10,13 +9,7 @@ import {
 import type {
   AudioRecordingStartParams,
   ExtensionAudioRecordingState,
-  OffscreenAudioChunkPayload,
 } from '../background/audio-recording-controller.js';
-import {
-  acquireSidePanelAudioStream,
-  releaseAcquiredSidePanelStream,
-  SidePanelAudioCapture,
-} from './sidepanel-audio-capture.js';
 
 interface AudioRecorderCardProps {
   recordingState: ExtensionAudioRecordingState;
@@ -30,8 +23,14 @@ interface AudioRecorderCardProps {
     quotaSummary?: ClientAudioQuotaSummary;
     maxDurationSec?: number;
   }>;
-  onStop: (flushedChunk?: OffscreenAudioChunkPayload | null) => Promise<void>;
-  onToggleMute: (muted: boolean) => Promise<void>;
+  startSidePanelCapture: (
+    params: AudioRecordingStartParams,
+    selectedMaxDurationMin?: number,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  stopSidePanelCapture: () => Promise<void>;
+  toggleSidePanelMute: (muted: boolean) => Promise<void>;
+  sidePanelCanToggleMute: boolean;
+  sidePanelCaptureActive: boolean;
   onRefreshQuota: () => Promise<void>;
   onNotify?: (msg: string, err?: boolean) => void;
 }
@@ -82,17 +81,6 @@ function isDouyinLivePageUrl(url?: string): boolean {
   }
 }
 
-function sendRuntimeEvent(type: string, payload?: unknown): void {
-  try {
-    const maybePromise = chrome.runtime.sendMessage({ type, payload });
-    if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
-      void (maybePromise as Promise<unknown>).catch(() => {});
-    }
-  } catch {
-    // ignore if service worker temporarily inactive
-  }
-}
-
 function formatRecDuration(totalSec: number): string {
   const safe = Math.max(0, Math.floor(totalSec));
   const hrs = Math.floor(safe / 3600);
@@ -103,14 +91,17 @@ function formatRecDuration(totalSec: number): string {
   return hrs > 0 ? `${String(hrs).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-export function AudioRecorderCard({
+export const AudioRecorderCard = React.memo(function AudioRecorderCard({
   recordingState,
   cloudStatus,
   stores,
   activeStoreId,
   onStart,
-  onStop,
-  onToggleMute,
+  startSidePanelCapture,
+  stopSidePanelCapture,
+  toggleSidePanelMute,
+  sidePanelCanToggleMute,
+  sidePanelCaptureActive,
   onRefreshQuota,
   onNotify,
 }: AudioRecorderCardProps) {
@@ -118,6 +109,7 @@ export function AudioRecorderCard({
   const isActive = recordingState.phase === 'recording' || recordingState.phase === 'starting';
   const [pickingStream, setPickingStream] = useState(false);
   const [highlightPickerBtn, setHighlightPickerBtn] = useState(false);
+  const mountedRef = useRef(true);
   const isBusy =
     pickingStream ||
     recordingState.phase === 'starting' ||
@@ -146,10 +138,14 @@ export function AudioRecorderCard({
     saveDurationPref(next);
   };
 
-  const captureRef = useRef<SidePanelAudioCapture | null>(null);
-  const lastExplainingKeyRef = useRef<string>('');
-  const prevExplainingRef = useRef<AudioExplainingProductMeta | undefined>(undefined);
-  const prevPhaseRef = useRef(recordingState.phase);
+  const prevActiveStoreIdRef = useRef(activeStoreId);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (recordingState.phase !== 'idle') {
@@ -171,14 +167,22 @@ export function AudioRecorderCard({
   ]);
 
   useEffect(() => {
-    if (!isActive && activeStoreId) {
-      setSelectedStoreId((prev) => prev || activeStoreId);
-    }
-  }, [activeStoreId, isActive]);
+    if (isActive) return;
+    const activeChanged = prevActiveStoreIdRef.current !== activeStoreId;
+    prevActiveStoreIdRef.current = activeStoreId;
+    setSelectedStoreId((prev) => {
+      if (activeChanged && activeStoreId) {
+        return activeStoreId;
+      }
+      if (!prev || !stores.some((s) => s.id === prev)) {
+        return activeStoreId || stores[0]?.id || '';
+      }
+      return prev;
+    });
+  }, [activeStoreId, isActive, stores]);
 
   useEffect(() => {
     setMutedMonitor(recordingState.mutedMonitor);
-    captureRef.current?.setMuted(recordingState.mutedMonitor);
   }, [recordingState.mutedMonitor]);
 
   useEffect(() => {
@@ -186,79 +190,6 @@ export function AudioRecorderCard({
       setExpanded(true);
     }
   }, [isActive, recordingState.lastAlert]);
-
-  // If background SW stops recording (e.g. quota_exhausted or permission_revoked), tear down local sidepanel stream.
-  useEffect(() => {
-    const prevPhase = prevPhaseRef.current;
-    prevPhaseRef.current = recordingState.phase;
-    if (
-      prevPhase !== 'idle' &&
-      recordingState.phase === 'idle' &&
-      captureRef.current?.isActive()
-    ) {
-      captureRef.current.stop(false);
-    }
-  }, [recordingState.phase]);
-
-  // Flush chunk on explaining product switch when capturing directly in side panel.
-  useEffect(() => {
-    if (
-      recordingState.phase !== 'recording' ||
-      recordingState.captureHost !== 'sidepanel' ||
-      !captureRef.current?.isActive()
-    ) {
-      lastExplainingKeyRef.current = '';
-      prevExplainingRef.current = undefined;
-      return;
-    }
-    const p = recordingState.explainingProduct;
-    const key = p ? `${p.linkNo || ''}|${p.linkIndex ?? 0}|${p.productId || ''}|${p.title || ''}` : '';
-    if (!lastExplainingKeyRef.current) {
-      lastExplainingKeyRef.current = key;
-      prevExplainingRef.current = p;
-      return;
-    }
-    if (lastExplainingKeyRef.current !== key) {
-      const prevExplaining = prevExplainingRef.current;
-      lastExplainingKeyRef.current = key;
-      prevExplainingRef.current = p;
-      const chunk = captureRef.current.flushProductSwitch();
-      if (chunk) {
-        sendRuntimeEvent('OFFSCREEN_AUDIO_CHUNK', {
-          ...chunk,
-          ...(prevExplaining ? { explainingProduct: prevExplaining } : {}),
-        });
-      }
-    }
-  }, [
-    recordingState.phase,
-    recordingState.captureHost,
-    recordingState.mode,
-    recordingState.explainingProduct,
-  ]);
-
-  useEffect(() => {
-    const handlePageHide = () => {
-      if (captureRef.current?.isActive()) {
-        const flushed = captureRef.current.stop(true);
-        sendRuntimeEvent('AUDIO_RECORDING_STOP', {
-          reason: 'track_ended',
-          flushedChunk: flushed,
-        });
-      }
-    };
-    window.addEventListener('pagehide', handlePageHide);
-    return () => {
-      window.removeEventListener('pagehide', handlePageHide);
-      if (captureRef.current?.isActive()) {
-        const flushed = captureRef.current.stop(true);
-        sendRuntimeEvent('AUDIO_RECORDING_STOP', {
-          reason: 'track_ended',
-          flushedChunk: flushed,
-        });
-      }
-    };
-  }, []);
 
   if (!authorized) {
     return (
@@ -302,82 +233,26 @@ export function AudioRecorderCard({
 
     const baseParams = buildBaseParams();
 
-    // Must call getDisplayMedia / chooseDesktopMedia synchronously inside the click gesture.
-    // Audio is consumed directly inside the side panel to avoid offscreen/RenderFrameHost failures.
+    // Must invoke getDisplayMedia / chooseDesktopMedia synchronously inside the click gesture;
+    // capture lifecycle is owned by SidePanelApp root so switching tabs never interrupts recording.
     setPickingStream(true);
-    void acquireSidePanelAudioStream(mutedMonitor)
-      .then(async (acquireRes) => {
-        if (!acquireRes.ok || !acquireRes.acquired) {
-          const msg = acquireRes.error || '未完成标签页选择';
-          setLocalError(msg);
-          onNotify?.(msg, true);
-          return;
-        }
-
-        const acquired = acquireRes.acquired;
-        let startRes: {
-          ok: boolean;
-          error?: string;
-          quotaSummary?: ClientAudioQuotaSummary;
-          maxDurationSec?: number;
-        };
-        try {
-          startRes = await onStart({
-            ...baseParams,
-            captureHost: 'sidepanel',
-          });
-        } catch (err) {
-          releaseAcquiredSidePanelStream(acquired);
-          const msg = err instanceof Error ? err.message : '启动录音会话失败，请重试';
-          setLocalError(msg);
-          onNotify?.(msg, true);
-          return;
-        }
-
-        if (!startRes.ok) {
-          releaseAcquiredSidePanelStream(acquired);
-          if (startRes.error) {
-            setLocalError(startRes.error);
-          }
-          return;
-        }
-
-        if (!captureRef.current) {
-          captureRef.current = new SidePanelAudioCapture();
-        }
-        const effectiveQuota = startRes.quotaSummary ?? recordingState.quotaSummary;
-        const effectiveMaxDurationSec =
-          startRes.maxDurationSec ??
-          (selectedMaxDurationMin !== undefined
-            ? selectedMaxDurationMin * 60
-            : Math.max(60, (effectiveQuota?.maxSessionDurationMin ?? 180) * 60));
-        const captureRes = await captureRef.current.start(
-          acquired,
-          {
-            autoStopSilenceSec: Math.max(60, (effectiveQuota?.autoStopSilenceMin ?? 10) * 60),
-            maxSessionDurationSec: effectiveMaxDurationSec,
-          },
-          {
-            onChunk: (chunk) => sendRuntimeEvent('OFFSCREEN_AUDIO_CHUNK', chunk),
-            onLevel: (level) => sendRuntimeEvent('OFFSCREEN_AUDIO_LEVEL', level),
-            onAutoStop: (reason, flushedChunk) =>
-              sendRuntimeEvent('OFFSCREEN_AUTO_STOP', { reason, flushedChunk }),
-          },
-        );
-        if (!captureRes.ok) {
-          const msg = captureRes.error || '启动侧边栏音频处理失败';
-          setLocalError(msg);
-          onNotify?.(msg, true);
-          await onStop(null);
+    void startSidePanelCapture(baseParams, selectedMaxDurationMin)
+      .then((res) => {
+        if (!mountedRef.current) return;
+        if (!res.ok && res.error) {
+          setLocalError(res.error);
         }
       })
       .catch((err) => {
+        if (!mountedRef.current) return;
         const msg = err instanceof Error ? err.message : '启动标签页录制失败';
         setLocalError(msg);
         onNotify?.(msg, true);
       })
       .finally(() => {
-        setPickingStream(false);
+        if (mountedRef.current) {
+          setPickingStream(false);
+        }
       });
   };
 
@@ -421,12 +296,13 @@ export function AudioRecorderCard({
   };
 
   const handleStopClick = async () => {
-    let flushedChunk: OffscreenAudioChunkPayload | null = null;
-    if (captureRef.current?.isActive()) {
-      flushedChunk = captureRef.current.stop(true);
-    }
-    await onStop(flushedChunk);
+    await stopSidePanelCapture();
   };
+
+  const liveMuteDisabled =
+    isActive &&
+    (recordingState.captureHost === 'sidepanel' || sidePanelCaptureActive) &&
+    !sidePanelCanToggleMute;
 
   return (
     <div className="sp-rec-slot">
@@ -489,16 +365,30 @@ export function AudioRecorderCard({
               </button>
             </div>
 
-            <label className="sp-row" style={{ gap: 4, fontSize: 11, cursor: 'pointer' }}>
+            <label
+              className="sp-row"
+              style={{
+                gap: 4,
+                fontSize: 11,
+                cursor: liveMuteDisabled ? 'not-allowed' : 'pointer',
+                opacity: liveMuteDisabled ? 0.6 : 1,
+              }}
+              title={
+                liveMuteDisabled
+                  ? '当前浏览器未启用标签页本地静音抑制，录中不支持切换静音（可停止后重新选标签页录）'
+                  : '勾选后仅录制标签页声音，不从本机扬声器外放'
+              }
+            >
               <input
                 type="checkbox"
                 checked={mutedMonitor}
+                disabled={liveMuteDisabled}
                 onChange={(e) => {
+                  if (liveMuteDisabled) return;
                   const next = e.target.checked;
                   setMutedMonitor(next);
                   if (isActive) {
-                    captureRef.current?.setMuted(next);
-                    void onToggleMute(next);
+                    void toggleSidePanelMute(next);
                   }
                 }}
               />
@@ -705,4 +595,4 @@ export function AudioRecorderCard({
       )}
     </div>
   );
-}
+});

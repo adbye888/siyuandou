@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -15,6 +15,7 @@ import type {
   CloudWsServerMessage,
 } from '@douyin-assistant/shared';
 import type { AsrExecutorFn } from './asr-pool.js';
+import { AudioSessionsStore } from './audio-sessions-store.js';
 import { createCloudServer } from './index.js';
 import { generateSilentWav16k } from './tencent-asr.js';
 
@@ -1207,6 +1208,240 @@ describe('cloud-server RBAC audio recording, ASR pool, and script studio API', (
     } finally {
       if (resolveGateRef) {
         (resolveGateRef as () => void)();
+      }
+      await app.close();
+    }
+  });
+
+  it('rejects sessionId="index", handles duplicate chunkIndex idempotently, and enforces server-side max session duration', async () => {
+    const tempRoot = mkdtempSync(resolve(tmpdir(), 'jjzl-audio-r3-'));
+    cleanupDirs.push(tempRoot);
+    const dataDir = resolve(tempRoot, 'cloud-data');
+
+    // Direct store check: reserved id "index" is rejected and cannot wipe index.json
+    const directStoreDir = resolve(tempRoot, 'direct-store');
+    const directStore = new AudioSessionsStore(directStoreDir);
+    const seeded = directStore.createSession({
+      mode: 'own_review',
+      createdByUserId: 'u1',
+      createdByName: '运营1',
+      roomId: 'r1',
+      roomTitle: '测试直播间',
+    });
+    expect(() =>
+      directStore.createSession({
+        id: 'index',
+        mode: 'own_review',
+        createdByUserId: 'u1',
+        createdByName: '运营1',
+        roomId: 'r1',
+        roomTitle: '非法ID',
+      }),
+    ).toThrow(/index/i);
+    expect(() =>
+      directStore.createSession({
+        id: 'INDEX',
+        mode: 'own_review',
+        createdByUserId: 'u1',
+        createdByName: '运营1',
+        roomId: 'r1',
+        roomTitle: '非法大写ID',
+      }),
+    ).toThrow(/index/i);
+    expect(directStore.getSession('index')).toBeNull();
+    expect(directStore.deleteSession('index')).toBe(false);
+    expect(directStore.listSessions().some((s) => s.id === seeded.id)).toBe(true);
+    expect(existsSync(resolve(directStoreDir, 'audio-sessions', 'index.json'))).toBe(true);
+
+    let asrCalls = 0;
+    let releaseFirstAsr: (() => void) | null = null;
+    let firstAsrEntered: (() => void) | null = null;
+    const asrExecutor: AsrExecutorFn = async (engine) => {
+      asrCalls += 1;
+      if (asrCalls === 1 && releaseFirstAsr === null) {
+        firstAsrEntered?.();
+        await new Promise<void>((resolveGate) => {
+          releaseFirstAsr = resolveGate;
+        });
+      }
+      return {
+        ok: true,
+        engine,
+        text: `第${asrCalls}次转写文本`,
+        audioDurationSec: 60,
+        latencyMs: 15,
+      };
+    };
+
+    const app = createCloudServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      adminDistDir: resolve(tempRoot, 'admin-dist'),
+      extensionDistDir: resolve(tempRoot, 'extension-dist'),
+      jwtSecret: 'audio-r3-test-secret-key-123456',
+      adminPassword: 'super-admin-pass',
+      asrExecutor,
+    });
+    const { port } = await app.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const superToken = (
+        await apiRequest<{ ok: boolean; token: string }>(`${base}/api/auth/login`, {
+          method: 'POST',
+          body: JSON.stringify({ username: 'admin', password: 'super-admin-pass' }),
+        })
+      ).body.token;
+
+      await apiRequest(`${base}/api/admin/asr/accounts`, {
+        method: 'POST',
+        token: superToken,
+        body: JSON.stringify({
+          name: '主账号',
+          appId: '1300001111',
+          secretId: 'AKIDR311112222',
+          secretKey: 'R3_SECRET_KEY',
+          priority: 1,
+        }),
+      });
+
+      // Set maxSessionDurationMin = 1 (60s) to verify server-side enforcement
+      const routingRes = await apiRequest<{ ok: boolean }>(`${base}/api/admin/asr/routing`, {
+        method: 'PUT',
+        token: superToken,
+        body: JSON.stringify({ maxSessionDurationMin: 1 }),
+      });
+      expect(routingRes.status).toBe(200);
+
+      // Start a real session first so audio-sessions/index.json exists
+      const startRes = await apiRequest<{ ok: boolean; session: AudioSessionRecord }>(
+        `${base}/api/client/audio/sessions`,
+        {
+          method: 'POST',
+          token: superToken,
+          body: JSON.stringify({ mode: 'own_review', roomId: 'r_r3', roomTitle: '直播间R3' }),
+        },
+      );
+      expect(startRes.status).toBe(200);
+      const sessionId = startRes.body.session.id;
+
+      // HTTP requests targeting sessionId="index" must 404 and preserve index.json
+      const indexPath = resolve(dataDir, 'audio-sessions', 'index.json');
+      const indexBefore = readFileSync(indexPath, 'utf8');
+      expect(
+        (await apiRequest(`${base}/api/admin/audio/sessions/index`, { token: superToken })).status,
+      ).toBe(404);
+      expect(
+        (
+          await apiRequest(`${base}/api/admin/audio/sessions/index`, {
+            method: 'DELETE',
+            token: superToken,
+          })
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await apiRequest(`${base}/api/client/audio/sessions/index/chunks`, {
+            method: 'POST',
+            token: superToken,
+            body: JSON.stringify({ chunkIndex: 0, wavBase64: generateSilentWav16k(1).toString('base64') }),
+          })
+        ).status,
+      ).toBe(404);
+      expect(readFileSync(indexPath, 'utf8')).toBe(indexBefore);
+
+      // Concurrent duplicate chunkIndex=0 uploads must deduplicate in-flight and call ASR only once
+      const validWavBase64 = generateSilentWav16k(1).toString('base64');
+      const enteredPromise = new Promise<void>((r) => {
+        firstAsrEntered = r;
+      });
+      const req1 = apiRequest<{
+        ok: boolean;
+        chunk: { chunkIndex: number; transcriptText: string };
+      }>(`${base}/api/client/audio/sessions/${sessionId}/chunks`, {
+        method: 'POST',
+        token: superToken,
+        body: JSON.stringify({
+          chunkIndex: 0,
+          startOffsetSec: 0,
+          endOffsetSec: 60,
+          durationSec: 60,
+          wavBase64: validWavBase64,
+        }),
+      });
+      await enteredPromise;
+      const req2 = apiRequest<{
+        ok: boolean;
+        deduplicated?: boolean;
+        chunk: { chunkIndex: number; transcriptText: string };
+      }>(`${base}/api/client/audio/sessions/${sessionId}/chunks`, {
+        method: 'POST',
+        token: superToken,
+        body: JSON.stringify({
+          chunkIndex: 0,
+          startOffsetSec: 0,
+          endOffsetSec: 60,
+          durationSec: 60,
+          wavBase64: validWavBase64,
+        }),
+      });
+      // Allow req2 to reach in-flight check before releasing req1
+      await new Promise((r) => setTimeout(r, 25));
+      releaseFirstAsr!();
+      releaseFirstAsr = null;
+
+      const [res1, res2] = await Promise.all([req1, req2]);
+      expect(res1.status).toBe(200);
+      expect(res2.status).toBe(200);
+      expect(res2.body.deduplicated).toBe(true);
+      expect(res2.body.chunk.transcriptText).toBe(res1.body.chunk.transcriptText);
+      expect(asrCalls).toBe(1);
+
+      // Post-completion retry of chunkIndex=0 returns existing chunk idempotently without calling ASR
+      const req3 = await apiRequest<{
+        ok: boolean;
+        deduplicated?: boolean;
+        chunk: { chunkIndex: number; transcriptText: string };
+      }>(`${base}/api/client/audio/sessions/${sessionId}/chunks`, {
+        method: 'POST',
+        token: superToken,
+        body: JSON.stringify({
+          chunkIndex: 0,
+          startOffsetSec: 0,
+          endOffsetSec: 60,
+          durationSec: 60,
+          wavBase64: validWavBase64,
+        }),
+      });
+      expect(req3.status).toBe(200);
+      expect(req3.body.deduplicated).toBe(true);
+      expect(req3.body.chunk.transcriptText).toBe(res1.body.chunk.transcriptText);
+      expect(asrCalls).toBe(1);
+
+      // Next chunk (chunkIndex=1) hits totalDurationSec (60s) >= maxSessionDurationMin*60 (60s) -> 409 & auto-finish
+      const overCapRes = await apiRequest<{
+        ok: boolean;
+        code?: string;
+        session?: AudioSessionRecord;
+      }>(`${base}/api/client/audio/sessions/${sessionId}/chunks`, {
+        method: 'POST',
+        token: superToken,
+        body: JSON.stringify({
+          chunkIndex: 1,
+          startOffsetSec: 60,
+          endOffsetSec: 61,
+          durationSec: 1,
+          wavBase64: validWavBase64,
+        }),
+      });
+      expect(overCapRes.status).toBe(409);
+      expect(overCapRes.body.code).toBe('MAX_SESSION_DURATION_REACHED');
+      expect(overCapRes.body.session?.status).toBe('stopped_max_duration');
+      expect(asrCalls).toBe(1);
+    } finally {
+      if (releaseFirstAsr) {
+        (releaseFirstAsr as () => void)();
       }
       await app.close();
     }

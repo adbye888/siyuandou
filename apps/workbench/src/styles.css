@@ -90,6 +90,11 @@ body {
   color: #fff;
 }
 
+.role-btn.dual-active {
+  background: #7c3aed;
+  color: #fff;
+}
+
 .nav-tabs {
   display: flex;
   gap: 4px;
