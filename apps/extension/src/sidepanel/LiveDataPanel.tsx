@@ -43,6 +43,16 @@ type DetailTabKey = LiveDataPanelDefaults['defaultDetailTab'];
 
 const METRICS_EXPANDED_STORAGE_KEY = 'jjzl_sp_metrics_expanded_v1';
 
+const ROI2_FALLBACK_TOOLTIP =
+  '千川全域投放期口径（停投后保持投放期数值）；点击底部「后台挂罗盘大屏」可切换全场实时数据';
+
+const COMPASS_ONLY_HINT_METRICS = new Set<LiveDataMetricKey>([
+  'refund_amt',
+  'refund_rate',
+  'old_fans_pay_ratio',
+  'coupon_pay_amt',
+]);
+
 interface AlertDraftState {
   minRoi1h: string;
   minOnlineUsers: string;
@@ -890,6 +900,10 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
     payUsersSource === 'live_control_est'
       ? '由中控台累计 GMV ÷ UV价值 × 观看成交率实时推算（随中控台自动更新）；点击底部「后台挂罗盘大屏」可获取罗盘精确值'
       : '由千川观看人数 × 观转率推算（全域停投时可能暂停更新）；点击底部「后台挂罗盘大屏」可获取罗盘精确值';
+  const roi2FallbackSet = useMemo(
+    () => new Set<LiveDataMetricKey>(data?.sources.roi2FallbackMetrics || []),
+    [data?.sources.roi2FallbackMetrics],
+  );
 
   useEffect(() => {
     const computeDeltas = () => {
@@ -1158,6 +1172,11 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
             {primaryKey === 'pay_users' && isPayUsersEstimated && (
               <span className="zkb-est-tag hero" title={payUsersEstTooltip}>
                 估
+              </span>
+            )}
+            {roi2FallbackSet.has(primaryKey) && (
+              <span className="zkb-roi2-tag hero" title={ROI2_FALLBACK_TOOLTIP}>
+                投
               </span>
             )}
             {liveStatusText && (
@@ -1594,13 +1613,25 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
             {visibleSecondaryMetrics.map((slotKey) => {
               const meta = LIVE_DATA_METRIC_META[slotKey];
               const valText = formatLiveDataMetricValue(slotKey, data?.metrics[slotKey]);
+              const isRoi2Fallback = roi2FallbackSet.has(slotKey);
+              const tileTitle =
+                valText === '--' &&
+                !data?.sources.compassTabOpen &&
+                COMPASS_ONLY_HINT_METRICS.has(slotKey)
+                  ? `${meta.label} · 点击底部「后台挂罗盘大屏」可解锁罗盘实时指标`
+                  : meta.label;
               return (
-                <div key={slotKey} className="zkb-sec-tile" title={meta.label}>
+                <div key={slotKey} className="zkb-sec-tile" title={tileTitle}>
                   <span className="zkb-sec-label">
                     <span className="zkb-ellipsis">{meta.shortLabel}</span>
                     {slotKey === 'pay_users' && isPayUsersEstimated && (
                       <span className="zkb-est-tag" title={payUsersEstTooltip}>
                         估
+                      </span>
+                    )}
+                    {isRoi2Fallback && (
+                      <span className="zkb-roi2-tag" title={ROI2_FALLBACK_TOOLTIP}>
+                        投
                       </span>
                     )}
                   </span>
@@ -1959,23 +1990,30 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
             </div>
 
             {funnelStages.length > 0 ? (
-              <div className="zkb-funnel">
-                {funnelStages.map((stage) => (
-                  <div key={stage.label} className="zkb-funnel-row">
-                    <div className="zkb-funnel-labels">
-                      <span className="name">{stage.label}</span>
-                      <span className="sub">{stage.sub}</span>
-                    </div>
-                    <div className="zkb-funnel-bar-wrap">
-                      <div
-                        className={`zkb-funnel-bar ${stage.tone}`}
-                        style={{ width: `${stage.barPct}%` }}
-                      />
-                      <strong className="zkb-funnel-val zkb-tabular">{stage.value}</strong>
-                    </div>
+              <>
+                {data?.sources.roi2Diverged && (
+                  <div className="zkb-qc-scope-note">
+                    千川全域投放期漏斗 · 停投后保持投放期统计（与上方全场数据口径不同）
                   </div>
-                ))}
-              </div>
+                )}
+                <div className="zkb-funnel">
+                  {funnelStages.map((stage) => (
+                    <div key={stage.label} className="zkb-funnel-row">
+                      <div className="zkb-funnel-labels">
+                        <span className="name">{stage.label}</span>
+                        <span className="sub">{stage.sub}</span>
+                      </div>
+                      <div className="zkb-funnel-bar-wrap">
+                        <div
+                          className={`zkb-funnel-bar ${stage.tone}`}
+                          style={{ width: `${stage.barPct}%` }}
+                        />
+                        <strong className="zkb-funnel-val zkb-tabular">{stage.value}</strong>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
             ) : (
               <div className="zkb-connect-banner">
                 <span>尚未绑定千川账户，点击「打开千川大屏」识别一次账户后即可后台自动同步</span>

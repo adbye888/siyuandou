@@ -70,6 +70,8 @@ const COMPASS_METRIC_MAP: Record<string, LiveDataMetricKey> = {
   pay_combo_cnt: 'pay_items',
   old_fans_pay_ucnt_ratio: 'old_fans_pay_ratio',
   use_coupon_pay_amt: 'coupon_pay_amt',
+  live_show_cnt: 'exposure_count',
+  live_show_ucnt: 'exposure_count',
 };
 
 const QC_ENTRANCE_NAME_FALLBACK: Record<string, string> = {
@@ -118,8 +120,12 @@ interface RoomAggregateState {
   liveControlMetrics: Partial<Record<LiveDataMetricKey, number>>;
   qianchuanFunnelMetrics: Partial<Record<LiveDataMetricKey, number>>;
   qianchuanMetrics: Partial<Record<LiveDataMetricKey, number>>;
+  compassFlowMetrics: Partial<Record<LiveDataMetricKey, number>>;
   compassMetrics: Partial<Record<LiveDataMetricKey, number>>;
+  compassWatchUcnt?: number;
+  liveControlPayUsersExact?: boolean;
   qcPayUsersExact?: boolean;
+  qcSourceTotalGmv?: number;
   onlineTrend: LiveDataOnlinePoint[];
   qianchuanTrend: LiveDataQianchuanTrendPoint[];
   compassChannels: LiveDataTrafficChannel[];
@@ -612,6 +618,8 @@ const OPTIONAL_COMPASS_EXTENDED_INDEXES = new Set([
   'real_refund_amt',
   'real_refund_amt_ratio',
   'old_fans_pay_ucnt_ratio',
+  'watch_ucnt',
+  'live_show_cnt',
 ]);
 
 function isOptionalCompassExtendedCoreUrl(url?: string): boolean {
@@ -1049,6 +1057,7 @@ export class LiveDataAggregator {
         liveControlMetrics: {},
         qianchuanFunnelMetrics: {},
         qianchuanMetrics: {},
+        compassFlowMetrics: {},
         compassMetrics: {},
         onlineTrend: [],
         qianchuanTrend: [],
@@ -1152,12 +1161,13 @@ export class LiveDataAggregator {
   }
 
   private buildSnapshot(state: RoomAggregateState): LiveAggregatedScreenData {
-    // Priority: Tier 3 Compass > Tier 2 Qianchuan commonMetricCard > Tier 2 Qianchuan funnelModule > Tier 1 Live Control.
+    // Priority: Tier 3 Compass > Tier 2 Compass flow_distribution > Tier 2 Qianchuan commonMetricCard > Tier 2 Qianchuan funnelModule > Tier 1 Live Control.
     // Qianchuan-specific keys (qc_*) are only emitted by Qianchuan parser so they remain preserved.
     const metrics: Partial<Record<LiveDataMetricKey, number>> = {
       ...state.liveControlMetrics,
       ...state.qianchuanFunnelMetrics,
       ...state.qianchuanMetrics,
+      ...state.compassFlowMetrics,
       ...state.compassMetrics,
     };
 
@@ -1172,6 +1182,22 @@ export class LiveDataAggregator {
       }
     }
 
+    if (state.compassMetrics.user_pay_amt !== undefined) {
+      metrics.user_pay_amt = state.compassMetrics.user_pay_amt;
+    } else if (
+      state.compassFlowMetrics.user_pay_amt !== undefined &&
+      state.liveControlMetrics.user_pay_amt !== undefined
+    ) {
+      metrics.user_pay_amt = Math.max(
+        state.compassFlowMetrics.user_pay_amt,
+        state.liveControlMetrics.user_pay_amt,
+      );
+    } else if (state.compassFlowMetrics.user_pay_amt !== undefined) {
+      metrics.user_pay_amt = state.compassFlowMetrics.user_pay_amt;
+    } else if (state.liveControlMetrics.user_pay_amt !== undefined) {
+      metrics.user_pay_amt = state.liveControlMetrics.user_pay_amt;
+    }
+
     if (
       state.compassMetrics.pay_orders === undefined &&
       state.liveControlMetrics.pay_orders !== undefined
@@ -1182,14 +1208,84 @@ export class LiveDataAggregator {
       }
     }
 
+    if (state.compassMetrics.pay_items !== undefined) {
+      metrics.pay_items = state.compassMetrics.pay_items;
+    } else if (state.liveControlMetrics.pay_items !== undefined) {
+      metrics.pay_items = state.liveControlMetrics.pay_items;
+    }
+
+    if (state.compassMetrics.gpm !== undefined) {
+      metrics.gpm = state.compassMetrics.gpm;
+    } else if (state.compassFlowMetrics.gpm !== undefined) {
+      metrics.gpm = state.compassFlowMetrics.gpm;
+    } else if (state.qianchuanMetrics.gpm !== undefined) {
+      metrics.gpm = state.qianchuanMetrics.gpm;
+    }
+
+    let compassDerivedWatchCount: number | undefined;
     if (
-      state.compassMetrics.watch_count === undefined &&
-      state.liveControlMetrics.watch_count !== undefined
+      state.compassMetrics.exposure_count !== undefined &&
+      state.compassMetrics.exposure_count > 0 &&
+      state.compassMetrics.exposure_watch_rate !== undefined &&
+      state.compassMetrics.exposure_watch_rate > 0
     ) {
-      const qcWatch =
-        state.qianchuanMetrics.watch_count ?? state.qianchuanFunnelMetrics.watch_count;
-      if (qcWatch === undefined || state.liveControlMetrics.watch_count >= qcWatch) {
-        metrics.watch_count = state.liveControlMetrics.watch_count;
+      compassDerivedWatchCount = Math.max(
+        1,
+        Math.round(
+          state.compassMetrics.exposure_count * (state.compassMetrics.exposure_watch_rate / 100),
+        ),
+      );
+    } else if (
+      state.compassMetrics.user_pay_amt !== undefined &&
+      state.compassMetrics.user_pay_amt > 0 &&
+      state.compassMetrics.gpm !== undefined &&
+      state.compassMetrics.gpm > 0
+    ) {
+      compassDerivedWatchCount = Math.max(
+        1,
+        Math.round((state.compassMetrics.user_pay_amt / state.compassMetrics.gpm) * 1000),
+      );
+    }
+
+    const qcWatch =
+      state.qianchuanMetrics.watch_count ?? state.qianchuanFunnelMetrics.watch_count;
+    if (state.compassMetrics.watch_count !== undefined) {
+      metrics.watch_count = state.compassMetrics.watch_count;
+    } else if (compassDerivedWatchCount !== undefined) {
+      metrics.watch_count = compassDerivedWatchCount;
+    } else if (
+      state.compassFlowMetrics.watch_count !== undefined &&
+      state.compassFlowMetrics.watch_count > 0
+    ) {
+      metrics.watch_count = state.compassFlowMetrics.watch_count;
+    } else if (
+      state.liveControlMetrics.watch_count !== undefined &&
+      (qcWatch === undefined || state.liveControlMetrics.watch_count >= qcWatch)
+    ) {
+      metrics.watch_count = state.liveControlMetrics.watch_count;
+    } else if (qcWatch !== undefined) {
+      metrics.watch_count = qcWatch;
+    }
+
+    let compassDerivedProductClickCount = false;
+    let compassDerivedWatchClickRate = false;
+    if (
+      state.compassMetrics.pay_users !== undefined &&
+      state.compassMetrics.pay_users > 0 &&
+      state.compassMetrics.click_pay_rate !== undefined &&
+      state.compassMetrics.click_pay_rate > 0
+    ) {
+      const compassClicks = Math.max(
+        state.compassMetrics.pay_users,
+        Math.round(state.compassMetrics.pay_users / (state.compassMetrics.click_pay_rate / 100)),
+      );
+      metrics.product_click_count = compassClicks;
+      compassDerivedProductClickCount = true;
+      if (state.compassWatchUcnt !== undefined && state.compassWatchUcnt > 0) {
+        metrics.watch_click_rate = round2(
+          Math.min(100, (compassClicks / state.compassWatchUcnt) * 100),
+        );
+        compassDerivedWatchClickRate = true;
       }
     }
 
@@ -1213,6 +1309,12 @@ export class LiveDataAggregator {
     if (state.compassMetrics.pay_users !== undefined) {
       metrics.pay_users = state.compassMetrics.pay_users;
       payUsersSource = 'compass';
+    } else if (
+      state.liveControlMetrics.pay_users !== undefined &&
+      state.liveControlPayUsersExact === true
+    ) {
+      metrics.pay_users = state.liveControlMetrics.pay_users;
+      payUsersSource = 'live_control_exact';
     } else if (
       state.qianchuanMetrics.pay_users !== undefined &&
       state.qcPayUsersExact === true &&
@@ -1241,6 +1343,52 @@ export class LiveDataAggregator {
             : 0;
       if (typeof baseAmt === 'number' && Number.isFinite(baseAmt) && baseAmt > 0 && divisor > 0) {
         metrics.avg_order_value = round2(baseAmt / divisor);
+      }
+    }
+
+    const qcOrders = state.qianchuanMetrics.pay_orders ?? state.qianchuanFunnelMetrics.pay_orders;
+    const wholeOrders = state.liveControlMetrics.pay_orders ?? state.compassMetrics.pay_items;
+    const qcWatchForDiverge =
+      state.qianchuanFunnelMetrics.watch_count ?? state.qianchuanMetrics.watch_count;
+    const wholeWatch = metrics.watch_count;
+    const qcGmv = state.qianchuanMetrics.gmv ?? state.qcSourceTotalGmv;
+    const wholeGmv = metrics.gmv;
+
+    const roi2Diverged =
+      (wholeOrders !== undefined &&
+        wholeOrders >= 3 &&
+        qcOrders !== undefined &&
+        wholeOrders > qcOrders * 1.5) ||
+      (wholeWatch !== undefined &&
+        wholeWatch >= 50 &&
+        qcWatchForDiverge !== undefined &&
+        wholeWatch > qcWatchForDiverge * 1.5) ||
+      (wholeGmv !== undefined &&
+        wholeGmv >= 500 &&
+        qcGmv !== undefined &&
+        qcGmv > 0 &&
+        wholeGmv > qcGmv * 1.5);
+
+    const roi2FallbackCandidates: LiveDataMetricKey[] = [
+      'exposure_count',
+      'exposure_watch_rate',
+      'product_click_count',
+      'watch_click_rate',
+      'click_pay_rate',
+      'gpm',
+    ];
+    const roi2FallbackMetrics: LiveDataMetricKey[] = [];
+    if (roi2Diverged) {
+      for (const key of roi2FallbackCandidates) {
+        if (metrics[key] === undefined) continue;
+        const providedByCompass =
+          state.compassMetrics[key] !== undefined ||
+          state.compassFlowMetrics[key] !== undefined ||
+          (key === 'product_click_count' && compassDerivedProductClickCount) ||
+          (key === 'watch_click_rate' && compassDerivedWatchClickRate);
+        if (!providedByCompass) {
+          roi2FallbackMetrics.push(key);
+        }
       }
     }
 
@@ -1275,6 +1423,8 @@ export class LiveDataAggregator {
       sources: {
         ...state.sources,
         ...(payUsersSource ? { payUsersSource } : {}),
+        ...(roi2Diverged ? { roi2Diverged: true } : {}),
+        ...(roi2FallbackMetrics.length > 0 ? { roi2FallbackMetrics } : {}),
       },
       ...(this.detectedQianchuanAavid ? { detectedQianchuanAavid: this.detectedQianchuanAavid } : {}),
       ...(this.detectedQianchuanRoomId ? { detectedQianchuanRoomId: this.detectedQianchuanRoomId } : {}),
@@ -1402,11 +1552,25 @@ export class LiveDataAggregator {
                 qianchuanMetrics: isRecord(room.qianchuanMetrics)
                   ? (room.qianchuanMetrics as Partial<Record<LiveDataMetricKey, number>>)
                   : {},
+                compassFlowMetrics: isRecord(room.compassFlowMetrics)
+                  ? (room.compassFlowMetrics as Partial<Record<LiveDataMetricKey, number>>)
+                  : {},
                 compassMetrics: isRecord(room.compassMetrics)
                   ? (room.compassMetrics as Partial<Record<LiveDataMetricKey, number>>)
                   : {},
+                ...(typeof room.compassWatchUcnt === 'number' &&
+                Number.isFinite(room.compassWatchUcnt)
+                  ? { compassWatchUcnt: room.compassWatchUcnt }
+                  : {}),
+                ...(typeof room.liveControlPayUsersExact === 'boolean'
+                  ? { liveControlPayUsersExact: room.liveControlPayUsersExact }
+                  : {}),
                 ...(typeof room.qcPayUsersExact === 'boolean'
                   ? { qcPayUsersExact: room.qcPayUsersExact }
+                  : {}),
+                ...(typeof room.qcSourceTotalGmv === 'number' &&
+                Number.isFinite(room.qcSourceTotalGmv)
+                  ? { qcSourceTotalGmv: room.qcSourceTotalGmv }
                   : {}),
                 onlineTrend: Array.isArray(room.onlineTrend)
                   ? (room.onlineTrend as LiveDataOnlinePoint[])
@@ -1474,6 +1638,10 @@ export class LiveDataAggregator {
                 ...restored.liveControlMetrics,
                 ...existing.liveControlMetrics,
               };
+              existing.compassFlowMetrics = {
+                ...restored.compassFlowMetrics,
+                ...existing.compassFlowMetrics,
+              };
               existing.compassMetrics = {
                 ...restored.compassMetrics,
                 ...existing.compassMetrics,
@@ -1486,8 +1654,26 @@ export class LiveDataAggregator {
                 ...restored.qianchuanFunnelMetrics,
                 ...existing.qianchuanFunnelMetrics,
               };
+              if (
+                existing.compassWatchUcnt === undefined &&
+                restored.compassWatchUcnt !== undefined
+              ) {
+                existing.compassWatchUcnt = restored.compassWatchUcnt;
+              }
+              if (
+                existing.liveControlPayUsersExact === undefined &&
+                restored.liveControlPayUsersExact !== undefined
+              ) {
+                existing.liveControlPayUsersExact = restored.liveControlPayUsersExact;
+              }
               if (existing.qcPayUsersExact === undefined && restored.qcPayUsersExact !== undefined) {
                 existing.qcPayUsersExact = restored.qcPayUsersExact;
+              }
+              if (
+                existing.qcSourceTotalGmv === undefined &&
+                restored.qcSourceTotalGmv !== undefined
+              ) {
+                existing.qcSourceTotalGmv = restored.qcSourceTotalGmv;
               }
               if (restored.onlineTrend.length > 0) {
                 if (existing.onlineTrend.length === 0) {
@@ -1707,20 +1893,135 @@ export class LiveDataAggregator {
       }
     }
 
-    if (metrics.gmv === undefined && 'pay_amt_all' in data) {
-      const gmv = convertCompassValue('gmv', data.pay_amt_all);
-      if (gmv !== undefined) metrics.gmv = gmv;
+    const hasPayAmtAll = 'pay_amt_all' in data;
+    if (metrics.gmv === undefined) {
+      if ('real_pay_amt' in data && hasPayAmtAll) {
+        const gmv =
+          convertCompassValue('gmv', data.real_pay_amt) ??
+          ('pay_amt' in data ? convertCompassValue('gmv', data.pay_amt) : undefined) ??
+          convertCompassValue('gmv', data.pay_amt_all);
+        if (gmv !== undefined) metrics.gmv = gmv;
+      } else if ('pay_amt' in data && hasPayAmtAll) {
+        const gmv =
+          convertCompassValue('gmv', data.pay_amt) ??
+          convertCompassValue('gmv', data.pay_amt_all);
+        if (gmv !== undefined) metrics.gmv = gmv;
+      } else if (hasPayAmtAll) {
+        const gmv = convertCompassValue('gmv', data.pay_amt_all);
+        if (gmv !== undefined) metrics.gmv = gmv;
+      }
     }
-    if (metrics.user_pay_amt === undefined && 'pay_amt' in data) {
-      const payAmt = convertCompassValue('user_pay_amt', data.pay_amt);
-      if (payAmt !== undefined) metrics.user_pay_amt = payAmt;
-    }
-    if (metrics.user_pay_amt === undefined && 'real_pay_amt' in data) {
-      const realPayAmt = convertCompassValue('user_pay_amt', data.real_pay_amt);
-      if (realPayAmt !== undefined) metrics.user_pay_amt = realPayAmt;
+
+    if (metrics.user_pay_amt === undefined && coreList.length === 0 && !hasPayAmtAll) {
+      if ('pay_amt' in data) {
+        const payAmt = convertCompassValue('user_pay_amt', data.pay_amt);
+        if (payAmt !== undefined) metrics.user_pay_amt = payAmt;
+      }
+      if (metrics.user_pay_amt === undefined && 'real_pay_amt' in data) {
+        const realPayAmt = convertCompassValue('user_pay_amt', data.real_pay_amt);
+        if (realPayAmt !== undefined) metrics.user_pay_amt = realPayAmt;
+      }
     }
 
     return metrics;
+  }
+
+  parseCompassCoreWatchUcnt(raw: unknown): number | undefined {
+    if (!isRecord(raw) || hasApiError(raw)) return undefined;
+    const data = isRecord(raw.data) ? raw.data : raw;
+    const coreList = Array.isArray(data.core_data) ? data.core_data : [];
+    for (const item of coreList) {
+      if (!isRecord(item)) continue;
+      const indexName = typeof item.index_name === 'string' ? item.index_name.trim() : '';
+      if (indexName !== 'watch_ucnt') continue;
+      const parsed = parseCompassTypedValue(item.value);
+      if (!parsed || parsed.unit === 'nan') continue;
+      const rounded = Math.round(parsed.num);
+      if (Number.isFinite(rounded) && rounded > 0) {
+        return rounded;
+      }
+    }
+    return undefined;
+  }
+
+  parseCompassFlowMetrics(raw: unknown): Partial<Record<LiveDataMetricKey, number>> {
+    if (!isRecord(raw) || hasApiError(raw)) return {};
+    const data = isRecord(raw.data) ? raw.data : raw;
+    const hasNatural = Array.isArray(data.natural_data);
+    const hasPay = Array.isArray(data.pay_data);
+    if (!hasNatural && !hasPay) return {};
+
+    const topItems = [
+      ...(hasNatural ? (data.natural_data as unknown[]) : []),
+      ...(hasPay ? (data.pay_data as unknown[]) : []),
+    ];
+
+    let totalWatchRatio = 0;
+    let totalPayAmtRaw = 0;
+    let sumChannelPv = 0;
+    let sumCoveredWatchRatio = 0;
+
+    for (const entry of topItems) {
+      if (!isRecord(entry)) continue;
+
+      const watchRatioParsed = parseCompassTypedValue(entry.watch_ratio);
+      let watchRatio = 0;
+      if (watchRatioParsed && watchRatioParsed.unit !== 'nan') {
+        watchRatio =
+          watchRatioParsed.unit === 'percent' ||
+          watchRatioParsed.unit === 'pct' ||
+          watchRatioParsed.unit === '%'
+            ? Math.max(0, watchRatioParsed.num / 100)
+            : Math.max(0, watchRatioParsed.num);
+      }
+
+      const payAmtParsed = parseCompassTypedValue(entry.pay_amt);
+      let payAmtYuan = 0;
+      if (payAmtParsed && payAmtParsed.unit !== 'nan') {
+        payAmtYuan =
+          payAmtParsed.unit === 'yuan' || payAmtParsed.unit === '元'
+            ? Math.max(0, payAmtParsed.num)
+            : Math.max(0, payAmtParsed.num / 100);
+      }
+
+      const gpmParsed = parseCompassTypedValue(entry.gpm);
+      let gpmYuan = 0;
+      if (gpmParsed && gpmParsed.unit !== 'nan') {
+        gpmYuan =
+          gpmParsed.unit === 'yuan' || gpmParsed.unit === '元'
+            ? Math.max(0, gpmParsed.num)
+            : Math.max(0, gpmParsed.num / 100);
+      }
+
+      totalWatchRatio += watchRatio;
+      totalPayAmtRaw += payAmtYuan;
+
+      if (payAmtYuan > 0 && gpmYuan > 0 && watchRatio > 0) {
+        const channelPv = (payAmtYuan / gpmYuan) * 1000;
+        sumChannelPv += channelPv;
+        sumCoveredWatchRatio += watchRatio;
+      }
+    }
+
+    if (totalWatchRatio < 0.85 || totalWatchRatio > 1.15) {
+      return {};
+    }
+
+    const flowMetrics: Partial<Record<LiveDataMetricKey, number>> = {};
+    const totalPayAmtYuan = round2(totalPayAmtRaw);
+    if (totalPayAmtYuan > 0) {
+      flowMetrics.user_pay_amt = totalPayAmtYuan;
+    }
+
+    if (sumChannelPv > 0 && sumCoveredWatchRatio >= 0.05) {
+      const totalPv = Math.max(1, Math.round(sumChannelPv / sumCoveredWatchRatio));
+      flowMetrics.watch_count = totalPv;
+      if (totalPayAmtYuan > 0) {
+        flowMetrics.gpm = round2((totalPayAmtYuan / totalPv) * 1000);
+      }
+    }
+
+    return flowMetrics;
   }
 
   parseCompassTrendSeries(raw: unknown): LiveDataOnlinePoint[] {
@@ -2080,6 +2381,7 @@ export class LiveDataAggregator {
   ): {
     metrics?: Partial<Record<LiveDataMetricKey, number>>;
     channels?: LiveDataTrafficChannel[];
+    sourceTotalGmv?: number;
     funnel?: LiveDataQianchuanFunnel;
     qianchuanTrend?: LiveDataQianchuanTrendPoint[];
     payUsersExact?: boolean;
@@ -2233,7 +2535,16 @@ export class LiveDataAggregator {
         gmvYuan: row.gmvYuan,
         gmvRatioPct: gmvRatios[idx],
       }));
-      return { channels };
+      const totalsGmv = extractQcNumber(totals, [
+        'total_live_pay_amt_for_roi2',
+        'live_pay_amt_for_roi2',
+        'pay_amt',
+      ]);
+      const sourceTotalGmv =
+        totalsGmv !== undefined && totalsGmv >= 0
+          ? round2(totalsGmv)
+          : round2(parsedRows.reduce((sum, r) => sum + r.gmvYuan, 0));
+      return { channels, sourceTotalGmv };
     }
 
     if (normalizedReq === 'funnelModule' || normalizedReq === 'board_roi2_funnel_core') {
@@ -2435,6 +2746,7 @@ export class LiveDataAggregator {
 
     let targetRoomId = cleanRoomId;
     let migratedPlaceholderMetrics: Partial<Record<LiveDataMetricKey, number>> | undefined;
+    let migratedLiveControlPayUsersExact: boolean | undefined;
     let migratedLiveStatus: string | undefined;
     let migratedRoomTitle: string | undefined;
     let migratedLiveControlUpdatedAt: number | undefined;
@@ -2449,6 +2761,7 @@ export class LiveDataAggregator {
       const placeholderState = this.rooms.get(this.activeRoomId);
       if (placeholderState) {
         migratedPlaceholderMetrics = { ...placeholderState.liveControlMetrics };
+        migratedLiveControlPayUsersExact = placeholderState.liveControlPayUsersExact;
         migratedLiveStatus = placeholderState.liveStatus;
         migratedRoomTitle = placeholderState.roomTitle;
         migratedLiveControlUpdatedAt = placeholderState.sources.liveControlUpdatedAt;
@@ -2463,6 +2776,12 @@ export class LiveDataAggregator {
         ...migratedPlaceholderMetrics,
         ...state.liveControlMetrics,
       };
+    }
+    if (
+      migratedLiveControlPayUsersExact !== undefined &&
+      state.liveControlPayUsersExact === undefined
+    ) {
+      state.liveControlPayUsersExact = migratedLiveControlPayUsersExact;
     }
     if (migratedLiveStatus && !state.liveStatus) {
       state.liveStatus = migratedLiveStatus;
@@ -2523,10 +2842,23 @@ export class LiveDataAggregator {
     ) {
       state.liveControlMetrics.pay_orders = lcPayOrders;
     }
+    if (
+      lcPayOrders !== undefined &&
+      (lcPayOrders > 0 || state.liveControlMetrics.pay_items === undefined)
+    ) {
+      state.liveControlMetrics.pay_items = lcPayOrders;
+    }
 
     if (metrics && isCumulative) {
       if (Number.isFinite(metrics.cumulativeGmvYuan)) {
         state.liveControlMetrics.gmv = round2(metrics.cumulativeGmvYuan);
+      }
+      if (
+        typeof metrics.userPayAmtYuan === 'number' &&
+        Number.isFinite(metrics.userPayAmtYuan) &&
+        metrics.userPayAmtYuan >= 0
+      ) {
+        state.liveControlMetrics.user_pay_amt = round2(metrics.userPayAmtYuan);
       }
       if (Number.isFinite(metrics.watchPayRatePct)) {
         state.liveControlMetrics.watch_pay_rate = round2(metrics.watchPayRatePct);
@@ -2538,48 +2870,73 @@ export class LiveDataAggregator {
         state.liveControlMetrics.avg_watch_duration = Math.round(metrics.avgWatchDurationSec);
       }
 
-      const productsGmvSum =
-        Array.isArray(products) && products.length > 0
-          ? round2(
-              products.reduce(
-                (sum, item) =>
-                  sum +
-                  (Number.isFinite(item?.payOrderGmvYuan) && item.payOrderGmvYuan > 0
-                    ? item.payOrderGmvYuan
-                    : 0),
-                0,
-              ),
-            )
-          : 0;
-      const productGmvCandidate =
-        typeof metrics.productTotalGmvYuan === 'number' &&
-        Number.isFinite(metrics.productTotalGmvYuan) &&
-        metrics.productTotalGmvYuan > 0
-          ? metrics.productTotalGmvYuan
-          : productsGmvSum;
-      const cumulativeGmv =
-        Number.isFinite(metrics.cumulativeGmvYuan) && metrics.cumulativeGmvYuan > 0
-          ? metrics.cumulativeGmvYuan
-          : 0;
-      const useProductGmv =
-        productGmvCandidate > 0 &&
-        (cumulativeGmv <= 0 ||
-          Math.abs(productGmvCandidate - cumulativeGmv) / cumulativeGmv <= 0.15);
-      const gmvForIdentity = useProductGmv ? productGmvCandidate : cumulativeGmv;
+      const hasExactWatch =
+        typeof metrics.exactWatchUcnt === 'number' &&
+        Number.isFinite(metrics.exactWatchUcnt) &&
+        metrics.exactWatchUcnt > 0;
+      if (hasExactWatch) {
+        state.liveControlMetrics.watch_count = Math.round(metrics.exactWatchUcnt!);
+      }
 
-      if (
-        gmvForIdentity > 0 &&
-        Number.isFinite(metrics.uvValueYuan) &&
-        metrics.uvValueYuan > 0
-      ) {
-        state.liveControlMetrics.watch_count = Math.max(
-          1,
-          Math.round(gmvForIdentity / metrics.uvValueYuan),
-        );
-        if (Number.isFinite(metrics.watchPayRatePct) && metrics.watchPayRatePct >= 0) {
-          let derivedPayUsers = Math.round(
-            (gmvForIdentity / metrics.uvValueYuan) * (metrics.watchPayRatePct / 100),
-          );
+      const hasExactPayUsers =
+        typeof metrics.exactPayUsers === 'number' &&
+        Number.isFinite(metrics.exactPayUsers) &&
+        metrics.exactPayUsers >= 0;
+      if (hasExactPayUsers) {
+        state.liveControlMetrics.pay_users = Math.round(metrics.exactPayUsers!);
+        state.liveControlPayUsersExact = true;
+      }
+
+      if (!hasExactWatch || !hasExactPayUsers) {
+        let watchBase = hasExactWatch ? Math.round(metrics.exactWatchUcnt!) : 0;
+
+        if (!hasExactWatch) {
+          const productsGmvSum =
+            Array.isArray(products) && products.length > 0
+              ? round2(
+                  products.reduce(
+                    (sum, item) =>
+                      sum +
+                      (Number.isFinite(item?.payOrderGmvYuan) && item.payOrderGmvYuan > 0
+                        ? item.payOrderGmvYuan
+                        : 0),
+                    0,
+                  ),
+                )
+              : 0;
+          const productGmvCandidate =
+            typeof metrics.productTotalGmvYuan === 'number' &&
+            Number.isFinite(metrics.productTotalGmvYuan) &&
+            metrics.productTotalGmvYuan > 0
+              ? metrics.productTotalGmvYuan
+              : productsGmvSum;
+          const cumulativeGmv =
+            Number.isFinite(metrics.cumulativeGmvYuan) && metrics.cumulativeGmvYuan > 0
+              ? metrics.cumulativeGmvYuan
+              : 0;
+          const useProductGmv =
+            productGmvCandidate > 0 &&
+            (cumulativeGmv <= 0 ||
+              Math.abs(productGmvCandidate - cumulativeGmv) / cumulativeGmv <= 0.15);
+          const gmvForIdentity = useProductGmv ? productGmvCandidate : cumulativeGmv;
+
+          if (
+            gmvForIdentity > 0 &&
+            Number.isFinite(metrics.uvValueYuan) &&
+            metrics.uvValueYuan > 0
+          ) {
+            watchBase = gmvForIdentity / metrics.uvValueYuan;
+            state.liveControlMetrics.watch_count = Math.max(1, Math.round(watchBase));
+          }
+        }
+
+        if (
+          !hasExactPayUsers &&
+          watchBase > 0 &&
+          Number.isFinite(metrics.watchPayRatePct) &&
+          metrics.watchPayRatePct >= 0
+        ) {
+          let derivedPayUsers = Math.round(watchBase * (metrics.watchPayRatePct / 100));
           if (
             derivedPayUsers === 0 &&
             metrics.watchPayRatePct > 0 &&
@@ -2594,6 +2951,7 @@ export class LiveDataAggregator {
             derivedPayUsers = state.liveControlMetrics.pay_orders!;
           }
           state.liveControlMetrics.pay_users = Math.max(0, derivedPayUsers);
+          state.liveControlPayUsersExact = false;
         }
       }
     }
@@ -2639,8 +2997,14 @@ export class LiveDataAggregator {
 
     if (payload.kind === 'core_data') {
       const parsed = this.parseCompassCoreData(payload.data);
-      if (Object.keys(parsed).length > 0) {
-        state.compassMetrics = { ...state.compassMetrics, ...parsed };
+      const watchUcnt = this.parseCompassCoreWatchUcnt(payload.data);
+      if (Object.keys(parsed).length > 0 || watchUcnt !== undefined) {
+        if (Object.keys(parsed).length > 0) {
+          state.compassMetrics = { ...state.compassMetrics, ...parsed };
+        }
+        if (watchUcnt !== undefined) {
+          state.compassWatchUcnt = watchUcnt;
+        }
         state.sources.compassUpdatedAt = now;
         state.lastError = undefined;
       }
@@ -2670,15 +3034,26 @@ export class LiveDataAggregator {
       }
     } else if (payload.kind === 'traffic_channels') {
       const incomingSource = payload.source === 'dom' ? 'dom' : 'api';
+      let updatedTraffic = false;
+      if (incomingSource === 'api') {
+        const flowMetrics = this.parseCompassFlowMetrics(payload.data);
+        if (Object.keys(flowMetrics).length > 0) {
+          state.compassFlowMetrics = { ...state.compassFlowMetrics, ...flowMetrics };
+          updatedTraffic = true;
+        }
+      }
       const channels = this.parseCompassTrafficChannels(payload.data);
       if (channels.length > 0) {
         // Never allow flat DOM fallback scrape to overwrite real API channels
         if (incomingSource === 'api' || state.compassChannelsSource !== 'api') {
           state.compassChannels = channels;
           state.compassChannelsSource = incomingSource;
-          state.sources.compassUpdatedAt = now;
-          state.lastError = undefined;
+          updatedTraffic = true;
         }
+      }
+      if (updatedTraffic) {
+        state.sources.compassUpdatedAt = now;
+        state.lastError = undefined;
       }
     }
 
@@ -2806,6 +3181,10 @@ export class LiveDataAggregator {
     }
     if (parsed.channels && parsed.channels.length > 0) {
       state.qianchuanChannels = parsed.channels;
+      updatedAny = true;
+    }
+    if (typeof parsed.sourceTotalGmv === 'number' && Number.isFinite(parsed.sourceTotalGmv)) {
+      state.qcSourceTotalGmv = parsed.sourceTotalGmv;
       updatedAny = true;
     }
     if (parsed.funnel) {

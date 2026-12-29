@@ -1478,11 +1478,14 @@ export interface LiveConsoleMetricsSnapshot {
   liveStatus?: string;
   sourceUpdateTime?: string;
   cumulativeGmvYuan: number;
+  userPayAmtYuan?: number;
   onlineUserCount: number;
   watchPayRatePct: number;
   uvValueYuan: number;
   newFansCount: number;
   avgWatchDurationSec: number;
+  exactWatchUcnt?: number;
+  exactPayUsers?: number;
   productTotalGmvYuan?: number;
   productTotalOrders?: number;
   deltaOrders?: number;
@@ -2533,7 +2536,14 @@ export interface LiveAggregatedScreenData {
     qianchuanUpdatedAt?: number;
     compassTabOpen: boolean;
     qianchuanConnected: boolean;
-    payUsersSource?: 'compass' | 'qianchuan_exact' | 'live_control_est' | 'qianchuan_est';
+    payUsersSource?:
+      | 'compass'
+      | 'live_control_exact'
+      | 'qianchuan_exact'
+      | 'live_control_est'
+      | 'qianchuan_est';
+    roi2Diverged?: boolean;
+    roi2FallbackMetrics?: LiveDataMetricKey[];
   };
   detectedQianchuanAavid?: string;
   detectedQianchuanRoomId?: string;

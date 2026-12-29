@@ -418,14 +418,19 @@ describe('Sidepanel sub-components initial render smoke tests', () => {
     );
     expect(dataPanelHtml.length).toBeGreaterThan(0);
 
-    // Verify payUsersSource badge tooltip for live_control_est, qianchuan_est, and compass
+    // Verify payUsersSource badge tooltip for live_control_est, qianchuan_est, live_control_exact, compass, plus roi2Diverged / roi2FallbackMetrics
     const payUsersConfig = {
       ...autoConfig.dataPanel,
       primaryMetric: 'pay_users' as const,
       secondaryMetrics: ['pay_users' as const],
     };
     const makeScreenData = (
-      payUsersSource: 'compass' | 'qianchuan_exact' | 'live_control_est' | 'qianchuan_est',
+      payUsersSource:
+        | 'compass'
+        | 'live_control_exact'
+        | 'qianchuan_exact'
+        | 'live_control_est'
+        | 'qianchuan_est',
     ) => ({
       roomId: '7724153917747055387',
       metrics: { pay_users: 14, gmv: 39800 },
@@ -439,6 +444,71 @@ describe('Sidepanel sub-components initial render smoke tests', () => {
       },
       updatedAt: 1000,
     });
+
+    const liveControlExactHtml = renderToStaticMarkup(
+      React.createElement(LiveDataPanel, {
+        data: makeScreenData('live_control_exact'),
+        products: [],
+        config: payUsersConfig,
+        roomId: '7724153917747055387',
+        onUpdateDataPanelConfig: noop,
+        onOpenScreen: noop,
+        onRefreshNow: noop,
+        onManualExplain: noop,
+      }),
+    );
+    expect(liveControlExactHtml).not.toContain('zkb-est-tag');
+
+    const roi2DivergedHtml = renderToStaticMarkup(
+      React.createElement(LiveDataPanel, {
+        data: {
+          roomId: '7724525201890757402',
+          metrics: {
+            exposure_count: 6300,
+            gpm: 18200,
+            pay_users: 19,
+            gmv: 53601.56,
+          },
+          onlineTrend: [],
+          trafficChannels: [],
+          channelSource: 'qianchuan_primary' as const,
+          qianchuanFunnel: {
+            exposureCount: 6300,
+            exposureWatchRatePct: 6.5,
+            watchCount: 412,
+            productClickCount: 95,
+            productClickRatePct: 23.06,
+            clickPayRatePct: 3.1,
+            payOrderCount: 4,
+          },
+          sources: {
+            compassTabOpen: false,
+            qianchuanConnected: true,
+            payUsersSource: 'live_control_exact' as const,
+            roi2Diverged: true,
+            roi2FallbackMetrics: ['exposure_count' as const, 'gpm' as const],
+          },
+          updatedAt: 2000,
+        },
+        products: [],
+        config: {
+          ...autoConfig.dataPanel,
+          primaryMetric: 'exposure_count' as const,
+          secondaryMetrics: ['gpm' as const, 'refund_amt' as const, 'pay_users' as const],
+          defaultDetailTab: 'qianchuan' as const,
+        },
+        roomId: '7724525201890757402',
+        onUpdateDataPanelConfig: noop,
+        onOpenScreen: noop,
+        onRefreshNow: noop,
+        onManualExplain: noop,
+      }),
+    );
+    expect(roi2DivergedHtml).not.toContain('zkb-est-tag');
+    expect(roi2DivergedHtml).toContain('zkb-roi2-tag');
+    expect(roi2DivergedHtml).toContain('zkb-qc-scope-note');
+    expect(roi2DivergedHtml).toContain('千川全域投放期漏斗');
+    expect(roi2DivergedHtml).toContain('点击底部「后台挂罗盘大屏」可解锁罗盘实时指标');
 
     const liveControlEstHtml = renderToStaticMarkup(
       React.createElement(LiveDataPanel, {

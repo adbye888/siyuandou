@@ -29,6 +29,8 @@ export const COMPASS_EXTENDED_CORE_DATA_INDEXES = [
   'real_refund_amt',
   'real_refund_amt_ratio',
   'old_fans_pay_ucnt_ratio',
+  'watch_ucnt',
+  'live_show_cnt',
 ] as const;
 
 export function buildCompassRefreshUrls(roomId: string): {
@@ -74,9 +76,47 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     const MSG_SOURCE = 'jjzl-compass-bridge';
     const REQ_SOURCE = 'jjzl-compass-bridge-req';
-    const FALLBACK_REFRESH_INTERVAL_MS = 30_000;
+    const FALLBACK_REFRESH_INTERVAL_MS = 15_000;
     const EXPLICIT_REFRESH_MIN_GAP_MS = 2_500;
-    const FALLBACK_REFRESH_MIN_GAP_MS = 10_000;
+    const FALLBACK_REFRESH_MIN_GAP_MS = 8_000;
+    let extendedCoreSucceededRoomId = '';
+
+    function isExtendedCoreSucceededForRoom(roomId: string): boolean {
+      return Boolean(roomId) && extendedCoreSucceededRoomId === roomId;
+    }
+
+    function markIfExtendedCoreSucceeded(
+      kind: CompassBridgeKind,
+      url: string,
+      data: unknown,
+    ): void {
+      if (kind !== 'core_data') return;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+      const rec = data as Record<string, unknown>;
+      if (rec.st !== 0 && rec.st !== '0') return;
+      const inner = rec.data;
+      if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return;
+      const coreData = (inner as Record<string, unknown>).core_data;
+      if (!Array.isArray(coreData) || coreData.length === 0) return;
+      try {
+        const parsed = new URL(url, location.origin);
+        const selected = (parsed.searchParams.get('index_selected') || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (
+          selected.length > 0 &&
+          COMPASS_EXTENDED_CORE_DATA_INDEXES.every((key) => selected.includes(key))
+        ) {
+          const roomId = getRoomIdFromUrl(url);
+          if (roomId) {
+            extendedCoreSucceededRoomId = roomId;
+          }
+        }
+      } catch {
+        // Ignore URL parse failures
+      }
+    }
 
     function getRoomIdFromUrl(urlStr?: string): string {
       try {
@@ -94,6 +134,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     function emitPayload(kind: CompassBridgeKind, url: string, data: unknown): void {
+      markIfExtendedCoreSucceeded(kind, url, data);
       try {
         window.postMessage(
           {
@@ -204,12 +245,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // Call runtime window.fetch so page secsdk/mssdk signs core_data transparently
     let refreshing = false;
     let lastRefreshAt = 0;
-    async function refreshSignedMetrics(trigger: 'explicit' | 'fallback'): Promise<void> {
+    async function refreshSignedMetrics(
+      trigger: 'explicit' | 'fallback',
+      options?: { bypassGap?: boolean },
+    ): Promise<void> {
       if (refreshing) return;
       const now = Date.now();
       const minGap =
         trigger === 'explicit' ? EXPLICIT_REFRESH_MIN_GAP_MS : FALLBACK_REFRESH_MIN_GAP_MS;
-      if (lastRefreshAt > 0 && now - lastRefreshAt < minGap) return;
+      if (!options?.bypassGap && lastRefreshAt > 0 && now - lastRefreshAt < minGap) return;
       const roomId = getRoomIdFromUrl();
       if (!roomId) return;
       refreshing = true;
@@ -243,6 +287,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     window.setTimeout(() => {
       void refreshSignedMetrics('fallback');
     }, 1500);
+
+    window.setTimeout(() => {
+      const roomId = getRoomIdFromUrl();
+      if (roomId && !isExtendedCoreSucceededForRoom(roomId)) {
+        void refreshSignedMetrics('explicit', { bypassGap: true });
+      }
+    }, 4500);
+
+    window.setTimeout(() => {
+      const roomId = getRoomIdFromUrl();
+      if (roomId && !isExtendedCoreSucceededForRoom(roomId)) {
+        void refreshSignedMetrics('explicit', { bypassGap: true });
+      }
+    }, 9500);
 
     window.setInterval(() => {
       void refreshSignedMetrics('fallback');

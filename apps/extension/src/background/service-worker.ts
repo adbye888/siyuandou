@@ -427,6 +427,30 @@ async function refreshLiveDataTier2ForRoom(
   return updated;
 }
 
+async function pingLiveControlTabForRefresh(): Promise<boolean> {
+  let pinged = false;
+  for (const [tabId, meta] of liveTabMeta.entries()) {
+    if (meta.pageMode !== 'live_control') continue;
+    const port = liveTabPorts.get(tabId);
+    if (port) {
+      try {
+        port.postMessage({ type: 'DOUYIN_REFRESH_CONSOLE_DATA' });
+        pinged = true;
+        continue;
+      } catch {
+        // Fall through to chrome.tabs.sendMessage
+      }
+    }
+    try {
+      await chrome.tabs.sendMessage(tabId, { type: 'DOUYIN_REFRESH_CONSOLE_DATA' });
+      pinged = true;
+    } catch {
+      // Ignore disconnected or unloaded live_control tabs
+    }
+  }
+  return pinged;
+}
+
 async function runLiveDataRefresh(
   explicitRoomId?: string,
   explicitAavid?: string,
@@ -438,6 +462,7 @@ async function runLiveDataRefresh(
   const now = Date.now();
   lastLiveDataAutoRefreshAt = now;
   lastTier2InitialAttemptByRoom.set(roomId, now);
+  void pingLiveControlTabForRefresh();
   void pingCompassTabForRoom(roomId);
   return refreshLiveDataTier2ForRoom(roomId, explicitAavid, options);
 }

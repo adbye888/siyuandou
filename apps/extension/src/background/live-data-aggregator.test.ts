@@ -41,9 +41,9 @@ describe('LiveDataAggregator', () => {
     const rawCompassCore = {
       st: 0,
       data: {
-        pay_amt_all: 1980100,
-        pay_amt: 1771901,
-        real_pay_amt: 1771901,
+        pay_amt_all: 2050000,
+        pay_amt: 1980100,
+        real_pay_amt: 1980100,
         core_data: [
           {
             index_name: 'pay_amt',
@@ -1930,8 +1930,10 @@ describe('LiveDataAggregator', () => {
         data: {
           st: 0,
           data: {
-            pay_amt: 3000000,
+            pay_amt: 3100000,
+            pay_amt_all: 3200000,
             core_data: [
+              { index_name: 'pay_amt', value: { unit: 'price', value: 3000000 } },
               { index_name: 'pay_ucnt', value: { unit: 'count', value: 20 } },
               { index_name: 'real_refund_amt', value: { unit: 'price', value: 250000 } },
               { index_name: 'real_refund_amt_ratio', value: { unit: 'ratio', value: 0.0833 } },
@@ -2049,12 +2051,16 @@ describe('LiveDataAggregator', () => {
       'real_refund_amt',
       'real_refund_amt_ratio',
       'old_fans_pay_ucnt_ratio',
+      'watch_ucnt',
+      'live_show_cnt',
     ]);
 
     const urls = buildCompassRefreshUrls(ROOM_ID);
     expect(urls.coreUrl).toContain('pay_ucnt');
     expect(urls.coreUrl).not.toContain('real_refund_amt');
-    expect(urls.extendedCoreUrl).toContain('real_refund_amt,real_refund_amt_ratio,old_fans_pay_ucnt_ratio');
+    expect(urls.extendedCoreUrl).toContain(
+      'real_refund_amt,real_refund_amt_ratio,old_fans_pay_ucnt_ratio,watch_ucnt,live_show_cnt',
+    );
 
     // Primary core_data succeeds with exact pay_ucnt
     const primarySnap = aggregator.ingestCompassPayload(
@@ -3891,5 +3897,587 @@ describe('LiveDataAggregator', () => {
     );
     expect(clampSnap.metrics.watch_count).toBe(1000);
     expect(clampSnap.metrics.pay_users).toBe(3);
+  });
+
+  it('derives user_pay_amt, watch_count, and gpm from real Compass flow_distribution (api only, no sub_flow double-count)', () => {
+    const flowPayload2153 = {
+      st: 0,
+      msg: '',
+      data: {
+        natural_data: [
+          {
+            channel_name: '直播推荐',
+            gpm: { unit: 'price', value: 1850000 }, // ¥18,500
+            pay_amt: { unit: 'price', value: 2220000 }, // ¥22,200 -> PV = 1200
+            pay_ratio: { unit: 'ratio', value: 0.4142 },
+            watch_ratio: { unit: 'ratio', value: 0.5 },
+            sub_flow: [
+              {
+                channel_name: '推荐feed',
+                gpm: { unit: 'price', value: 1850000 },
+                pay_amt: { unit: 'price', value: 2220000 },
+                pay_ratio: { unit: 'ratio', value: 0.4142 },
+                watch_ratio: { unit: 'ratio', value: 0.5 },
+              },
+            ],
+          },
+          {
+            channel_name: '抖音商城推荐',
+            gpm: { unit: 'price', value: 3140156 }, // ¥31,401.56
+            pay_amt: { unit: 'price', value: 1884094 }, // ¥18,840.94 -> PV = 600
+            pay_ratio: { unit: 'ratio', value: 0.3515 },
+            watch_ratio: { unit: 'ratio', value: 0.25 },
+          },
+          {
+            channel_name: '其他',
+            gpm: { unit: 'nan', value: 0 },
+            pay_amt: { unit: 'nan', value: 0 },
+            pay_ratio: { unit: 'nan', value: 0 },
+            watch_ratio: { unit: 'ratio', value: 0.1 },
+          },
+        ],
+        pay_data: [
+          {
+            channel_name: '千川推广',
+            gpm: { unit: 'price', value: 3489061 }, // ¥34,890.61
+            pay_amt: { unit: 'price', value: 1256062 }, // ¥12,560.62 -> PV = 360
+            pay_ratio: { unit: 'ratio', value: 0.2343 },
+            watch_ratio: { unit: 'ratio', value: 0.15 },
+          },
+        ],
+      },
+    };
+
+    // DOM source must NEVER produce compassFlowMetrics
+    const domSnap = aggregator.ingestCompassPayload(ROOM_ID, {
+      kind: 'traffic_channels',
+      source: 'dom',
+      roomId: ROOM_ID,
+      data: flowPayload2153,
+    });
+    expect(domSnap.metrics.user_pay_amt).toBeUndefined();
+    expect(domSnap.metrics.gpm).toBeUndefined();
+    expect(domSnap.metrics.watch_count).toBeUndefined();
+
+    // API source derives user_pay_amt, watch_count, and gpm accurately without double-counting sub_flow
+    const apiSnap = aggregator.ingestCompassPayload(ROOM_ID, {
+      kind: 'traffic_channels',
+      source: 'api',
+      roomId: ROOM_ID,
+      data: flowPayload2153,
+    });
+    // sumChannelPv = 1200 + 600 + 360 = 2160, sumCoveredWatchRatio = 0.5 + 0.25 + 0.15 = 0.90
+    // totalPv = round(2160 / 0.90) = 2400
+    // totalPayAmt = 22200 + 18840.94 + 12560.62 = 53601.56
+    // gpm = round2((53601.56 / 2400) * 1000) = 22333.98
+    expect(apiSnap.metrics.user_pay_amt).toBe(53601.56);
+    expect(apiSnap.metrics.watch_count).toBe(2400);
+    expect(apiSnap.metrics.gpm).toBe(22333.98);
+
+    // Watch ratio sum outside [0.85, 1.15] is ignored
+    const partialFlow = aggregator.parseCompassFlowMetrics({
+      st: 0,
+      data: {
+        natural_data: [
+          {
+            channel_name: '抖音商城推荐',
+            gpm: { unit: 'price', value: 21900000 },
+            pay_amt: { unit: 'price', value: 919800 },
+            watch_ratio: { unit: 'ratio', value: 0.3 },
+          },
+        ],
+        pay_data: [],
+      },
+    });
+    expect(partialFlow).toEqual({});
+  });
+
+  it('prefers top-level real_pay_amt/pay_amt over pay_amt_all for official GMV and prevents extendedCoreUrl from clobbering user_pay_amt', () => {
+    const urls = buildCompassRefreshUrls(ROOM_ID);
+
+    // Primary core_data: official GMV 59435 (excludes abnormal trades 61521.08), user_pay_amt 53601.56
+    const afterPrimary = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'core_data',
+        url: urls.coreUrl,
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            pay_amt: 5943500,
+            real_pay_amt: 5943500,
+            pay_amt_all: 6152108,
+            core_data: [
+              { index_name: 'pay_amt', value: { unit: 'price', value: 5360156 } },
+              { index_name: 'pay_ucnt', value: { unit: 'count', value: 19 } },
+              { index_name: 'gpm', value: { unit: 'price', value: 2233400 } },
+              { index_name: 'watch_cnt_show_ratio', value: { unit: 'ratio', value: 0.052 } },
+              { index_name: 'product_click_pay_ucnt_ratio', value: { unit: 'ratio', value: 0.04 } },
+            ],
+          },
+        },
+      },
+      71,
+    );
+    expect(afterPrimary.metrics.gmv).toBe(59435);
+    expect(afterPrimary.metrics.user_pay_amt).toBe(53601.56);
+
+    // Extended core_data arrives WITHOUT pay_amt in core_data, WITH top-level pay_amt=5943500 & pay_amt_all=6152108
+    const afterExtended = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'core_data',
+        url: urls.extendedCoreUrl,
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            pay_amt: 5943500,
+            real_pay_amt: 5943500,
+            pay_amt_all: 6152108,
+            core_data: [
+              { index_name: 'real_refund_amt', value: { unit: 'price', value: 320000 } },
+              { index_name: 'real_refund_amt_ratio', value: { unit: 'ratio', value: 0.0538 } },
+              { index_name: 'old_fans_pay_ucnt_ratio', value: { unit: 'ratio', value: 0.2105 } },
+              { index_name: 'watch_ucnt', value: { unit: 'count', value: 1602 } },
+              { index_name: 'live_show_cnt', value: { unit: 'count', value: 48000 } },
+            ],
+          },
+        },
+      },
+      71,
+    );
+
+    // user_pay_amt MUST stay 53601.56 (NEVER clobbered to 59435!)
+    expect(afterExtended.metrics.user_pay_amt).toBe(53601.56);
+    expect(afterExtended.metrics.gmv).toBe(59435);
+    expect(afterExtended.metrics.refund_amt).toBe(3200);
+    expect(afterExtended.metrics.refund_rate).toBe(5.38);
+    expect(afterExtended.metrics.old_fans_pay_ratio).toBe(21.05);
+    expect(afterExtended.metrics.exposure_count).toBe(48000);
+    // Tier-3 Compass derived whole-room watch_count = round(48000 * 5.2%) = 2496
+    expect(afterExtended.metrics.watch_count).toBe(2496);
+    // Tier-3 Compass derived product_click_count = round(19 / 0.04) = 475
+    expect(afterExtended.metrics.product_click_count).toBe(475);
+    // Tier-3 Compass derived watch_click_rate = round2((475 / 1602) * 100) = 29.65
+    expect(afterExtended.metrics.watch_click_rate).toBe(29.65);
+
+    // Fallback: when live_show_cnt is absent, Tier-3 watch_count derives from user_pay_amt / gpm * 1000
+    const gpmFallbackRoom = '7724525201890757499';
+    const gpmSnap = aggregator.ingestCompassPayload(
+      gpmFallbackRoom,
+      {
+        kind: 'core_data',
+        roomId: gpmFallbackRoom,
+        data: {
+          st: 0,
+          data: {
+            pay_amt_all: 5943500,
+            core_data: [
+              { index_name: 'pay_amt', value: { unit: 'price', value: 5360156 } },
+              { index_name: 'gpm', value: { unit: 'price', value: 2233398 } },
+            ],
+          },
+        },
+      },
+      72,
+    );
+    expect(gpmSnap.metrics.gmv).toBe(59435);
+    expect(gpmSnap.metrics.watch_count).toBe(2400);
+  });
+
+  it('supports live_control_exact pay_users/user_pay_amt/pay_items, tracks roi2Diverged & roi2FallbackMetrics, and clears fallbacks as Compass connects', () => {
+    const t0 = Date.now() - 120_000;
+
+    // 1. Frozen Qianchuan ROI2 from earlier in the session
+    aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'commonMetricCard',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      capturedAt: t0,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              total_pay_order_gmv_realtime_for_roi2: { Value: 7500 },
+              total_pay_order_count_realtime_for_roi2: { Value: 4 },
+              live_watch_ucount_for_roi2: { Value: 412 },
+              live_watch_to_pay_rate_for_roi2: { Value: 0.73 },
+              total_live_pay_order_gpm_realtime_for_roi2: { Value: 18200 },
+              total_show_to_watch_rate_for_roi2: { Value: 6.5 },
+              total_product_click_to_pay_rate_realtime_for_roi2: { Value: 3.1 },
+              stat_cost_for_overall_roi2: { Value: 620.5 },
+            },
+          },
+        },
+      },
+    });
+    aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'funnelModule',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      capturedAt: t0,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: {
+              live_show_count_for_roi2: { Value: 6300 },
+              live_watch_count_for_roi2: { Value: 412 },
+              live_product_click_count_for_roi2: { Value: 95 },
+              total_watch_to_product_click_rate_for_roi2: { Value: 23.06 },
+              total_product_click_to_pay_rate_realtime_for_roi2: { Value: 3.1 },
+              total_pay_order_count_for_roi2: { Value: 4 },
+            },
+          },
+        },
+      },
+    });
+    aggregator.ingestQianchuanPayload(ROOM_ID, {
+      reqFrom: 'sourceChannel',
+      aavid: AAVID,
+      roomId: ROOM_ID,
+      capturedAt: t0,
+      data: {
+        status_code: 0,
+        data: {
+          StatsData: {
+            Totals: { total_live_pay_amt_for_roi2: { Value: 7500 } },
+            Rows: [
+              {
+                Dimensions: { combined_first_compass_entrance_code: { Value: '1', ValueStr: '直播推荐' } },
+                Metrics: {
+                  total_live_watch_cnt_for_roi2: { Value: 412 },
+                  total_live_pay_amt_for_roi2: { Value: 7500 },
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    // 2. Live Control room_stats brings exact whole-room metrics (19 exact pay users, 1602 watch UV, 53601.56 user_pay_amt, 22 pay_items)
+    const afterLcExact = aggregator.ingestLiveControl(
+      ROOM_ID,
+      {
+        timestamp: t0 + 60_000,
+        granularity: 'cumulative',
+        liveStatus: '直播中',
+        cumulativeGmvYuan: 53601.56,
+        userPayAmtYuan: 53601.56,
+        onlineUserCount: 45,
+        watchPayRatePct: 1.19,
+        uvValueYuan: 33.46,
+        newFansCount: 24,
+        avgWatchDurationSec: 168,
+        exactWatchUcnt: 1602,
+        exactPayUsers: 19,
+        productTotalGmvYuan: 53601.56,
+        productTotalOrders: 22,
+      },
+      [],
+    );
+
+    expect(afterLcExact.metrics.pay_users).toBe(19);
+    expect(afterLcExact.sources.payUsersSource).toBe('live_control_exact');
+    expect(afterLcExact.metrics.user_pay_amt).toBe(53601.56);
+    expect(afterLcExact.metrics.watch_count).toBe(1602);
+    expect(afterLcExact.metrics.pay_orders).toBe(22);
+    expect(afterLcExact.metrics.pay_items).toBe(22);
+    expect(afterLcExact.sources.roi2Diverged).toBe(true);
+    expect(afterLcExact.sources.roi2FallbackMetrics).toEqual([
+      'exposure_count',
+      'exposure_watch_rate',
+      'product_click_count',
+      'watch_click_rate',
+      'click_pay_rate',
+      'gpm',
+    ]);
+
+    // 3. Tier-2 flow_distribution arrives -> GPM & watch_count upgrade to Compass flow metrics, clearing 'gpm' from roi2FallbackMetrics
+    const afterFlow = aggregator.ingestCompassPayload(ROOM_ID, {
+      kind: 'traffic_channels',
+      source: 'api',
+      roomId: ROOM_ID,
+      data: {
+        st: 0,
+        data: {
+          natural_data: [
+            {
+              channel_name: '直播推荐',
+              gpm: { unit: 'price', value: 2680078 },
+              pay_amt: { unit: 'price', value: 5360156 },
+              watch_ratio: { unit: 'ratio', value: 1.0 },
+            },
+          ],
+          pay_data: [],
+        },
+      },
+    });
+    expect(afterFlow.metrics.gpm).toBe(26800.78);
+    expect(afterFlow.metrics.watch_count).toBe(2000);
+    expect(afterFlow.sources.roi2Diverged).toBe(true);
+    expect(afterFlow.sources.roi2FallbackMetrics).toEqual([
+      'exposure_count',
+      'exposure_watch_rate',
+      'product_click_count',
+      'watch_click_rate',
+      'click_pay_rate',
+    ]);
+
+    // 4. Full Tier-3 Compass core_data + extendedCoreUrl arrives -> all 6 fallback metrics clear!
+    const urls = buildCompassRefreshUrls(ROOM_ID);
+    aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'core_data',
+        url: urls.coreUrl,
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            pay_amt: 5943500,
+            real_pay_amt: 5943500,
+            pay_amt_all: 6152108,
+            core_data: [
+              { index_name: 'pay_amt', value: { unit: 'price', value: 5360156 } },
+              { index_name: 'pay_ucnt', value: { unit: 'count', value: 19 } },
+              { index_name: 'gpm', value: { unit: 'price', value: 2680078 } },
+              { index_name: 'watch_cnt_show_ratio', value: { unit: 'ratio', value: 0.05 } },
+              { index_name: 'product_click_pay_ucnt_ratio', value: { unit: 'ratio', value: 0.05 } },
+            ],
+          },
+        },
+      },
+      91,
+    );
+    const afterFullCompass = aggregator.ingestCompassPayload(
+      ROOM_ID,
+      {
+        kind: 'core_data',
+        url: urls.extendedCoreUrl,
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            pay_amt: 5943500,
+            real_pay_amt: 5943500,
+            pay_amt_all: 6152108,
+            core_data: [
+              { index_name: 'watch_ucnt', value: { unit: 'count', value: 1602 } },
+              { index_name: 'live_show_cnt', value: { unit: 'count', value: 42000 } },
+            ],
+          },
+        },
+      },
+      91,
+    );
+    expect(afterFullCompass.sources.payUsersSource).toBe('compass');
+    expect(afterFullCompass.sources.roi2Diverged).toBe(true);
+    expect(afterFullCompass.sources.roi2FallbackMetrics).toBeUndefined();
+    expect(afterFullCompass.metrics.exposure_count).toBe(42000);
+    expect(afterFullCompass.metrics.watch_count).toBe(2100);
+    expect(afterFullCompass.metrics.product_click_count).toBe(380);
+    expect(afterFullCompass.metrics.watch_click_rate).toBe(23.72);
+  });
+
+  it('persists and hydrates compassFlowMetrics, compassWatchUcnt, liveControlPayUsersExact, and qcSourceTotalGmv across session restart', async () => {
+    const sessionStore = new Map<string, unknown>();
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        session: {
+          get: vi.fn(async (key: string) => ({ [key]: sessionStore.get(key) })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(obj)) sessionStore.set(k, v);
+          }),
+        },
+      },
+    };
+
+    try {
+      const agg1 = new LiveDataAggregator();
+      agg1.ingestLiveControl(
+        ROOM_ID,
+        {
+          timestamp: 1000,
+          granularity: 'cumulative',
+          liveStatus: '直播中',
+          cumulativeGmvYuan: 53601.56,
+          userPayAmtYuan: 53601.56,
+          onlineUserCount: 45,
+          watchPayRatePct: 1.19,
+          uvValueYuan: 33.46,
+          newFansCount: 24,
+          avgWatchDurationSec: 168,
+          exactWatchUcnt: 1602,
+          exactPayUsers: 19,
+        },
+        [],
+      );
+      agg1.ingestQianchuanPayload(ROOM_ID, {
+        reqFrom: 'sourceChannel',
+        aavid: AAVID,
+        roomId: ROOM_ID,
+        data: {
+          status_code: 0,
+          data: {
+            StatsData: {
+              Totals: { total_live_pay_amt_for_roi2: { Value: 5000 } },
+              Rows: [
+                {
+                  Dimensions: { combined_first_compass_entrance_code: { Value: '1', ValueStr: '直播推荐' } },
+                  Metrics: {
+                    total_live_watch_cnt_for_roi2: { Value: 200 },
+                    total_live_pay_amt_for_roi2: { Value: 5000 },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      });
+      agg1.ingestCompassPayload(ROOM_ID, {
+        kind: 'traffic_channels',
+        source: 'api',
+        roomId: ROOM_ID,
+        data: {
+          st: 0,
+          data: {
+            natural_data: [
+              {
+                channel_name: '直播推荐',
+                gpm: { unit: 'price', value: 2500000 },
+                pay_amt: { unit: 'price', value: 5000000 },
+                watch_ratio: { unit: 'ratio', value: 1.0 },
+              },
+            ],
+            pay_data: [],
+          },
+        },
+      });
+      agg1.ingestCompassPayload(
+        ROOM_ID,
+        {
+          kind: 'core_data',
+          roomId: ROOM_ID,
+          data: {
+            st: 0,
+            data: {
+              core_data: [
+                { index_name: 'watch_ucnt', value: { unit: 'count', value: 1602 } },
+                { index_name: 'product_click_pay_ucnt_ratio', value: { unit: 'ratio', value: 0.05 } },
+              ],
+            },
+          },
+        },
+        77,
+      );
+
+      await agg1.flushSessionPersistence();
+
+      const agg2 = new LiveDataAggregator();
+      await agg2.hydrateSessionSnapshots();
+      const restored = agg2.getSnapshot(ROOM_ID);
+      expect(restored).not.toBeNull();
+      expect(restored?.sources.payUsersSource).toBe('live_control_exact');
+      expect(restored?.sources.roi2Diverged).toBe(true);
+      expect(restored?.metrics.gpm).toBe(25000);
+      expect(restored?.metrics.watch_count).toBe(2000);
+
+      // Sending compass pay_ucnt after restart uses restored compassWatchUcnt (1602) to derive watch_click_rate
+      const afterPayUcnt = agg2.ingestCompassPayload(
+        ROOM_ID,
+        {
+          kind: 'core_data',
+          roomId: ROOM_ID,
+          data: {
+            st: 0,
+            data: {
+              core_data: [{ index_name: 'pay_ucnt', value: { unit: 'count', value: 19 } }],
+            },
+          },
+        },
+        78,
+      );
+      expect(afterPayUcnt.metrics.product_click_count).toBe(380);
+      expect(afterPayUcnt.metrics.watch_click_rate).toBe(23.72);
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
+  });
+
+  it('derives pay_users from exactWatchUcnt even when uvValueYuan is 0, and prefers Math.max(flow, liveControl) for user_pay_amt before Compass core_data', () => {
+    const edgeRoom = '7724525201890757488';
+
+    // 1. exactWatchUcnt known (1000), exactPayUsers omitted (e.g. >0.02 deviation), uvValueYuan === 0
+    const snap1 = aggregator.ingestLiveControl(
+      edgeRoom,
+      {
+        timestamp: 1000,
+        granularity: 'cumulative',
+        liveStatus: '直播中',
+        cumulativeGmvYuan: 53601.56,
+        userPayAmtYuan: 53601.56,
+        onlineUserCount: 40,
+        watchPayRatePct: 1.35,
+        uvValueYuan: 0,
+        newFansCount: 18,
+        avgWatchDurationSec: 120,
+        exactWatchUcnt: 1000,
+      },
+      [],
+    );
+    expect(snap1.metrics.watch_count).toBe(1000);
+    expect(snap1.metrics.pay_users).toBe(14);
+    expect(snap1.sources.payUsersSource).toBe('live_control_est');
+    expect(snap1.metrics.user_pay_amt).toBe(53601.56);
+
+    // 2. Stale flow_distribution (50000) must NOT regress newer Live Control user_pay_amt (53601.56)
+    const afterOlderFlow = aggregator.ingestCompassPayload(edgeRoom, {
+      kind: 'traffic_channels',
+      source: 'api',
+      roomId: edgeRoom,
+      data: {
+        st: 0,
+        data: {
+          natural_data: [
+            {
+              channel_name: '直播推荐',
+              gpm: { unit: 'price', value: 2500000 },
+              pay_amt: { unit: 'price', value: 5000000 },
+              watch_ratio: { unit: 'ratio', value: 1.0 },
+            },
+          ],
+          pay_data: [],
+        },
+      },
+    });
+    expect(afterOlderFlow.metrics.user_pay_amt).toBe(53601.56);
+
+    // 3. Fresher flow_distribution (56000) advances user_pay_amt via Math.max
+    const afterNewerFlow = aggregator.ingestCompassPayload(edgeRoom, {
+      kind: 'traffic_channels',
+      source: 'api',
+      roomId: edgeRoom,
+      data: {
+        st: 0,
+        data: {
+          natural_data: [
+            {
+              channel_name: '直播推荐',
+              gpm: { unit: 'price', value: 2800000 },
+              pay_amt: { unit: 'price', value: 5600000 },
+              watch_ratio: { unit: 'ratio', value: 1.0 },
+            },
+          ],
+          pay_data: [],
+        },
+      },
+    });
+    expect(afterNewerFlow.metrics.user_pay_amt).toBe(56000);
   });
 });

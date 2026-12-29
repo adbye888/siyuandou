@@ -4345,6 +4345,37 @@ body {
   color: #fef08a;
 }
 
+.zkb-roi2-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 3px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.35;
+  flex-shrink: 0;
+  background: rgba(139, 92, 246, 0.22);
+  border: 1px solid rgba(167, 139, 250, 0.5);
+  color: #ddd6fe;
+}
+
+.zkb-roi2-tag.hero {
+  background: rgba(15, 23, 42, 0.35);
+  border-color: rgba(196, 181, 253, 0.6);
+  color: #ede9fe;
+}
+
+.zkb-qc-scope-note {
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(124, 58, 237, 0.14);
+  border: 1px dashed rgba(167, 139, 250, 0.38);
+  color: #c4b5fd;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
 /* Alert Editor & Anomaly Strip */
 .zkb-alert-editor {
   margin-top: 4px;

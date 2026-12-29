@@ -779,6 +779,129 @@ export function isLuckyBagSnapshotTruncatedAtCap(
   return lastTotal !== undefined ? pendingCount < lastTotal : pageListLength >= pageSize;
 }
 
+export interface LiveControlRoomStatsParsed {
+  ok: boolean;
+  gmvYuan?: number;
+  userPayAmtYuan?: number;
+  onlineUsers?: number;
+  watchUcnt?: number;
+  watchPayRatePct?: number;
+  uvValueYuan?: number;
+  newFansCount?: number;
+  avgWatchDurationSec?: number;
+  exactPayUsers?: number;
+}
+
+function readLatestBucketNumber(field: unknown): number | undefined {
+  if (typeof field === 'number') {
+    return Number.isFinite(field) ? field : undefined;
+  }
+  if (typeof field === 'string') {
+    return toFiniteNumberValue(field);
+  }
+  if (!isRecordValue(field)) return undefined;
+
+  let bestKey = -Infinity;
+  let bestVal: number | undefined;
+  for (const [rawKey, rawVal] of Object.entries(field)) {
+    const trimmedKey = rawKey.trim();
+    if (!trimmedKey) continue;
+    const tsKey = Number(trimmedKey);
+    if (!Number.isFinite(tsKey)) continue;
+    const numVal = toFiniteNumberValue(rawVal);
+    if (numVal === undefined) continue;
+    if (tsKey > bestKey) {
+      bestKey = tsKey;
+      bestVal = numVal;
+    }
+  }
+  return bestVal;
+}
+
+export function parseLiveControlRoomStatsPayload(json: unknown): LiveControlRoomStatsParsed {
+  if (!isRecordValue(json) || getLuckyBagApiErrorMessage(json) !== null || !isRecordValue(json.data)) {
+    return { ok: false };
+  }
+  const data = json.data;
+
+  const rawGmvFen = readLatestBucketNumber(data.pay_order_gmv);
+  const gmvYuan =
+    rawGmvFen !== undefined && rawGmvFen >= 0 ? round2(rawGmvFen / 100) : undefined;
+  const userPayAmtYuan = gmvYuan;
+
+  const rawWatchUcnt = readLatestBucketNumber(data.online_user_cnt);
+  const watchUcnt =
+    rawWatchUcnt !== undefined && rawWatchUcnt >= 0
+      ? Math.max(0, Math.round(rawWatchUcnt))
+      : undefined;
+
+  const rawWatchSoldRate = readLatestBucketNumber(data.watch_sold_rate);
+  const watchPayRatePct =
+    rawWatchSoldRate !== undefined && rawWatchSoldRate >= 0
+      ? round2(rawWatchSoldRate * 100)
+      : undefined;
+
+  const rawUvValueFen = readLatestBucketNumber(data.uv_value);
+  const uvValueYuan =
+    rawUvValueFen !== undefined && rawUvValueFen >= 0
+      ? round2(rawUvValueFen / 100)
+      : undefined;
+
+  const rawNewFans = readLatestBucketNumber(data.new_fans_ucnt);
+  const newFansCount =
+    rawNewFans !== undefined && rawNewFans >= 0 ? Math.max(0, Math.round(rawNewFans)) : undefined;
+
+  const rawAvgWatchDuration = readLatestBucketNumber(data.avg_watch_duration);
+  const avgWatchDurationSec =
+    rawAvgWatchDuration !== undefined && rawAvgWatchDuration >= 0
+      ? Math.max(0, Math.round(rawAvgWatchDuration))
+      : undefined;
+
+  const rawOnlineUsers = readLatestBucketNumber(data.current_user_cnt);
+  const onlineUsers =
+    rawOnlineUsers !== undefined && rawOnlineUsers >= 0
+      ? Math.max(0, Math.round(rawOnlineUsers))
+      : undefined;
+
+  let exactPayUsers: number | undefined;
+  if (
+    watchUcnt !== undefined &&
+    watchUcnt > 0 &&
+    rawWatchSoldRate !== undefined &&
+    rawWatchSoldRate >= 0
+  ) {
+    const rawProduct = watchUcnt * rawWatchSoldRate;
+    const rounded = Math.round(rawProduct);
+    if (Math.abs(rawProduct - rounded) <= 0.02) {
+      exactPayUsers = Math.max(0, rounded);
+    }
+  }
+
+  const hasCoreMetric =
+    gmvYuan !== undefined ||
+    onlineUsers !== undefined ||
+    watchUcnt !== undefined ||
+    watchPayRatePct !== undefined ||
+    uvValueYuan !== undefined;
+
+  if (!hasCoreMetric) {
+    return { ok: false };
+  }
+
+  return {
+    ok: true,
+    ...(gmvYuan !== undefined ? { gmvYuan } : {}),
+    ...(userPayAmtYuan !== undefined ? { userPayAmtYuan } : {}),
+    ...(onlineUsers !== undefined ? { onlineUsers } : {}),
+    ...(watchUcnt !== undefined ? { watchUcnt } : {}),
+    ...(watchPayRatePct !== undefined ? { watchPayRatePct } : {}),
+    ...(uvValueYuan !== undefined ? { uvValueYuan } : {}),
+    ...(newFansCount !== undefined ? { newFansCount } : {}),
+    ...(avgWatchDurationSec !== undefined ? { avgWatchDurationSec } : {}),
+    ...(exactPayUsers !== undefined ? { exactPayUsers } : {}),
+  };
+}
+
 (() => {
   if (typeof window === 'undefined') return;
   const FLAG = '__jjzlLiveControlPageBridgeInstalled';
@@ -788,6 +911,7 @@ export function isLuckyBagSnapshotTruncatedAtCap(
   const REQ_SOURCE = 'jjzl-ext-req';
   const RES_SOURCE = 'jjzl-ext-res';
   const ACTION_SNAPSHOT = 'SNAPSHOT_LIVE_CONTROL_GOODS';
+  const ACTION_SNAPSHOT_ROOM_STATS = 'SNAPSHOT_LIVE_CONTROL_ROOM_STATS';
   const ACTION_SNAPSHOT_LUCKY_BAGS = 'SNAPSHOT_LUCKY_BAGS';
   const ACTION_EXEC_LUCKY_BAG = 'EXEC_LUCKY_BAG_ACTION';
   const LUCKY_BAG_PLATFORM_HEADER = 'fxg|live';
@@ -998,6 +1122,42 @@ export function isLuckyBagSnapshotTruncatedAtCap(
       }
       return origSend.call(this, body);
     };
+  }
+
+  async function snapshotRoomStats(): Promise<LiveControlRoomStatsParsed> {
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 4_000);
+    suppressCaptureDepth += 1;
+    let promise: Promise<Response>;
+    try {
+      promise = window.fetch('/api/anchor/livepc/room_stats?time_delta=3&last_room=false', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {
+          'X-Ecom-Platform-Source': LUCKY_BAG_PLATFORM_HEADER,
+        },
+        signal: controller.signal,
+      });
+    } catch {
+      suppressCaptureDepth = Math.max(0, suppressCaptureDepth - 1);
+      window.clearTimeout(timeoutId);
+      return { ok: false };
+    }
+    suppressCaptureDepth = Math.max(0, suppressCaptureDepth - 1);
+
+    try {
+      const resp = await promise;
+      if (!resp.ok) {
+        return { ok: false };
+      }
+      const json = (await resp.json()) as unknown;
+      return parseLiveControlRoomStatsPayload(json);
+    } catch {
+      return { ok: false };
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
   }
 
   async function fetchDrawSearchPage(url: string): Promise<{
@@ -1472,6 +1632,22 @@ export function isLuckyBagSnapshotTruncatedAtCap(
         },
         '*',
       );
+      return;
+    }
+
+    if (data.type === ACTION_SNAPSHOT_ROOM_STATS) {
+      const requestId = data.requestId;
+      void snapshotRoomStats().then((payload) => {
+        window.postMessage(
+          {
+            source: RES_SOURCE,
+            type: ACTION_SNAPSHOT_ROOM_STATS,
+            requestId,
+            payload,
+          },
+          '*',
+        );
+      });
       return;
     }
 

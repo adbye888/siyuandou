@@ -47,6 +47,7 @@ export interface LiveControlObserverCallbacks {
 const REQ_SOURCE = 'jjzl-ext-req';
 const RES_SOURCE = 'jjzl-ext-res';
 const ACTION_SNAPSHOT = 'SNAPSHOT_LIVE_CONTROL_GOODS';
+const ACTION_SNAPSHOT_ROOM_STATS = 'SNAPSHOT_LIVE_CONTROL_ROOM_STATS';
 
 const NAV_TEXT_BLACKLIST = new Set([
   '返回首页',
@@ -462,6 +463,7 @@ export class LiveControlObserver {
   private autoKeepLatestMessages = true;
   private lastKeepLatestActionAt = 0;
   private lastProductsSyncAt = 0;
+  private lastRefreshNowAt = 0;
 
   constructor(callbacks: LiveControlObserverCallbacks) {
     this.callbacks = callbacks;
@@ -606,7 +608,9 @@ export class LiveControlObserver {
   }
 
   async refreshSnapshotNow(): Promise<void> {
-    await this.ensureCumulativeSelected();
+    const now = Date.now();
+    if (now - this.lastRefreshNowAt < 2_000) return;
+    this.lastRefreshNowAt = now;
     await this.captureAllOnce(true);
   }
 
@@ -1009,6 +1013,65 @@ export class LiveControlObserver {
     });
   }
 
+  private requestMainWorldRoomStatsSnapshot(): Promise<{
+    ok: boolean;
+    gmvYuan?: number;
+    userPayAmtYuan?: number;
+    onlineUsers?: number;
+    watchUcnt?: number;
+    watchPayRatePct?: number;
+    uvValueYuan?: number;
+    newFansCount?: number;
+    avgWatchDurationSec?: number;
+    exactPayUsers?: number;
+  }> {
+    return new Promise((resolve) => {
+      const requestId = `room_stats_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const timeout = window.setTimeout(() => {
+        window.removeEventListener('message', onMsg);
+        resolve({ ok: false });
+      }, 1800);
+
+      const onMsg = (ev: MessageEvent) => {
+        if (ev.source !== window) return;
+        const data = ev.data as {
+          source?: string;
+          type?: string;
+          requestId?: string;
+          payload?: {
+            ok: boolean;
+            gmvYuan?: number;
+            userPayAmtYuan?: number;
+            onlineUsers?: number;
+            watchUcnt?: number;
+            watchPayRatePct?: number;
+            uvValueYuan?: number;
+            newFansCount?: number;
+            avgWatchDurationSec?: number;
+            exactPayUsers?: number;
+          };
+        } | null;
+        if (
+          !data ||
+          data.source !== RES_SOURCE ||
+          data.type !== ACTION_SNAPSHOT_ROOM_STATS ||
+          data.requestId !== requestId
+        ) {
+          return;
+        }
+        window.removeEventListener('message', onMsg);
+        window.clearTimeout(timeout);
+        resolve(data.payload || { ok: false });
+      };
+
+      window.addEventListener('message', onMsg);
+      window.postMessage(
+        { source: REQ_SOURCE, type: ACTION_SNAPSHOT_ROOM_STATS, requestId },
+        '*',
+      );
+    });
+  }
+
   private scrapeDomProductsFallback(now: number): LiveConsoleProductItem[] {
     const rows = [...document.querySelectorAll<HTMLElement>('.rpa_lc__live-goods__goods-item')];
     const parsed: LiveConsoleProductItem[] = [];
@@ -1108,14 +1171,15 @@ export class LiveControlObserver {
   }
 
   private async captureBoardMetrics(
-    force: boolean,
+    _force: boolean,
     precomputedDeltas?: {
       deltaOrders: number;
       deltaGmvYuan: number;
       newOrderLinks: ReturnType<typeof computeOrderDeltas>['newOrderLinks'];
     },
   ): Promise<void> {
-    if (!force) {
+    const roomStats = await this.requestMainWorldRoomStatsSnapshot();
+    if (!roomStats.ok) {
       await this.ensureCumulativeSelected();
     }
 
@@ -1138,13 +1202,61 @@ export class LiveControlObserver {
       (sum, p) => sum + (Number(p.payOrderNum) || 0),
       0,
     );
-
-    const parsed = parseLiveControlBoardMetricsText(
+    const now = Date.now();
+    const hasProducts = this.latestProducts.length > 0;
+    const domParsed = parseLiveControlBoardMetricsText(
       combinedText,
       activeGranularityText,
-      this.latestProducts.length > 0 ? { totalGmvYuan, totalOrders } : undefined,
-      Date.now(),
+      hasProducts ? { totalGmvYuan, totalOrders } : undefined,
+      now,
     );
+
+    const domLiveStatus =
+      domParsed?.liveStatus ||
+      (combinedText.includes('未开播')
+        ? '未开播'
+        : combinedText.includes('已下播')
+          ? '已下播'
+          : combinedText.includes('已结束')
+            ? '已结束'
+            : /直播中(?!控)/.test(combinedText)
+              ? '直播中'
+              : undefined);
+
+    let parsed: LiveConsoleMetricsSnapshot | null = null;
+    if (roomStats.ok) {
+      const domCum =
+        domParsed && (domParsed.granularity === 'cumulative' || domParsed.granularity === 'unknown')
+          ? domParsed
+          : null;
+      const liveStatus =
+        domLiveStatus || ((roomStats.onlineUsers ?? 0) > 0 ? '直播中' : undefined);
+      parsed = {
+        timestamp: now,
+        granularity: 'cumulative',
+        ...(liveStatus ? { liveStatus } : {}),
+        ...(domParsed?.sourceUpdateTime ? { sourceUpdateTime: domParsed.sourceUpdateTime } : {}),
+        cumulativeGmvYuan: roomStats.gmvYuan ?? domCum?.cumulativeGmvYuan ?? 0,
+        ...(roomStats.userPayAmtYuan !== undefined
+          ? { userPayAmtYuan: roomStats.userPayAmtYuan }
+          : {}),
+        onlineUserCount: roomStats.onlineUsers ?? domParsed?.onlineUserCount ?? 0,
+        watchPayRatePct: roomStats.watchPayRatePct ?? domCum?.watchPayRatePct ?? 0,
+        uvValueYuan: roomStats.uvValueYuan ?? domCum?.uvValueYuan ?? 0,
+        newFansCount: roomStats.newFansCount ?? domCum?.newFansCount ?? 0,
+        avgWatchDurationSec: roomStats.avgWatchDurationSec ?? domCum?.avgWatchDurationSec ?? 0,
+        ...(roomStats.watchUcnt !== undefined ? { exactWatchUcnt: roomStats.watchUcnt } : {}),
+        ...(roomStats.exactPayUsers !== undefined
+          ? { exactPayUsers: roomStats.exactPayUsers }
+          : {}),
+        ...(hasProducts
+          ? { productTotalGmvYuan: totalGmvYuan, productTotalOrders: totalOrders }
+          : {}),
+      };
+    } else {
+      parsed = domParsed;
+    }
+
     if (!parsed) return;
 
     const deltas =
