@@ -123,6 +123,7 @@ import {
   LiveAutomationPanel,
   type LiveAutomationDeepPatch,
 } from './LiveAutomationPanel.js';
+import { SidePanelErrorBoundary } from './SidePanelErrorBoundary.js';
 import {
   buildStepStatusesFromSent,
   findNextUnsentStepIdx,
@@ -3027,6 +3028,26 @@ function SidePanelApp() {
     return () => window.clearInterval(timer);
   }, [needsWorkspaceNowTick]);
 
+  const canAutoSendReply = canUserAutoSendAiReply(cloudStatus?.user);
+  const autoSendReplyOn = canAutoSendReply && Boolean(state.llmConfig.autoSendAiReply);
+
+  useEffect(() => {
+    if (!autoSendConfirmOpen) return;
+    if (!canAutoSendReply) {
+      setAutoSendConfirmOpen(false);
+      setAutoSendConfirmAck(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAutoSendConfirmOpen(false);
+        setAutoSendConfirmAck(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [autoSendConfirmOpen, canAutoSendReply]);
+
   const threshold = Math.max(
     15,
     Math.min(MAX_IDLE_WARMUP_SECONDS, state.idleWarmupConfig.idleSeconds || 60),
@@ -3144,25 +3165,6 @@ function SidePanelApp() {
 
   const activeStoreName =
     (state.stores || []).find((s) => s.id === state.activeStoreId)?.name || '默认店铺';
-  const canAutoSendReply = canUserAutoSendAiReply(cloudStatus?.user);
-  const autoSendReplyOn = canAutoSendReply && Boolean(state.llmConfig.autoSendAiReply);
-
-  useEffect(() => {
-    if (!autoSendConfirmOpen) return;
-    if (!canAutoSendReply) {
-      setAutoSendConfirmOpen(false);
-      setAutoSendConfirmAck(false);
-      return;
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setAutoSendConfirmOpen(false);
-        setAutoSendConfirmAck(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [autoSendConfirmOpen, canAutoSendReply]);
 
   const requestToggleAutoSendAiReply = (nextVal: boolean) => {
     if (!canAutoSendReply) return;
@@ -7228,7 +7230,11 @@ function SidePanelApp() {
   );
 }
 
-const rootEl = document.getElementById('root');
+const rootEl = typeof document !== 'undefined' ? document.getElementById('root') : null;
 if (rootEl) {
-  createRoot(rootEl).render(<SidePanelApp />);
+  createRoot(rootEl).render(
+    <SidePanelErrorBoundary>
+      <SidePanelApp />
+    </SidePanelErrorBoundary>,
+  );
 }
