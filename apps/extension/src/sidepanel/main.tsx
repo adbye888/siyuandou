@@ -3196,6 +3196,44 @@ function SidePanelApp() {
   const showCompactConsoleChrome =
     isConsoleMode && !topMenuExpanded && isConsolePrimaryPage;
 
+  const renderAutoExplain = () => (
+    <AutoExplainPanel
+      snap={autoExplainSnap}
+      products={liveProducts}
+      nowTick={nowTick}
+      onCommand={handleAutoExplainCommand}
+    />
+  );
+
+  const renderAudioRecorder = () => (
+    <AudioRecorderCard
+      recordingState={audioRecState}
+      cloudStatus={cloudStatus}
+      stores={state.stores}
+      activeStoreId={state.activeStoreId}
+      onStart={handleStartAudioRecording}
+      startSidePanelCapture={startSidePanelCapture}
+      stopSidePanelCapture={stopSidePanelCapture}
+      toggleSidePanelMute={toggleSidePanelMute}
+      sidePanelCanToggleMute={sidePanelCanToggleMute}
+      sidePanelCaptureActive={sidePanelCaptureActive}
+      onRefreshQuota={handleRefreshAudioQuota}
+      onNotify={notify}
+    />
+  );
+
+  const hasActiveAutoExplain = Boolean(
+    autoExplainSnap?.config.enabled ||
+      autoExplainSnap?.task ||
+      autoExplainSnap?.proposal ||
+      autoExplainSnap?.verifyingVision,
+  );
+  const hasActiveAudioRec =
+    audioRecState.phase === 'recording' ||
+    audioRecState.phase === 'starting' ||
+    audioRecState.phase === 'stopping' ||
+    Boolean(audioRecState.lastAlert || audioRecState.lastError);
+
   return (
     <div className="sp-shell">
       {!showCompactConsoleChrome && (
@@ -3269,7 +3307,11 @@ function SidePanelApp() {
         </div>
       )}
 
-      <div className={`sp-role-wrap ${showCompactConsoleChrome ? 'compact-console' : ''}`}>
+      <div
+        className={`sp-role-wrap ${showCompactConsoleChrome ? 'compact-console' : ''} ${
+          isConsoleMode && page === 'workspace' ? 'zkb-console-workspace-top' : ''
+        }`}
+      >
         {!showCompactConsoleChrome && (
           <div className="sp-row">
             <select
@@ -3335,196 +3377,228 @@ function SidePanelApp() {
             {page === 'workspace' && (
               <>
                 {isConsoleMode ? (
-                  <div className="sp-console-banner">
-                <div className="sp-between">
-                  <div className="sp-row wrap" style={{ gap: 4 }}>
-                    <span className="sp-console-pill">中控台</span>
-                    {liveMetrics ? (
-                      <span className="sp-muted tabular-nums" style={{ fontSize: 11 }}>
-                        <strong style={{ color: '#f8fafc' }}>
-                          {liveMetrics.cumulativeGmvYuan >= 10_000
-                            ? `¥${(liveMetrics.cumulativeGmvYuan / 10_000).toFixed(2)}万`
-                            : `¥${liveMetrics.cumulativeGmvYuan.toFixed(0)}`}
-                        </strong>{' '}
-                        · {liveMetrics.onlineUserCount}人 · {liveMetrics.watchPayRatePct.toFixed(2)}%
-                        · UV¥{liveMetrics.uvValueYuan.toFixed(1)}
-                      </span>
-                    ) : (
-                      <span className="sp-muted">采集中...</span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="sp-btn xs"
-                    onClick={() => setConsoleDetailsOpen((v) => !v)}
-                  >
-                    {consoleDetailsOpen ? '收起 ▴' : '详情 ▾'}
-                  </button>
-                </div>
-                {consoleDetailsOpen && (
                   <>
-                    <div className="sp-between" style={{ paddingTop: 2 }}>
-                      <div className="sp-row wrap">
-                        <span
-                          className={`sp-console-pill ${
-                            roomStatus.consoleVideoMode === 'video' ? 'video' : 'no-video'
-                          }`}
-                        >
-                          {roomStatus.consoleVideoMode === 'video' ? '有画面' : '无画面'}
-                        </span>
-                        <span
-                          className={`sp-console-pill ${
-                            state.streamKeepaliveConfig.enabled ? 'video' : ''
-                          }`}
-                          title={
-                            keepaliveStatus?.lastAction ||
-                            '自动监测「检测到您长时间未操作」弹窗并点「恢复」'
-                          }
-                        >
-                          {!state.streamKeepaliveConfig.enabled
-                            ? '保活关'
-                            : keepaliveStatus?.lastRecoveredAt &&
-                                Date.now() - keepaliveStatus.lastRecoveredAt < 120_000
-                              ? '已自动恢复'
-                              : '防闲置中'}
-                        </span>
-                      </div>
-                      <div className="sp-row">
+                    <div className="zkb-ws-subbar">
+                      <div className="zkb-ws-seg" role="tablist" aria-label="互动答疑子视图">
                         <button
-                          className="sp-btn xs"
-                          title="手动触发检查保护弹窗并发送防闲置心跳"
-                          onClick={() =>
-                            void sendMessage('STREAM_KEEPALIVE_CMD', { action: 'recover_now' }).then(
-                              () => notify('已检查保护弹窗并刷新中控台消息/指标'),
-                            )
-                          }
+                          type="button"
+                          role="tab"
+                          aria-selected={consoleSubTab === 'comments'}
+                          className={`zkb-ws-seg-btn ${consoleSubTab === 'comments' ? 'active' : ''}`}
+                          onClick={() => setConsoleSubTab('comments')}
                         >
-                          点恢复
+                          <span>公屏答疑</span>
+                          <span className="zkb-ws-seg-cnt zkb-tabular">{comments.length}</span>
                         </button>
                         <button
-                          className="sp-btn xs"
-                          onClick={() =>
-                            void sendMessage('REFRESH_CONSOLE_DATA').then(() =>
-                              notify('已触发中控台商品与累计指标刷新'),
-                            )
-                          }
+                          type="button"
+                          role="tab"
+                          aria-selected={consoleSubTab === 'products'}
+                          className={`zkb-ws-seg-btn ${consoleSubTab === 'products' ? 'active' : ''}`}
+                          onClick={() => setConsoleSubTab('products')}
                         >
-                          刷新数据
+                          <span>直播商品</span>
+                          <span className="zkb-ws-seg-cnt zkb-tabular">{liveProducts.length}</span>
                         </button>
                       </div>
+                      <button
+                        type="button"
+                        className={`zkb-ws-tools-btn ${consoleDetailsOpen ? 'open' : ''}`}
+                        aria-expanded={consoleDetailsOpen}
+                        title={`${roomStatus.connected ? '已连接' : '未连接'} · ${roomStatus.roomTitle} · 展开中控状态、讲解调度与直播音频录制`}
+                        onClick={() => setConsoleDetailsOpen((v) => !v)}
+                      >
+                        <span
+                          className={`zkb-ws-conn-dot ${roomStatus.connected ? 'connected' : 'offline'}`}
+                          aria-hidden="true"
+                        />
+                        <span>工具</span>
+                        {Boolean(autoExplainSnap?.config.enabled) && (
+                          <span className="zkb-ws-badge explain" title="讲解调度已开启">
+                            讲
+                          </span>
+                        )}
+                        {(audioRecState.phase === 'recording' ||
+                          audioRecState.phase === 'starting') && (
+                          <span className="zkb-ws-badge rec" title="直播音频录制中">
+                            录
+                          </span>
+                        )}
+                        <span className="zkb-ws-chevron" aria-hidden="true">
+                          {consoleDetailsOpen ? '▴' : '▾'}
+                        </span>
+                      </button>
                     </div>
-                    {liveMetrics && (
-                      <div className="sp-console-metrics">
-                        <div>
-                          累计成交
-                          <strong>
-                            {liveMetrics.cumulativeGmvYuan >= 10_000
-                              ? `¥${(liveMetrics.cumulativeGmvYuan / 10_000).toFixed(2)}万`
-                              : `¥${liveMetrics.cumulativeGmvYuan.toFixed(0)}`}
-                          </strong>
+
+                    {!consoleDetailsOpen && !roomStatus.connected && (
+                      <div className="zkb-ws-offline-strip" title={roomStatus.roomTitle}>
+                        ⚪ {roomStatus.roomTitle}
+                      </div>
+                    )}
+
+                    {!consoleDetailsOpen && hasActiveAutoExplain && (
+                      <div className="zkb-ws-active-slot">{renderAutoExplain()}</div>
+                    )}
+
+                    {!consoleDetailsOpen && hasActiveAudioRec && (
+                      <div className="zkb-ws-active-slot">{renderAudioRecorder()}</div>
+                    )}
+
+                    {consoleDetailsOpen && (
+                      <div className="zkb-ws-tools-drawer">
+                        <div className="zkb-ws-console-card">
+                          <div className="sp-between">
+                            <div className="sp-row wrap" style={{ gap: 4 }}>
+                              <span
+                                className={`sp-console-pill ${
+                                  roomStatus.consoleVideoMode === 'video' ? 'video' : 'no-video'
+                                }`}
+                              >
+                                {roomStatus.consoleVideoMode === 'video' ? '有画面' : '无画面'}
+                              </span>
+                              <span
+                                className={`sp-console-pill ${
+                                  state.streamKeepaliveConfig.enabled ? 'video' : ''
+                                }`}
+                                title={
+                                  keepaliveStatus?.lastAction ||
+                                  '自动监测「检测到您长时间未操作」弹窗并点「恢复」'
+                                }
+                              >
+                                {!state.streamKeepaliveConfig.enabled
+                                  ? '保活关'
+                                  : keepaliveStatus?.lastRecoveredAt &&
+                                      Date.now() - keepaliveStatus.lastRecoveredAt < 120_000
+                                    ? '已自动恢复'
+                                    : '防闲置中'}
+                              </span>
+                            </div>
+                            <div className="sp-row" style={{ gap: 4 }}>
+                              <button
+                                type="button"
+                                className="sp-btn xs"
+                                title="手动触发检查保护弹窗并发送防闲置心跳"
+                                onClick={() =>
+                                  void sendMessage('STREAM_KEEPALIVE_CMD', {
+                                    action: 'recover_now',
+                                  }).then(() =>
+                                    notify('已检查保护弹窗并刷新中控台消息/指标'),
+                                  )
+                                }
+                              >
+                                点恢复
+                              </button>
+                              <button
+                                type="button"
+                                className="sp-btn xs"
+                                onClick={() =>
+                                  void sendMessage('REFRESH_CONSOLE_DATA').then(() =>
+                                    notify('已触发中控台商品与累计指标刷新'),
+                                  )
+                                }
+                              >
+                                刷新数据
+                              </button>
+                            </div>
+                          </div>
+                          <div className="zkb-ws-room-meta">
+                            <span className="zkb-ws-room-name" title={roomStatus.roomTitle}>
+                              {roomStatus.connected
+                                ? `🟢 ${roomStatus.roomTitle}`
+                                : `⚪ ${roomStatus.roomTitle}`}
+                            </span>
+                            <span className="zkb-tabular">
+                              已采 {comments.length} 条 · 商品 {liveProducts.length} 款
+                            </span>
+                          </div>
+                          {liveMetrics ? (
+                            <div className="zkb-ws-metrics zkb-tabular">
+                              <div>
+                                <span>累计成交</span>
+                                <strong>
+                                  {liveMetrics.cumulativeGmvYuan >= 10_000
+                                    ? `¥${(liveMetrics.cumulativeGmvYuan / 10_000).toFixed(2)}万`
+                                    : `¥${liveMetrics.cumulativeGmvYuan.toFixed(0)}`}
+                                </strong>
+                              </div>
+                              <div>
+                                <span>在线人数</span>
+                                <strong>{liveMetrics.onlineUserCount}</strong>
+                              </div>
+                              <div>
+                                <span>观看成交</span>
+                                <strong>{liveMetrics.watchPayRatePct.toFixed(2)}%</strong>
+                              </div>
+                              <div>
+                                <span>UV价值</span>
+                                <strong>¥{liveMetrics.uvValueYuan.toFixed(2)}</strong>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="sp-muted" style={{ fontSize: 10.5 }}>
+                              中控台累计指标采集中...
+                            </div>
+                          )}
                         </div>
-                        <div>
-                          在线人数
-                          <strong>{liveMetrics.onlineUserCount}</strong>
-                        </div>
-                        <div>
-                          观看成交
-                          <strong>{liveMetrics.watchPayRatePct.toFixed(2)}%</strong>
-                        </div>
-                        <div>
-                          UV价值
-                          <strong>¥{liveMetrics.uvValueYuan.toFixed(2)}</strong>
-                        </div>
+                        {renderAutoExplain()}
+                        {renderAudioRecorder()}
                       </div>
                     )}
                   </>
+                ) : (
+                  <>
+                    <div className="sp-role-switch">
+                      <button
+                        className={`sp-role-btn ${state.roleMode === 'admin' ? 'admin' : ''}`}
+                        onClick={() => handleSwitchRole('admin')}
+                      >
+                        管理员 · 答疑
+                      </button>
+                      <button
+                        className={`sp-role-btn ${state.roleMode === 'warmup' ? 'warmup' : ''}`}
+                        onClick={() => handleSwitchRole('warmup')}
+                      >
+                        暖场 · 提问
+                      </button>
+                      <button
+                        className={`sp-role-btn ${state.roleMode === 'dual' ? 'dual' : ''}`}
+                        onClick={() => handleSwitchRole('dual')}
+                      >
+                        双模式
+                      </button>
+                    </div>
+                    {showAdminPane && liveProducts.length > 0 && (
+                      <div className="sp-console-subtabs" style={{ marginTop: 2 }}>
+                        <button
+                          className={`sp-console-subtab ${consoleSubTab === 'comments' ? 'active' : ''}`}
+                          onClick={() => setConsoleSubTab('comments')}
+                        >
+                          公屏答疑
+                        </button>
+                        <button
+                          className={`sp-console-subtab ${consoleSubTab === 'products' ? 'active' : ''}`}
+                          onClick={() => setConsoleSubTab('products')}
+                        >
+                          直播商品 ({liveProducts.length})
+                        </button>
+                      </div>
+                    )}
+                    {renderAudioRecorder()}
+                    <div className="sp-room">
+                      <span>
+                        {roomStatus.connected
+                          ? `🟢 ${roomStatus.roomTitle}`
+                          : `⚪ ${roomStatus.roomTitle}`}
+                      </span>
+                      <span>
+                        {keepaliveStatus && keepaliveStatus.pausedDurationSec > 0
+                          ? `暂停 ${keepaliveStatus.pausedDurationSec}s · `
+                          : ''}
+                        {`静默 ${idleElapsedSec}s / ${threshold}s`}
+                      </span>
+                    </div>
+                  </>
                 )}
-                <AutoExplainPanel
-                  snap={autoExplainSnap}
-                  products={liveProducts}
-                  nowTick={nowTick}
-                  onCommand={handleAutoExplainCommand}
-                />
-                <div className="sp-console-subtabs">
-                  <button
-                    className={`sp-console-subtab ${consoleSubTab === 'comments' ? 'active' : ''}`}
-                    onClick={() => setConsoleSubTab('comments')}
-                  >
-                    公屏答疑
-                  </button>
-                  <button
-                    className={`sp-console-subtab ${consoleSubTab === 'products' ? 'active' : ''}`}
-                    onClick={() => setConsoleSubTab('products')}
-                  >
-                    直播商品 ({liveProducts.length})
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <>
-                <div className="sp-role-switch">
-                  <button
-                    className={`sp-role-btn ${state.roleMode === 'admin' ? 'admin' : ''}`}
-                    onClick={() => handleSwitchRole('admin')}
-                  >
-                    管理员 · 答疑
-                  </button>
-                  <button
-                    className={`sp-role-btn ${state.roleMode === 'warmup' ? 'warmup' : ''}`}
-                    onClick={() => handleSwitchRole('warmup')}
-                  >
-                    暖场 · 提问
-                  </button>
-                  <button
-                    className={`sp-role-btn ${state.roleMode === 'dual' ? 'dual' : ''}`}
-                    onClick={() => handleSwitchRole('dual')}
-                  >
-                    双模式
-                  </button>
-                </div>
-                {showAdminPane && liveProducts.length > 0 && (
-                  <div className="sp-console-subtabs" style={{ marginTop: 2 }}>
-                    <button
-                      className={`sp-console-subtab ${consoleSubTab === 'comments' ? 'active' : ''}`}
-                      onClick={() => setConsoleSubTab('comments')}
-                    >
-                      公屏答疑
-                    </button>
-                    <button
-                      className={`sp-console-subtab ${consoleSubTab === 'products' ? 'active' : ''}`}
-                      onClick={() => setConsoleSubTab('products')}
-                    >
-                      直播商品 ({liveProducts.length})
-                    </button>
-                  </div>
-                )}
-              </>
-            )}
-            <AudioRecorderCard
-              recordingState={audioRecState}
-              cloudStatus={cloudStatus}
-              stores={state.stores}
-              activeStoreId={state.activeStoreId}
-              onStart={handleStartAudioRecording}
-              startSidePanelCapture={startSidePanelCapture}
-              stopSidePanelCapture={stopSidePanelCapture}
-              toggleSidePanelMute={toggleSidePanelMute}
-              sidePanelCanToggleMute={sidePanelCanToggleMute}
-              sidePanelCaptureActive={sidePanelCaptureActive}
-              onRefreshQuota={handleRefreshAudioQuota}
-              onNotify={notify}
-            />
-            <div className="sp-room">
-              <span>{roomStatus.connected ? `🟢 ${roomStatus.roomTitle}` : `⚪ ${roomStatus.roomTitle}`}</span>
-              <span>
-                {!isConsoleMode && keepaliveStatus && keepaliveStatus.pausedDurationSec > 0
-                  ? `暂停 ${keepaliveStatus.pausedDurationSec}s · `
-                  : ''}
-                {isConsoleMode
-                  ? `已采 ${comments.length} 条 · 商品 ${liveProducts.length} 款`
-                  : `静默 ${idleElapsedSec}s / ${threshold}s`}
-              </span>
-            </div>
               </>
             )}
           </>
@@ -3602,8 +3676,10 @@ function SidePanelApp() {
 
       <div
         className={`sp-body ${
-          isConsoleMode && (page === 'data' || page === 'automation') ? 'zkb-body-dark' : ''
-        }`}
+          isConsoleMode && (page === 'data' || page === 'automation' || page === 'workspace')
+            ? 'zkb-body-dark'
+            : ''
+        } ${isConsoleMode && page === 'workspace' ? 'zkb-workspace-body' : ''}`}
       >
         {isConsoleMode && page === 'data' && (
           <LiveDataPanel
@@ -3825,7 +3901,7 @@ function SidePanelApp() {
                 <span>仅显示观众问题、FAQ 与答疑回复，按钮统一标注“填入答疑”</span>
               </div>
             )}
-            <div className="sp-between">
+            <div className="sp-between zkb-ws-toolbar">
               <div className="sp-row wrap" style={{ gap: 4 }}>
                 <select
                   className="sp-select"
@@ -3884,7 +3960,8 @@ function SidePanelApp() {
               </div>
               <button
                 type="button"
-                className="sp-btn xs"
+                className={`sp-btn xs zkb-ws-filter-btn ${filterDrawerOpen ? 'open' : ''}`}
+                aria-expanded={filterDrawerOpen}
                 onClick={() => setFilterDrawerOpen((v) => !v)}
               >
                 筛选
@@ -4007,7 +4084,7 @@ function SidePanelApp() {
             )}
 
             {isConsoleMode && (taggedTotal > 0 || selectedTagFilter !== 'ALL') && (
-              <div className="sp-chips">
+              <div className="sp-chips zkb-ws-chips">
                 <button
                   type="button"
                   className={`sp-chip ${selectedTagFilter === 'ALL' ? 'active' : ''}`}
@@ -4044,13 +4121,13 @@ function SidePanelApp() {
             )}
 
             {autoAiQueue && (autoAiQueue.processingCommentId || autoAiQueue.pendingCount > 0) && (
-              <div className="sp-subbox" style={{ borderColor: 'rgba(59, 130, 246, 0.38)' }}>
+              <div className="sp-subbox zkb-ws-queue-strip">
                 <div className="sp-between">
                   <span className="sp-tag q">
                     ⏳ 自动AI队列 · {autoAiQueue.processingCommentId ? '正在分析 1 条' : '准备中'}
                     {autoAiQueue.pendingCount > 0 ? ` · 排队 ${autoAiQueue.pendingCount} 条` : ''}
                   </span>
-                  <span className="sp-muted">
+                  <span className="sp-muted zkb-tabular">
                     间隔 {(autoAiQueue.spacingMs / 1000).toFixed(1)}s 陆续出结果
                   </span>
                 </div>
@@ -4059,9 +4136,9 @@ function SidePanelApp() {
 
             {pendingHighIntentComments.length > 0 && (
               <div className={`sp-hi-banner ${oldestHighIntentWaitSec >= 25 ? 'urgent' : ''}`}>
-                <span>
-                  🔥 高意向待抢单 ({pendingHighIntentComments.length}) · 最久已等{' '}
-                  {oldestHighIntentWaitSec}s{oldestHighIntentWaitSec >= 25 ? '（快回复！）' : ''}
+                <span className="zkb-tabular">
+                  🔥 待抢单 ({pendingHighIntentComments.length}) · 最久 {oldestHighIntentWaitSec}s
+                  {oldestHighIntentWaitSec >= 25 ? ' · 快回复' : ''}
                 </span>
                 <div className="sp-row">
                   <button
@@ -4101,7 +4178,7 @@ function SidePanelApp() {
             )}
 
             {filteredComments.length === 0 && (
-              <div className="sp-card sp-muted">
+              <div className="sp-card zkb-cmt-empty sp-muted">
                 等待符合过滤规则的观众提问...（已屏蔽的扣1/已拍等仍会采集保存）
               </div>
             )}
@@ -4133,18 +4210,15 @@ function SidePanelApp() {
               return (
                 <div
                   key={c.id}
-                  className={`sp-card ${c.isQuestion ? 'question' : ''} ${
+                  className={`sp-card zkb-cmt-card ${c.isQuestion ? 'question' : ''} ${
                     hiOverdue ? 'hi-overdue' : pendingHi ? 'hi-priority' : ''
-                  }`}
+                  } ${filledReplies[c.id] ? 'is-filled' : ''}`}
                 >
-                  <div className="sp-between">
-                    <div className="sp-row wrap">
-                      <strong>{c.author}</strong>
-                      {pendingHi && (
-                        <span className={`sp-tag hi-wait ${hiOverdue ? 'overdue' : ''}`}>
-                          {hiOverdue ? `🔥 超时 ${hiWaitSec}s` : `🔥 抢单 ${hiWaitSec}s`}
-                        </span>
-                      )}
+                  <div className="zkb-cmt-head">
+                    <div className="zkb-cmt-meta">
+                      <strong className="zkb-cmt-author" title={c.author}>
+                        {c.author}
+                      </strong>
                       {(c.userTags || []).map((tag) => {
                         const meta = getBuyerTagMeta(tag);
                         return (
@@ -4153,8 +4227,14 @@ function SidePanelApp() {
                           </span>
                         );
                       })}
-                      {c.isQuestion && !c.isWarmupAccount && <span className="sp-tag q">问</span>}
-                      {ctx.length > 0 && <span className="sp-tag">上下文×{ctx.length}</span>}
+                      {c.isQuestion && !c.isWarmupAccount && (c.userTags || []).length === 0 && (
+                        <span className="sp-tag q">问</span>
+                      )}
+                      {pendingHi && (
+                        <span className={`zkb-cmt-wait zkb-tabular ${hiOverdue ? 'overdue' : ''}`}>
+                          {hiOverdue ? `超时 ${hiWaitSec}s` : `抢单 ${hiWaitSec}s`}
+                        </span>
+                      )}
                       {filledReplies[c.id] && <span className="sp-tag ok">已填入</span>}
                       {isAutoProcessing && <span className="sp-tag q">⏳ AI分析中</span>}
                       {!isAutoProcessing && queuePos >= 0 && (
@@ -4164,13 +4244,16 @@ function SidePanelApp() {
                         <span className="sp-tag amber">{verdict.hiddenReason}</span>
                       )}
                     </div>
-                    <span className="sp-muted">{formatClock(c.timestamp)}</span>
+                    <span className="zkb-cmt-time zkb-tabular">{formatClock(c.timestamp)}</span>
                   </div>
-                  <div className="sp-comment-text">{c.text}</div>
+                  <div className="sp-comment-text zkb-cmt-text">{c.text}</div>
 
                   {ctx.length > 0 && (
-                    <div className="sp-ctx">
-                      前文：{ctx[ctx.length - 1].text}
+                    <div
+                      className="sp-ctx zkb-cmt-ctx"
+                      title={`前文(${ctx.length}条)：${ctx[ctx.length - 1].text}${ctx[ctx.length - 1].reply ? ` → ${ctx[ctx.length - 1].reply}` : ''}`}
+                    >
+                      前文{ctx.length > 1 ? `(${ctx.length})` : ''}：{ctx[ctx.length - 1].text}
                       {ctx[ctx.length - 1].reply ? ` → ${ctx[ctx.length - 1].reply}` : ''}
                     </div>
                   )}
@@ -4187,11 +4270,12 @@ function SidePanelApp() {
                         : null;
                     return (
                     <>
-                      <div className="sp-subbox">
-                        <div className="sp-between">
-                          <div className="sp-row wrap" style={{ gap: 4 }}>
-                            <span className="sp-tag q">
-                              {ctx.length > 0 ? 'AI · 上下文' : 'AI 推荐答复'}
+                      <div className="zkb-cmt-reply">
+                        <div className="zkb-cmt-reply-text">{activeAiReply}</div>
+                        <div className="zkb-cmt-reply-foot">
+                          <div className="zkb-cmt-reply-src">
+                            <span className="zkb-cmt-src-label">
+                              {ctx.length > 0 ? 'AI上下文' : 'AI建议'}
                             </span>
                             {autoSendSafety && !autoSendSafety.allowed && (
                               <span
@@ -4201,8 +4285,26 @@ function SidePanelApp() {
                                 ⚠️ 转人工确认
                               </span>
                             )}
+                            {matches[0] && (
+                              <button
+                                type="button"
+                                className="zkb-cmt-faq-link"
+                                title={`参考 FAQ：${matches[0].faq.question}`}
+                                aria-expanded={faqExpanded}
+                                onClick={() =>
+                                  setExpandedFaqIds((prev) =>
+                                    pruneRecordMap(
+                                      { ...prev, [c.id]: !faqExpanded },
+                                      getActiveCommentIdSet(),
+                                    ),
+                                  )
+                                }
+                              >
+                                FAQ {Math.round(matches[0].score * 100)}% {faqExpanded ? '▴' : '▾'}
+                              </button>
+                            )}
                           </div>
-                          <div className="sp-row">
+                          <div className="zkb-cmt-reply-actions">
                             {aiDrafts.length > 1 && (
                               <button
                                 type="button"
@@ -4240,136 +4342,116 @@ function SidePanelApp() {
                             </button>
                             <button
                               type="button"
-                              className="sp-btn xs success"
+                              className="sp-btn xs"
+                              title="更多操作（直填/重草/+暖场/纠错记住）"
+                              aria-expanded={moreOpen}
+                              onClick={() =>
+                                setOpenMoreMenuId(moreOpen ? null : c.id)
+                              }
+                            >
+                              ···
+                            </button>
+                            <button
+                              type="button"
+                              className="sp-btn xs success zkb-cmt-fill-btn"
                               onClick={() => void handleFill(activeAiReply, c.id, 'ai')}
                             >
                               {primaryFillLabel}
                             </button>
-                            <button
-                              type="button"
-                              className="sp-btn xs"
-                              title="更多操作（直填/重草/+暖场/纠错记住）"
-                              onClick={() =>
-                                setOpenMoreMenuId(moreOpen ? null : c.id)
-                              }
-                            >
-                              ···
-                            </button>
                           </div>
                         </div>
-                        <div>{activeAiReply}</div>
                       </div>
-                      {matches[0] && (
-                        <>
-                          <div
-                            className="sp-faq-collapse-bar"
-                            onClick={() =>
-                              setExpandedFaqIds((prev) =>
-                                pruneRecordMap(
-                                  { ...prev, [c.id]: !faqExpanded },
-                                  getActiveCommentIdSet(),
-                                ),
-                              )
-                            }
-                          >
-                            <span>
-                              参考 FAQ · {Math.round(matches[0].score * 100)}%（{matches[0].faq.question.slice(0, 14)}…）
+                      {matches[0] && faqExpanded && (
+                        <div className="zkb-cmt-faq-compare">
+                          <div className="zkb-cmt-reply-text">{matches[0].faq.answer}</div>
+                          <div className="zkb-cmt-reply-foot">
+                            <span className="zkb-cmt-src-label is-faq">
+                              参考 FAQ · {Math.round(matches[0].score * 100)}%
                             </span>
-                            <span>{faqExpanded ? '收起 ▴' : '对比 ▾'}</span>
-                          </div>
-                          {faqExpanded && (
-                            <div className="sp-subbox">
-                              <div className="sp-between">
-                                <span className="sp-tag ok">
-                                  FAQ · {Math.round(matches[0].score * 100)}%
-                                </span>
-                                <div className="sp-row">
-                                  <button
-                                    type="button"
-                                    className="sp-btn xs"
-                                    onClick={() => {
-                                      setComposerText(matches[0].faq.answer);
-                                      setActiveCommentId(c.id);
-                                    }}
-                                  >
-                                    微调
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="sp-btn xs"
-                                    onClick={() =>
-                                      void handleFill(matches[0].faq.answer, c.id, 'faq')
-                                    }
-                                  >
-                                    改用此FAQ
-                                  </button>
-                                </div>
-                              </div>
-                              <div>{matches[0].faq.answer}</div>
+                            <div className="zkb-cmt-reply-actions">
+                              <button
+                                type="button"
+                                className="sp-btn xs"
+                                onClick={() => {
+                                  setComposerText(matches[0].faq.answer);
+                                  setActiveCommentId(c.id);
+                                }}
+                              >
+                                微调
+                              </button>
+                              <button
+                                type="button"
+                                className="sp-btn xs"
+                                onClick={() =>
+                                  void handleFill(matches[0].faq.answer, c.id, 'faq')
+                                }
+                              >
+                                改用此FAQ
+                              </button>
                             </div>
-                          )}
-                        </>
+                          </div>
+                        </div>
                       )}
                     </>
                     );
                   })() : matches[0] ? (
-                    <>
-                      <div className="sp-subbox">
-                        <div className="sp-between">
-                          <span className="sp-tag ok">
+                    <div className="zkb-cmt-reply is-faq">
+                      <div className="zkb-cmt-reply-text">{matches[0].faq.answer}</div>
+                      <div className="zkb-cmt-reply-foot">
+                        <div className="zkb-cmt-reply-src">
+                          <span className="zkb-cmt-src-label is-faq">
                             FAQ · {Math.round(matches[0].score * 100)}%
                           </span>
-                          <div className="sp-row">
-                            <button
-                              type="button"
-                              className="sp-btn xs"
-                              onClick={() => {
-                                setComposerText(matches[0].faq.answer);
-                                setActiveCommentId(c.id);
-                              }}
-                            >
-                              微调
-                            </button>
-                            <button
-                              type="button"
-                              className="sp-btn xs success"
-                              onClick={() => void handleFill(matches[0].faq.answer, c.id, 'faq')}
-                            >
-                              {primaryFillLabel}
-                            </button>
-                            <button
-                              type="button"
-                              className="sp-btn xs"
-                              onClick={() =>
-                                setOpenMoreMenuId(moreOpen ? null : c.id)
-                              }
-                            >
-                              ···
-                            </button>
-                          </div>
+                          <button
+                            type="button"
+                            className="sp-btn xs primary zkb-cmt-ai-btn"
+                            disabled={loadingCommentId === c.id || isAutoProcessing}
+                            onClick={() => void handleAiDraft(c)}
+                          >
+                            {loadingCommentId === c.id || isAutoProcessing
+                              ? 'AI分析中...'
+                              : queuePos >= 0
+                                ? '⚡ 插队AI'
+                                : '✨ AI 起草'}
+                          </button>
                         </div>
-                        <div>{matches[0].faq.answer}</div>
+                        <div className="zkb-cmt-reply-actions">
+                          <button
+                            type="button"
+                            className="sp-btn xs"
+                            onClick={() => {
+                              setComposerText(matches[0].faq.answer);
+                              setActiveCommentId(c.id);
+                            }}
+                          >
+                            微调
+                          </button>
+                          <button
+                            type="button"
+                            className="sp-btn xs"
+                            title="更多操作（直填/+暖场/纠错记住）"
+                            aria-expanded={moreOpen}
+                            onClick={() =>
+                              setOpenMoreMenuId(moreOpen ? null : c.id)
+                            }
+                          >
+                            ···
+                          </button>
+                          <button
+                            type="button"
+                            className="sp-btn xs success zkb-cmt-fill-btn"
+                            onClick={() => void handleFill(matches[0].faq.answer, c.id, 'faq')}
+                          >
+                            {primaryFillLabel}
+                          </button>
+                        </div>
                       </div>
-                      <div className="sp-row">
-                        <button
-                          type="button"
-                          className="sp-btn xs primary"
-                          disabled={loadingCommentId === c.id || isAutoProcessing}
-                          onClick={() => void handleAiDraft(c)}
-                        >
-                          {loadingCommentId === c.id || isAutoProcessing
-                            ? 'AI分析中...'
-                            : queuePos >= 0
-                              ? '⚡ 立即插队AI'
-                              : '✨ AI 起草'}
-                        </button>
-                      </div>
-                    </>
+                    </div>
                   ) : (
-                    <div className="sp-between">
+                    <div className="zkb-cmt-empty-actions">
                       <button
                         type="button"
-                        className="sp-btn primary"
+                        className="sp-btn xs primary zkb-cmt-ai-btn"
                         disabled={loadingCommentId === c.id || isAutoProcessing}
                         onClick={() => void handleAiDraft(c)}
                       >
@@ -4382,6 +4464,7 @@ function SidePanelApp() {
                       <button
                         type="button"
                         className="sp-btn xs"
+                        aria-expanded={moreOpen}
                         onClick={() => setOpenMoreMenuId(moreOpen ? null : c.id)}
                       >
                         更多 ···
@@ -4465,7 +4548,7 @@ function SidePanelApp() {
                   )}
 
                   {editingThisMemory && memoryEditState && (
-                    <div className="sp-subbox" style={{ borderColor: 'rgba(59, 130, 246, 0.45)' }}>
+                    <div className="sp-subbox zkb-cmt-memory">
                       <div className="sp-between">
                         <span className="sp-tag q">✏️ 教 AI 记住本店标准答法</span>
                         <button
@@ -7025,7 +7108,11 @@ function SidePanelApp() {
       </div>
 
       {page === 'workspace' && showAdminPane && consoleSubTab === 'comments' && (
-        <div className="sp-footer">
+        <div
+          className={`sp-footer ${
+            isConsoleMode && page === 'workspace' ? 'zkb-workspace-footer' : ''
+          }`}
+        >
           {learnSuggestion && (
             <div className="sp-learn-banner">
               <span>💡 记住刚才微调的标准答法？AI 下次自动照答</span>
@@ -7059,7 +7146,7 @@ function SidePanelApp() {
             <span className="sp-muted">
               {isDualMode ? '管理员答疑草稿（只填答疑，不发）' : '待确认编辑框（只填不发）'}
             </span>
-            <span className="sp-muted">
+            <span className="sp-muted zkb-tabular">
               {composerText.length}/{state.llmConfig.maxReplyChars}字
             </span>
           </div>
@@ -7071,7 +7158,7 @@ function SidePanelApp() {
           />
           <div className="sp-row">
             <button
-              className="sp-btn success"
+              className="sp-btn success zkb-cmt-fill-btn"
               style={{ flex: 1 }}
               onClick={() => void handleFill(composerText, activeCommentId, 'composer')}
             >
