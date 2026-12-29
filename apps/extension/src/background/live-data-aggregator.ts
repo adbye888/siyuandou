@@ -256,6 +256,9 @@ function normalizeTimestampMs(raw: unknown, fallbackMs: number): number {
 function normalizeRatioValue(raw: unknown): number | undefined {
   const parsed = parseCompassTypedValue(raw);
   if (!parsed) return undefined;
+  if (parsed.unit === 'nan') {
+    return 0;
+  }
   if (parsed.unit === 'percent' || parsed.unit === 'pct' || parsed.unit === '%') {
     return round2(Math.max(0, parsed.num));
   }
@@ -982,6 +985,8 @@ const CHANNEL_METRIC_KEYS = [
   'gmvYuan',
   'children',
   'sub_channels',
+  'sub_flow',
+  'sub_channel',
   'sub_list',
   'second_list',
   'detail_list',
@@ -1824,6 +1829,7 @@ export class LiveDataAggregator {
       gmvRatioPct?: number;
       children?: LiveDataTrafficChannel[];
     }> = [];
+    const seenIds = new Set<string>();
 
     items.forEach((entry, idx) => {
       if (!isRecord(entry)) return;
@@ -1832,7 +1838,7 @@ export class LiveDataAggregator {
         CHANNEL_NAME_KEYS.map((k) => entry[k]).find((v) => v !== undefined && v !== null) ?? '',
       ).trim();
       if (!name) return;
-      const id =
+      const baseId =
         String(
           entry.id ??
             entry.code ??
@@ -1841,6 +1847,15 @@ export class LiveDataAggregator {
             entry.key ??
             name,
         ).trim() || `ch_${idx}`;
+      let id = baseId;
+      if (seenIds.has(id)) {
+        let suffix = 2;
+        while (seenIds.has(`${baseId}_${suffix}`)) {
+          suffix += 1;
+        }
+        id = `${baseId}_${suffix}`;
+      }
+      seenIds.add(id);
       const trafficRaw =
         entry.watch_cnt ??
         entry.traffic_cnt ??
@@ -1848,7 +1863,10 @@ export class LiveDataAggregator {
         entry.trafficCount ??
         entry.watch_ucnt;
       const trafficParsed = parseCompassTypedValue(trafficRaw);
-      const trafficCount = trafficParsed ? Math.max(0, Math.round(trafficParsed.num)) : 0;
+      const trafficCount =
+        trafficParsed && trafficParsed.unit !== 'nan'
+          ? Math.max(0, Math.round(trafficParsed.num))
+          : 0;
 
       let gmvYuan = 0;
       if ('gmvYuan' in entry) {
@@ -1856,7 +1874,7 @@ export class LiveDataAggregator {
       } else {
         const gmvRaw = entry.pay_amt ?? entry.gmv ?? entry.pay_amt_all ?? entry.trade_amt;
         const gmvParsed = parseCompassTypedValue(gmvRaw);
-        if (gmvParsed) {
+        if (gmvParsed && gmvParsed.unit !== 'nan') {
           gmvYuan =
             gmvParsed.unit === 'yuan' || gmvParsed.unit === '元'
               ? round2(Math.max(0, gmvParsed.num))
@@ -1881,6 +1899,8 @@ export class LiveDataAggregator {
       const childArray =
         entry.children ??
         entry.sub_channels ??
+        entry.sub_flow ??
+        entry.sub_channel ??
         entry.sub_list ??
         entry.second_list ??
         entry.detail_list;
@@ -1939,6 +1959,54 @@ export class LiveDataAggregator {
       if (Array.isArray(data[key])) {
         return this.parseCompassChannelList(data[key] as unknown[]);
       }
+    }
+    if (Array.isArray(data.natural_data) || Array.isArray(data.pay_data)) {
+      const naturalItems = Array.isArray(data.natural_data) ? data.natural_data : [];
+      const payItems = Array.isArray(data.pay_data) ? data.pay_data : [];
+
+      const getChannelName = (entry: Record<string, unknown>): string =>
+        String(
+          CHANNEL_NAME_KEYS.map((k) => entry[k]).find((v) => v !== undefined && v !== null) ?? '',
+        ).trim();
+
+      const getBaseId = (entry: Record<string, unknown>, name: string): string =>
+        String(
+          entry.id ??
+            entry.code ??
+            entry.entrance_code ??
+            entry.first_entrance_code ??
+            entry.key ??
+            name,
+        ).trim();
+
+      const naturalNames = new Set<string>();
+      for (const item of naturalItems) {
+        if (!isRecord(item)) continue;
+        const name = getChannelName(item);
+        if (name) naturalNames.add(name);
+      }
+
+      const normalizedPayItems = payItems.map((item) => {
+        if (!isRecord(item)) return item;
+        const name = getChannelName(item);
+        if (!name || !naturalNames.has(name)) {
+          return item;
+        }
+        const rawId = getBaseId(item, name);
+        const nextName = name.endsWith('（付费）') ? name : `${name}（付费）`;
+        return {
+          ...item,
+          id: `pay_${rawId || name}`,
+          channel_name: nextName,
+          ...(typeof item.name === 'string' ? { name: nextName } : {}),
+          ...(typeof item.label === 'string' ? { label: nextName } : {}),
+          ...(typeof item.entrance_name === 'string' ? { entrance_name: nextName } : {}),
+          ...(typeof item.index_display === 'string' ? { index_display: nextName } : {}),
+          ...(typeof item.title === 'string' ? { title: nextName } : {}),
+        };
+      });
+
+      return this.parseCompassChannelList([...naturalItems, ...normalizedPayItems]);
     }
     return [];
   }
@@ -2855,6 +2923,45 @@ export class LiveDataAggregator {
             anySucceeded = true;
           } catch (err) {
             errors.push(`blend_trend_v3 ${err instanceof Error ? err.message : String(err)}`);
+          } finally {
+            timeout.cleanup();
+          }
+        })(),
+      );
+
+      // 2b. Compass flow_distribution (best-effort; silent fallback on failure so Qianchuan channels stay clean)
+      tasks.push(
+        (async () => {
+          const url = `https://compass.jinritemai.com/compass_api/content_live/shop/live_screen/flow_distribution?room_id=${encodeURIComponent(cleanRoomId)}`;
+          const timeout = createTimeoutAbort(timeoutMs);
+          try {
+            const resp = await fetcher(url, {
+              credentials: 'include',
+              cache: 'no-store',
+              signal: timeout.signal,
+            });
+            if (!resp.ok) {
+              return;
+            }
+            const json = (await resp.json()) as unknown;
+            if (hasApiError(json)) {
+              return;
+            }
+            if (this.parseCompassTrafficChannels(json).length === 0) {
+              return;
+            }
+            this.ingestCompassPayload(cleanRoomId, {
+              kind: 'traffic_channels',
+              source: 'api',
+              url,
+              roomId: cleanRoomId,
+              data: json,
+            });
+            if (this.hasApiCompassChannels(cleanRoomId)) {
+              anySucceeded = true;
+            }
+          } catch {
+            // Silent fallback: keep Qianchuan primary channels without showing a warning strip
           } finally {
             timeout.cleanup();
           }

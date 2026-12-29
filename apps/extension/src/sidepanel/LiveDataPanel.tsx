@@ -1671,7 +1671,7 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
                 <span>
                   {channelSource === 'qianchuan_primary'
                     ? data?.sources.compassTabOpen
-                      ? '已连罗盘 · 当前展示千川一级渠道，在罗盘页切到「流量」模块后自动升级二级细分'
+                      ? '已连罗盘 · 正在同步罗盘二级细分渠道，点右侧刷新或查看罗盘页可立即获取'
                       : '当前为千川一级渠道降级视图，挂罗盘大屏可看二级细分'
                     : '尚未连接罗盘大屏或千川渠道数据'}
                 </span>
@@ -1722,6 +1722,7 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
                     <React.Fragment key={channelKey || `${idx}`}>
                       <div
                         className={`zkb-traffic-row ${hasChildren ? 'expandable' : ''}`}
+                        title={hasChildren ? '点击展开/收起二级细分' : undefined}
                         onClick={
                           hasChildren
                             ? () => toggleChannelExpand(channelKey, defaultExpanded)
@@ -1749,7 +1750,11 @@ export const LiveDataPanel = React.memo(function LiveDataPanel({
                             {ch.name}
                           </span>
                           {hasChildren && (
-                            <span className="zkb-chevron" aria-hidden="true">
+                            <span
+                              className="zkb-chevron"
+                              aria-hidden="true"
+                              title="点击展开/收起二级细分"
+                            >
                               {isExpanded ? '▾' : '▸'}
                             </span>
                           )}

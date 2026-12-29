@@ -35,12 +35,14 @@ export function buildCompassRefreshUrls(roomId: string): {
   coreUrl: string;
   extendedCoreUrl: string;
   trendUrl: string;
+  flowDistributionUrl: string;
 } {
   const encodedRoom = encodeURIComponent(roomId);
   return {
     coreUrl: `/compass_api/shop/live/live_screen/core_data?room_id=${encodedRoom}&index_selected=${COMPASS_CORE_DATA_INDEXES.join(',')}&version=qc`,
     extendedCoreUrl: `/compass_api/shop/live/live_screen/core_data?room_id=${encodedRoom}&index_selected=${COMPASS_EXTENDED_CORE_DATA_INDEXES.join(',')}&version=qc`,
     trendUrl: `/compass_api/content_live/shop/live_screen/blend_trend_v3?date_type=16&room_id=${encodedRoom}&index_selected=online_user_cnt,new_pay_amt&vertical_order=anchor,warn,record,bless,product,ad&version=qc`,
+    flowDistributionUrl: `/compass_api/content_live/shop/live_screen/flow_distribution?room_id=${encodedRoom}`,
   };
 }
 
@@ -57,7 +59,7 @@ export function classifyCompassUrl(urlStr: string): CompassBridgeKind | null {
   if (pathname.includes('/live_screen/blend_trend_v3')) return 'blend_trend_v3';
   if (pathname.includes('/live_screen/live_base_info')) return 'live_base_info';
   if (!pathname.includes('/compass_api/')) return null;
-  if (/(flow_video|flow_factors|flow_support|flow_diagnosis)/i.test(pathname)) return null;
+  if (/(flow_video|flow_factors|flow_support|flow_diagnosis|flow_trend)/i.test(pathname)) return null;
   if (/(flow|channel|source|traffic|entrance|composition|structure)/i.test(pathname)) {
     return 'traffic_channels';
   }
@@ -215,11 +217,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
       try {
-        const { coreUrl, extendedCoreUrl, trendUrl } = buildCompassRefreshUrls(roomId);
+        const { coreUrl, extendedCoreUrl, trendUrl, flowDistributionUrl } = buildCompassRefreshUrls(roomId);
         await Promise.allSettled([
           window.fetch(coreUrl, { credentials: 'include', signal: controller.signal }),
           window.fetch(extendedCoreUrl, { credentials: 'include', signal: controller.signal }),
           window.fetch(trendUrl, { credentials: 'include', signal: controller.signal }),
+          window.fetch(flowDistributionUrl, { credentials: 'include', signal: controller.signal }),
         ]);
       } catch {
         // Errors stay silent; passive listener handles valid responses

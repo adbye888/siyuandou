@@ -731,8 +731,8 @@ describe('LiveDataAggregator', () => {
     expect(r1?.liveStatus).toBe('直播中');
     expect(r2?.liveStatus).toBe('直播中');
     expect(seenSignal).toBeInstanceOf(AbortSignal);
-    // Only 1 batch of 3 requests (live_base_info + blend_trend_v3 + account/user-list auto-discovery) was issued
-    expect(slowFetch).toHaveBeenCalledTimes(3);
+    // Only 1 batch of 4 requests (live_base_info + blend_trend_v3 + flow_distribution + account/user-list auto-discovery) was issued
+    expect(slowFetch).toHaveBeenCalledTimes(4);
   });
 
   it('keeps richer Qianchuan primary channels instead of letting flat DOM-scraped Compass channels claim compass_full', () => {
@@ -1280,6 +1280,12 @@ describe('LiveDataAggregator', () => {
       if (url.includes('blend_trend_v3')) {
         return new Response(JSON.stringify({ st: 0, data: { trends: [] } }), { status: 200 });
       }
+      if (url.includes('flow_distribution')) {
+        return new Response(
+          JSON.stringify({ st: 0, data: { natural_data: [], pay_data: [] } }),
+          { status: 200 },
+        );
+      }
       const parsedUrl = new URL(url);
       const reqFrom = parsedUrl.searchParams.get('reqFrom') || '';
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
@@ -1688,8 +1694,8 @@ describe('LiveDataAggregator', () => {
 
     const failedSnap = await aggregator.refreshDirectTier2(ROOM_ID, AAVID, allFailFetch);
     expect(failedSnap).not.toBeNull();
-    // All 7 requests (live_base_info, blend_trend_v3, init, commonMetricCard, sourceChannel, funnelModule, totalTrend) must use cache: 'no-store'
-    expect(seenCaches.length).toBe(7);
+    // All 8 requests (live_base_info, blend_trend_v3, flow_distribution, init, commonMetricCard, sourceChannel, funnelModule, totalTrend) must use cache: 'no-store'
+    expect(seenCaches.length).toBe(8);
     for (const entry of seenCaches) {
       expect(entry.cache).toBe('no-store');
     }
@@ -3165,5 +3171,400 @@ describe('LiveDataAggregator', () => {
       await agg2.discoverQianchuanAavid(ROOM_ID, ['店铺乙'], multiUnmatchedFetch, 8_000, true),
     ).toBe('1002');
     expect(multiListCalls).toBe(2);
+  });
+
+  it('parses live Compass flow_distribution payload (natural_data, pay_data, sub_flow, sub_channel, unit=nan, id collisions)', () => {
+    const livePayload = {
+      data: {
+        ad_roi_info: { start_time: 1798506230, version: 2 },
+        natural_data: [
+          {
+            channel_name: '直播推荐',
+            gpm: { unit: 'price', value: 0 },
+            pay_amt: { unit: 'price', value: 0 },
+            pay_ratio: { unit: 'ratio', value: 0 },
+            sub_flow: [
+              {
+                channel_name: '推荐feed',
+                gpm: { unit: 'nan', value: 0 },
+                pay_amt: { unit: 'nan', value: 0 },
+                pay_ratio: { unit: 'nan', value: 0 },
+                watch_ratio: { unit: 'ratio', value: 0.2403 },
+              },
+              {
+                channel_name: '直播广场',
+                gpm: { unit: 'nan', value: 0 },
+                pay_amt: { unit: 'nan', value: 0 },
+                pay_ratio: { unit: 'nan', value: 0 },
+                watch_ratio: { unit: 'ratio', value: 0.0081 },
+              },
+              {
+                channel_name: '其他推荐场景',
+                gpm: { unit: 'nan', value: 0 },
+                pay_amt: { unit: 'nan', value: 0 },
+                pay_ratio: { unit: 'nan', value: 0 },
+                watch_ratio: { unit: 'ratio', value: 0.0016 },
+              },
+              {
+                channel_name: '同城',
+                gpm: { unit: 'nan', value: 0 },
+                pay_amt: { unit: 'nan', value: 0 },
+                pay_ratio: { unit: 'nan', value: 0 },
+                watch_ratio: { unit: 'nan', value: 0 },
+              },
+            ],
+            watch_ratio: { unit: 'ratio', value: 0.25 },
+          },
+          {
+            channel_name: '抖音商城推荐',
+            gpm: { unit: 'price', value: 21900000 },
+            pay_amt: { unit: 'price', value: 919800 },
+            pay_ratio: { unit: 'ratio', value: 0.7861 },
+            watch_ratio: { unit: 'ratio', value: 0.0682 },
+          },
+        ],
+        pay_data: [],
+        pie_chart: [],
+      },
+      msg: '',
+      st: 0,
+    };
+
+    const snap = aggregator.ingestCompassPayload(ROOM_ID, {
+      kind: 'traffic_channels',
+      source: 'api',
+      url: `https://compass.jinritemai.com/compass_api/content_live/shop/live_screen/flow_distribution?room_id=${ROOM_ID}`,
+      roomId: ROOM_ID,
+      data: livePayload,
+    });
+
+    expect(snap.channelSource).toBe('compass_full');
+    expect(snap.trafficChannels).toHaveLength(2);
+    expect(snap.trafficChannels[0]).toMatchObject({
+      id: '直播推荐',
+      name: '直播推荐',
+      trafficRatioPct: 25,
+      gmvRatioPct: 0,
+      gmvYuan: 0,
+    });
+    expect(snap.trafficChannels[0].children).toHaveLength(4);
+    expect(snap.trafficChannels[0].children).toEqual([
+      expect.objectContaining({
+        name: '推荐feed',
+        trafficRatioPct: 24.03,
+        gmvRatioPct: 0,
+        gmvYuan: 0,
+      }),
+      expect.objectContaining({
+        name: '直播广场',
+        trafficRatioPct: 0.81,
+        gmvRatioPct: 0,
+        gmvYuan: 0,
+      }),
+      expect.objectContaining({
+        name: '其他推荐场景',
+        trafficRatioPct: 0.16,
+        gmvRatioPct: 0,
+        gmvYuan: 0,
+      }),
+      expect.objectContaining({
+        name: '同城',
+        trafficRatioPct: 0,
+        gmvRatioPct: 0,
+        gmvYuan: 0,
+      }),
+    ]);
+    expect(snap.trafficChannels[1]).toMatchObject({
+      id: '抖音商城推荐',
+      name: '抖音商城推荐',
+      trafficRatioPct: 6.82,
+      gmvRatioPct: 78.61,
+      gmvYuan: 9198,
+    });
+
+    // Non-empty pay_data with both colliding and non-colliding channel names, sub_channel, and duplicate IDs
+    const combinedChannels = aggregator.parseCompassTrafficChannels({
+      st: 0,
+      msg: '',
+      data: {
+        natural_data: [
+          {
+            channel_name: '直播推荐',
+            pay_amt: { unit: 'price', value: 100000 },
+            pay_ratio: { unit: 'ratio', value: 0.2 },
+            watch_ratio: { unit: 'ratio', value: 0.3 },
+          },
+          {
+            channel_name: '短视频',
+            pay_amt: { unit: 'price', value: 50000 },
+            pay_ratio: { unit: 'ratio', value: 0.1 },
+            watch_ratio: { unit: 'ratio', value: 0.15 },
+          },
+          {
+            channel_name: '短视频',
+            pay_amt: { unit: 'price', value: 25000 },
+            pay_ratio: { unit: 'ratio', value: 0.05 },
+            watch_ratio: { unit: 'ratio', value: 0.05 },
+          },
+        ],
+        pay_data: [
+          {
+            channel_name: '直播推荐',
+            pay_amt: { unit: 'price', value: 300000 },
+            pay_ratio: { unit: 'ratio', value: 0.45 },
+            watch_ratio: { unit: 'ratio', value: 0.35 },
+            sub_channel: [
+              {
+                channel_name: '千川直投',
+                pay_amt: { unit: 'price', value: 300000 },
+                pay_ratio: { unit: 'ratio', value: 0.45 },
+                watch_ratio: { unit: 'ratio', value: 0.35 },
+              },
+            ],
+          },
+          {
+            channel_name: '千川推广',
+            pay_amt: { unit: 'price', value: 200000 },
+            pay_ratio: { unit: 'ratio', value: 0.2 },
+            watch_ratio: { unit: 'ratio', value: 0.15 },
+          },
+        ],
+      },
+    });
+
+    expect(combinedChannels).toHaveLength(5);
+    expect(combinedChannels.map((c) => c.name)).toEqual([
+      '直播推荐',
+      '短视频',
+      '短视频',
+      '直播推荐（付费）',
+      '千川推广',
+    ]);
+    expect(new Set(combinedChannels.map((c) => c.id)).size).toBe(5);
+    expect(combinedChannels[3]).toMatchObject({
+      id: 'pay_直播推荐',
+      name: '直播推荐（付费）',
+      gmvYuan: 3000,
+      gmvRatioPct: 45,
+      trafficRatioPct: 35,
+    });
+    expect(combinedChannels[3].children).toHaveLength(1);
+    expect(combinedChannels[3].children?.[0]).toMatchObject({
+      name: '千川直投',
+      gmvYuan: 3000,
+      gmvRatioPct: 45,
+      trafficRatioPct: 35,
+    });
+    expect(combinedChannels[4]).toMatchObject({
+      id: '千川推广',
+      name: '千川推广',
+      gmvYuan: 2000,
+      gmvRatioPct: 20,
+      trafficRatioPct: 15,
+    });
+  });
+
+  it('refreshDirectTier2 auto-fetches flow_distribution without a Compass tab and upgrades to compass_full with children', async () => {
+    const seenFlowInit: Array<{ url: string; init?: RequestInit }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('live_base_info')) {
+        return new Response(JSON.stringify({ st: 0, data: { live_status: 2 } }), { status: 200 });
+      }
+      if (url.includes('blend_trend_v3')) {
+        return new Response(JSON.stringify({ st: 0, data: { trends: [] } }), { status: 200 });
+      }
+      if (url.includes('/compass_api/content_live/shop/live_screen/flow_distribution')) {
+        seenFlowInit.push({ url, init });
+        return new Response(
+          JSON.stringify({
+            st: 0,
+            msg: '',
+            data: {
+              natural_data: [
+                {
+                  channel_name: '直播推荐',
+                  pay_amt: { unit: 'price', value: 0 },
+                  pay_ratio: { unit: 'ratio', value: 0 },
+                  watch_ratio: { unit: 'ratio', value: 0.25 },
+                  sub_flow: [
+                    {
+                      channel_name: '推荐feed',
+                      pay_amt: { unit: 'nan', value: 0 },
+                      pay_ratio: { unit: 'nan', value: 0 },
+                      watch_ratio: { unit: 'ratio', value: 0.2403 },
+                    },
+                    {
+                      channel_name: '直播广场',
+                      pay_amt: { unit: 'nan', value: 0 },
+                      pay_ratio: { unit: 'nan', value: 0 },
+                      watch_ratio: { unit: 'ratio', value: 0.0081 },
+                    },
+                  ],
+                },
+                {
+                  channel_name: '抖音商城推荐',
+                  pay_amt: { unit: 'price', value: 919800 },
+                  pay_ratio: { unit: 'ratio', value: 0.7861 },
+                  watch_ratio: { unit: 'ratio', value: 0.0682 },
+                },
+              ],
+              pay_data: [],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      const reqFrom = new URL(url).searchParams.get('reqFrom') || '';
+      if (reqFrom === 'sourceChannel') {
+        return new Response(
+          JSON.stringify({
+            status_code: 0,
+            data: {
+              StatsData: {
+                Rows: [
+                  {
+                    Dimensions: {
+                      combined_first_compass_entrance_code: { Value: '1', ValueStr: '直播推荐' },
+                    },
+                    Metrics: {
+                      total_live_watch_cnt_for_roi2: { Value: 500 },
+                      total_live_pay_amt_for_roi2: { Value: 3000 },
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ status_code: 0, data: {} }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const snap = await aggregator.refreshDirectTier2(ROOM_ID, AAVID, mockFetch);
+    expect(snap).not.toBeNull();
+    expect(seenFlowInit).toHaveLength(1);
+    expect(seenFlowInit[0].url).toBe(
+      `https://compass.jinritemai.com/compass_api/content_live/shop/live_screen/flow_distribution?room_id=${ROOM_ID}`,
+    );
+    expect(seenFlowInit[0].init?.credentials).toBe('include');
+    expect(seenFlowInit[0].init?.cache).toBe('no-store');
+    expect(seenFlowInit[0].init?.signal).toBeInstanceOf(AbortSignal);
+
+    expect(snap?.sources.compassTabOpen).toBe(false);
+    expect(snap?.channelSource).toBe('compass_full');
+    expect(snap?.lastError).toBeUndefined();
+    expect(aggregator.hasApiCompassChannels(ROOM_ID)).toBe(true);
+    expect(snap?.trafficChannels).toHaveLength(2);
+    expect(snap?.trafficChannels[0].name).toBe('直播推荐');
+    expect(snap?.trafficChannels[0].children?.map((c) => [c.name, c.trafficRatioPct])).toEqual([
+      ['推荐feed', 24.03],
+      ['直播广场', 0.81],
+    ]);
+    expect(snap?.trafficChannels[1]).toMatchObject({
+      name: '抖音商城推荐',
+      gmvYuan: 9198,
+      gmvRatioPct: 78.61,
+      trafficRatioPct: 6.82,
+    });
+  });
+
+  it('refreshDirectTier2 silently falls back to Qianchuan primary channels when flow_distribution fails with st=11001, HTTP error, or network error', async () => {
+    const makeFallbackFetch = (
+      mode: 'st_11001' | 'http_500' | 'network_err',
+      onFlowCalled: () => void,
+    ): typeof fetch =>
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('live_base_info')) {
+          return new Response(JSON.stringify({ st: 0, data: { live_status: 2 } }), { status: 200 });
+        }
+        if (url.includes('blend_trend_v3')) {
+          return new Response(JSON.stringify({ st: 0, data: { trends: [] } }), { status: 200 });
+        }
+        if (url.includes('flow_distribution')) {
+          onFlowCalled();
+          if (mode === 'st_11001') {
+            return new Response(JSON.stringify({ st: 11001, msg: 'signature required' }), {
+              status: 200,
+            });
+          }
+          if (mode === 'http_500') {
+            return new Response('Internal Server Error', { status: 500 });
+          }
+          throw new Error('network timeout');
+        }
+        const reqFrom = new URL(url).searchParams.get('reqFrom') || '';
+        if (reqFrom === 'sourceChannel') {
+          return new Response(
+            JSON.stringify({
+              status_code: 0,
+              data: {
+                StatsData: {
+                  Rows: [
+                    {
+                      Dimensions: {
+                        combined_first_compass_entrance_code: { Value: '1', ValueStr: '直播推荐' },
+                      },
+                      Metrics: {
+                        total_live_watch_cnt_for_roi2: { Value: 700 },
+                        total_live_pay_amt_for_roi2: { Value: 12000 },
+                      },
+                    },
+                  ],
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ status_code: 0, data: {} }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+    for (const mode of ['st_11001', 'http_500', 'network_err'] as const) {
+      let flowCalled = false;
+      const agg = new LiveDataAggregator();
+      const snap = await agg.refreshDirectTier2(
+        ROOM_ID,
+        AAVID,
+        makeFallbackFetch(mode, () => {
+          flowCalled = true;
+        }),
+      );
+      expect(flowCalled).toBe(true);
+      expect(snap).not.toBeNull();
+      expect(snap?.channelSource).toBe('qianchuan_primary');
+      expect(snap?.trafficChannels).toHaveLength(1);
+      expect(snap?.trafficChannels[0]).toMatchObject({
+        name: '直播推荐',
+        gmvYuan: 12000,
+      });
+      expect(snap?.lastError).toBeUndefined();
+      expect(agg.hasApiCompassChannels(ROOM_ID)).toBe(false);
+    }
+  });
+
+  it('classifies flow_distribution as traffic_channels, ignores flow_trend, and includes flowDistributionUrl in buildCompassRefreshUrls', () => {
+    expect(
+      classifyCompassUrl(
+        `https://compass.jinritemai.com/compass_api/content_live/shop/live_screen/flow_distribution?room_id=${ROOM_ID}`,
+      ),
+    ).toBe('traffic_channels');
+    expect(
+      classifyCompassUrl(
+        `https://compass.jinritemai.com/compass_api/content_live/shop/live_screen/flow_trend?room_id=${ROOM_ID}`,
+      ),
+    ).toBeNull();
+    expect(
+      classifyCompassUrl(
+        `https://compass.jinritemai.com/compass_api/shop/live/live_screen/flow_trend_v2?room_id=${ROOM_ID}`,
+      ),
+    ).toBeNull();
+
+    const urls = buildCompassRefreshUrls(ROOM_ID);
+    expect(urls.flowDistributionUrl).toBe(
+      `/compass_api/content_live/shop/live_screen/flow_distribution?room_id=${ROOM_ID}`,
+    );
   });
 });
