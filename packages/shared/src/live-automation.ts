@@ -596,30 +596,148 @@ export function applyRoomSessionTransition(
   };
 }
 
+function normalizeGroupName(name: string): string {
+  return String(name ?? '').trim().toLowerCase();
+}
+
+function sameGroupContent(a: AutoCommentGroup, b: AutoCommentGroup): boolean {
+  return (
+    a.name.trim() === b.name.trim() &&
+    a.items.length === b.items.length &&
+    a.items.every((item, i) => item === b.items[i])
+  );
+}
+
 export function reconcileLocalRuntimeWithCloudPush(
   runtime: LiveAutomationLocalRuntime,
   incomingCloudVersion: number,
   pushMode: 'merge' | 'overwrite',
   includesLiveAutomation: boolean,
-): { runtime: LiveAutomationLocalRuntime; clearedLocalGroupsOverride: boolean } {
-  if (!includesLiveAutomation || pushMode !== 'overwrite' || !runtime.localCommentGroupsOverride) {
-    return { runtime, clearedLocalGroupsOverride: false };
-  }
-  if (runtime.localCommentGroupsOverride.baseCloudVersion < incomingCloudVersion) {
-    const { localCommentGroupsOverride: _removed, ...rest } = runtime;
+  incomingCloudGroups?: readonly AutoCommentGroup[],
+  prevCloudGroups?: readonly AutoCommentGroup[],
+): {
+  runtime: LiveAutomationLocalRuntime;
+  clearedLocalGroupsOverride: boolean;
+  mergedLocalGroupsOverride: boolean;
+} {
+  if (!includesLiveAutomation || !runtime.localCommentGroupsOverride) {
     return {
-      runtime: {
-        ...rest,
-        running: { ...runtime.running },
-        sessionOverrides: {
-          ...runtime.sessionOverrides,
-          selectedLuckyBagTemplateKeys: [...runtime.sessionOverrides.selectedLuckyBagTemplateKeys],
-        },
-      },
-      clearedLocalGroupsOverride: true,
+      runtime,
+      clearedLocalGroupsOverride: false,
+      mergedLocalGroupsOverride: false,
     };
   }
-  return { runtime, clearedLocalGroupsOverride: false };
+
+  if (pushMode === 'overwrite') {
+    if (runtime.localCommentGroupsOverride.baseCloudVersion <= incomingCloudVersion) {
+      const { localCommentGroupsOverride: _removed, ...rest } = runtime;
+      return {
+        runtime: {
+          ...rest,
+          running: { ...runtime.running },
+          sessionOverrides: {
+            ...runtime.sessionOverrides,
+            selectedLuckyBagTemplateKeys: [...runtime.sessionOverrides.selectedLuckyBagTemplateKeys],
+          },
+        },
+        clearedLocalGroupsOverride: true,
+        mergedLocalGroupsOverride: false,
+      };
+    }
+    return {
+      runtime,
+      clearedLocalGroupsOverride: false,
+      mergedLocalGroupsOverride: false,
+    };
+  }
+
+  if (!Array.isArray(incomingCloudGroups) || incomingCloudGroups.length === 0) {
+    return {
+      runtime,
+      clearedLocalGroupsOverride: false,
+      mergedLocalGroupsOverride: false,
+    };
+  }
+
+  if (!(runtime.localCommentGroupsOverride.baseCloudVersion < incomingCloudVersion)) {
+    return {
+      runtime,
+      clearedLocalGroupsOverride: false,
+      mergedLocalGroupsOverride: false,
+    };
+  }
+
+  const nextLocalGroups: AutoCommentGroup[] = runtime.localCommentGroupsOverride.groups.map(
+    (g) => ({
+      ...g,
+      items: [...g.items],
+    }),
+  );
+  let anyGroupMerged = false;
+
+  for (const cloudGroup of incomingCloudGroups) {
+    const cloudNameNorm = normalizeGroupName(cloudGroup.name);
+    if (Array.isArray(prevCloudGroups)) {
+      const prevMatch =
+        prevCloudGroups.find((g) => g.id === cloudGroup.id) ||
+        (cloudNameNorm
+          ? prevCloudGroups.find((g) => normalizeGroupName(g.name) === cloudNameNorm)
+          : undefined);
+      if (prevMatch && sameGroupContent(prevMatch, cloudGroup)) {
+        continue;
+      }
+    }
+
+    let matchedIdx = nextLocalGroups.findIndex((g) => g.id === cloudGroup.id);
+    if (matchedIdx === -1 && cloudNameNorm) {
+      matchedIdx = nextLocalGroups.findIndex(
+        (g) => normalizeGroupName(g.name) === cloudNameNorm,
+      );
+    }
+
+    if (matchedIdx !== -1) {
+      const existing = nextLocalGroups[matchedIdx];
+      const idCollisionElsewhere = nextLocalGroups.some(
+        (g, idx) => idx !== matchedIdx && g.id === cloudGroup.id,
+      );
+      nextLocalGroups[matchedIdx] = {
+        ...cloudGroup,
+        id: idCollisionElsewhere ? existing.id : cloudGroup.id,
+        items: [...cloudGroup.items],
+      };
+    } else {
+      nextLocalGroups.push({
+        ...cloudGroup,
+        items: [...cloudGroup.items],
+      });
+    }
+    anyGroupMerged = true;
+  }
+
+  if (!anyGroupMerged) {
+    return {
+      runtime,
+      clearedLocalGroupsOverride: false,
+      mergedLocalGroupsOverride: false,
+    };
+  }
+
+  return {
+    runtime: {
+      ...runtime,
+      running: { ...runtime.running },
+      sessionOverrides: {
+        ...runtime.sessionOverrides,
+        selectedLuckyBagTemplateKeys: [...runtime.sessionOverrides.selectedLuckyBagTemplateKeys],
+      },
+      localCommentGroupsOverride: {
+        baseCloudVersion: incomingCloudVersion,
+        groups: nextLocalGroups,
+      },
+    },
+    clearedLocalGroupsOverride: false,
+    mergedLocalGroupsOverride: true,
+  };
 }
 
 export function resolveEffectiveCommentGroups(

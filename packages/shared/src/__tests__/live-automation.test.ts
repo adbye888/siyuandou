@@ -667,6 +667,187 @@ describe('room session transition & cloud push reconciliation', () => {
       isLocalOverride: false,
     });
   });
+
+  it('clears localCommentGroupsOverride on same-version overwrite push while preserving runtime preferences', () => {
+    const runtime = {
+      ...createDefaultLiveAutomationLocalRuntime(),
+      defaultConsoleTab: 'automation' as const,
+      running: { autoComment: true, explainCarousel: true, autoLuckyBag: false },
+      lastRoomId: 'room_same_ver',
+      localCommentGroupsOverride: {
+        baseCloudVersion: 7,
+        groups: [{ id: 'local_1', name: '临时组', items: ['旧临时话术'], updatedAt: 200 }],
+      },
+      sessionOverrides: {
+        selectedLuckyBagTemplateKeys: ['bag_same_1'],
+        commentCursor: 3,
+        carouselCursor: 1,
+      },
+      luckyBagCopyLogs: [
+        {
+          id: 'log_1',
+          timestamp: 1000,
+          prizeName: '10元红包',
+          requestedCount: 2,
+          succeededCount: 2,
+          failedCount: 0,
+          status: 'done' as const,
+        },
+      ],
+    };
+
+    const res = reconcileLocalRuntimeWithCloudPush(runtime, 7, 'overwrite', true);
+    expect(res.clearedLocalGroupsOverride).toBe(true);
+    expect(res.mergedLocalGroupsOverride).toBe(false);
+    expect(res.runtime.localCommentGroupsOverride).toBeUndefined();
+    expect(res.runtime.running).toEqual({
+      autoComment: true,
+      explainCarousel: true,
+      autoLuckyBag: false,
+    });
+    expect(res.runtime.defaultConsoleTab).toBe('automation');
+    expect(res.runtime.lastRoomId).toBe('room_same_ver');
+    expect(res.runtime.sessionOverrides).toEqual({
+      selectedLuckyBagTemplateKeys: ['bag_same_1'],
+      commentCursor: 3,
+      carouselCursor: 1,
+    });
+    expect(res.runtime.luckyBagCopyLogs).toHaveLength(1);
+  });
+
+  it('merges new and modified cloud comment groups into localCommentGroupsOverride on newer merge push without clobbering unchanged groups or same-version edits', () => {
+    const prevCloudGroups = [
+      { id: 'cg_unchanged', name: '默认暖场组', items: ['云端旧暖场'], updatedAt: 100 },
+      { id: 'cg_changed', name: '热卖促单组', items: ['云端旧促单'], updatedAt: 100 },
+    ];
+    const runtime = {
+      ...createDefaultLiveAutomationLocalRuntime(),
+      defaultConsoleTab: 'data' as const,
+      running: { autoComment: true, explainCarousel: false, autoLuckyBag: true },
+      lastRoomId: 'room_merge_1',
+      localCommentGroupsOverride: {
+        baseCloudVersion: 4,
+        groups: [
+          { id: 'cg_unchanged', name: '默认暖场组', items: ['运营本机微调话术'], updatedAt: 300 },
+          { id: 'cg_changed', name: '热卖促单组', items: ['运营旧微调'], updatedAt: 300 },
+          { id: 'cg_local_only', name: '主播专属临时组', items: ['本机独有话术'], updatedAt: 300 },
+        ],
+      },
+      sessionOverrides: {
+        selectedLuckyBagTemplateKeys: ['tpl_keep'],
+        commentCursor: 2,
+        carouselCursor: 1,
+      },
+    };
+
+    // 1) Unrelated push (e.g. FAQ-only bump) where cloud commentGroups are identical to prevCloudGroups:
+    // must NOT clobber local edits and must return mergedLocalGroupsOverride=false
+    const unchangedPush = reconcileLocalRuntimeWithCloudPush(
+      runtime,
+      5,
+      'merge',
+      true,
+      prevCloudGroups,
+      prevCloudGroups,
+    );
+    expect(unchangedPush.clearedLocalGroupsOverride).toBe(false);
+    expect(unchangedPush.mergedLocalGroupsOverride).toBe(false);
+    expect(unchangedPush.runtime).toBe(runtime);
+    expect(unchangedPush.runtime.localCommentGroupsOverride?.groups[0].items).toEqual([
+      '运营本机微调话术',
+    ]);
+
+    // 2) Newer merge push with one modified cloud group and one brand-new cloud group:
+    // updates modified group, appends new group, preserves unchanged group's local edit & local-only group
+    const incomingCloudGroups = [
+      { id: 'cg_unchanged', name: '默认暖场组', items: ['云端旧暖场'], updatedAt: 100 },
+      { id: 'cg_changed', name: '热卖促单组（升级版）', items: ['云端新促单1', '云端新促单2'], updatedAt: 500 },
+      { id: 'cg_brand_new', name: '云端新增福利组', items: ['云端福利话术'], updatedAt: 500 },
+    ];
+    const mergedPush = reconcileLocalRuntimeWithCloudPush(
+      runtime,
+      5,
+      'merge',
+      true,
+      incomingCloudGroups,
+      prevCloudGroups,
+    );
+    expect(mergedPush.clearedLocalGroupsOverride).toBe(false);
+    expect(mergedPush.mergedLocalGroupsOverride).toBe(true);
+    expect(mergedPush.runtime.localCommentGroupsOverride?.baseCloudVersion).toBe(5);
+    expect(mergedPush.runtime.localCommentGroupsOverride?.groups).toEqual([
+      { id: 'cg_unchanged', name: '默认暖场组', items: ['运营本机微调话术'], updatedAt: 300 },
+      { id: 'cg_changed', name: '热卖促单组（升级版）', items: ['云端新促单1', '云端新促单2'], updatedAt: 500 },
+      { id: 'cg_local_only', name: '主播专属临时组', items: ['本机独有话术'], updatedAt: 300 },
+      { id: 'cg_brand_new', name: '云端新增福利组', items: ['云端福利话术'], updatedAt: 500 },
+    ]);
+    expect(mergedPush.runtime.running).toEqual({
+      autoComment: true,
+      explainCarousel: false,
+      autoLuckyBag: true,
+    });
+    expect(mergedPush.runtime.sessionOverrides.selectedLuckyBagTemplateKeys).toEqual(['tpl_keep']);
+
+    // 3) Same-version re-sync in merge mode must NOT clobber fresh local edits
+    const sameVersionMerge = reconcileLocalRuntimeWithCloudPush(
+      runtime,
+      4,
+      'merge',
+      true,
+      incomingCloudGroups,
+      prevCloudGroups,
+    );
+    expect(sameVersionMerge.clearedLocalGroupsOverride).toBe(false);
+    expect(sameVersionMerge.mergedLocalGroupsOverride).toBe(false);
+    expect(sameVersionMerge.runtime).toBe(runtime);
+
+    // 4) Name match when another local entry already holds cloudGroup.id keeps matched entry's id
+    const collisionRuntime = {
+      ...createDefaultLiveAutomationLocalRuntime(),
+      localCommentGroupsOverride: {
+        baseCloudVersion: 2,
+        groups: [
+          { id: 'cg_cloud_new_id', name: '占用ID的本地组', items: ['本地占位'], updatedAt: 200 },
+          { id: 'cg_local_alias', name: '热卖组', items: ['旧热卖'], updatedAt: 200 },
+        ],
+      },
+    };
+    const collisionMerged = reconcileLocalRuntimeWithCloudPush(
+      collisionRuntime,
+      3,
+      'merge',
+      true,
+      [{ id: 'cg_cloud_new_id', name: ' 热卖组 ', items: ['云端新热卖'], updatedAt: 400 }],
+      [],
+    );
+    expect(collisionMerged.mergedLocalGroupsOverride).toBe(true);
+    expect(collisionMerged.runtime.localCommentGroupsOverride?.groups).toEqual([
+      { id: 'cg_cloud_new_id', name: ' 热卖组 ', items: ['云端新热卖'], updatedAt: 400 },
+      { id: 'cg_local_alias', name: '热卖组', items: ['旧热卖'], updatedAt: 200 },
+    ]);
+    // Name match aligns id to cloudGroup.id when no other local entry holds cloudGroup.id
+    const nameCollisionRuntime = {
+      ...createDefaultLiveAutomationLocalRuntime(),
+      localCommentGroupsOverride: {
+        baseCloudVersion: 2,
+        groups: [
+          { id: 'cg_local_alias', name: '热卖组', items: ['旧热卖'], updatedAt: 200 },
+        ],
+      },
+    };
+    const nameAligned = reconcileLocalRuntimeWithCloudPush(
+      nameCollisionRuntime,
+      3,
+      'merge',
+      true,
+      [{ id: 'cg_cloud_new_id', name: '热卖组', items: ['云端新热卖'], updatedAt: 400 }],
+      [],
+    );
+    expect(nameAligned.mergedLocalGroupsOverride).toBe(true);
+    expect(nameAligned.runtime.localCommentGroupsOverride?.groups).toEqual([
+      { id: 'cg_cloud_new_id', name: '热卖组', items: ['云端新热卖'], updatedAt: 400 },
+    ]);
+  });
 });
 
 describe('comment order & explain carousel target resolvers', () => {
@@ -901,6 +1082,67 @@ describe('bundle sync round-trip for liveAutomation', () => {
     expect(mergedGroups.find((g) => g.name === '热卖组')?.id).toBe('cg_existing_hot');
     expect(merged.nextState.liveAutomationConfig?.autoComment.activeGroupId).toBe('cg_existing_hot');
     expect(merged.nextState.stores[0].liveAutomationConfig?.commentGroups).toHaveLength(3);
+  });
+
+  it('updates a renamed cloud comment group in place on merge import without duplicating it and keeps activeGroupId valid', () => {
+    const local = createDefaultStateBundle();
+    local.liveAutomationConfig = normalizeLiveAutomationConfig({
+      commentGroups: [
+        { id: 'cg_keep', name: '常规组', items: ['常规话术'], updatedAt: 100 },
+        { id: 'cg_hot', name: '老热卖组', items: ['旧热卖话术'], updatedAt: 100 },
+      ],
+      autoComment: {
+        persistent: false,
+        intervalSec: 60,
+        cycleIntervalSec: 60,
+        order: 'sequential',
+        activeGroupId: 'cg_hot',
+        autoPinIndices: [],
+      },
+    });
+    local.stores = [
+      createStoreProfile({
+        id: local.activeStoreId,
+        name: '振林家具旗舰店',
+        isDefault: true,
+        cloneFrom: local,
+      }),
+    ];
+
+    const cloud = createDefaultStateBundle();
+    cloud.liveAutomationConfig = normalizeLiveAutomationConfig({
+      commentGroups: [
+        { id: 'cg_hot', name: '新爆款促单组', items: ['新爆款话术1', '新爆款话术2'], updatedAt: 500 },
+      ],
+      autoComment: {
+        persistent: false,
+        intervalSec: 45,
+        cycleIntervalSec: 60,
+        order: 'sequential',
+        activeGroupId: 'cg_hot',
+        autoPinIndices: [],
+      },
+    });
+    cloud.stores = [
+      createStoreProfile({
+        id: local.activeStoreId,
+        name: '振林家具旗舰店',
+        isDefault: true,
+        cloneFrom: cloud,
+      }),
+    ];
+
+    const bundle = exportConfigBundle(cloud, { sections: ['liveAutomation'] });
+    const merged = applyConfigBundleImport(local, bundle, { mode: 'merge' }).nextState;
+    const groups = merged.liveAutomationConfig?.commentGroups || [];
+
+    expect(groups).toHaveLength(2);
+    expect(groups.map((g) => g.id)).toEqual(['cg_keep', 'cg_hot']);
+    expect(groups.map((g) => g.name)).toEqual(['常规组', '新爆款促单组']);
+    expect(groups[1].items).toEqual(['新爆款话术1', '新爆款话术2']);
+    expect(merged.liveAutomationConfig?.autoComment.activeGroupId).toBe('cg_hot');
+    expect(merged.stores[0].liveAutomationConfig?.commentGroups).toHaveLength(2);
+    expect(merged.stores[0].liveAutomationConfig?.commentGroups[1].name).toBe('新爆款促单组');
   });
 
   it('preserves local autoSendAiReply and autoSendGuardMode when incoming cloud bundle omits them across merge, partial overwrite, and full overwrite', () => {

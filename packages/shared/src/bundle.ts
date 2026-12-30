@@ -817,9 +817,11 @@ function mergeLiveAutomationConfig(
   const inc = normalizeLiveAutomationConfig(incoming);
 
   const mergedGroups = base.commentGroups.map((g) => cloneJson(g));
+  const indexById = new Map<string, number>();
   const indexByName = new Map<string, number>();
   const usedIds = new Set<string>();
   mergedGroups.forEach((g, idx) => {
+    if (g.id && !indexById.has(g.id)) indexById.set(g.id, idx);
     const nameKey = normalizeText(g.name);
     if (nameKey && !indexByName.has(nameKey)) indexByName.set(nameKey, idx);
     usedIds.add(g.id);
@@ -832,11 +834,27 @@ function mergeLiveAutomationConfig(
   for (const rawGroup of inc.commentGroups) {
     const group = cloneJson(rawGroup);
     const nameKey = normalizeText(group.name);
-    const existingIdx = nameKey ? indexByName.get(nameKey) : undefined;
+    const existingById = group.id ? indexById.get(group.id) : undefined;
+    const existingByName = nameKey ? indexByName.get(nameKey) : undefined;
+    const existingIdx = existingById !== undefined ? existingById : existingByName;
     if (existingIdx !== undefined) {
-      const keptId = mergedGroups[existingIdx].id;
+      const prevGroup = mergedGroups[existingIdx];
+      const keptId = prevGroup.id;
+      const oldNameKey = normalizeText(prevGroup.name);
+      if (oldNameKey && oldNameKey !== nameKey && indexByName.get(oldNameKey) === existingIdx) {
+        indexByName.delete(oldNameKey);
+        const replacementIdx = mergedGroups.findIndex(
+          (g, idx) => idx !== existingIdx && normalizeText(g.name) === oldNameKey,
+        );
+        if (replacementIdx !== -1) {
+          indexByName.set(oldNameKey, replacementIdx);
+        }
+      }
       idRemap.set(group.id, keptId);
       mergedGroups[existingIdx] = { ...group, id: keptId };
+      if (nameKey && !indexByName.has(nameKey)) {
+        indexByName.set(nameKey, existingIdx);
+      }
       updatedCount += 1;
     } else {
       let nextId = group.id;
@@ -845,8 +863,10 @@ function mergeLiveAutomationConfig(
       }
       usedIds.add(nextId);
       idRemap.set(group.id, nextId);
+      const nextIdx = mergedGroups.length;
       mergedGroups.push({ ...group, id: nextId });
-      if (nameKey) indexByName.set(nameKey, mergedGroups.length - 1);
+      indexById.set(nextId, nextIdx);
+      if (nameKey && !indexByName.has(nameKey)) indexByName.set(nameKey, nextIdx);
       addedCount += 1;
     }
   }
