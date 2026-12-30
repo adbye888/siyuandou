@@ -4,6 +4,7 @@ import {
   normalizeText,
   reconcileLocalRuntimeWithCloudPush,
   type AssistantStateBundle,
+  type AutoCommentGroup,
   type ConfigBundleImportMode,
   type ConfigBundlePackage,
   type ConfigBundleSectionKey,
@@ -944,14 +945,18 @@ export function preserveLocalAutomationOnCloudConfig(
   pushMode: ConfigBundleImportMode,
   includesLiveAutomation: boolean,
   targetStoreIds?: ReadonlySet<string>,
+  cloudGroupsByStoreId?: ReadonlyMap<string, readonly AutoCommentGroup[]>,
+  prevCloudGroupsByStoreId?: ReadonlyMap<string, readonly AutoCommentGroup[]>,
 ): {
   nextRuntimeMap: Record<string, LiveAutomationLocalRuntime>;
   clearedStoreIds: string[];
+  mergedStoreIds: string[];
 } {
   const nextRuntimeMap: Record<string, LiveAutomationLocalRuntime> = {};
   const clearedStoreIds: string[] = [];
+  const mergedStoreIds: string[] = [];
   if (!runtimeMap || typeof runtimeMap !== 'object') {
-    return { nextRuntimeMap, clearedStoreIds };
+    return { nextRuntimeMap, clearedStoreIds, mergedStoreIds };
   }
 
   for (const [storeId, rawRuntime] of Object.entries(runtimeMap)) {
@@ -965,14 +970,19 @@ export function preserveLocalAutomationOnCloudConfig(
       incomingCloudVersion,
       pushMode,
       includesLiveAutomation,
+      cloudGroupsByStoreId?.get(storeId),
+      prevCloudGroupsByStoreId?.get(storeId),
     );
     nextRuntimeMap[storeId] = reconciled.runtime;
     if (reconciled.clearedLocalGroupsOverride) {
       clearedStoreIds.push(storeId);
     }
+    if (reconciled.mergedLocalGroupsOverride) {
+      mergedStoreIds.push(storeId);
+    }
   }
 
-  return { nextRuntimeMap, clearedStoreIds };
+  return { nextRuntimeMap, clearedStoreIds, mergedStoreIds };
 }
 
 const CHANNEL_NAME_KEYS = [

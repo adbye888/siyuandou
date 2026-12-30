@@ -948,6 +948,100 @@ describe('LiveDataAggregator', () => {
     expect(partialNoAutoScope.targetStoreIds.size).toBe(0);
   });
 
+  it('merges changed/new cloud comment groups per targetStoreId in merge mode without clobbering unchanged groups or sibling stores', () => {
+    const runtimeMap: Record<string, LiveAutomationLocalRuntime> = {
+      'store-a': {
+        defaultConsoleTab: 'automation',
+        running: { autoComment: true, explainCarousel: false, autoLuckyBag: false },
+        lastRoomId: ROOM_ID,
+        localCommentGroupsOverride: {
+          baseCloudVersion: 2,
+          groups: [
+            { id: 'cg_same', name: '保留暖场组', items: ['店铺A本机微调'], updatedAt: 100 },
+            { id: 'cg_upd', name: '促销组', items: ['旧本地促销'], updatedAt: 100 },
+            { id: 'cg_local', name: '本机临时组', items: ['仅本机'], updatedAt: 100 },
+          ],
+        },
+        sessionOverrides: {
+          selectedLuckyBagTemplateKeys: [],
+          commentCursor: 0,
+          carouselCursor: 0,
+        },
+        luckyBagCopyLogs: [],
+      },
+      'store-b': {
+        defaultConsoleTab: 'data',
+        running: { autoComment: false, explainCarousel: true, autoLuckyBag: false },
+        lastRoomId: ROOM_ID,
+        localCommentGroupsOverride: {
+          baseCloudVersion: 2,
+          groups: [{ id: 'g_b', name: '店铺B本地组', items: ['B话术'], updatedAt: 200 }],
+        },
+        sessionOverrides: {
+          selectedLuckyBagTemplateKeys: [],
+          commentCursor: 1,
+          carouselCursor: 2,
+        },
+        luckyBagCopyLogs: [],
+      },
+    };
+
+    const prevCloudGroupsByStoreId = new Map([
+      [
+        'store-a',
+        [
+          { id: 'cg_same', name: '保留暖场组', items: ['云端旧暖场'], updatedAt: 50 },
+          { id: 'cg_upd', name: '促销组', items: ['云端旧促销'], updatedAt: 50 },
+        ],
+      ],
+      [
+        'store-b',
+        [{ id: 'g_b', name: '店铺B本地组', items: ['B旧云端'], updatedAt: 50 }],
+      ],
+    ]);
+
+    const nextCloudGroupsByStoreId = new Map([
+      [
+        'store-a',
+        [
+          { id: 'cg_same', name: '保留暖场组', items: ['云端旧暖场'], updatedAt: 50 },
+          { id: 'cg_upd', name: '促销组', items: ['云端新版促销'], updatedAt: 500 },
+          { id: 'cg_new', name: '云端新增组', items: ['云端新增话术'], updatedAt: 500 },
+        ],
+      ],
+      [
+        'store-b',
+        [{ id: 'g_b_new', name: '店铺B云端新组', items: ['不应影响B'], updatedAt: 500 }],
+      ],
+    ]);
+
+    const result = preserveLocalAutomationOnCloudConfig(
+      runtimeMap,
+      5,
+      'merge',
+      true,
+      new Set(['store-a']),
+      nextCloudGroupsByStoreId,
+      prevCloudGroupsByStoreId,
+    );
+
+    expect(result.clearedStoreIds).toEqual([]);
+    expect(result.mergedStoreIds).toEqual(['store-a']);
+    expect(result.nextRuntimeMap['store-a'].localCommentGroupsOverride).toEqual({
+      baseCloudVersion: 5,
+      groups: [
+        { id: 'cg_same', name: '保留暖场组', items: ['店铺A本机微调'], updatedAt: 100 },
+        { id: 'cg_upd', name: '促销组', items: ['云端新版促销'], updatedAt: 500 },
+        { id: 'cg_local', name: '本机临时组', items: ['仅本机'], updatedAt: 100 },
+        { id: 'cg_new', name: '云端新增组', items: ['云端新增话术'], updatedAt: 500 },
+      ],
+    });
+    expect(result.nextRuntimeMap['store-b'].localCommentGroupsOverride).toEqual({
+      baseCloudVersion: 2,
+      groups: [{ id: 'g_b', name: '店铺B本地组', items: ['B话术'], updatedAt: 200 }],
+    });
+  });
+
   it('handleTabClosed on an inactive room tab clears old tab state without returning an inactive snapshot over the active room', () => {
     const oldRoom = '7724153917747055387';
     const activeRoom = '8824153917747055999';
