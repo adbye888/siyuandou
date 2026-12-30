@@ -41,6 +41,7 @@ import {
   matchPopcardToProduct,
   matchStoreForRoom,
   migrateLegacyBuiltinWarmupsInState,
+  normalizeLiveAutomationConfig,
   normalizeStateBundle,
   normalizeText,
   normalizeWarmupNickname,
@@ -56,6 +57,7 @@ import {
   type AssistantStateBundle,
   type AudioExplainingProductMeta,
   type AutoAiQueueStatus,
+  type AutoCommentGroup,
   type AutoExplainUiSnapshot,
   type BridgeWsMessage,
   type ChatMessagePayload,
@@ -1327,14 +1329,37 @@ function sendCloudWs(msg: CloudWsClientMessage): boolean {
   }
 }
 
+function buildStoreCommentGroupsMap(
+  state: Pick<AssistantStateBundle, 'activeStoreId' | 'stores' | 'liveAutomationConfig'>,
+): Map<string, AutoCommentGroup[]> {
+  const map = new Map<string, AutoCommentGroup[]>();
+  for (const store of state.stores || []) {
+    if (!store?.id) continue;
+    const rawCfg =
+      store.id === state.activeStoreId
+        ? (state.liveAutomationConfig ?? store.liveAutomationConfig)
+        : store.liveAutomationConfig;
+    map.set(store.id, normalizeLiveAutomationConfig(rawCfg).commentGroups);
+  }
+  if (!state.activeStoreId) {
+    map.set('default', normalizeLiveAutomationConfig(state.liveAutomationConfig).commentGroups);
+  } else if (!map.has(state.activeStoreId)) {
+    map.set(
+      state.activeStoreId,
+      normalizeLiveAutomationConfig(state.liveAutomationConfig).commentGroups,
+    );
+  }
+  return map;
+}
+
 async function reconcileAndPersistLiveAutomationRuntime(params: {
-  prevState: Pick<AssistantStateBundle, 'activeStoreId' | 'stores'>;
-  nextState: Pick<AssistantStateBundle, 'activeStoreId' | 'stores'>;
+  prevState: Pick<AssistantStateBundle, 'activeStoreId' | 'stores' | 'liveAutomationConfig'>;
+  nextState: Pick<AssistantStateBundle, 'activeStoreId' | 'stores' | 'liveAutomationConfig'>;
   bundle: Parameters<typeof applyConfigBundleImport>[1];
   appliedSections: readonly ConfigBundleSectionKey[];
   incomingCloudVersion: number;
   mode: ConfigBundleImportMode;
-}): Promise<boolean> {
+}): Promise<{ cleared: boolean; merged: boolean }> {
   try {
     const scope = resolveCloudLiveAutomationTargetStoreIds({
       prevState: params.prevState,
@@ -1347,24 +1372,31 @@ async function reconcileAndPersistLiveAutomationRuntime(params: {
       | Record<string, Partial<LiveAutomationLocalRuntime> | undefined>
       | undefined;
     if (existingRuntimeMap && typeof existingRuntimeMap === 'object') {
+      const prevCloudGroupsMap = buildStoreCommentGroupsMap(params.prevState);
+      const nextCloudGroupsMap = buildStoreCommentGroupsMap(params.nextState);
       const reconciled = preserveLocalAutomationOnCloudConfig(
         existingRuntimeMap,
         params.incomingCloudVersion,
         params.mode,
         scope.includesLiveAutomation,
         scope.targetStoreIds,
+        nextCloudGroupsMap,
+        prevCloudGroupsMap,
       );
-      if (reconciled.clearedStoreIds.length > 0) {
+      if (reconciled.clearedStoreIds.length > 0 || reconciled.mergedStoreIds.length > 0) {
         await chrome.storage.local.set({
           [LIVE_AUTOMATION_RUNTIME_STORAGE_KEY]: reconciled.nextRuntimeMap,
         });
-        return true;
+        return {
+          cleared: reconciled.clearedStoreIds.length > 0,
+          merged: reconciled.mergedStoreIds.length > 0,
+        };
       }
     }
   } catch {
     // Ignore local runtime reconciliation storage errors
   }
-  return false;
+  return { cleared: false, merged: false };
 }
 
 async function applyRemoteCloudConfig(payload: {
@@ -1377,7 +1409,7 @@ async function applyRemoteCloudConfig(payload: {
   notice?: string;
   pushedBy?: string;
 }): Promise<AssistantStateBundle> {
-  let clearedLocalCommentGroupsOverride = false;
+  let reconcileResult = { cleared: false, merged: false };
   const { state: initialSaved } = await updateState(async (curState) => {
     let cur = curState;
     const includesStores = (payload.bundle.sections || []).includes('stores');
@@ -1422,7 +1454,7 @@ async function applyRemoteCloudConfig(payload: {
       const activeUserId = (await getCloudAuth()).user?.id;
       next = overlayPendingDataPanelPrefs(next, pendingDataPanelMap, activeUserId);
     }
-    clearedLocalCommentGroupsOverride = await reconcileAndPersistLiveAutomationRuntime({
+    reconcileResult = await reconcileAndPersistLiveAutomationRuntime({
       prevState: cur,
       nextState: next,
       bundle: payload.bundle,
@@ -1443,11 +1475,14 @@ async function applyRemoteCloudConfig(payload: {
     payload: { configVersion: payload.configVersion, appliedAt: Date.now() },
   });
   if (payload.notice) {
-    const activeStoreName =
-      saved.stores.find((s) => s.id === saved.activeStoreId)?.name || '默认店铺';
+    const activeStore = saved.stores.find((s) => s.id === saved.activeStoreId);
+    const activeStoreName = activeStore?.name || '默认店铺';
+    const commentGroupCount = normalizeLiveAutomationConfig(
+      saved.liveAutomationConfig ?? activeStore?.liveAutomationConfig,
+    ).commentGroups.length;
     broadcastCloudNotice({
       id: generateId('notice'),
-      message: `${payload.notice}（当前「${activeStoreName}」：暖场 ${saved.warmups.length} 条 · FAQ ${saved.faqs.length} 条）`,
+      message: `${payload.notice}（当前「${activeStoreName}」：暖场 ${saved.warmups.length} 条 · FAQ ${saved.faqs.length} 条 · 发评 ${commentGroupCount} 组）`,
       level: 'info',
       from: payload.pushedBy || '管理员',
       timestamp: Date.now(),
@@ -1455,10 +1490,12 @@ async function applyRemoteCloudConfig(payload: {
       autoCloseSeconds: 8,
     });
   }
-  if (clearedLocalCommentGroupsOverride) {
+  if (reconcileResult.cleared || reconcileResult.merged) {
     broadcastCloudNotice({
       id: generateId('notice'),
-      message: '已同步云端最新发评话术组',
+      message: reconcileResult.cleared
+        ? '已同步云端最新发评话术组'
+        : '已合并同步云端最新发评话术组',
       level: 'info',
       from: payload.pushedBy || '云端配置',
       timestamp: Date.now(),
@@ -2346,8 +2383,10 @@ async function ensureCloudConnectionInner(stateOverride?: AssistantStateBundle):
   sock.addEventListener('message', async (ev) => {
     if (cloudWs !== sock) return;
     lastCloudWsRxAt = Date.now();
+    let parsedType = '';
     try {
       const msg = JSON.parse(String(ev.data)) as CloudWsServerMessage;
+      parsedType = typeof msg?.type === 'string' ? msg.type : '';
       if (msg.type === 'REMOTE_CONFIG_PUSH') {
         await applyRemoteCloudConfig(msg.payload);
       } else if (msg.type === 'REMOTE_NOTICE') {
@@ -2374,8 +2413,19 @@ async function ensureCloudConnectionInner(stateOverride?: AssistantStateBundle):
           void audioRecordingController.handleUserPermissionsUpdated(updatedUser);
         }
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      console.warn('[cloud-ws] message handling error:', err);
+      if (parsedType === 'REMOTE_CONFIG_PUSH') {
+        broadcastCloudNotice({
+          id: generateId('notice'),
+          message: '云端配置同步处理异常，请点击「立即拉取」重试',
+          level: 'warning',
+          from: '云端同步',
+          timestamp: Date.now(),
+          displayMode: 'toast',
+          autoCloseSeconds: 8,
+        });
+      }
     }
   });
 
@@ -4970,6 +5020,7 @@ chrome.runtime.onConnect.addListener((port) => {
     });
 
     void ensureBridgeSocket();
+    void ensureCloudConnection();
 
     port.onMessage.addListener(async (msg: { type: string; payload?: unknown }) => {
       if (msg.type === 'HEARTBEAT') {
@@ -5414,6 +5465,7 @@ chrome.runtime.onConnect.addListener((port) => {
     }
     sidepanelPorts.add(port);
     void ensureBridgeSocket();
+    void ensureCloudConnection();
     if (extensionUpdateInfo?.updateAvailable) {
       try {
         port.postMessage({ type: 'EXTENSION_UPDATE_AVAILABLE', payload: extensionUpdateInfo });
@@ -5750,7 +5802,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             error?: string;
           };
           if (data.status) broadcastCloudStatus(data.status);
-          if (data.state) await saveState(data.state);
+          if (data.state) {
+            const prevState = await getState();
+            const saved = await saveState(data.state);
+            const syntheticBundle = exportConfigBundle(saved, {
+              sections: ALL_BUNDLE_SECTION_KEYS,
+            });
+            await reconcileAndPersistLiveAutomationRuntime({
+              prevState,
+              nextState: saved,
+              bundle: syntheticBundle,
+              appliedSections: ALL_BUNDLE_SECTION_KEYS,
+              incomingCloudVersion:
+                saved.cloudConfig?.appliedConfigVersion ||
+                (prevState.cloudConfig?.appliedConfigVersion || 0) + 1,
+              mode: forceOverwrite ? 'overwrite' : 'merge',
+            });
+          }
           sendResponse(data);
         } catch (err) {
           sendResponse({ ok: false, error: String(err) });
