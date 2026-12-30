@@ -42,6 +42,20 @@ import { KnowledgeLibraryEditor, type LibrarySubTab } from './KnowledgeLibraryEd
 
 export type RemoteConfigSection = 'knowledge' | 'stores' | 'ai_config' | 'remote_dispatch';
 
+const STORE_SCOPED_DISPATCH_SECTIONS: ReadonlySet<ConfigBundleSectionKey> = new Set([
+  'liveAutomation',
+  'faqs',
+  'products',
+  'warmups',
+  'scripts',
+  'reminders',
+  'knowledgeDocs',
+  'filterConfig',
+  'idleWarmupConfig',
+  'streamKeepaliveConfig',
+  'llmPrompts',
+]);
+
 interface RemoteControlViewProps {
   section: RemoteConfigSection;
   users: CloudUserPublic[];
@@ -374,11 +388,18 @@ export function RemoteControlView({
               options.isDeletion && effectivePushMode === 'merge' && !pushNow
                 ? '；当前为「增量合并」模式，删除不会自动清除员工本地旧条目，请点上方「覆盖校准下发」清理残留'
                 : '';
-            onNotify(
-              pushNow
-                ? `${options.successMessage}（已保存 v${res.configVersion} 并实时推送至 ${res.pushedClients} 个在线客户端）`
-                : `${options.successMessage}（已自动保存到服务器 v${res.configVersion}${deletionTip}）`,
-            );
+            if (pushNow && res.pushedClients === 0) {
+              onNotify(
+                `${options.successMessage}（已保存 v${res.configVersion}，但当前在线可接收推送的客户端为 0，员工登录/刷新插件后将自动同步）`,
+                true,
+              );
+            } else {
+              onNotify(
+                pushNow
+                  ? `${options.successMessage}（已保存 v${res.configVersion} 并实时推送至 ${res.pushedClients} 个在线客户端）`
+                  : `${options.successMessage}（已自动保存到服务器 v${res.configVersion}${deletionTip}）`,
+              );
+            }
           }
           return true;
         }
@@ -544,7 +565,14 @@ export function RemoteControlView({
     });
 
     if (res.ok) {
-      onNotify(`已保存并实时推送专属远程配置（影响在线客户端：${res.pushedClients}）`);
+      if (res.pushedClients === 0) {
+        onNotify(
+          '已保存该员工专属远程配置，但当前在线可接收推送的客户端为 0，员工登录/刷新插件后将自动同步',
+          true,
+        );
+      } else {
+        onNotify(`已保存并实时推送专属远程配置（影响在线客户端：${res.pushedClients}）`);
+      }
     } else {
       onNotify(res.error || '保存失败', true);
     }
@@ -1629,6 +1657,13 @@ export function RemoteControlView({
               })}
             </div>
 
+            {!pushSections.includes('stores') &&
+              pushSections.some((k) => STORE_SCOPED_DISPATCH_SECTIONS.has(k)) && (
+                <div className="la-dispatch-store-notice" role="status">
+                  当前未勾选「多店铺配置」，仅会下发当前激活店铺「{activeStoreName}」的已选模块（如员工绑定其他店铺则按其绑定店铺下发）。
+                </div>
+              )}
+
             <div className="row wrap">
               <span className="muted">推送目标员工（不选则默认发给全部员工）：</span>
               {users
@@ -1828,7 +1863,16 @@ export function RemoteControlView({
                           setOverrideModel('');
                           setOverrideApiKey('');
                           setOverrideThinking('inherit');
-                          onNotify('已清除该员工的独立覆盖并恢复团队统一配置');
+                          if (res.pushedClients === 0) {
+                            onNotify(
+                              '已清除该员工的独立覆盖并恢复团队统一配置（当前在线可接收推送的客户端为 0，员工登录/刷新插件后将自动同步）',
+                              true,
+                            );
+                          } else {
+                            onNotify(
+                              `已清除该员工的独立覆盖并恢复团队统一配置（已推送至 ${res.pushedClients} 个在线客户端）`,
+                            );
+                          }
                         }
                       } finally {
                         setConfirmBusy(false);
@@ -1943,9 +1987,21 @@ export function RemoteControlView({
                       setState(res.state);
                       setConfigVersion(res.configVersion || configVersion + 1);
                       setImportText('');
-                      onNotify(
-                        `导入成功：新增 ${res.summary.totalAdded} 项、更新 ${res.summary.totalUpdated} 项，已推送至 ${res.pushedClients ?? 0} 个在线终端`,
-                      );
+                      const pushedCount = res.pushedClients ?? 0;
+                      if (importPushNow && pushedCount === 0) {
+                        onNotify(
+                          `导入成功：新增 ${res.summary.totalAdded} 项、更新 ${res.summary.totalUpdated} 项（已保存，但当前在线可接收推送的客户端为 0，员工登录/刷新插件后将自动同步）`,
+                          true,
+                        );
+                      } else if (importPushNow) {
+                        onNotify(
+                          `导入成功：新增 ${res.summary.totalAdded} 项、更新 ${res.summary.totalUpdated} 项，已推送至 ${pushedCount} 个在线终端`,
+                        );
+                      } else {
+                        onNotify(
+                          `导入成功：新增 ${res.summary.totalAdded} 项、更新 ${res.summary.totalUpdated} 项（已保存到云端）`,
+                        );
+                      }
                     } else {
                       onNotify(res.error || '导入失败', true);
                     }

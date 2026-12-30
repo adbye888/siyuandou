@@ -4756,6 +4756,31 @@ table.tbl tr:last-child td {
   gap: 7px;
 }
 
+.la-draft-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--tag-amber-border);
+  border-radius: 9px;
+  background: var(--tag-amber-bg);
+  color: var(--tag-amber-fg);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.la-dispatch-store-notice {
+  padding: 8px 11px;
+  border: 1px solid var(--tag-amber-border);
+  border-radius: 8px;
+  background: var(--tag-amber-bg);
+  color: var(--tag-amber-fg);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 @media (max-width: 1080px) {
   .la-comment-split {
     grid-template-columns: 1fr;
