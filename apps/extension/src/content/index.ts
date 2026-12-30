@@ -13,6 +13,7 @@ import {
   matchFaqs,
   normalizeLiveAutomationConfig,
   normalizeLiveAutomationLocalRuntime,
+  normalizeStateBundle,
   resolveEffectiveCommentGroups,
   type AssistantStateBundle,
   type AutoAiQueueStatus,
@@ -1639,6 +1640,15 @@ async function bootstrap(): Promise<void> {
       if (areaName !== 'local') return;
       if (SHOW_IN_PAGE_DRAWER_STORAGE_KEY in changes) {
         drawer?.setHostVisible(Boolean(changes[SHOW_IN_PAGE_DRAWER_STORAGE_KEY]?.newValue));
+      }
+      if (changes.assistantState?.newValue && typeof changes.assistantState.newValue === 'object') {
+        currentState = normalizeStateBundle(
+          changes.assistantState.newValue as AssistantStateBundle,
+        );
+        drawer?.setState(currentState);
+        if (activePageMode === 'live_control') {
+          syncControllersFromStateChange();
+        }
       }
       if (
         activePageMode === 'live_control' &&
