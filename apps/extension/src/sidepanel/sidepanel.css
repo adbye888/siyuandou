@@ -3089,6 +3089,24 @@ body {
   min-width: 0;
 }
 
+.zkb-head-actions-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zkb-sync-cloud-btn {
+  padding: 2px 7px;
+  line-height: 1.25;
+}
+
+.zkb-local-override-note {
+  margin-top: 2px;
+  font-size: 10.5px;
+  padding: 5px 8px;
+}
+
 .zkb-label-with-badge {
   display: inline-flex;
   align-items: center;

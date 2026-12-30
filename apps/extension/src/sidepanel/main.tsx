@@ -39,6 +39,7 @@ import {
   matchFaqs,
   normalizeLiveAutomationConfig,
   normalizeLiveAutomationLocalRuntime,
+  normalizeStateBundle,
   parseFaqText,
   parseProductLinkTemplates,
   parseWarmupText,
@@ -993,16 +994,45 @@ function SidePanelApp() {
       changes: Record<string, chrome.storage.StorageChange>,
       area: string,
     ) => {
-      if (area !== 'local' || !changes[LIVE_AUTOMATION_RUNTIME_KEY]) return;
-      const nextRaw = changes[LIVE_AUTOMATION_RUNTIME_KEY].newValue;
-      if (nextRaw && typeof nextRaw === 'object') {
-        const normalizedMap: Record<string, LiveAutomationLocalRuntime> = {};
-        for (const [k, v] of Object.entries(nextRaw as Record<string, unknown>)) {
-          normalizedMap[k] = normalizeLiveAutomationLocalRuntime(
-            (v as Partial<LiveAutomationLocalRuntime> | undefined) ?? null,
+      if (area !== 'local') return;
+      if (changes[LIVE_AUTOMATION_RUNTIME_KEY]) {
+        const nextRaw = changes[LIVE_AUTOMATION_RUNTIME_KEY].newValue;
+        if (nextRaw && typeof nextRaw === 'object') {
+          const normalizedMap: Record<string, LiveAutomationLocalRuntime> = {};
+          for (const [k, v] of Object.entries(nextRaw as Record<string, unknown>)) {
+            normalizedMap[k] = normalizeLiveAutomationLocalRuntime(
+              (v as Partial<LiveAutomationLocalRuntime> | undefined) ?? null,
+            );
+          }
+          setLocalAutoRuntimeMap(normalizedMap);
+        }
+      }
+      if (
+        changes.assistantState?.newValue &&
+        typeof changes.assistantState.newValue === 'object' &&
+        configSaveInFlightRef.current === 0
+      ) {
+        const incoming = normalizeStateBundle(
+          changes.assistantState.newValue as Partial<AssistantStateBundle>,
+        );
+        latestAuthoritativeStateRef.current = incoming;
+        if (incoming.activeStoreId !== stateRef.current.activeStoreId) {
+          clearLlmDraftDirty();
+        }
+        const next = mergeIncomingStateWithDraft(incoming, stateRef.current);
+        if (JSON.stringify(next) !== JSON.stringify(stateRef.current)) {
+          stateRef.current = next;
+          setState(next);
+          setWarmupList(
+            pickWarmupSuggestions(
+              next.warmups,
+              next.faqs,
+              [],
+              3,
+              next.idleWarmupConfig.activeWarmupGroup,
+            ),
           );
         }
-        setLocalAutoRuntimeMap(normalizedMap);
       }
     };
     try {
@@ -2814,6 +2844,36 @@ function SidePanelApp() {
     notify('当前未登录云端，已打开本机临时发评组编辑器');
   }, [cloudStatus?.loggedIn, cloudStatus?.serverUrl, notify]);
 
+  const handleSyncCloudAutomationNow = useCallback(async () => {
+    const res = await runSerializedStateAction(
+      () =>
+        sendMessage<{
+          ok: boolean;
+          status?: CloudClientStatus;
+          state?: AssistantStateBundle;
+          error?: string;
+        }>('CLOUD_SYNC_NOW'),
+      { replaceAuthoritative: true },
+    );
+    if (res?.ok) {
+      if (res.status) setCloudStatus(res.status);
+      if (res.state) {
+        setWarmupList(
+          pickWarmupSuggestions(
+            res.state.warmups,
+            res.state.faqs,
+            [],
+            3,
+            res.state.idleWarmupConfig.activeWarmupGroup,
+          ),
+        );
+      }
+      notify('已同步云端最新定时发评配置');
+    } else {
+      notify(res?.error || '同步云端定时发评配置失败', true);
+    }
+  }, [notify]);
+
   const handleUpdateDataPanelConfig = useCallback(
     (patch: LiveDataPanelDeepPatch) => {
       void handleSaveLiveAutomationConfigPatch({ dataPanel: patch });
@@ -3710,6 +3770,7 @@ function SidePanelApp() {
             onSaveConfigPatch={handleSaveLiveAutomationConfigPatch}
             onSaveLocalCommentGroups={handleSaveLocalCommentGroups}
             onOpenCloudAdminAutomation={handleOpenCloudAdminAutomation}
+            onSyncCloudNow={cloudStatus?.loggedIn ? handleSyncCloudAutomationNow : undefined}
           />
         )}
 

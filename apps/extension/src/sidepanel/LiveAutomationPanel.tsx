@@ -37,6 +37,7 @@ export interface LiveAutomationPanelProps {
   onSaveConfigPatch: (patch: LiveAutomationDeepPatch) => Promise<void>;
   onSaveLocalCommentGroups: (groups: AutoCommentGroup[] | null) => Promise<void>;
   onOpenCloudAdminAutomation: () => void;
+  onSyncCloudNow?: () => Promise<void>;
 }
 
 type AutoSubTabKey = 'comment' | 'explain' | 'luckybag';
@@ -238,10 +239,12 @@ export const LiveAutomationPanel = React.memo(function LiveAutomationPanel({
   onSaveConfigPatch,
   onSaveLocalCommentGroups,
   onOpenCloudAdminAutomation,
+  onSyncCloudNow,
 }: LiveAutomationPanelProps) {
   const [activeSubTab, setActiveSubTab] = useState<AutoSubTabKey>('comment');
   const [logsExpanded, setLogsExpanded] = useState(true);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [syncingCloud, setSyncingCloud] = useState(false);
 
   // --- Comment Local Editor state ---
   const [localEditorOpen, setLocalEditorOpen] = useState(false);
@@ -539,6 +542,16 @@ export const LiveAutomationPanel = React.memo(function LiveAutomationPanel({
       if (!localEditorOpen) openLocalEditor();
     }
     onOpenCloudAdminAutomation();
+  };
+
+  const handleSyncCloudNow = async () => {
+    if (!onSyncCloudNow || syncingCloud) return;
+    setSyncingCloud(true);
+    try {
+      await onSyncCloudNow();
+    } finally {
+      setSyncingCloud(false);
+    }
   };
 
   const handleToggleAutoPinIndex = (idx1Based: number) => {
@@ -1101,18 +1114,31 @@ export const LiveAutomationPanel = React.memo(function LiveAutomationPanel({
                     <span className="zkb-local-override-badge">本机临时微调</span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  className="zkb-link-btn"
-                  onClick={handleOpenCloudOrLocalGroups}
-                  title={
-                    cloudStatus?.loggedIn
-                      ? '在云端后台管理全店发评话术组'
-                      : '当前未登录云端，点击打开本机临时编辑'
-                  }
-                >
-                  去后台管理发评组 &gt;
-                </button>
+                <div className="zkb-head-actions-inline">
+                  {cloudStatus?.loggedIn && onSyncCloudNow && (
+                    <button
+                      type="button"
+                      className="zkb-btn xs zkb-sync-cloud-btn"
+                      disabled={syncingCloud}
+                      onClick={() => void handleSyncCloudNow()}
+                      title="立即从云端同步最新定时发评话术组与配置"
+                    >
+                      {syncingCloud ? '同步中...' : '同步云端'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="zkb-link-btn"
+                    onClick={handleOpenCloudOrLocalGroups}
+                    title={
+                      cloudStatus?.loggedIn
+                        ? '在云端后台管理全店发评话术组'
+                        : '当前未登录云端，点击打开本机临时编辑'
+                    }
+                  >
+                    去后台管理发评组 &gt;
+                  </button>
+                </div>
               </div>
 
               <select
@@ -1160,6 +1186,12 @@ export const LiveAutomationPanel = React.memo(function LiveAutomationPanel({
                   </button>
                 )}
               </div>
+
+              {isLocalOverride && config.commentGroups.length > 0 && (
+                <div className="zkb-inline-alert tone-warn zkb-local-override-note">
+                  {`当前使用本机临时发评组（云端有 ${config.commentGroups.length} 组）；点「恢复云端默认」可完全切回云端配置`}
+                </div>
+              )}
             </div>
 
             {/* Inline Local Group Editor */}

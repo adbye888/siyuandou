@@ -577,6 +577,44 @@ describe('Sidepanel sub-components initial render smoke tests', () => {
     );
     expect(automationPanelHtml.length).toBeGreaterThan(0);
 
+    const automationPanelCloudOverrideHtml = renderToStaticMarkup(
+      React.createElement(LiveAutomationPanel, {
+        config: normalizeLiveAutomationConfig({
+          ...autoConfig,
+          commentGroups: [
+            { id: 'cloud_g1', name: '云端组1', items: ['云端话术1'], updatedAt: 100 },
+            { id: 'cloud_g2', name: '云端组2', items: ['云端话术2'], updatedAt: 100 },
+          ],
+        }),
+        runtime: {
+          ...localRuntime,
+          localCommentGroupsOverride: {
+            baseCloudVersion: 1,
+            groups: [{ id: 'local_g1', name: '本机临时组', items: ['本机话术'], updatedAt: 200 }],
+          },
+        },
+        snap: null,
+        products: [],
+        cloudStatus: {
+          enabled: true,
+          loggedIn: true,
+          connected: true,
+          serverUrl: 'https://cloud.example.com',
+          appliedConfigVersion: 1,
+          pendingEventsCount: 0,
+        },
+        onDispatchCmd: async () => true,
+        onSaveConfigPatch: noopAsync,
+        onSaveLocalCommentGroups: noopAsync,
+        onOpenCloudAdminAutomation: noop,
+        onSyncCloudNow: noopAsync,
+      }),
+    );
+    expect(automationPanelCloudOverrideHtml).toContain('同步云端');
+    expect(automationPanelCloudOverrideHtml).toContain(
+      '当前使用本机临时发评组（云端有 2 组）；点「恢复云端默认」可完全切回云端配置',
+    );
+
     const autoExplainHtml = renderToStaticMarkup(
       React.createElement(AutoExplainPanel, {
         snap: null,
