@@ -33,6 +33,17 @@ import {
   Send,
   Trash2,
 } from 'lucide-react';
+import {
+  flushPendingDraftsIntoConfig,
+  parsePositiveIndicesText,
+} from './liveAutomationDrafts';
+
+export { flushPendingDraftsIntoConfig, parsePositiveIndicesText } from './liveAutomationDrafts';
+export type {
+  FlushPendingDraftsOptions,
+  FlushPendingDraftsResult,
+  PendingLiveAutomationDrafts,
+} from './liveAutomationDrafts';
 
 export interface LiveAutomationEditorProps {
   state: AssistantStateBundle;
@@ -90,24 +101,6 @@ function safeClampNumber(
   if (!Number.isFinite(parsed)) return fallback;
   const clamped = Math.min(max, Math.max(min, parsed));
   return Number(clamped.toFixed(decimals));
-}
-
-function parsePositiveIndicesText(raw: string, maxVal?: number): number[] {
-  const parts = raw
-    .split(/[\s,，、;；]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const seen = new Set<number>();
-  const result: number[] = [];
-  for (const part of parts) {
-    const n = Number(part);
-    if (!Number.isInteger(n) || n < 1) continue;
-    if (maxVal !== undefined && n > maxVal) continue;
-    if (seen.has(n)) continue;
-    seen.add(n);
-    result.push(n);
-  }
-  return result;
 }
 
 function hydrateEditableConfig(raw?: Partial<LiveAutomationConfig> | null): LiveAutomationConfig {
@@ -264,6 +257,7 @@ export function LiveAutomationEditor({
     const nextGroups = config.commentGroups;
     const nextDefault = config.autoComment.activeGroupId || nextGroups[0]?.id || '';
     setSelectedGroupId(nextDefault);
+    setNewGroupName('');
     setRenamingGroupId(null);
     setRenameDraft('');
     setNewItemText('');
@@ -313,8 +307,44 @@ export function LiveAutomationEditor({
     onChangeState(buildNextState(nextCfg, false));
   };
 
+  const hasUncommittedCommentDraft = Boolean(
+    newGroupName.trim() || newItemText.trim() || bulkPasteText.trim(),
+  );
+
+  const flushAndClearLocalDrafts = () => {
+    const flushed = flushPendingDraftsIntoConfig(config, {
+      selectedGroupId,
+      newGroupName,
+      newItemText,
+      bulkPasteText,
+      pinIndicesDraft,
+    });
+    if (flushed.createdGroupId) {
+      setSelectedGroupId(flushed.nextSelectedGroupId);
+    }
+    setNewGroupName('');
+    setNewItemText('');
+    setBulkPasteText('');
+    setBulkPasteOpen(false);
+    setPinIndicesDraft(flushed.config.autoComment.autoPinIndices.join(', '));
+    return flushed;
+  };
+
+  const handleCommitPendingDrafts = () => {
+    const flushed = flushAndClearLocalDrafts();
+    if (flushed.changed) {
+      updateConfig(() => flushed.config);
+      onNotify('已将输入框草稿加入发评列表，可立即保存下发');
+      return;
+    }
+    if (flushed.ignoredDuplicateGroupName) {
+      onNotify('同名发评组已存在，已忽略重复分组草稿');
+    }
+  };
+
   const handleSave = async (pushImmediately: boolean) => {
-    const nextState = buildNextState(config, true);
+    const flushed = flushAndClearLocalDrafts();
+    const nextState = buildNextState(flushed.config, true);
     if (onCommitState) {
       if (pushImmediately) {
         await onCommitState(nextState, {
@@ -748,6 +778,24 @@ export function LiveAutomationEditor({
           </div>
         </div>
 
+        {hasUncommittedCommentDraft && (
+          <div className="la-draft-alert" role="status">
+            <div className="row" style={{ gap: 7, flex: 1, minWidth: 240 }}>
+              <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+              <span>
+                检测到输入框有尚未加入列表的发评草稿；若点击页面顶部「保存并立即远程下发」，草稿不会自动带上。
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn amber"
+              onClick={handleCommitPendingDrafts}
+            >
+              一键加入当前列表
+            </button>
+          </div>
+        )}
+
         <div className="la-comment-split">
           {/* Left: Group List */}
           <div className="subbox la-group-sidebar">
@@ -1151,6 +1199,12 @@ export function LiveAutomationEditor({
                 onBlur={() => {
                   const parsed = parsePositiveIndicesText(pinIndicesDraft).sort((a, b) => a - b);
                   setPinIndicesDraft(parsed.join(', '));
+                  if (parsed.join(',') !== config.autoComment.autoPinIndices.join(',')) {
+                    updateConfig((prev) => ({
+                      ...prev,
+                      autoComment: { ...prev.autoComment, autoPinIndices: parsed },
+                    }));
+                  }
                 }}
               />
             </label>
